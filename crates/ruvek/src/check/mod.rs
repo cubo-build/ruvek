@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 mod conditional_assertion;
+mod migrations;
 mod sources;
+mod sql;
+
+pub use migrations::check_postgres_migrations;
 
 /// Overall result of a check.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,7 +39,7 @@ impl CheckDiagnostic {
     }
 
     pub fn is_violation(&self) -> bool {
-        self.kind == Kind::Violation
+        matches!(self.kind, Kind::Violation | Kind::PostgresViolation)
     }
 
     pub fn message(&self) -> &str {
@@ -50,6 +54,9 @@ impl CheckDiagnostic {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Violation,
+    PostgresViolation,
+    PostgresInput,
+    PostgresAnalysis,
     Discovery,
     Read,
     Parse,
@@ -60,6 +67,11 @@ impl Kind {
     fn action(&self) -> &'static str {
         match self {
             Self::Violation => "Verify an outcome on every successful path.",
+            Self::PostgresViolation => {
+                "Move concurrent index creation outside the explicit transaction."
+            }
+            Self::PostgresInput => "Provide a readable UTF-8 PostgreSQL migration file and retry.",
+            Self::PostgresAnalysis => "Resolve the migration analysis error and retry.",
             Self::Discovery => "Provide a readable directory and retry.",
             Self::Read => "Restore the readable UTF-8 Rust source and retry.",
             Self::Parse => "Fix the Rust syntax and retry.",
@@ -71,6 +83,7 @@ impl Kind {
 #[derive(Default)]
 /// Evidence and overall result of scanning a source directory.
 pub struct CheckReport {
+    postgres: bool,
     examined: usize,
     diagnostics: Vec<CheckDiagnostic>,
 }
@@ -92,7 +105,11 @@ impl CheckReport {
     }
 
     pub fn rule(&self) -> &'static str {
-        "test-conditional-assertion"
+        if self.postgres {
+            "postgres-concurrent-index-in-transaction"
+        } else {
+            "test-conditional-assertion"
+        }
     }
 
     pub fn examined(&self) -> usize {

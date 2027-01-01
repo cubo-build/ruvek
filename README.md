@@ -28,4 +28,20 @@ The rule skips expected panics and paths that require analysis of unsupported sy
 | `1` | The scan completed with a violation. |
 | `2` | The scan was incomplete because the input was missing, unreadable, invalid, or empty, or the invocation was invalid. An incomplete scan takes precedence over any violations it also reports. |
 
+## Check PostgreSQL migrations
+
+Run `ruvek check --postgres-migration migrations/001.sql migrations/002.sql` to declare
+the exact files to check as PostgreSQL migrations. This invocation selects only
+those files. The default `ruvek check [DIRECTORY]` continues to select Rust sources.
+
+The rule reports the position of `CREATE` in a top-level
+`CREATE [UNIQUE] INDEX CONCURRENTLY` inside an explicit transaction in the same file.
+Exit status is `0` for a completed check with no findings, `1` for a violation,
+and `2` for missing or unreadable input or incomplete analysis. Incompleteness
+takes priority when another selected file has a violation.
+
+Supply plain SQL after any template or client expansion. The check does not parse
+full SQL grammar, follow dynamic SQL, infer transactions added by a migration
+runner, estimate locks, or connect to a database.
+
 Read the [philosophy](PHILOSOPHY.md) and [contributing guide](CONTRIBUTING.md). Ruvek is licensed under the [Apache License 2.0](LICENSE).

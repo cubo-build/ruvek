@@ -159,7 +159,8 @@ impl CheckDiagnostic {
             None if self.rule == super::layers::RULE_ID => {
                 "Respect the declared layer direction or add an exact scoped exception."
             }
-            None => "Verify an outcome on every successful path.",
+            None if self.rule == RULE_ID => "Verify an outcome on every successful path.",
+            None => "Resolve the reported quality violation and retry.",
             Some(CheckErrorKind::Discovery) => "Provide a readable directory and retry.",
             Some(CheckErrorKind::Read) => "Restore the readable UTF-8 Rust source and retry.",
             Some(CheckErrorKind::Parse) => "Fix the Rust syntax and retry.",
@@ -254,7 +255,6 @@ impl PolicySummary {
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
-    rule: &'static str,
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
     policy: Option<PolicySummary>,
@@ -262,12 +262,7 @@ pub struct CheckReport {
 
 impl CheckReport {
     pub(in crate::check) fn new() -> Self {
-        Self::for_rule(RULE_ID)
-    }
-
-    pub(in crate::check) fn for_rule(rule: &'static str) -> Self {
         Self {
-            rule,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: None,
@@ -287,12 +282,19 @@ impl CheckReport {
         }
     }
 
-    pub(super) fn rule(&self) -> &'static str {
-        self.rule
-    }
-
     pub(in crate::check) fn record(
         &mut self,
+        path: &Path,
+        source: Option<(&Snapshot<'_>, Range<usize>)>,
+        error_kind: Option<CheckErrorKind>,
+        message: impl Into<String>,
+    ) {
+        self.record_for_rule(RULE_ID, path, source, error_kind, message);
+    }
+
+    pub(in crate::check) fn record_for_rule(
+        &mut self,
+        rule: &'static str,
         path: &Path,
         source: Option<(&Snapshot<'_>, Range<usize>)>,
         error_kind: Option<CheckErrorKind>,
@@ -315,7 +317,7 @@ impl CheckReport {
                 start,
                 bytes,
             },
-            rule: self.rule,
+            rule,
             error_kind,
             message: message.into(),
             excerpt,

@@ -5,7 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{LayerPolicy, RULE_ID, check, check_sources};
+use super::{
+    LayerPolicy, RULE_DESCRIPTOR, RULE_ID, check, check_sources, check_with_profile, register,
+};
+use crate::check::profiles::{
+    InvocationOverrides, ProjectProfile, RuleRegistry, RuleState, TEST_CONDITIONAL_ASSERTION_ID,
+};
 use crate::check::{CheckErrorKind, CheckOutcome};
 
 struct TempWorkspace(PathBuf);
@@ -336,4 +341,129 @@ fn directory_scan_reuses_source_discovery_for_layer_checks() {
     let report = check(workspace.path(), &standard_policy());
     assert_eq!(report.outcome(), CheckOutcome::Passed);
     assert_eq!(report.coverage().examined(), 3);
+}
+
+#[test]
+fn reexport_violation_triggers_in_real_profile_verification_with_deterministic_diagnostics() {
+    let workspace = TempWorkspace::new("reexport-profile");
+    workspace.write(
+        "src/lib.rs",
+        "pub mod domain;\npub mod facade;\npub mod infra;\n",
+    );
+    workspace.write("src/infra.rs", "pub struct Db;\n");
+    workspace.write("src/facade.rs", "pub use crate::infra::Db as SharedDb;\n");
+    workspace.write(
+        "src/domain.rs",
+        "use crate::facade::SharedDb;\npub fn load(_: SharedDb) {}\n\n#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n",
+    );
+
+    let mut registry = RuleRegistry::builtin();
+    register(&mut registry).unwrap();
+    assert_eq!(registry.rule(RULE_ID), Some(&RULE_DESCRIPTOR));
+    assert!(register(&mut registry).is_err());
+
+    let policy = standard_policy();
+    let invocation = InvocationOverrides::new();
+
+    // Control: arch-layer-direction defaults to Off and emits no layer diagnostics.
+    let (off_plan, off_report) = check_with_profile(
+        workspace.path(),
+        &registry,
+        &ProjectProfile::new(),
+        &invocation,
+        Some(&policy),
+    )
+    .unwrap();
+    assert!(off_plan.rule(RULE_ID).unwrap().is_off());
+    let off_report = off_report.expect("built-in assertion rule still runs");
+    assert_eq!(off_report.outcome(), CheckOutcome::Passed);
+    assert_eq!(off_report.coverage().examined(), 4);
+
+    // Real verification: enabling arch-layer-direction catches the reverse re-export in one pass.
+    let blocking_project = ProjectProfile::new().with_rule(RULE_ID, RuleState::Blocking);
+    let (plan, first_report) = check_with_profile(
+        workspace.path(),
+        &registry,
+        &blocking_project,
+        &invocation,
+        Some(&policy),
+    )
+    .unwrap();
+    assert!(plan.rule(RULE_ID).unwrap().is_blocking());
+    let first_report = first_report.expect("blocking rules produce a report");
+    assert_eq!(first_report.outcome(), CheckOutcome::Violation);
+    assert_eq!(first_report.coverage().examined(), 4);
+    let [finding] = first_report.diagnostics() else {
+        panic!(
+            "expected one re-export violation, got {:?}",
+            first_report.diagnostics()
+        );
+    };
+    assert_eq!(finding.rule(), RULE_ID);
+    assert_eq!(finding.location().path(), Path::new("src/domain.rs"));
+    assert_eq!(finding.location().position(), Some((1, 1)));
+    assert!(finding.message().contains("src/domain.rs:1:1"));
+    assert!(finding.message().contains("src/facade.rs:1:5"));
+    assert!(finding.message().contains("crate::domain"));
+    assert!(finding.message().contains("crate::facade"));
+    assert!(finding.message().contains("crate::infra"));
+
+    // Determinism: a repeat run emits identical diagnostics and JSON evidence.
+    let (_, second_report) = check_with_profile(
+        workspace.path(),
+        &registry,
+        &blocking_project,
+        &invocation,
+        Some(&policy),
+    )
+    .unwrap();
+    let second_report = second_report.expect("repeat run produces a report");
+    assert_eq!(first_report.diagnostics(), second_report.diagnostics());
+    let mut first_json = Vec::new();
+    let mut second_json = Vec::new();
+    first_report.write_json(&mut first_json).unwrap();
+    second_report.write_json(&mut second_json).unwrap();
+    assert_eq!(first_json, second_json);
+}
+
+#[test]
+fn disabled_rules_skip_source_discovery_and_blocking_without_policy_is_incomplete() {
+    let workspace = TempWorkspace::new("disabled-all");
+    workspace.write("src/broken.rs", "fn broken(\n");
+
+    let mut registry = RuleRegistry::builtin();
+    register(&mut registry).unwrap();
+
+    let all_off = ProjectProfile::new()
+        .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+        .with_rule(RULE_ID, RuleState::Off);
+    let (plan, report) = check_with_profile(
+        workspace.path(),
+        &registry,
+        &all_off,
+        &InvocationOverrides::new(),
+        Some(&standard_policy()),
+    )
+    .unwrap();
+    assert!(plan.rule(RULE_ID).unwrap().is_off());
+    assert!(report.is_none());
+
+    let missing_policy = ProjectProfile::new()
+        .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+        .with_rule(RULE_ID, RuleState::Blocking);
+    let (_, incomplete) = check_with_profile(
+        workspace.path(),
+        &registry,
+        &missing_policy,
+        &InvocationOverrides::new(),
+        None,
+    )
+    .unwrap();
+    let incomplete = incomplete.expect("missing policy produces an incomplete report");
+    assert_eq!(incomplete.outcome(), CheckOutcome::Incomplete);
+    assert!(incomplete.diagnostics().iter().any(|item| {
+        item.rule() == RULE_ID
+            && item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item.message().contains("layer policy is required")
+    }));
 }

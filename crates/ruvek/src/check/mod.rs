@@ -101,14 +101,7 @@ fn scan_files(
             Ok(parsed) => {
                 report.examined_file();
                 let prefix = bom_len + parsed.shebang.as_ref().map_or(0, String::len);
-                conditional_assertion::check(&parsed, |span| {
-                    report.record(
-                        &file.display_path,
-                        Some((&snapshot, original_bytes(span, prefix))),
-                        None,
-                        "test can pass without running an assertion",
-                    );
-                });
+                check_assertion_file(&file.display_path, &snapshot, prefix, &parsed, report);
             }
             Err(error) => {
                 let source = failed_parse_prefix(without_bom).map(|shebang_len| {
@@ -127,6 +120,23 @@ fn scan_files(
         }
     }
     report.sort_diagnostics();
+}
+
+pub(in crate::check) fn check_assertion_file(
+    path: &Path,
+    snapshot: &Snapshot<'_>,
+    prefix: usize,
+    file: &syn::File,
+    report: &mut CheckReport,
+) {
+    conditional_assertion::check(file, |span| {
+        report.record(
+            path,
+            Some((snapshot, original_bytes(span, prefix))),
+            None,
+            "test can pass without running an assertion",
+        );
+    });
 }
 
 pub(in crate::check) fn original_bytes(span: proc_macro2::Span, prefix: usize) -> Range<usize> {

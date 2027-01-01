@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use syn::visit::{self, Visit};
 use syn::{Expr, ImplItem, Item, Stmt, TraitItem, Visibility};
 
+use super::RULE_ID;
 use super::escape::{
     collect_escape_findings, escaping_symlink_issue, expr_attrs, impl_item_attrs, is_test_only,
     item_attrs, path_attr_values, path_escapes_root, stmt_attrs, trait_item_attrs,
@@ -88,7 +89,8 @@ pub(super) fn analyze(
             .parent()
             .map_or(0, |parent| parent.components().count());
         for (span, message) in collect_escape_findings(&file.ast, depth) {
-            report.record(
+            report.record_for_rule(
+                RULE_ID,
                 &file.path,
                 Some((&snapshots[idx], original_bytes(span, file.prefix))),
                 Some(CheckErrorKind::Read),
@@ -423,7 +425,8 @@ fn resolve_external_mods(
                 if let Some(root_dir) = root
                     && let Some(issue) = escaping_symlink_issue(root_dir, &target)
                 {
-                    report.record(
+                    report.record_for_rule(
+                        RULE_ID,
                         &host.path,
                         Some((&snapshots[ext.file_idx], original_bytes(*span, host.prefix))),
                         Some(CheckErrorKind::Discovery),
@@ -445,7 +448,8 @@ fn resolve_external_mods(
                         );
                     }
                 } else {
-                    report.record(
+                    report.record_for_rule(
+                        RULE_ID,
                         &host.path,
                         Some((&snapshots[ext.file_idx], original_bytes(*span, host.prefix))),
                         Some(CheckErrorKind::Discovery),
@@ -466,7 +470,8 @@ fn resolve_external_mods(
                 escaping_symlink_issue(root_dir, candidate).map(|issue| (candidate, issue))
             })
         {
-            report.record(
+            report.record_for_rule(
+                RULE_ID,
                 &host.path,
                 Some((&snapshots[ext.file_idx], ext.site.bytes.clone())),
                 Some(CheckErrorKind::Discovery),
@@ -480,7 +485,8 @@ fn resolve_external_mods(
             .any(|candidate| path_to_idx.contains_key(candidate))
             || modules.contains_key(&ext.child_module);
         if !found {
-            report.record(
+            report.record_for_rule(
+                RULE_ID,
                 &host.path,
                 Some((&snapshots[ext.file_idx], ext.site.bytes.clone())),
                 Some(CheckErrorKind::Discovery),
@@ -519,7 +525,8 @@ fn check_required_modules(
         if let Some(root_dir) = root {
             for candidate in required_module_candidates(required, src_prefix) {
                 if let Some(issue) = escaping_symlink_issue(root_dir, &candidate) {
-                    report.record(
+                    report.record_for_rule(
+                        RULE_ID,
                         &candidate,
                         None,
                         Some(CheckErrorKind::Discovery),
@@ -531,7 +538,8 @@ fn check_required_modules(
             }
         }
         if !reported_symlink {
-            report.record(
+            report.record_for_rule(
+                RULE_ID,
                 Path::new("."),
                 None,
                 Some(CheckErrorKind::Discovery),
@@ -565,7 +573,8 @@ fn resolve_all_edges(
             let outcome = resolve_reference(module_name, reference, modules, adjacency);
             if outcome == ResolveOutcome::Unresolved && reference.mandatory {
                 let file = &parsed[reference.site.file_idx];
-                report.record(
+                report.record_for_rule(
+                    RULE_ID,
                     &file.path,
                     Some((
                         &snapshots[reference.site.file_idx],
@@ -845,7 +854,8 @@ fn check_layer_boundaries(
                         if let Some((_, _, first_site)) = hops.first() {
                             let file = &parsed[first_site.file_idx];
                             let chain = format_path_chain(&hops, parsed, snapshots);
-                            report.record(
+                            report.record_for_rule(
+                                RULE_ID,
                                 &file.path,
                                 Some((
                                     &snapshots[first_site.file_idx],

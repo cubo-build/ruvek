@@ -74,13 +74,30 @@ fn stderr(output: &Output) -> &str {
     std::str::from_utf8(&output.stderr).unwrap()
 }
 
-fn diagnostic_keys(
-    diagnostics: &[CheckDiagnostic],
-) -> Vec<(PathBuf, Option<(usize, usize)>, bool)> {
+#[derive(Debug, PartialEq, Eq)]
+struct DiagnosticKey {
+    path: PathBuf,
+    position: Option<(usize, usize)>,
+    is_violation: bool,
+}
+
+fn diagnostic_keys(diagnostics: &[CheckDiagnostic]) -> Vec<DiagnosticKey> {
     diagnostics
         .iter()
-        .map(|item| (item.path().to_owned(), item.position(), item.is_violation()))
+        .map(|item| DiagnosticKey {
+            path: item.path().to_owned(),
+            position: item.position(),
+            is_violation: item.is_violation(),
+        })
         .collect()
+}
+
+fn non_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(stripped) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        return PathBuf::from(stripped);
+    }
+    path.to_path_buf()
 }
 
 #[test]
@@ -91,9 +108,10 @@ fn overlapping_and_alias_roots_deduplicate_and_preserve_order() {
     fixture.write("sub/clean.rs", CLEAN);
 
     let root = &fixture.0;
+    let normal_root = non_verbatim(root);
     let sub = root.join("sub");
-    let alias_cur = sub.join(".");
-    let alias_parent = root.join("sub").join("..").join("sub");
+    let alias_cur = normal_root.join("sub").join(".");
+    let alias_parent = normal_root.join("sub").join("..").join("sub");
 
     let parent_first = check_roots([root, &sub, &alias_cur, &alias_parent]);
     let child_first = check_roots([&alias_parent, &sub, root]);
@@ -104,8 +122,16 @@ fn overlapping_and_alias_roots_deduplicate_and_preserve_order() {
     assert_eq!(child_first.examined(), 3);
 
     let expected = vec![
-        (Path::new("sub").join("nested.rs"), Some((3, 4)), true),
-        (PathBuf::from("top.rs"), Some((3, 4)), true),
+        DiagnosticKey {
+            path: Path::new("sub").join("nested.rs"),
+            position: Some((3, 4)),
+            is_violation: true,
+        },
+        DiagnosticKey {
+            path: PathBuf::from("top.rs"),
+            position: Some((3, 4)),
+            is_violation: true,
+        },
     ];
     assert_eq!(diagnostic_keys(parent_first.diagnostics()), expected);
     assert_eq!(diagnostic_keys(child_first.diagnostics()), expected);
@@ -152,7 +178,7 @@ fn gitignored_and_excluded_requested_roots_identify_path_and_exit_two() {
     fixture.write("fixtures/clean.rs", CLEAN);
     fixture.write("src/clean.rs", CLEAN);
 
-    let ignored_nested = fixture.0.join("ignored/nested");
+    let ignored_nested = fixture.0.join("ignored").join("nested");
     let report = check(&ignored_nested);
     assert_eq!(report.outcome(), CheckOutcome::Incomplete);
     assert_eq!(report.examined(), 0);
@@ -314,7 +340,11 @@ fn symlink_loops_escapes_and_aliases_never_loop_escape_or_duplicate() {
     assert_eq!(report.examined(), 1);
     assert_eq!(
         diagnostic_keys(report.diagnostics()),
-        vec![(Path::new("src").join("lib.rs"), Some((3, 4)), true)]
+        vec![DiagnosticKey {
+            path: Path::new("src").join("lib.rs"),
+            position: Some((3, 4)),
+            is_violation: true,
+        }]
     );
 
     // Direct symlink loop requested as a root fails closed with exit 2.
@@ -387,7 +417,7 @@ fn windows_symlink_loop_is_skipped_without_failing_valid_scan() {
 
     let fixture = Fixture::new("win-loop");
     fixture.write("src/lib.rs", CLEAN);
-    let link = fixture.0.join("src/cycle");
+    let link = fixture.0.join("src").join("cycle");
     match symlink_dir(&fixture.0, &link) {
         Ok(()) => {}
         // Windows can require Developer Mode or explicit symlink privileges.

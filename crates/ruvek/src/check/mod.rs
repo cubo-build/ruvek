@@ -270,11 +270,23 @@ mod tests {
         )
         .unwrap();
 
+        let normal_root = {
+            #[cfg(windows)]
+            {
+                root.to_str()
+                    .and_then(|text| text.strip_prefix(r"\\?\"))
+                    .map_or_else(|| root.clone(), PathBuf::from)
+            }
+            #[cfg(not(windows))]
+            {
+                root.clone()
+            }
+        };
         let requested = vec![
             root.clone(),
             sub.clone(),
-            sub.join("."),
-            root.join("sub").join("..").join("sub"),
+            normal_root.join("sub").join("."),
+            normal_root.join("sub").join("..").join("sub"),
         ];
         let mut report = CheckReport::default();
         let discovery = sources::discover_roots(&requested, &mut report);

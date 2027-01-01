@@ -57,7 +57,7 @@ Applications can extend this map with their own concepts. For example, a web app
 
 ## 8. Reuse work only when the result is trustworthy
 
-The default path targets stable Rust. Use the least expensive analysis that provides sufficient evidence. Syntax can identify a candidate call. Semantic analysis can resolve the method. Runtime observation can establish what happened on a particular execution path.
+Every feature, including optional modules, must work with the official Rust stable toolchain. All components and tests use the standard compiler. Use the least expensive analysis that provides sufficient evidence. Syntax can identify a candidate call. Semantic analysis can resolve the method. Runtime observation can establish what happened on a particular execution path.
 
 Every reused result should have a traceable origin. Check inputs, toolchain, target, configuration, integrity, and trust boundaries. When reuse cannot be justified, recompute. An interrupted test run must never produce a reusable pass.
 

@@ -10,7 +10,7 @@ Suppose an agent changes how a library loads its configuration. Ruvek should hel
 
 ## Project status
 
-This initial foundation contains the project philosophy, a minimal Cargo workspace, and CI that checks the workspace on Linux, macOS, and Windows.
+This initial foundation contains the project philosophy, a minimal Cargo workspace, and hosted CI on Linux and Windows. Local macOS validation is described in the [contributing guide](CONTRIBUTING.md#local-macos-validation).
 
 The planned CLI and Rust SDK will expose the same operations. Projects will be able to adopt optional modules incrementally through the `ruvek` facade, including planned benchmarking (`bench`) and sandbox modules.
 

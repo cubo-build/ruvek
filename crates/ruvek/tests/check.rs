@@ -587,6 +587,108 @@ fn result() -> Result<(), &'static str> {
 }
 
 #[test]
+fn reports_early_success_from_an_initializer_with_an_implicit_else() {
+    let project = Project::new();
+    project.write(
+        "implicit_else.rs",
+        r#"
+fn ready() -> bool { std::env::var_os("READY").is_some() }
+
+#[test]
+fn unit() {
+    let _unit = if ready() { return; };
+    assert!(true);
+}
+
+#[test]
+fn result() -> Result<(), &'static str> {
+    let _unit = if ready() { return Ok(()); };
+    assert!(true);
+    Ok(())
+}
+"#,
+    );
+    let output = project.check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stderr(&output).matches(HEADLINE).count(), 2, "{output:?}");
+}
+
+#[test]
+fn accepts_known_block_initializer_values() {
+    let project = Project::new();
+    project.write(
+        "known_values.rs",
+        r#"
+fn ready() -> bool { std::env::var_os("READY").is_some() }
+
+#[test]
+fn true_literal() {
+    let flag = { true };
+    if flag { assert!(flag); }
+}
+
+#[test]
+fn false_literal() {
+    let flag = { false };
+    if flag { assert!(flag); }
+}
+
+#[test]
+fn block_tail_uses_inner_binding() {
+    let outer = false;
+    let flag = { let outer = true; outer };
+    if flag { assert!(flag); }
+}
+
+#[test]
+fn agreeing_tails_preserve_value() {
+    let flag = if ready() { true } else { true };
+    if flag { assert!(flag); }
+}
+"#,
+    );
+    let output = project.check();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(stdout(&output), PASSED);
+    assert!(stderr(&output).is_empty());
+}
+
+#[test]
+fn reports_bypasses_with_false_tails_and_restored_scope() {
+    let project = Project::new();
+    project.write(
+        "false_and_scope.rs",
+        r#"
+fn ready() -> bool { std::env::var_os("READY").is_some() }
+
+#[test]
+fn false_tail() {
+    let flag = { false };
+    if ready() { assert!(true); }
+    if flag { assert!(flag); }
+}
+
+#[test]
+fn nested_scope() {
+    let flag = false;
+    let inner = { let flag = true; flag };
+    if ready() { assert!(inner); }
+    if flag { assert!(flag); }
+}
+
+#[test]
+fn returning_arm_does_not_supply_an_initializer_value() {
+    let flag = if ready() { true } else { return; };
+    if flag { assert!(flag); }
+}
+"#,
+    );
+    let output = project.check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stderr(&output).matches(HEADLINE).count(), 3, "{output:?}");
+}
+
+#[test]
 fn checks_the_ruvek_workspace() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = command().current_dir(workspace).output().unwrap();

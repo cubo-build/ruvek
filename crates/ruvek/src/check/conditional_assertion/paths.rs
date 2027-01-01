@@ -1,40 +1,47 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
-
 use syn::{Block, Expr, Lit, Macro, Pat, Stmt};
 
 use super::{matches_path, peel_expr};
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Exit {
-    Next,
-    Return,
+#[derive(Default)]
+struct Flow {
+    next: Option<LocalValue>,
+    returned: bool,
 }
 
-#[derive(Default)]
-struct Flow(BTreeSet<Exit>);
-
 impl Flow {
-    fn one(exit: Exit) -> Self {
-        Self(BTreeSet::from([exit]))
+    fn continuing(value: LocalValue) -> Self {
+        Self {
+            next: Some(value),
+            returned: false,
+        }
     }
 
     fn next() -> Self {
-        Self::one(Exit::Next)
+        Self::continuing(LocalValue::Unknown)
     }
 
-    fn then(mut self, visit: impl FnOnce() -> Self) -> Self {
-        if self.0.remove(&Exit::Next) {
-            self.0.extend(visit().0);
+    fn then(self, visit: impl FnOnce(LocalValue) -> Self) -> Self {
+        if let Some(value) = self.next {
+            let mut following = visit(value);
+            following.returned |= self.returned;
+            following
+        } else {
+            self
         }
-        self
     }
 
-    fn join(mut self, other: Self) -> Self {
-        self.0.extend(other.0);
-        self
+    fn join(self, other: Self) -> Self {
+        let next = match (self.next, other.next) {
+            (Some(left), Some(right)) if left != right => Some(LocalValue::Unknown),
+            (left, right) => left.or(right),
+        };
+        Self {
+            next,
+            returned: self.returned || other.returned,
+        }
     }
 }
 
@@ -45,7 +52,7 @@ enum Value {
     Initializer,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalValue {
     Unknown,
     Bool(bool),
@@ -75,7 +82,7 @@ impl<'ast> Paths<'ast> {
 
     pub(super) fn can_finish(&mut self, block: &'ast Block) -> bool {
         let flow = self.block(block, self.returns);
-        !flow.0.is_empty() && self.forked && self.assertion
+        (flow.next.is_some() || flow.returned) && self.forked && self.assertion
     }
 
     fn block(&mut self, block: &'ast Block, value: Value) -> Flow {
@@ -83,7 +90,7 @@ impl<'ast> Paths<'ast> {
         let mut flow = Flow::next();
         let mut statements = block.stmts.iter().peekable();
         while let Some(statement) = statements.next() {
-            flow = flow.then(|| {
+            flow = flow.then(|_| {
                 let tail = statements.peek().is_none();
                 match statement {
                     Stmt::Expr(expr, None) if tail => self.expr(expr, value),
@@ -95,7 +102,7 @@ impl<'ast> Paths<'ast> {
             });
         }
         if value == Value::TestResult && !matches!(block.stmts.last(), Some(Stmt::Expr(_, None))) {
-            flow = flow.then(Flow::default);
+            flow = flow.then(|_| Flow::default());
         }
         self.locals.truncate(boundary);
         flow
@@ -110,8 +117,7 @@ impl<'ast> Paths<'ast> {
             && let Some(init) = &local.init
             && init.diverge.is_none()
         {
-            self.expr(&init.expr, Value::Initializer).then(|| {
-                let value = self.local_value(&init.expr);
+            self.expr(&init.expr, Value::Initializer).then(|value| {
                 self.locals.push((&binding.ident, value));
                 Flow::next()
             })
@@ -132,7 +138,10 @@ impl<'ast> Paths<'ast> {
                     None if self.returns == Value::Discard => Flow::next(),
                     None => Flow::default(),
                 };
-                returned.then(|| Flow::one(Exit::Return))
+                returned.then(|_| Flow {
+                    next: None,
+                    returned: true,
+                })
             }
             Expr::Macro(mac) if mac.attrs.is_empty() => self.mac(&mac.mac),
             Expr::Call(call) if value == Value::TestResult && success_constructor(call) => {
@@ -145,7 +154,9 @@ impl<'ast> Paths<'ast> {
             {
                 Flow::next()
             }
-            expr if value == Value::Initializer && guard(expr) => Flow::next(),
+            expr if value == Value::Initializer && guard(expr) => {
+                Flow::continuing(self.local_value(expr))
+            }
             _ => Flow::default(),
         }
     }
@@ -187,7 +198,7 @@ impl<'ast> Paths<'ast> {
         if condition != Some(true) {
             let otherwise = match &node.else_branch {
                 Some((_, expr)) => self.expr(expr, value),
-                None if value == Value::Discard => Flow::next(),
+                None if value != Value::TestResult => Flow::next(),
                 None => Flow::default(),
             };
             flow = flow.join(otherwise);

@@ -43,6 +43,14 @@ fn main() -> ExitCode {
                 None => usage_error(),
             }
         }
+        Some(command) if command == OsStr::new("init") => {
+            let code = ruvek::sdk::init::cli::run_args(
+                args,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+            );
+            ExitCode::from(code)
+        }
         Some(flag) if flag == OsStr::new("--help") && args.next().is_none() => help(),
         _ => usage_error(),
     }
@@ -101,7 +109,7 @@ fn run(directory: &OsStr, format: Format) -> ExitCode {
 }
 
 fn help() -> ExitCode {
-    println!("{USAGE}\n\n{CHECK_HELP}");
+    println!("{USAGE}\n{}\n\n{CHECK_HELP}", ruvek::sdk::init::cli::USAGE);
     ExitCode::SUCCESS
 }
 

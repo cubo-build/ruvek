@@ -405,14 +405,52 @@ fn discovers_targets_with_cargo_config_precedence_and_relative_bases() {
         .unwrap();
     assert_eq!(planned.target_directory(), fixture.root.join("home output"));
     assert_cargo_target(&fixture, &planned, &[]);
+    assert!(matches!(
+        fixture.plan(
+            &fixture.project,
+            Mode::Check,
+            &["--target-dir", "../custom home/home output"],
+        ),
+        Err(Error::ConflictingTarget(_))
+    ));
     fs::remove_file(home.join("config.toml")).unwrap();
 
     let override_args = ["--config", "extra=config.toml"];
     let planned = fixture
         .plan(&fixture.project, Mode::Check, &override_args)
         .unwrap();
-    assert_eq!(planned.target_directory(), fixture.root.join("file output"));
+    assert!(planned.target_directory().is_absolute());
+    assert_eq!(
+        directories::path_identity(planned.target_directory()),
+        directories::path_identity(&fixture.root.join("file output")),
+    );
     assert_cargo_target(&fixture, &planned, &override_args);
+    assert!(matches!(
+        fixture.plan(
+            &fixture.project,
+            Mode::Check,
+            &[
+                "--config",
+                "extra=config.toml",
+                "--target-dir",
+                "file output"
+            ],
+        ),
+        Err(Error::ConflictingTarget(_))
+    ));
+    let agreed = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &[
+                "--config",
+                "extra=config.toml",
+                "--target-dir",
+                "../file output",
+            ],
+        )
+        .unwrap();
+    assert_eq!(agreed.target_directory(), fixture.root.join("file output"));
 }
 
 fn assert_cargo_target(fixture: &Fixture, plan: &Plan, args: &[&str]) {
@@ -544,6 +582,17 @@ fn windows_handles_missing_target_case_and_wrapper_aliases() {
         .unwrap();
     assert_eq!(plan.target_directory(), fixture.project.join("BuildOut"));
     assert!(!plan.target_directory().exists());
+    fixture.set("CARGO_TARGET_DIR", plan.workspace().join("buildout"));
+    let win32 = fixture
+        .plan(&fixture.project, Mode::Check, &["--target-dir", "BuildOut"])
+        .unwrap();
+    assert_eq!(win32.target_directory(), fixture.project.join("BuildOut"));
+    fixture.set("CARGO_TARGET_DIR", plan.workspace().join("other"));
+    assert!(matches!(
+        fixture.plan(&fixture.project, Mode::Check, &["--target-dir", "BuildOut"]),
+        Err(Error::ConflictingTarget(_))
+    ));
+    fixture.set("CARGO_TARGET_DIR", "buildout");
 
     let wrapper = fixture.project.join("wrapper.v1.exe");
     let alias = fixture.project.join("alias.exe");

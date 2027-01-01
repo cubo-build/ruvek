@@ -33,6 +33,8 @@ jobs:
           persist-credentials: false
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Fetch locked dependencies
+        run: cargo +stable fetch --locked
       - name: Check manifest and lockfile
         run: cargo +stable metadata --locked --offline --format-version 1
       - name: Check formatting

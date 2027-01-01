@@ -1,0 +1,778 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use super::{InitError, Module, Preset};
+
+/// The name of the versioned project configuration file at the repository root.
+pub const CONFIG_FILE_NAME: &str = "ruvek.toml";
+
+/// The supported schema version for [`CONFIG_FILE_NAME`].
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Persisted project configuration loaded from `ruvek.toml`.
+///
+/// Project settings stay separate from transient [`InvocationOverrides`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectConfig {
+    version: u32,
+    preset: Option<Preset>,
+    modules: BTreeMap<Module, bool>,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            preset: None,
+            modules: BTreeMap::new(),
+        }
+    }
+}
+
+impl ProjectConfig {
+    /// Schema version declared by the project configuration.
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Framework preset declared in the project file, if any.
+    #[must_use]
+    pub const fn preset(&self) -> Option<Preset> {
+        self.preset
+    }
+
+    /// Explicit module choice declared in the project file, if any.
+    #[must_use]
+    pub fn module(&self, module: Module) -> Option<bool> {
+        self.modules.get(&module).copied()
+    }
+
+    /// Explicit module choices declared in the project file.
+    #[must_use]
+    pub const fn modules(&self) -> &BTreeMap<Module, bool> {
+        &self.modules
+    }
+
+    pub(crate) fn set_preset(&mut self, preset: Preset) {
+        self.preset = Some(preset);
+    }
+
+    pub(crate) fn set_module(&mut self, module: Module, enabled: bool) {
+        self.modules.insert(module, enabled);
+    }
+
+    /// Parses a versioned `ruvek.toml` document.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the syntax is invalid, the schema version is missing
+    /// or unsupported, any key or module is unknown, any key is duplicated, or
+    /// any value has the wrong type.
+    pub fn parse(text: &str) -> Result<Self, InitError> {
+        let mut config = Self::default();
+        let mut seen_version = false;
+        let mut seen_preset = false;
+        let mut seen_modules_table = false;
+        let mut section = Section::Root;
+
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for (index, raw_line) in body.lines().enumerate() {
+            let line_no = index + 1;
+            let stripped = strip_comment(raw_line, line_no)?;
+            let line = stripped.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(header) = line.strip_prefix('[') {
+                let Some(name) = header.strip_suffix(']') else {
+                    return Err(InitError::Syntax {
+                        line: line_no,
+                        message: "unterminated table header".to_owned(),
+                    });
+                };
+                let table = name.trim();
+                if table == "modules" {
+                    if seen_modules_table {
+                        return Err(InitError::DuplicateKey {
+                            key: "modules".to_owned(),
+                        });
+                    }
+                    seen_modules_table = true;
+                    section = Section::Modules;
+                    continue;
+                }
+                return Err(InitError::UnknownSetting {
+                    key: table.to_owned(),
+                });
+            }
+
+            let Some((raw_key, raw_value)) = line.split_once('=') else {
+                return Err(InitError::Syntax {
+                    line: line_no,
+                    message: "expected `key = value`".to_owned(),
+                });
+            };
+            let key = raw_key.trim();
+            let value = raw_value.trim();
+            if key.is_empty() || value.is_empty() {
+                return Err(InitError::Syntax {
+                    line: line_no,
+                    message: "expected non-empty key and value".to_owned(),
+                });
+            }
+
+            match section {
+                Section::Root => {
+                    if let Some(module_key) = key.strip_prefix("modules.") {
+                        parse_module_entry(&mut config, module_key, value, line_no)?;
+                    } else if key == "version" {
+                        if seen_version {
+                            return Err(InitError::DuplicateKey {
+                                key: "version".to_owned(),
+                            });
+                        }
+                        let parsed = parse_version(value)?;
+                        if parsed != u64::from(CONFIG_VERSION) {
+                            return Err(InitError::InvalidVersion {
+                                found: Some(parsed),
+                                expected: CONFIG_VERSION,
+                            });
+                        }
+                        config.version = CONFIG_VERSION;
+                        seen_version = true;
+                    } else if key == "preset" {
+                        if seen_preset {
+                            return Err(InitError::DuplicateKey {
+                                key: "preset".to_owned(),
+                            });
+                        }
+                        let name = parse_string("preset", value, line_no)?;
+                        let preset = name.parse::<Preset>().map_err(InitError::UnknownPreset)?;
+                        config.preset = Some(preset);
+                        seen_preset = true;
+                    } else {
+                        return Err(InitError::UnknownSetting {
+                            key: key.to_owned(),
+                        });
+                    }
+                }
+                Section::Modules => {
+                    parse_module_entry(&mut config, key, value, line_no)?;
+                }
+            }
+        }
+
+        if !seen_version {
+            return Err(InitError::InvalidVersion {
+                found: None,
+                expected: CONFIG_VERSION,
+            });
+        }
+        Ok(config)
+    }
+
+    /// Renders this configuration in canonical TOML form.
+    #[must_use]
+    pub fn render_canonical(&self) -> String {
+        let mut out = format!("version = {}\n", self.version);
+        if let Some(preset) = self.preset {
+            out.push_str(&format!("preset = \"{preset}\"\n"));
+        }
+        if !self.modules.is_empty() {
+            out.push_str("\n[modules]\n");
+            for (module, enabled) in &self.modules {
+                out.push_str(&format!("{module} = {enabled}\n"));
+            }
+        }
+        out
+    }
+}
+
+impl FromStr for ProjectConfig {
+    type Err = InitError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Root,
+    Modules,
+}
+
+fn parse_module_entry(
+    config: &mut ProjectConfig,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), InitError> {
+    if key.is_empty() {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected module name".to_owned(),
+        });
+    }
+    let module = key
+        .parse::<Module>()
+        .map_err(|_| InitError::UnknownSetting {
+            key: format!("modules.{key}"),
+        })?;
+    let enabled = parse_bool(&format!("modules.{key}"), value)?;
+    if config.modules.insert(module, enabled).is_some() {
+        return Err(InitError::DuplicateKey {
+            key: format!("modules.{key}"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_version(raw: &str) -> Result<u64, InitError> {
+    if raw.starts_with('"') || raw.starts_with('\'') || raw == "true" || raw == "false" {
+        return Err(InitError::WrongType {
+            key: "version".to_owned(),
+            expected: "a positive integer",
+        });
+    }
+    let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
+    cleaned.parse::<u64>().map_err(|_| InitError::WrongType {
+        key: "version".to_owned(),
+        expected: "a positive integer",
+    })
+}
+
+fn parse_bool(key: &str, raw: &str) -> Result<bool, InitError> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(InitError::WrongType {
+            key: key.to_owned(),
+            expected: "a boolean",
+        }),
+    }
+}
+
+fn parse_string(key: &str, raw: &str, line_no: usize) -> Result<String, InitError> {
+    if let Some(inner) = raw.strip_prefix('"') {
+        let Some(inner) = inner.strip_suffix('"') else {
+            return Err(InitError::Syntax {
+                line: line_no,
+                message: "unterminated string literal".to_owned(),
+            });
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    _ => {
+                        return Err(InitError::Syntax {
+                            line: line_no,
+                            message: "unsupported escape sequence".to_owned(),
+                        });
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(inner) = raw.strip_prefix('\'') {
+        let Some(inner) = inner.strip_suffix('\'') else {
+            return Err(InitError::Syntax {
+                line: line_no,
+                message: "unterminated literal string".to_owned(),
+            });
+        };
+        return Ok(inner.to_owned());
+    }
+    Err(InitError::WrongType {
+        key: key.to_owned(),
+        expected: "a string",
+    })
+}
+
+fn strip_comment(line: &str, line_no: usize) -> Result<&str, InitError> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return Ok(&line[..idx]),
+                _ => {}
+            }
+        }
+    }
+    if in_double || in_single {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "unterminated string literal".to_owned(),
+        });
+    }
+    Ok(line)
+}
+
+/// Result of reading `ruvek.toml` from a project root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedProject {
+    path: PathBuf,
+    exists: bool,
+    raw_text: Option<String>,
+    config: ProjectConfig,
+}
+
+impl LoadedProject {
+    /// Path to `ruvek.toml` under the requested root.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether `ruvek.toml` already existed on disk.
+    #[must_use]
+    pub const fn exists(&self) -> bool {
+        self.exists
+    }
+
+    /// Original file contents when `ruvek.toml` existed.
+    #[must_use]
+    pub fn raw_text(&self) -> Option<&str> {
+        self.raw_text.as_deref()
+    }
+
+    /// Parsed project configuration, or defaults when the file did not exist.
+    #[must_use]
+    pub const fn config(&self) -> &ProjectConfig {
+        &self.config
+    }
+}
+
+/// Reads `ruvek.toml` from `root`; a missing file yields an empty project layer.
+///
+/// Non-regular files (including symbolic links and directories) are rejected
+/// before reading.
+///
+/// # Errors
+///
+/// Returns an error if the path is not a regular file, cannot be read, or
+/// fails schema validation.
+pub fn load_project(root: impl AsRef<Path>) -> Result<LoadedProject, InitError> {
+    let path = root.as_ref().join(CONFIG_FILE_NAME);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LoadedProject {
+            path,
+            exists: false,
+            raw_text: None,
+            config: ProjectConfig::default(),
+        }),
+        Err(source) => Err(InitError::Read { path, source }),
+        Ok(meta) if !meta.is_file() => Err(InitError::NotRegularFile(path)),
+        Ok(_) => {
+            let text = fs::read_to_string(&path).map_err(|source| InitError::Read {
+                path: path.clone(),
+                source,
+            })?;
+            let config = ProjectConfig::parse(&text)?;
+            Ok(LoadedProject {
+                path,
+                exists: true,
+                raw_text: Some(text),
+                config,
+            })
+        }
+    }
+}
+
+/// Transient overrides scoped to one invocation and never persisted to `ruvek.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InvocationOverrides {
+    preset: Option<Preset>,
+    modules: BTreeMap<Module, bool>,
+}
+
+impl InvocationOverrides {
+    /// Creates an empty set of invocation overrides.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets an invocation-only preset override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InitError::ConflictingOverride`] if a different preset override
+    /// was already specified.
+    pub fn with_preset(mut self, preset: Preset) -> Result<Self, InitError> {
+        self.set_preset(preset)?;
+        Ok(self)
+    }
+
+    /// Mutably sets an invocation-only preset override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InitError::ConflictingOverride`] if a different preset override
+    /// was already specified.
+    pub fn set_preset(&mut self, preset: Preset) -> Result<(), InitError> {
+        if let Some(existing) = self.preset
+            && existing != preset
+        {
+            return Err(InitError::ConflictingOverride {
+                setting: "override.preset".to_owned(),
+            });
+        }
+        self.preset = Some(preset);
+        Ok(())
+    }
+
+    /// Sets an invocation-only module override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InitError::ConflictingOverride`] if the same module was already
+    /// overridden to the opposite state.
+    pub fn with_module(mut self, module: Module, enabled: bool) -> Result<Self, InitError> {
+        self.set_module(module, enabled)?;
+        Ok(self)
+    }
+
+    /// Mutably sets an invocation-only module override.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InitError::ConflictingOverride`] if the same module was already
+    /// overridden to the opposite state.
+    pub fn set_module(&mut self, module: Module, enabled: bool) -> Result<(), InitError> {
+        if let Some(&existing) = self.modules.get(&module)
+            && existing != enabled
+        {
+            return Err(InitError::ConflictingOverride {
+                setting: format!("override.modules.{module}"),
+            });
+        }
+        self.modules.insert(module, enabled);
+        Ok(())
+    }
+
+    /// Preset override, if set.
+    #[must_use]
+    pub const fn preset(&self) -> Option<Preset> {
+        self.preset
+    }
+
+    /// Module overrides for this invocation.
+    #[must_use]
+    pub const fn modules(&self) -> &BTreeMap<Module, bool> {
+        &self.modules
+    }
+}
+
+/// Which configuration layer supplied a resolved value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ValueSource {
+    /// Hard-coded framework default.
+    BuiltinDefault,
+    /// Baseline from the active framework [`Preset`].
+    FrameworkPreset,
+    /// Persisted value from `ruvek.toml`.
+    Project,
+    /// Transient override from the current invocation.
+    InvocationOverride,
+}
+
+impl ValueSource {
+    /// Short lowercase label for display and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BuiltinDefault => "default",
+            Self::FrameworkPreset => "preset",
+            Self::Project => "project",
+            Self::InvocationOverride => "override",
+        }
+    }
+}
+
+impl fmt::Display for ValueSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Resolved configuration after applying built-in defaults, framework preset,
+/// project settings, and explicit invocation overrides in that exact order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveConfig {
+    version: u32,
+    preset: Preset,
+    preset_source: ValueSource,
+    modules: BTreeMap<Module, (bool, ValueSource)>,
+}
+
+impl EffectiveConfig {
+    /// Schema version of the effective configuration.
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Effective framework preset.
+    #[must_use]
+    pub const fn preset(&self) -> Preset {
+        self.preset
+    }
+
+    /// Layer that supplied [`Self::preset`].
+    #[must_use]
+    pub const fn preset_source(&self) -> ValueSource {
+        self.preset_source
+    }
+
+    /// Whether `module` is enabled in the effective configuration.
+    #[must_use]
+    pub fn is_module_enabled(&self, module: Module) -> bool {
+        self.modules
+            .get(&module)
+            .is_some_and(|&(enabled, _)| enabled)
+    }
+
+    /// Layer that supplied the effective state of `module`.
+    #[must_use]
+    pub fn module_source(&self, module: Module) -> ValueSource {
+        self.modules
+            .get(&module)
+            .map_or(ValueSource::BuiltinDefault, |&(_, source)| source)
+    }
+
+    /// Writes a deterministic human-readable summary shared by CLI and SDK.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any write error from `out`.
+    pub fn write_text(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "version = {}", self.version)?;
+        writeln!(out, "preset = {} ({})", self.preset, self.preset_source)?;
+        for module in Module::ALL {
+            let enabled = self.is_module_enabled(module);
+            let source = self.module_source(module);
+            writeln!(out, "modules.{module} = {enabled} ({source})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolves built-in defaults, framework preset, project settings, and
+/// invocation overrides in that order.
+#[must_use]
+pub fn resolve_effective(
+    project: Option<&ProjectConfig>,
+    overrides: &InvocationOverrides,
+) -> EffectiveConfig {
+    // 1. Built-in defaults.
+    let mut preset = Preset::default();
+    let mut preset_source = ValueSource::BuiltinDefault;
+    let mut modules: BTreeMap<Module, (bool, ValueSource)> = Module::ALL
+        .into_iter()
+        .map(|module| (module, (false, ValueSource::BuiltinDefault)))
+        .collect();
+
+    // Determine active preset from project settings and invocation overrides.
+    if let Some(project_preset) = project.and_then(ProjectConfig::preset) {
+        preset = project_preset;
+        preset_source = ValueSource::Project;
+    }
+    if let Some(override_preset) = overrides.preset() {
+        preset = override_preset;
+        preset_source = ValueSource::InvocationOverride;
+    }
+
+    // 2. Framework preset baseline.
+    for module in Module::ALL {
+        if preset.default_module_enabled(module) {
+            modules.insert(module, (true, ValueSource::FrameworkPreset));
+        }
+    }
+
+    // 3. Project settings.
+    if let Some(project) = project {
+        for (&module, &enabled) in project.modules() {
+            modules.insert(module, (enabled, ValueSource::Project));
+        }
+    }
+
+    // 4. Explicit invocation overrides.
+    for (&module, &enabled) in overrides.modules() {
+        modules.insert(module, (enabled, ValueSource::InvocationOverride));
+    }
+
+    EffectiveConfig {
+        version: project.map_or(CONFIG_VERSION, ProjectConfig::version),
+        preset,
+        preset_source,
+        modules,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CONFIG_VERSION, InitError, InvocationOverrides, Module, Preset, ProjectConfig, ValueSource,
+        resolve_effective,
+    };
+
+    #[test]
+    fn parses_versioned_project_config_with_comments_and_bom() {
+        let text = "\u{feff}# Project settings\r\nversion = 1\r\npreset = \"strict\" # comment\r\n\r\n[modules]\r\ncheck = true\r\nbench = false\r\n";
+        let config = ProjectConfig::parse(text).unwrap();
+        assert_eq!(config.version(), CONFIG_VERSION);
+        assert_eq!(config.preset(), Some(Preset::Strict));
+        assert_eq!(config.module(Module::Check), Some(true));
+        assert_eq!(config.module(Module::Bench), Some(false));
+        assert_eq!(config.module(Module::Sandbox), None);
+    }
+
+    #[test]
+    fn rejects_invalid_or_missing_version() {
+        assert!(matches!(
+            ProjectConfig::parse("preset = \"recommended\"\n"),
+            Err(InitError::InvalidVersion {
+                found: None,
+                expected: 1
+            })
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 0\n"),
+            Err(InitError::InvalidVersion {
+                found: Some(0),
+                expected: 1
+            })
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 2\n"),
+            Err(InitError::InvalidVersion {
+                found: Some(2),
+                expected: 1
+            })
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = \"1\"\n"),
+            Err(InitError::WrongType { key, .. }) if key == "version"
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_settings_and_duplicates() {
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\nextra = true\n"),
+            Err(InitError::UnknownSetting { key }) if key == "extra"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\n[modules]\nlint = true\n"),
+            Err(InitError::UnknownSetting { key }) if key == "modules.lint"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\n[rules]\ncheck = \"deny\"\n"),
+            Err(InitError::UnknownSetting { key }) if key == "rules"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\nversion = 1\n"),
+            Err(InitError::DuplicateKey { key }) if key == "version"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\n[modules]\ncheck = true\ncheck = false\n"),
+            Err(InitError::DuplicateKey { key }) if key == "modules.check"
+        ));
+    }
+
+    #[test]
+    fn resolves_four_layers_in_order_and_isolates_overrides() {
+        let project =
+            ProjectConfig::parse("version = 1\npreset = \"strict\"\n\n[modules]\nbench = false\n")
+                .unwrap();
+        let overrides = InvocationOverrides::new()
+            .with_module(Module::Bench, true)
+            .unwrap()
+            .with_preset(Preset::Pedantic)
+            .unwrap();
+
+        let with_override = resolve_effective(Some(&project), &overrides);
+        assert_eq!(with_override.preset(), Preset::Pedantic);
+        assert_eq!(
+            with_override.preset_source(),
+            ValueSource::InvocationOverride
+        );
+        assert!(with_override.is_module_enabled(Module::Bench));
+        assert_eq!(
+            with_override.module_source(Module::Bench),
+            ValueSource::InvocationOverride
+        );
+        assert!(with_override.is_module_enabled(Module::Sandbox));
+        assert_eq!(
+            with_override.module_source(Module::Sandbox),
+            ValueSource::FrameworkPreset
+        );
+
+        let after_expiry = resolve_effective(Some(&project), &InvocationOverrides::new());
+        assert_eq!(after_expiry.preset(), Preset::Strict);
+        assert_eq!(after_expiry.preset_source(), ValueSource::Project);
+        assert!(!after_expiry.is_module_enabled(Module::Bench));
+        assert_eq!(
+            after_expiry.module_source(Module::Bench),
+            ValueSource::Project
+        );
+        assert!(!after_expiry.is_module_enabled(Module::Sandbox));
+        assert_eq!(
+            after_expiry.module_source(Module::Sandbox),
+            ValueSource::BuiltinDefault
+        );
+    }
+
+    #[test]
+    fn rejects_contradictory_invocation_overrides() {
+        let err = InvocationOverrides::new()
+            .with_module(Module::Check, true)
+            .unwrap()
+            .with_module(Module::Check, false)
+            .unwrap_err();
+        assert!(matches!(err, InitError::ConflictingOverride { .. }));
+
+        let preset_err = InvocationOverrides::new()
+            .with_preset(Preset::Recommended)
+            .unwrap()
+            .with_preset(Preset::Strict)
+            .unwrap_err();
+        assert!(matches!(preset_err, InitError::ConflictingOverride { .. }));
+    }
+}

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 mod conditional_assertion;
+pub mod profiles;
 mod report;
 mod sources;
 

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -21,7 +25,7 @@ impl RuleAlias {
 /// Rule id renames and the deprecated spellings encountered during an operation.
 #[derive(Clone, Debug, Default)]
 pub struct RuleAliases {
-    renames: &'static [RuleAlias],
+    renames: Cow<'static, [RuleAlias]>,
     // INVARIANT: cloned alias handles record into one set for the operation.
     used: Arc<Mutex<BTreeSet<RuleAlias>>>,
 }
@@ -31,7 +35,17 @@ impl RuleAliases {
     #[must_use]
     pub fn new(renames: &'static [RuleAlias]) -> Self {
         Self {
-            renames,
+            renames: Cow::Borrowed(renames),
+            used: Arc::default(),
+        }
+    }
+
+    /// Starts tracking aliases from an owned list, sorting by former id.
+    #[must_use]
+    pub fn from_aliases(mut renames: Vec<RuleAlias>) -> Self {
+        renames.sort_by(|left, right| left.former.cmp(right.former));
+        Self {
+            renames: Cow::Owned(renames),
             used: Arc::default(),
         }
     }

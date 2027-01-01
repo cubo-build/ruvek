@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::check::CheckOutcome;
+
+use super::{
+    DuplicateRuleError, InvocationOverrides, PlanCache, Precedence, Preset, ProfileError,
+    ProjectProfile, RuleAlias, RuleAvailability, RuleDescriptor, RuleExamples, RuleRegistry,
+    RuleState, SetupRequirement, TEST_CONDITIONAL_ASSERTION, TEST_CONDITIONAL_ASSERTION_ID,
+    check_with_profile, resolve, resolve_and_run,
+};
+
+const FAKE_SQL_RULE_ID: &str = "fake-sql-migration";
+const FAKE_STYLE_RULE_ID: &str = "fake-style-check";
+const FAKE_NEIGHBOR_RULE_ID: &str = "fake-builder-restriction";
+
+const FAKE_SQL_SETTINGS: &[SetupRequirement] = &[SetupRequirement {
+    key: "migrations_dir",
+    description: "directory containing SQL migration files for the test stub",
+    action: "Provide `migrations_dir` for `fake-sql-migration` or set the rule to `off`.",
+}];
+
+const FAKE_SQL_RULE: RuleDescriptor = RuleDescriptor::new(
+    FAKE_SQL_RULE_ID,
+    "Fake SQL migration rule used only to verify disabled rules read no files.",
+    "Migration files must be valid when the fake SQL tool is blocking.",
+    "Test-only SQL migration files under the configured migrations_dir.",
+    RuleExamples {
+        violating: "DROP TABLE users;",
+        preserving: "ALTER TABLE users ADD COLUMN active BOOLEAN DEFAULT true;",
+    },
+    RuleState::Off,
+    RuleState::Blocking,
+)
+.with_required_settings(FAKE_SQL_SETTINGS);
+
+const FAKE_STYLE_RULE: RuleDescriptor = RuleDescriptor::new(
+    FAKE_STYLE_RULE_ID,
+    "Fake style rule used to verify precedence and isolation.",
+    "Identifiers must follow the test stub style.",
+    "Test-only style inputs.",
+    RuleExamples {
+        violating: "fn BadName() {}",
+        preserving: "fn good_name() {}",
+    },
+    RuleState::Off,
+    RuleState::Off,
+);
+
+const FAKE_NEIGHBOR_RULE: RuleDescriptor = RuleDescriptor::new(
+    FAKE_NEIGHBOR_RULE_ID,
+    "Fake neighboring restriction that stays off unless explicitly enabled.",
+    "Clean builders remain unaffected unless this neighboring rule is opted in.",
+    "Test-only builder shapes.",
+    RuleExamples {
+        violating: "Builder::new().flag(true)",
+        preserving: "Builder::new().with_mode(Mode::Strict)",
+    },
+    RuleState::Off,
+    RuleState::Off,
+);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        loop {
+            let path = base.join(format!(
+                "ruvek-profiles-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("could not create temp dir: {error}"),
+            }
+        }
+    }
+
+    fn write(&self, relative: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn registry_with_fake_sql() -> RuleRegistry {
+    let mut registry = RuleRegistry::builtin();
+    registry.register(FAKE_SQL_RULE).unwrap();
+    registry.register(FAKE_STYLE_RULE).unwrap();
+    registry.register(FAKE_NEIGHBOR_RULE).unwrap();
+    registry.register_alias(RuleAlias::new("sql-migration-stub", FAKE_SQL_RULE_ID));
+    registry
+}
+
+#[test]
+fn builtin_registry_exposes_only_admitted_framework_rules() {
+    let mut registry = RuleRegistry::builtin();
+    let rules: Vec<_> = registry.rules().collect();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0], &TEST_CONDITIONAL_ASSERTION);
+    assert!(!rules[0].property().is_empty());
+    assert!(!rules[0].supported_scope().is_empty());
+    assert!(!rules[0].examples().violating.is_empty());
+    assert!(!rules[0].examples().preserving.is_empty());
+    assert_eq!(
+        registry
+            .rule("conditional-only-assertion")
+            .map(RuleDescriptor::id),
+        Some(TEST_CONDITIONAL_ASSERTION_ID)
+    );
+    assert_eq!(
+        registry.register(TEST_CONDITIONAL_ASSERTION),
+        Err(DuplicateRuleError::new(TEST_CONDITIONAL_ASSERTION_ID))
+    );
+}
+
+#[test]
+fn rule_state_and_preset_parse_blocking_off_and_framework_only() {
+    assert_eq!("blocking".parse::<RuleState>(), Ok(RuleState::Blocking));
+    assert_eq!("off".parse::<RuleState>(), Ok(RuleState::Off));
+    assert!("warn".parse::<RuleState>().is_err());
+    assert!("deny".parse::<RuleState>().is_err());
+
+    assert_eq!("framework".parse::<Preset>(), Ok(Preset::Framework));
+    assert!("clippy-all".parse::<Preset>().is_err());
+}
+
+#[test]
+fn disabled_fake_sql_rule_opens_no_malformed_migration_files() {
+    let workspace = TempDir::new("disabled-sql");
+    let malformed = workspace.write("migrations/001_broken.sql", [0xff, 0xfe, 0x00]);
+    let registry = registry_with_fake_sql();
+    let project = ProjectProfile::new().with_rule(FAKE_SQL_RULE_ID, RuleState::Off);
+    let invocation = InvocationOverrides::new();
+
+    let mut sql_reads = 0usize;
+    let result = resolve_and_run(&registry, &project, &invocation, |rule| {
+        if rule.id() == FAKE_SQL_RULE_ID {
+            sql_reads += 1;
+            let _ = fs::read_to_string(&malformed);
+            return CheckOutcome::Incomplete;
+        }
+        CheckOutcome::Passed
+    })
+    .unwrap();
+
+    assert_eq!(result.exit_code(), 0);
+    assert_eq!(result.outcome(), CheckOutcome::Passed);
+    assert_eq!(sql_reads, 0);
+    assert_eq!(result.executed_rules(), &[TEST_CONDITIONAL_ASSERTION_ID]);
+    assert!(result.plan().rule(FAKE_SQL_RULE_ID).unwrap().is_off());
+}
+
+#[test]
+fn blocking_violation_returns_exit_1_and_control_recovers_without_leaked_state() {
+    let workspace = TempDir::new("blocking-and-control");
+    let clean = "#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n";
+    let bypass = "#[test]\nfn bypass() {\n    if std::env::var_os(\"X\").is_some() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n";
+    workspace.write("src/lib.rs", clean);
+
+    let project = ProjectProfile::new().with_preset(Preset::Framework);
+    let invocation = InvocationOverrides::new();
+
+    let (plan_before, report_before) =
+        check_with_profile(&workspace.0, &project, &invocation).unwrap();
+    assert_eq!(report_before.unwrap().outcome(), CheckOutcome::Passed);
+
+    workspace.write("src/lib.rs", bypass);
+    let (plan_violation, report_violation) =
+        check_with_profile(&workspace.0, &project, &invocation).unwrap();
+    let violation_report = report_violation.unwrap();
+    assert_eq!(violation_report.outcome(), CheckOutcome::Violation);
+    assert_eq!(plan_before.snapshot(), plan_violation.snapshot());
+
+    workspace.write("src/lib.rs", clean);
+    let (plan_after, report_after) =
+        check_with_profile(&workspace.0, &project, &invocation).unwrap();
+    assert_eq!(report_after.unwrap().outcome(), CheckOutcome::Passed);
+    assert_eq!(plan_before.snapshot(), plan_after.snapshot());
+
+    let off = InvocationOverrides::new().with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off);
+    let missing_root = workspace.0.join("does-not-exist");
+    let (off_plan, off_report) = check_with_profile(&missing_root, &project, &off).unwrap();
+    assert!(off_report.is_none());
+    assert!(
+        off_plan
+            .rule(TEST_CONDITIONAL_ASSERTION_ID)
+            .unwrap()
+            .is_off()
+    );
+}
+
+#[test]
+fn unknown_id_ambiguous_alias_missing_setting_and_unavailable_rule_stop_with_exit_2_before_execution()
+ {
+    let mut registry = registry_with_fake_sql();
+    registry.register_alias(RuleAlias::new(
+        "shared-alias",
+        TEST_CONDITIONAL_ASSERTION_ID,
+    ));
+    registry.register_alias(RuleAlias::new("shared-alias", FAKE_STYLE_RULE_ID));
+
+    let unavailable = RuleDescriptor::new(
+        "required-unavailable-check",
+        "Required check whose tool is unavailable.",
+        "Required policy must be verified before passing.",
+        "Workspace policy files.",
+        RuleExamples {
+            violating: "unsafe {}",
+            preserving: "fn safe() {}",
+        },
+        RuleState::Off,
+        RuleState::Off,
+    )
+    .with_availability(RuleAvailability::Unavailable {
+        reason: "external checker is not installed",
+        action: "Install the checker or explicitly set `required-unavailable-check` to `off`.",
+    });
+    registry.register(unavailable).unwrap();
+
+    // 1. Unknown rule ID
+    let mut runs = 0usize;
+    let unknown = resolve_and_run(
+        &registry,
+        &ProjectProfile::new().with_rule("no-such-rule", RuleState::Off),
+        &InvocationOverrides::new(),
+        |_| {
+            runs += 1;
+            CheckOutcome::Passed
+        },
+    )
+    .unwrap_err();
+    assert_eq!(unknown.exit_code(), 2);
+    assert_eq!(runs, 0);
+    assert!(matches!(
+        unknown.errors(),
+        [ProfileError::UnknownRule {
+            layer: Precedence::Project,
+            id,
+        }, ..] if id == "no-such-rule"
+    ));
+
+    // 2. Ambiguous alias
+    let ambiguous = resolve_and_run(
+        &registry,
+        &ProjectProfile::new().with_rule(FAKE_SQL_RULE_ID, RuleState::Off),
+        &InvocationOverrides::new().with_rule("shared-alias", RuleState::Blocking),
+        |_| {
+            runs += 1;
+            CheckOutcome::Passed
+        },
+    )
+    .unwrap_err();
+    assert_eq!(ambiguous.exit_code(), 2);
+    assert_eq!(runs, 0);
+    assert_eq!(
+        ambiguous.errors(),
+        &[ProfileError::AmbiguousAlias {
+            layer: Precedence::Invocation,
+            alias: "shared-alias".to_owned(),
+            candidates: vec![FAKE_STYLE_RULE_ID, TEST_CONDITIONAL_ASSERTION_ID],
+        }]
+    );
+
+    // 3. Missing required setting for blocking fake SQL rule
+    let missing_setting = resolve_and_run(
+        &registry,
+        &ProjectProfile::new(),
+        &InvocationOverrides::new(),
+        |_| {
+            runs += 1;
+            CheckOutcome::Passed
+        },
+    )
+    .unwrap_err();
+    assert_eq!(missing_setting.exit_code(), 2);
+    assert_eq!(runs, 0);
+    assert!(matches!(
+        missing_setting.errors(),
+        [ProfileError::MissingRequiredSetting {
+            rule: FAKE_SQL_RULE_ID,
+            key: "migrations_dir",
+            ..
+        }]
+    ));
+
+    // 4. Required unavailable rule cannot be masked by an unrelated style rule
+    let unavailable_err = resolve_and_run(
+        &registry,
+        &ProjectProfile::new()
+            .with_rule(FAKE_SQL_RULE_ID, RuleState::Off)
+            .with_rule(FAKE_STYLE_RULE_ID, RuleState::Blocking)
+            .with_rule("required-unavailable-check", RuleState::Blocking),
+        &InvocationOverrides::new(),
+        |_| {
+            runs += 1;
+            CheckOutcome::Violation
+        },
+    )
+    .unwrap_err();
+    assert_eq!(unavailable_err.exit_code(), 2);
+    assert_eq!(runs, 0);
+    assert!(matches!(
+        unavailable_err.errors(),
+        [ProfileError::UnavailableRule {
+            rule: "required-unavailable-check",
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn precedence_applies_default_preset_project_and_invocation_in_order() {
+    let registry = registry_with_fake_sql();
+    let project = ProjectProfile::new()
+        .with_preset(Preset::Framework)
+        .with_rule("sql-migration-stub", RuleState::Blocking)
+        .with_setting("sql-migration-stub", "migrations_dir", "db/migrations")
+        .with_rule(FAKE_STYLE_RULE_ID, RuleState::Blocking);
+    let invocation = InvocationOverrides::new()
+        .with_rule(FAKE_SQL_RULE_ID, RuleState::Off)
+        .with_setting(FAKE_SQL_RULE_ID, "migrations_dir", "override/migrations");
+
+    let plan = resolve(&registry, &project, &invocation).unwrap();
+    assert_eq!(plan.preset(), Preset::Framework);
+    assert_eq!(plan.preset_source(), Precedence::Project);
+
+    let assertion = plan.rule(TEST_CONDITIONAL_ASSERTION_ID).unwrap();
+    assert_eq!(assertion.state(), RuleState::Blocking);
+    assert_eq!(assertion.state_source(), Precedence::Default);
+
+    let sql = plan.rule(FAKE_SQL_RULE_ID).unwrap();
+    assert_eq!(sql.state(), RuleState::Off);
+    assert_eq!(sql.state_source(), Precedence::Invocation);
+    assert_eq!(
+        sql.setting("migrations_dir")
+            .map(|s| (s.value(), s.source())),
+        Some(("override/migrations", Precedence::Invocation))
+    );
+
+    let style = plan.rule(FAKE_STYLE_RULE_ID).unwrap();
+    assert_eq!(style.state(), RuleState::Blocking);
+    assert_eq!(style.state_source(), Precedence::Project);
+
+    // Neighboring builder restriction stays off without being broadened by enabling style.
+    let neighbor = plan.rule(FAKE_NEIGHBOR_RULE_ID).unwrap();
+    assert_eq!(neighbor.state(), RuleState::Off);
+    assert_eq!(neighbor.state_source(), Precedence::Default);
+
+    assert_eq!(
+        plan.used_aliases(),
+        &[RuleAlias::new("sql-migration-stub", FAKE_SQL_RULE_ID)]
+    );
+}
+
+#[test]
+fn conflicting_overrides_return_exit_2_without_retaining_cached_pass_or_running_disabled_rules() {
+    let registry = registry_with_fake_sql();
+    let mut cache = PlanCache::new();
+
+    let valid_project = ProjectProfile::new().with_rule(FAKE_SQL_RULE_ID, RuleState::Off);
+    let valid_invocation = InvocationOverrides::new();
+
+    let (first, first_diff) = cache
+        .run(&registry, &valid_project, &valid_invocation, |rule| {
+            assert_ne!(rule.id(), FAKE_SQL_RULE_ID);
+            CheckOutcome::Passed
+        })
+        .unwrap();
+    assert_eq!(first.exit_code(), 0);
+    assert!(!first_diff.is_empty());
+    assert_eq!(cache.cached_outcome(), Some(CheckOutcome::Passed));
+
+    // Conflict between alias and canonical ID in the same project layer.
+    let conflicting_project = ProjectProfile::new()
+        .with_rule("conditional-only-assertion", RuleState::Off)
+        .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Blocking)
+        .with_rule(FAKE_SQL_RULE_ID, RuleState::Off);
+
+    let mut runs_after_conflict = 0usize;
+    let err = cache
+        .run(&registry, &conflicting_project, &valid_invocation, |_| {
+            runs_after_conflict += 1;
+            CheckOutcome::Passed
+        })
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(runs_after_conflict, 0);
+    assert_eq!(cache.cached_outcome(), None);
+    assert_eq!(cache.last_plan(), None);
+    assert_eq!(
+        err.errors(),
+        &[ProfileError::ConflictingOverride {
+            layer: Precedence::Project,
+            rule: TEST_CONDITIONAL_ASSERTION_ID,
+            first: "conditional-only-assertion".to_owned(),
+            second: TEST_CONDITIONAL_ASSERTION_ID.to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn cold_and_incremental_plans_match_and_single_override_recomputes_only_affected_rule() {
+    let registry = registry_with_fake_sql();
+    let base_project = ProjectProfile::new().with_rule(FAKE_SQL_RULE_ID, RuleState::Off);
+    let base_invocation = InvocationOverrides::new();
+
+    let cold = resolve(&registry, &base_project, &base_invocation).unwrap();
+    let mut cache = PlanCache::new();
+    let (incremental_first, _) = cache
+        .recompute(&registry, &base_project, &base_invocation)
+        .unwrap();
+    assert_eq!(&cold, incremental_first);
+    let first_snapshot = incremental_first.snapshot();
+
+    // Repeat run is idempotent and produces an empty diff.
+    let (incremental_repeat, repeat_diff) = cache
+        .recompute(&registry, &base_project, &base_invocation)
+        .unwrap();
+    assert!(repeat_diff.is_empty());
+    assert_eq!(incremental_repeat.snapshot(), first_snapshot);
+
+    // Change just one override and verify only that rule is marked changed.
+    let changed_invocation =
+        InvocationOverrides::new().with_rule(FAKE_STYLE_RULE_ID, RuleState::Blocking);
+    let (incremental_changed, changed_diff) = cache
+        .recompute(&registry, &base_project, &changed_invocation)
+        .unwrap();
+    let cold_changed = resolve(&registry, &base_project, &changed_invocation).unwrap();
+    assert_eq!(&cold_changed, incremental_changed);
+    assert!(!changed_diff.preset_changed());
+    assert_eq!(changed_diff.changed_rules(), &[FAKE_STYLE_RULE_ID]);
+    assert_eq!(
+        changed_diff.unchanged_rules(),
+        &[
+            FAKE_NEIGHBOR_RULE_ID,
+            FAKE_SQL_RULE_ID,
+            TEST_CONDITIONAL_ASSERTION_ID,
+        ]
+    );
+}

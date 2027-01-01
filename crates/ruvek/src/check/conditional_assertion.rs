@@ -8,7 +8,7 @@ use syn::{Expr, ItemFn, Path, ReturnType, Type};
 
 use self::paths::Paths;
 
-pub(super) fn check(file: &syn::File, report: impl FnMut((usize, usize))) {
+pub(super) fn check(file: &syn::File, report: impl FnMut(proc_macro2::Span)) {
     Tests { report }.visit_file(file);
 }
 
@@ -16,7 +16,7 @@ struct Tests<F> {
     report: F,
 }
 
-impl<'ast, F: FnMut((usize, usize))> Visit<'ast> for Tests<F> {
+impl<'ast, F: FnMut(proc_macro2::Span)> Visit<'ast> for Tests<F> {
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         if node.attrs.iter().any(|attr| attr.path().is_ident("test"))
             && !node.attrs.iter().any(|attr| {
@@ -25,7 +25,7 @@ impl<'ast, F: FnMut((usize, usize))> Visit<'ast> for Tests<F> {
             && let Some(result) = result_return(&node.sig.output)
             && Paths::new(result).can_finish(&node.block)
         {
-            (self.report)(super::position(node.sig.ident.span()));
+            (self.report)(node.sig.ident.span());
         }
         visit::visit_item_fn(self, node);
     }

@@ -1,130 +1,32 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Scan source directories and inspect or render the resulting evidence.
+
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 mod conditional_assertion;
+mod report;
 mod sources;
 
-/// Overall result of a check.
-#[derive(Debug, PartialEq, Eq)]
-pub enum CheckOutcome {
-    Passed,
-    Violation,
-    Incomplete,
-}
-
-/// One diagnostic produced by a check.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub struct CheckDiagnostic {
-    path: PathBuf,
-    position: Option<(usize, usize)>,
-    kind: Kind,
-    message: String,
-}
-
-impl CheckDiagnostic {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// One-based line and column, when the diagnostic points into a source file.
-    pub fn position(&self) -> Option<(usize, usize)> {
-        self.position
-    }
-
-    pub fn is_violation(&self) -> bool {
-        self.kind == Kind::Violation
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    pub fn action(&self) -> &'static str {
-        self.kind.action()
-    }
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
-    Violation,
-    Discovery,
-    Read,
-    Parse,
-    Empty,
-}
-
-impl Kind {
-    fn action(&self) -> &'static str {
-        match self {
-            Self::Violation => "Verify an outcome on every successful path.",
-            Self::Discovery => "Provide a readable directory and retry.",
-            Self::Read => "Restore the readable UTF-8 Rust source and retry.",
-            Self::Parse => "Fix the Rust syntax and retry.",
-            Self::Empty => "Choose a directory containing Rust source and retry.",
-        }
-    }
-}
-
-#[derive(Default)]
-/// Evidence and overall result of scanning a source directory.
-pub struct CheckReport {
-    examined: usize,
-    diagnostics: Vec<CheckDiagnostic>,
-}
-
-impl CheckReport {
-    fn record(
-        &mut self,
-        path: &Path,
-        position: Option<(usize, usize)>,
-        kind: Kind,
-        message: impl Into<String>,
-    ) {
-        self.diagnostics.push(CheckDiagnostic {
-            path: path.to_owned(),
-            position,
-            kind,
-            message: message.into(),
-        });
-    }
-
-    pub fn rule(&self) -> &'static str {
-        "test-conditional-assertion"
-    }
-
-    pub fn examined(&self) -> usize {
-        self.examined
-    }
-
-    pub fn diagnostics(&self) -> &[CheckDiagnostic] {
-        &self.diagnostics
-    }
-
-    pub fn outcome(&self) -> CheckOutcome {
-        if self.diagnostics.iter().any(|item| !item.is_violation()) {
-            CheckOutcome::Incomplete
-        } else if self.diagnostics.is_empty() {
-            CheckOutcome::Passed
-        } else {
-            CheckOutcome::Violation
-        }
-    }
-}
+use report::Snapshot;
+pub use report::{
+    CheckDiagnostic, CheckErrorKind, CheckOutcome, CheckReport, Coverage, Excerpt, Location,
+    SCHEMA_VERSION,
+};
 
 /// Scan a directory for supported test assertion bypasses.
 pub fn check(root: &Path) -> CheckReport {
     let root: PathBuf = root.components().collect();
-    let root = root.as_path();
-    let mut report = CheckReport::default();
-    let files = sources::discover(root, &mut report);
-    if files.is_empty() && report.diagnostics.is_empty() {
+    let mut report = CheckReport::new();
+    let files = sources::discover(&root, &mut report);
+    if files.is_empty() && report.diagnostics().is_empty() {
         report.record(
-            root,
+            Path::new("."),
             None,
-            Kind::Empty,
+            Some(CheckErrorKind::Empty),
             "no Rust source files were selected",
         );
     }
@@ -147,36 +49,65 @@ fn scan_files(
         let text = match read(&path) {
             Ok(text) => text,
             Err(error) => {
-                report.record(&path, None, Kind::Read, error.to_string());
+                report.record(&path, None, Some(CheckErrorKind::Read), error.to_string());
                 continue;
             }
         };
+        let snapshot = Snapshot::new(&text);
+        let without_bom = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let bom_len = text.len() - without_bom.len();
         match parse(&text) {
             Ok(file) => {
-                report.examined += 1;
-                conditional_assertion::check(&file, |position| {
+                report.examined_file();
+                let prefix = bom_len + file.shebang.as_ref().map_or(0, String::len);
+                conditional_assertion::check(&file, |span| {
                     report.record(
                         &path,
-                        Some(position),
-                        Kind::Violation,
+                        Some((&snapshot, original_bytes(span, prefix))),
+                        None,
                         "test can pass without running an assertion",
                     );
                 });
             }
-            Err(error) => report.record(
-                &path,
-                Some(position(error.span())),
-                Kind::Parse,
-                error.to_string(),
-            ),
+            Err(error) => {
+                let source = failed_parse_prefix(without_bom).map(|shebang_len| {
+                    (
+                        &snapshot,
+                        original_bytes(error.span(), bom_len + shebang_len),
+                    )
+                });
+                report.record(
+                    &path,
+                    source,
+                    Some(CheckErrorKind::Parse),
+                    error.to_string(),
+                );
+            }
         }
     }
-    report.diagnostics.sort();
+    report.sort_diagnostics();
 }
 
-fn position(span: proc_macro2::Span) -> (usize, usize) {
-    let start = span.start();
-    (start.line, start.column + 1)
+fn original_bytes(span: proc_macro2::Span, prefix: usize) -> Range<usize> {
+    let bytes = span.byte_range();
+    prefix + bytes.start..prefix + bytes.end
+}
+
+fn failed_parse_prefix(source: &str) -> Option<usize> {
+    let Some(tail) = source.strip_prefix("#!") else {
+        return Some(0);
+    };
+    // Comments can hide an inner attribute. On failure the parser does not
+    // return its shebang decision, so avoid guessing the offset in that case.
+    let tail = tail
+        .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{200e}' | '\u{200f}'));
+    if tail.starts_with('[') {
+        Some(0)
+    } else if tail.starts_with("//") || tail.starts_with("/*") {
+        None
+    } else {
+        Some(source.find('\n').unwrap_or(source.len()))
+    }
 }
 
 #[cfg(test)]
@@ -188,7 +119,7 @@ mod tests {
         let files = ["a.rs", "b.rs", "c.rs", "d.rs"].map(PathBuf::from);
         let mut reads = Vec::new();
         let mut parses = Vec::new();
-        let mut report = CheckReport::default();
+        let mut report = CheckReport::new();
         scan_files(
             files.to_vec(),
             &mut report,
@@ -216,13 +147,65 @@ mod tests {
                 "fn clean() {}",
             ]
         );
-        assert_eq!(report.examined(), 2);
+        assert_eq!(report.coverage().examined(), 2);
         assert_eq!(report.outcome(), CheckOutcome::Incomplete);
         let diagnostics = report.diagnostics();
         assert_eq!(diagnostics.len(), 3);
         assert!(diagnostics[0].is_violation());
-        assert_eq!(diagnostics[0].position(), Some((1, 12)));
-        assert_eq!(diagnostics[1].path(), Path::new("b.rs"));
-        assert_eq!(diagnostics[2].path(), Path::new("c.rs"));
+        assert_eq!(diagnostics[0].location().position(), Some((1, 12)));
+        assert_eq!(diagnostics[1].location().path(), Path::new("b.rs"));
+        assert_eq!(diagnostics[2].location().path(), Path::new("c.rs"));
+    }
+
+    #[test]
+    fn captures_late_unicode_from_the_read_that_was_parsed() {
+        use std::cell::RefCell;
+
+        let line = format!(
+            "#[test] /* {} */ fn éclair() {{ if ready() {{ assert!(ready()); }} }}",
+            "雪".repeat(140)
+        );
+        let original = format!(
+            "\u{feff}#!/usr/bin/env rust-script\r\n{}{line}\r\n",
+            "\r\n".repeat(250)
+        );
+        let input = RefCell::new(original.clone());
+        let mut report = CheckReport::new();
+        scan_files(
+            vec![PathBuf::from("source.rs")],
+            &mut report,
+            |_| Ok(input.borrow().clone()),
+            |text| {
+                let result = syn::parse_file(text);
+                input.replace("fn edited() {}".to_owned());
+                result
+            },
+        );
+        let [finding] = report.diagnostics() else {
+            panic!("expected the original assertion bypass");
+        };
+        let start = original.find("éclair").unwrap();
+        let column = line[..line.find("éclair").unwrap()].chars().count() + 1;
+        assert_eq!(finding.location().position(), Some((252, column)));
+        assert_eq!(
+            finding.location().byte_range(),
+            Some(start..start + "éclair".len())
+        );
+        let excerpt = finding.excerpt().unwrap();
+        assert!(excerpt.is_truncated());
+        assert_eq!(excerpt.text().chars().count(), 120);
+        assert!(excerpt.text().contains("fn éclair()"));
+        assert_eq!(
+            excerpt.text(),
+            line.chars()
+                .skip(excerpt.column() - 1)
+                .take(120)
+                .collect::<String>()
+        );
+        let mut json = Vec::new();
+        report.write_json(&mut json).unwrap();
+        let json = String::from_utf8(json).unwrap();
+        assert!(json.contains(excerpt.text()));
+        assert!(!json.contains("edited"));
     }
 }

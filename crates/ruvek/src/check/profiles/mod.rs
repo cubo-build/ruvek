@@ -15,13 +15,15 @@ mod resolve;
 pub use aliases::{RuleAlias, RuleAliases};
 pub use registry::{
     BUILTIN_RULE_ALIASES, DuplicateRuleError, Preset, RuleAvailability, RuleDescriptor,
-    RuleExamples, RuleRegistry, RuleState, SetupRequirement, TEST_CONDITIONAL_ASSERTION,
-    TEST_CONDITIONAL_ASSERTION_ID, UnknownNameError,
+    RuleExamples, RuleModule, RuleRegistry, RuleState, SetupRequirement,
+    TEST_CONDITIONAL_ASSERTION, TEST_CONDITIONAL_ASSERTION_ID, UnknownNameError,
 };
 pub use resolve::{
     EffectivePlan, EffectiveRule, EffectiveSetting, ExecutionResult, InvocationOverrides,
-    PlanCache, PlanDiff, Precedence, ProfileError, ProjectProfile, ResolutionError, RuleOverride,
-    SettingOverride, check_with_profile, diff_plans, resolve, resolve_and_run,
+    PlanCache, PlanDiff, Precedence, ProfileError, ProjectCheckError, ProjectCheckOutcome,
+    ProjectProfile, ResolutionError, RuleOverride, SettingOverride, check_project,
+    check_with_profile, diff_plans, load_and_resolve, resolve, resolve_and_run,
+    resolve_with_config,
 };
 
 #[cfg(test)]

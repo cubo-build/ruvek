@@ -326,6 +326,17 @@ pub(crate) enum LookupOutcome {
     Unknown,
 }
 
+/// Extension point for check modules (such as future layer checks) to register
+/// their rule descriptors and aliases into a [`RuleRegistry`] without coupling
+/// `check::profiles` to their implementation.
+pub trait RuleModule {
+    /// Registers this module's rule descriptors and aliases into `registry`.
+    ///
+    /// # Errors
+    /// Returns [`DuplicateRuleError`] if a canonical rule ID is already registered.
+    fn register(&self, registry: &mut RuleRegistry) -> Result<(), DuplicateRuleError>;
+}
+
 /// Registry of known rules, canonical IDs, and aliases (including ambiguity tracking).
 #[derive(Clone, Debug, Default)]
 pub struct RuleRegistry {
@@ -363,6 +374,14 @@ impl RuleRegistry {
         }
         self.rules.insert(rule.id(), rule);
         Ok(())
+    }
+
+    /// Registers all rules and aliases provided by an external [`RuleModule`].
+    ///
+    /// # Errors
+    /// Returns [`DuplicateRuleError`] if any canonical rule ID is already registered.
+    pub fn register_module(&mut self, module: &dyn RuleModule) -> Result<(), DuplicateRuleError> {
+        module.register(self)
     }
 
     /// Registers an alias pointing a former spelling to a canonical rule ID.

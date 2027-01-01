@@ -7,6 +7,10 @@ use std::fmt::{self, Write as _};
 use std::path::Path;
 
 use crate::check::{CheckOutcome, CheckReport};
+use crate::sdk::init::{
+    EffectiveConfig, InitError, InvocationOverrides as ConfigInvocationOverrides, LoadedProject,
+    Module, Preset as FrameworkPreset, ProjectConfig, ValueSource, load_project, resolve_effective,
+};
 
 use super::aliases::RuleAlias;
 use super::registry::{
@@ -284,6 +288,8 @@ impl EffectiveRule {
 pub struct EffectivePlan {
     preset: Preset,
     preset_source: Precedence,
+    framework_preset: Option<(FrameworkPreset, Precedence)>,
+    check_module_enabled: bool,
     rules: Vec<EffectiveRule>,
     used_aliases: Vec<RuleAlias>,
 }
@@ -299,6 +305,30 @@ impl EffectivePlan {
     #[must_use]
     pub const fn preset_source(&self) -> Precedence {
         self.preset_source
+    }
+
+    /// Shared framework preset resolved by `sdk::init`, when resolved against [`EffectiveConfig`].
+    #[must_use]
+    pub const fn framework_preset(&self) -> Option<FrameworkPreset> {
+        match self.framework_preset {
+            Some((preset, _)) => Some(preset),
+            None => None,
+        }
+    }
+
+    /// Precedence layer that selected [`Self::framework_preset`], when resolved against [`EffectiveConfig`].
+    #[must_use]
+    pub const fn framework_preset_source(&self) -> Option<Precedence> {
+        match self.framework_preset {
+            Some((_, source)) => Some(source),
+            None => None,
+        }
+    }
+
+    /// Whether `Module::Check` was enabled in the shared project configuration.
+    #[must_use]
+    pub const fn check_module_enabled(&self) -> bool {
+        self.check_module_enabled
     }
 
     /// Every registered rule in deterministic canonical ID order.
@@ -342,6 +372,15 @@ impl EffectivePlan {
     pub fn snapshot(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "preset: {} ({})", self.preset, self.preset_source);
+        if let Some((framework_preset, source)) = self.framework_preset {
+            let _ = writeln!(out, "framework_preset: {framework_preset} ({source})");
+            let state = if self.check_module_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            let _ = writeln!(out, "check_module: {state}");
+        }
         for rule in &self.rules {
             let _ = writeln!(
                 out,
@@ -639,22 +678,62 @@ pub fn resolve(
     project: &ProjectProfile,
     invocation: &InvocationOverrides,
 ) -> Result<EffectivePlan, ResolutionError> {
+    resolve_internal(registry, None, project, invocation)
+}
+
+/// Resolves rules against an already-resolved shared [`EffectiveConfig`] from `sdk::init`.
+///
+/// This function does not re-parse `ruvek.toml` or duplicate framework preset / module
+/// precedence decisions. When `Module::Check` is disabled in `effective_config`, rules start
+/// as `Off` at `effective_config.module_source(Module::Check)` and higher-precedence layers
+/// (for example invocation `--rule` overrides) can still selectively enable individual rules,
+/// while invalid or conflicting overrides in any layer still stop with exit code 2.
+///
+/// # Errors
+/// Returns [`ResolutionError`] (exit code 2) before discovery or rule execution.
+pub fn resolve_with_config(
+    registry: &RuleRegistry,
+    effective_config: &EffectiveConfig,
+    project: &ProjectProfile,
+    invocation: &InvocationOverrides,
+) -> Result<EffectivePlan, ResolutionError> {
+    resolve_internal(registry, Some(effective_config), project, invocation)
+}
+
+fn resolve_internal(
+    registry: &RuleRegistry,
+    effective_config: Option<&EffectiveConfig>,
+    project: &ProjectProfile,
+    invocation: &InvocationOverrides,
+) -> Result<EffectivePlan, ResolutionError> {
     let (preset, preset_source) = match (invocation.preset, project.preset) {
         (Some(preset), _) => (preset, Precedence::Invocation),
         (None, Some(preset)) => (preset, Precedence::Project),
         (None, None) => (Preset::default(), Precedence::Preset),
     };
 
+    let framework_preset =
+        effective_config.map(|cfg| (cfg.preset(), map_value_source(cfg.preset_source())));
+    let check_module_enabled =
+        effective_config.is_none_or(|cfg| cfg.is_module_enabled(Module::Check));
+    let disabled_module_source = effective_config
+        .filter(|cfg| !cfg.is_module_enabled(Module::Check))
+        .map(|cfg| map_value_source(cfg.module_source(Module::Check)));
+
     let aliases = registry.alias_tracker();
     let mut drafts: BTreeMap<&'static str, DraftRule> = registry
         .rules()
         .map(|&descriptor| {
-            let default_state = descriptor.default_state();
-            let preset_state = descriptor.state_for_preset(preset);
-            let (state, state_source) = if preset_state != default_state {
-                (preset_state, Precedence::Preset)
+            let (state, state_source) = if let Some(module_source) = disabled_module_source {
+                (RuleState::Off, module_source)
             } else {
-                (default_state, Precedence::Default)
+                let default_state = descriptor.default_state();
+                let preset_state = descriptor.state_for_preset(preset);
+                if preset_state != default_state {
+                    (preset_state, Precedence::Preset)
+                } else {
+                    (default_state, Precedence::Default)
+                }
             };
             (
                 descriptor.id(),
@@ -669,23 +748,18 @@ pub fn resolve(
         .collect();
 
     let mut errors = Vec::new();
-    apply_layer(
+    let mut state = ResolutionState {
         registry,
-        &aliases,
-        Precedence::Project,
-        &project.rules,
-        &project.settings,
-        &mut drafts,
-        &mut errors,
-    );
-    apply_layer(
-        registry,
-        &aliases,
+        aliases: &aliases,
+        disabled_module_source,
+        drafts: &mut drafts,
+        errors: &mut errors,
+    };
+    state.apply_layer(Precedence::Project, &project.rules, &project.settings);
+    state.apply_layer(
         Precedence::Invocation,
         &invocation.rules,
         &invocation.settings,
-        &mut drafts,
-        &mut errors,
     );
 
     for draft in drafts.values() {
@@ -735,76 +809,101 @@ pub fn resolve(
     Ok(EffectivePlan {
         preset,
         preset_source,
+        framework_preset,
+        check_module_enabled,
         rules,
         used_aliases: aliases.used(),
     })
 }
 
-fn apply_layer(
-    registry: &RuleRegistry,
-    aliases: &super::aliases::RuleAliases,
-    layer: Precedence,
-    rule_overrides: &[RuleOverride],
-    setting_overrides: &[SettingOverride],
-    drafts: &mut BTreeMap<&'static str, DraftRule>,
-    errors: &mut Vec<ProfileError>,
-) {
-    let mut seen_rules: BTreeMap<&'static str, String> = BTreeMap::new();
-    for entry in rule_overrides {
-        let Some(canonical) = resolve_rule_id(registry, aliases, layer, &entry.rule, errors) else {
-            continue;
-        };
-        if let Some(first) = seen_rules.get(canonical) {
-            errors.push(ProfileError::ConflictingOverride {
-                layer,
-                rule: canonical,
-                first: first.clone(),
-                second: entry.rule.clone(),
-            });
-            continue;
-        }
-        seen_rules.insert(canonical, entry.rule.clone());
-        if let Some(draft) = drafts.get_mut(canonical) {
-            draft.state = entry.state;
-            draft.state_source = layer;
-        }
+fn map_value_source(source: ValueSource) -> Precedence {
+    match source {
+        ValueSource::BuiltinDefault => Precedence::Default,
+        ValueSource::FrameworkPreset => Precedence::Preset,
+        ValueSource::Project => Precedence::Project,
+        ValueSource::InvocationOverride => Precedence::Invocation,
     }
+}
 
-    let mut seen_settings: BTreeMap<(&'static str, String), String> = BTreeMap::new();
-    for entry in setting_overrides {
-        let Some(canonical) = resolve_rule_id(registry, aliases, layer, &entry.rule, errors) else {
-            continue;
-        };
-        let Some(draft) = drafts.get_mut(canonical) else {
-            continue;
-        };
-        if draft.descriptor.requirement(&entry.key).is_none() {
-            errors.push(ProfileError::UnknownSetting {
-                layer,
-                rule: canonical,
-                key: entry.key.clone(),
-            });
-            continue;
+struct ResolutionState<'a> {
+    registry: &'a RuleRegistry,
+    aliases: &'a super::aliases::RuleAliases,
+    disabled_module_source: Option<Precedence>,
+    drafts: &'a mut BTreeMap<&'static str, DraftRule>,
+    errors: &'a mut Vec<ProfileError>,
+}
+
+impl ResolutionState<'_> {
+    fn apply_layer(
+        &mut self,
+        layer: Precedence,
+        rule_overrides: &[RuleOverride],
+        setting_overrides: &[SettingOverride],
+    ) {
+        let layer_can_override_state = self
+            .disabled_module_source
+            .is_none_or(|module_source| layer > module_source);
+        let mut seen_rules: BTreeMap<&'static str, String> = BTreeMap::new();
+        for entry in rule_overrides {
+            let Some(canonical) =
+                resolve_rule_id(self.registry, self.aliases, layer, &entry.rule, self.errors)
+            else {
+                continue;
+            };
+            if let Some(first) = seen_rules.get(canonical) {
+                self.errors.push(ProfileError::ConflictingOverride {
+                    layer,
+                    rule: canonical,
+                    first: first.clone(),
+                    second: entry.rule.clone(),
+                });
+                continue;
+            }
+            seen_rules.insert(canonical, entry.rule.clone());
+            if layer_can_override_state && let Some(draft) = self.drafts.get_mut(canonical) {
+                draft.state = entry.state;
+                draft.state_source = layer;
+            }
         }
-        let setting_key = (canonical, entry.key.clone());
-        if let Some(first_rule) = seen_settings.get(&setting_key) {
-            errors.push(ProfileError::ConflictingSetting {
-                layer,
-                rule: canonical,
-                key: entry.key.clone(),
-                first_rule: first_rule.clone(),
-                second_rule: entry.rule.clone(),
-            });
-            continue;
+
+        let mut seen_settings: BTreeMap<(&'static str, String), String> = BTreeMap::new();
+        for entry in setting_overrides {
+            let Some(canonical) =
+                resolve_rule_id(self.registry, self.aliases, layer, &entry.rule, self.errors)
+            else {
+                continue;
+            };
+            let Some(draft) = self.drafts.get_mut(canonical) else {
+                continue;
+            };
+            if draft.descriptor.requirement(&entry.key).is_none() {
+                self.errors.push(ProfileError::UnknownSetting {
+                    layer,
+                    rule: canonical,
+                    key: entry.key.clone(),
+                });
+                continue;
+            }
+            let setting_key = (canonical, entry.key.clone());
+            if let Some(first_rule) = seen_settings.get(&setting_key) {
+                self.errors.push(ProfileError::ConflictingSetting {
+                    layer,
+                    rule: canonical,
+                    key: entry.key.clone(),
+                    first_rule: first_rule.clone(),
+                    second_rule: entry.rule.clone(),
+                });
+                continue;
+            }
+            seen_settings.insert(setting_key, entry.rule.clone());
+            draft.settings.insert(
+                entry.key.clone(),
+                EffectiveSetting {
+                    value: entry.value.clone(),
+                    source: layer,
+                },
+            );
         }
-        seen_settings.insert(setting_key, entry.rule.clone());
-        draft.settings.insert(
-            entry.key.clone(),
-            EffectiveSetting {
-                value: entry.value.clone(),
-                source: layer,
-            },
-        );
     }
 }
 
@@ -850,8 +949,10 @@ pub fn diff_plans(previous: Option<&EffectivePlan>, current: &EffectivePlan) -> 
         };
     };
 
-    let preset_changed =
-        previous.preset != current.preset || previous.preset_source != current.preset_source;
+    let preset_changed = previous.preset != current.preset
+        || previous.preset_source != current.preset_source
+        || previous.framework_preset != current.framework_preset
+        || previous.check_module_enabled != current.check_module_enabled;
     let mut changed_rules = Vec::new();
     let mut unchanged_rules = Vec::new();
 
@@ -900,6 +1001,193 @@ where
         executed_rules,
         outcome,
     })
+}
+
+/// Error returned when loading `ruvek.toml` or resolving check profiles fails before execution.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ProjectCheckError {
+    /// Shared project configuration (`ruvek.toml`) could not be loaded or validated.
+    Config(InitError),
+    /// Rule profile resolution failed before discovery or rule execution.
+    Profile(ResolutionError),
+}
+
+impl ProjectCheckError {
+    /// Process exit code for any pre-execution configuration or profile failure (always `2`).
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Config(_) => 2,
+            Self::Profile(error) => error.exit_code(),
+        }
+    }
+}
+
+impl fmt::Display for ProjectCheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => fmt::Display::fmt(error, f),
+            Self::Profile(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl Error for ProjectCheckError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Config(error) => Some(error),
+            Self::Profile(error) => Some(error),
+        }
+    }
+}
+
+impl From<InitError> for ProjectCheckError {
+    fn from(error: InitError) -> Self {
+        Self::Config(error)
+    }
+}
+
+impl From<ResolutionError> for ProjectCheckError {
+    fn from(error: ResolutionError) -> Self {
+        Self::Profile(error)
+    }
+}
+
+/// Result of loading shared project configuration, resolving rule profiles, and running the
+/// built-in check when enabled.
+#[derive(Debug)]
+pub struct ProjectCheckOutcome {
+    loaded: Option<LoadedProject>,
+    config: EffectiveConfig,
+    plan: EffectivePlan,
+    report: Option<CheckReport>,
+}
+
+impl ProjectCheckOutcome {
+    /// Project configuration loaded from `ruvek.toml` (or defaults when absent), or `None` when
+    /// `root` itself could not be opened as a directory and discovery reported the error.
+    #[must_use]
+    pub const fn loaded(&self) -> Option<&LoadedProject> {
+        self.loaded.as_ref()
+    }
+
+    /// Effective framework configuration resolved by `sdk::init`.
+    #[must_use]
+    pub const fn config(&self) -> &EffectiveConfig {
+        &self.config
+    }
+
+    /// Effective rule plan resolved before discovery.
+    #[must_use]
+    pub const fn plan(&self) -> &EffectivePlan {
+        &self.plan
+    }
+
+    /// Check report produced by the built-in scan, or `None` when the rule was disabled.
+    #[must_use]
+    pub const fn report(&self) -> Option<&CheckReport> {
+        self.report.as_ref()
+    }
+
+    /// Overall outcome (`Passed` when all rules were disabled, otherwise the report outcome).
+    #[must_use]
+    pub fn outcome(&self) -> CheckOutcome {
+        self.report
+            .as_ref()
+            .map_or(CheckOutcome::Passed, CheckReport::outcome)
+    }
+
+    /// Process exit code matching Ruvek's contract: `0` passed, `1` violation, `2` incomplete.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        match self.outcome() {
+            CheckOutcome::Passed => 0,
+            CheckOutcome::Violation => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// Loads `ruvek.toml` once via `sdk::init::load_project`, resolves the shared [`EffectiveConfig`]
+/// via `sdk::init::resolve_effective`, and resolves rules against `registry` before discovery.
+///
+/// # Errors
+/// Returns [`ProjectCheckError`] (exit code 2) if `ruvek.toml` is invalid or if rule resolution
+/// fails before execution.
+pub fn load_and_resolve(
+    root: &Path,
+    registry: &RuleRegistry,
+    config_overrides: &ConfigInvocationOverrides,
+    project_rules: &ProjectProfile,
+    invocation_rules: &InvocationOverrides,
+) -> Result<(LoadedProject, EffectiveConfig, EffectivePlan), ProjectCheckError> {
+    let loaded = load_project(root)?;
+    let config = resolve_effective(loaded.config(), config_overrides);
+    let plan = resolve_with_config(registry, &config, project_rules, invocation_rules)?;
+    Ok((loaded, config, plan))
+}
+
+/// Shared SDK and CLI entry point: loads `ruvek.toml` via `sdk::init`, resolves the built-in
+/// rule profile before discovery, and executes the real check only when
+/// [`TEST_CONDITIONAL_ASSERTION_ID`] is blocking.
+///
+/// When `root` itself is missing or not a directory, rules are still validated first; if the
+/// built-in check is blocking, source discovery runs so callers receive the standard versioned
+/// discovery diagnostic (`CheckErrorKind::Discovery`, exit code 2).
+///
+/// # Errors
+/// Returns [`ProjectCheckError`] (exit code 2) before any source discovery or file read.
+pub fn check_project(
+    root: &Path,
+    config_overrides: &ConfigInvocationOverrides,
+    project_rules: &ProjectProfile,
+    invocation_rules: &InvocationOverrides,
+) -> Result<ProjectCheckOutcome, ProjectCheckError> {
+    let registry = RuleRegistry::builtin();
+    match load_project(root) {
+        Ok(loaded) => {
+            let config = resolve_effective(loaded.config(), config_overrides);
+            let plan = resolve_with_config(&registry, &config, project_rules, invocation_rules)?;
+            let report = plan
+                .rule(TEST_CONDITIONAL_ASSERTION_ID)
+                .is_some_and(EffectiveRule::is_blocking)
+                .then(|| crate::check::check(root));
+            Ok(ProjectCheckOutcome {
+                loaded: Some(loaded),
+                config,
+                plan,
+                report,
+            })
+        }
+        Err(error) if is_root_discovery_error(&error, root) => {
+            let default_project = ProjectConfig::default();
+            let config = resolve_effective(&default_project, config_overrides);
+            let plan = resolve_with_config(&registry, &config, project_rules, invocation_rules)?;
+            if plan
+                .rule(TEST_CONDITIONAL_ASSERTION_ID)
+                .is_some_and(EffectiveRule::is_blocking)
+            {
+                let report = crate::check::check(root);
+                Ok(ProjectCheckOutcome {
+                    loaded: None,
+                    config,
+                    plan,
+                    report: Some(report),
+                })
+            } else {
+                Err(ProjectCheckError::Config(error))
+            }
+        }
+        Err(error) => Err(ProjectCheckError::Config(error)),
+    }
+}
+
+fn is_root_discovery_error(error: &InitError, root: &Path) -> bool {
+    match error {
+        InitError::Read { path, .. } | InitError::NotDirectory(path) => path.as_path() == root,
+        _ => false,
+    }
 }
 
 /// Resolves the built-in framework profile before source discovery and runs the built-in check

@@ -35,6 +35,7 @@ pub(super) fn var<'a>(environment: &'a Environment, name: &str) -> Option<&'a Os
 pub(super) struct Settings {
     files: BTreeMap<String, Setting>,
     command: BTreeMap<String, Setting>,
+    command_targets: Vec<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,18 +71,30 @@ impl Settings {
             }
         }
         for override_arg in overrides {
-            if let Some(inline) = override_arg.to_str().filter(|arg| arg.contains('=')) {
-                read_settings(inline, cwd, &mut settings.command).map_err(Error::Configuration)?;
-            } else {
-                let file = cwd.join(override_arg);
+            let mut layer = BTreeMap::new();
+            let file = cwd.join(override_arg);
+            if file.exists() {
                 let text = read_file(&file)?.ok_or_else(|| {
                     Error::Configuration(format!("--config file {} does not exist", file.display()))
                 })?;
                 let base = file.parent().and_then(Path::parent).unwrap_or(cwd);
-                read_settings(&text, base, &mut settings.command).map_err(|error| {
+                read_settings(&text, base, &mut layer).map_err(|error| {
                     Error::Configuration(format!("{}: {error}", file.display()))
                 })?;
+            } else if let Some(inline) = override_arg.to_str().filter(|arg| arg.contains('=')) {
+                read_settings(inline, cwd, &mut layer).map_err(Error::Configuration)?;
+            } else {
+                return Err(Error::Configuration(format!(
+                    "--config file {} does not exist",
+                    file.display()
+                )));
             }
+            if let Some(setting) = layer.get("target-dir") {
+                settings
+                    .command_targets
+                    .push(setting.base.join(&setting.value));
+            }
+            settings.command.extend(layer);
         }
         Ok(settings)
     }
@@ -133,6 +146,7 @@ impl Settings {
             ),
         ] {
             let Some((value, base)) = var(environment, direct)
+                .filter(|value| value.to_str().is_some())
                 .map(|value| (value, None))
                 .or_else(|| self.value(environment, key, configured))
                 .filter(|(value, _)| !value.is_empty())
@@ -162,30 +176,34 @@ impl Settings {
         cwd: &Path,
         environment: &Environment,
         flags: &[&OsStr],
-    ) -> Vec<(&'static str, PathBuf)> {
+    ) -> Result<Vec<(&'static str, PathBuf)>, Error> {
         let mut choices: Vec<_> = flags
             .iter()
             .map(|path| ("--target-dir", cwd.join(path)))
             .collect();
-        choices.extend(TARGET_DIR_VARS.into_iter().filter_map(|name| {
-            let value = var(environment, name).filter(|value| !value.is_empty())?;
-            Some((name, cwd.join(value)))
-        }));
-        if let Some(setting) = self.command.get("target-dir") {
-            choices.push((
-                "--config build.target-dir",
-                setting.base.join(&setting.value),
-            ));
-        } else if !flags.is_empty()
-            && choices.len() == flags.len()
-            && let Some(setting) = self.files.get("target-dir")
-        {
+        for name in TARGET_DIR_VARS {
+            if let Some(value) = var(environment, name) {
+                if value.is_empty() {
+                    return Err(Error::Configuration(format!(
+                        "unset {name} or give it a target directory"
+                    )));
+                }
+                choices.push((name, cwd.join(value)));
+            }
+        }
+        choices.extend(
+            self.command_targets
+                .iter()
+                .cloned()
+                .map(|path| ("--config build.target-dir", path)),
+        );
+        if let Some(setting) = self.files.get("target-dir") {
             choices.push((
                 "Cargo configuration build.target-dir",
                 setting.base.join(&setting.value),
             ));
         }
-        choices
+        Ok(choices)
     }
 
     fn value<'a>(
@@ -215,7 +233,12 @@ fn same_executable(first: &Path, second: &Path) -> bool {
         )
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn same_executable(first: &Path, second: &Path) -> bool {
+    first == second || super::windows::same_file(first, second)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn same_executable(first: &Path, second: &Path) -> bool {
     first == second
 }
@@ -228,10 +251,35 @@ pub(super) fn executable(
 ) -> Option<PathBuf> {
     let path = Path::new(program);
     if path.is_absolute() || path.file_name() != Some(program) {
-        return executable_file(base.join(path));
+        let path = base.join(path);
+        #[cfg(windows)]
+        {
+            // Rust tries an appended .exe for explicit paths, even with a dotted basename.
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(OsStr::new("exe")))
+            {
+                let mut candidate = path.clone().into_os_string();
+                candidate.push(".exe");
+                let candidate = PathBuf::from(candidate);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        return executable_file(path);
     }
+    #[cfg(windows)]
+    let name = if program.as_encoded_bytes().contains(&b'.') {
+        path.to_path_buf()
+    } else {
+        path.with_extension("exe")
+    };
+    #[cfg(not(windows))]
+    let name = path;
     env::split_paths(var(environment, "PATH")?)
-        .find_map(|dir| executable_file(cwd.join(dir).join(path)))
+        .filter(|dir| !cfg!(windows) || !dir.as_os_str().is_empty())
+        .find_map(|dir| executable_file(cwd.join(dir).join(name.as_os_str())))
 }
 
 fn executable_file(path: PathBuf) -> Option<PathBuf> {
@@ -244,13 +292,6 @@ fn executable_file(path: PathBuf) -> Option<PathBuf> {
             }
         }
         return Some(path);
-    }
-    #[cfg(windows)]
-    if path.extension().is_none() {
-        let path = path.with_extension("exe");
-        if path.is_file() {
-            return Some(path);
-        }
     }
     None
 }
@@ -277,57 +318,41 @@ fn read_settings(
     base: &Path,
     out: &mut BTreeMap<String, Setting>,
 ) -> Result<(), String> {
-    let config = tokens(text)?;
-    let mut depth = 0_usize;
-    let statements = config.split(|token| match token {
-        Token::Open | Token::OpenBrace => {
-            depth += 1;
-            false
-        }
-        Token::Close | Token::CloseBrace => {
-            depth = depth.saturating_sub(1);
-            false
-        }
-        Token::Newline => depth == 0,
-        _ => false,
-    });
+    let config = tokens(text.strip_prefix('\u{feff}').unwrap_or(text))?;
     let mut section: &[Token] = &[];
-    for statement in statements {
+    for statement in split_top_level(&config, Token::Newline) {
         if let [Token::Open, table @ .., Token::Close] = statement {
             section = table;
+            if let [env, Token::Dot, name, ..] = table
+                && key_name(env) == Some("env")
+            {
+                check_env_key(name)?;
+            }
         } else if let Some((key, value)) = assignment(statement) {
             let root = section.first().or_else(|| key.first()).and_then(key_name);
-            match root {
-                Some("include") if section.is_empty() => {
+            match (root, section, key) {
+                (Some("include"), [], _) => {
                     return Err(
                         "inline Cargo configuration includes before planning a build".into(),
                     );
                 }
-                Some("env") => {
-                    if section
-                        .iter()
-                        .chain(key)
-                        .chain(value.iter().take(3))
-                        .filter_map(key_name)
-                        .any(|name| {
-                            name.eq_ignore_ascii_case(ACTIVE)
-                                || name.eq_ignore_ascii_case("RUSTC_BOOTSTRAP")
-                        })
-                    {
-                        return Err("remove the reserved build environment override".into());
+                (Some("env"), [_], [name, ..]) | (Some("env"), [], [_, Token::Dot, name, ..]) => {
+                    check_env_key(name)?
+                }
+                (Some("env"), [], [_]) => {
+                    for (key, _) in inline_assignments(value) {
+                        if let Some(name) = key.first() {
+                            check_env_key(name)?;
+                        }
                     }
                 }
-                Some("build") => {
-                    if section.len() == 1 || section.is_empty() && key.len() == 3 {
-                        store(key.last().and_then(key_name), value, base, out)?;
-                    } else if section.is_empty()
-                        && key.len() == 1
-                        && let [Token::OpenBrace, fields @ .., Token::CloseBrace] = value
-                    {
-                        for field in fields.split(|token| *token == Token::Comma) {
-                            if let Some(([key], value)) = assignment(field) {
-                                store(key_name(key), value, base, out)?;
-                            }
+                (Some("build"), [_], [name]) | (Some("build"), [], [_, Token::Dot, name]) => {
+                    store(key_name(name), value, base, out)?;
+                }
+                (Some("build"), [], [_]) => {
+                    for (key, value) in inline_assignments(value) {
+                        if let [name] = key {
+                            store(key_name(name), value, base, out)?;
                         }
                     }
                 }
@@ -336,6 +361,50 @@ fn read_settings(
         }
     }
     Ok(())
+}
+
+fn check_env_key(key: &Token) -> Result<(), String> {
+    if key_name(key).is_some_and(|name| {
+        name.eq_ignore_ascii_case(ACTIVE) || name.eq_ignore_ascii_case("RUSTC_BOOTSTRAP")
+    }) {
+        return Err("remove the reserved build environment override".into());
+    }
+    Ok(())
+}
+
+fn inline_assignments(value: &[Token]) -> impl Iterator<Item = (&[Token], &[Token])> {
+    let fields = match value {
+        [Token::OpenBrace, fields @ .., Token::CloseBrace] => fields,
+        _ => &[],
+    };
+    split_top_level(fields, Token::Comma)
+        .map(|field| {
+            let start = field
+                .iter()
+                .position(|token| *token != Token::Newline)
+                .unwrap_or(field.len());
+            let end = field
+                .iter()
+                .rposition(|token| *token != Token::Newline)
+                .map_or(start, |index| index + 1);
+            &field[start..end]
+        })
+        .filter_map(assignment)
+}
+
+fn split_top_level(tokens: &[Token], separator: Token) -> impl Iterator<Item = &[Token]> {
+    let mut depth = 0_usize;
+    tokens.split(move |token| match token {
+        Token::Open | Token::OpenBrace => {
+            depth += 1;
+            false
+        }
+        Token::Close | Token::CloseBrace => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        token => *token == separator && depth == 0,
+    })
 }
 
 fn assignment(tokens: &[Token]) -> Option<(&[Token], &[Token])> {

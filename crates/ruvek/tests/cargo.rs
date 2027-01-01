@@ -1,3 +1,5 @@
+#![cfg(all(feature = "build", feature = "check"))]
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -92,6 +94,30 @@ fn compare(root: PathBuf) {
     }
     assert!(target.join("debug").is_dir());
     assert!(!root.join("target").exists());
+    for mode in ["c", "t"] {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_ruvek"))
+                .current_dir(&root)
+                .args(["cargo", mode])
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+    }
+    let error = Command::new(env!("CARGO_BIN_EXE_ruvek"))
+        .current_dir(&root)
+        .args([
+            "cargo",
+            "check",
+            "--target-dir",
+            "first",
+            "--target-dir",
+            "second",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(error.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&error.stderr).contains("disagree"));
 }
 
 fn success(output: Output) -> Output {

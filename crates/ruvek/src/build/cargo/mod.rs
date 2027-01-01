@@ -3,6 +3,9 @@
 //! The caller supplies the Cargo subcommand and its argument boundaries. The
 //! planner uses Cargo's workspace target by default and preserves explicit
 //! directory selection. Planning can run Cargo discovery commands.
+//! Cargo's regular config-file hierarchy selects the applicable on-disk
+//! target. If that target and any command-line or environment target
+//! declarations disagree, planning returns [`Error::ConflictingTarget`].
 //! Flatten Cargo config includes before passing the project to the planner.
 
 mod config;
@@ -10,6 +13,8 @@ mod directories;
 mod json;
 mod options;
 mod toml;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(test)]
 mod tests;
@@ -87,7 +92,7 @@ impl Request {
         let mode = self.mode;
         let options = CargoOptions::new(&self.args).inspect()?;
         let config = Settings::read(&directory, &environment, &options.config)?;
-        let targets = config.target_overrides(&directory, &environment, &options.targets);
+        let targets = config.target_overrides(&directory, &environment, &options.targets)?;
         check_target_overrides(&targets)?;
         if options.targets.len() > 1 {
             return Err(Error::InvalidArgument("pass --target-dir only once".into()));
@@ -111,10 +116,9 @@ impl Request {
             None => locate_manifest(command())?,
         };
         let workspace = Workspace::discover(command(), &options.metadata_args)?;
-        let target_directory = options
-            .targets
-            .last()
-            .map_or(workspace.target_dir, |path| directory.join(path));
+        let target_directory = options.targets.last().map_or(workspace.target_dir, |path| {
+            directories::path_identity(&directory.join(path))
+        });
         let profile = if options.release {
             OsStr::new("release")
         } else {

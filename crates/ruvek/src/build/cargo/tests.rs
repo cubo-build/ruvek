@@ -357,3 +357,226 @@ fn harness_arguments_and_attached_non_utf8_values_keep_their_boundaries() {
         assert_eq!(options.targets[0].as_bytes(), b"path \xff");
     }
 }
+
+#[test]
+fn discovers_targets_with_cargo_config_precedence_and_relative_bases() {
+    let mut fixture = Fixture::new();
+    // Cargo uses the extensionless file when both exist.
+    fixture.write(
+        ".cargo/config",
+        "[build]\ntarget-dir = 'legacy output'\nother.target-dir = 'unrelated'\n",
+    );
+    fixture.write(
+        ".cargo/config.toml",
+        "[build]\ntarget-dir = 'ignored output'\n",
+    );
+    fixture.write("extra=config.toml", "[build]\ntarget-dir = 'file output'\n");
+    let home = fixture.root.join("custom home");
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        "[build]\ntarget-dir = 'home output'\n",
+    )
+    .unwrap();
+    fixture.set("CARGO_HOME", &home);
+
+    // Normal hierarchy picks the nearest file and never considers the shadowed values.
+    let planned = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &["--target-dir", "legacy output"],
+        )
+        .unwrap();
+    assert_eq!(
+        planned.target_directory(),
+        fixture.project.join("legacy output")
+    );
+    assert_cargo_target(&fixture, &planned, &[]);
+    fs::remove_file(fixture.project.join(".cargo/config")).unwrap();
+    fs::remove_file(fixture.project.join(".cargo/config.toml")).unwrap();
+
+    let planned = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &["--target-dir", "../home output"],
+        )
+        .unwrap();
+    assert_eq!(planned.target_directory(), fixture.root.join("home output"));
+    assert_cargo_target(&fixture, &planned, &[]);
+    fs::remove_file(home.join("config.toml")).unwrap();
+
+    let override_args = ["--config", "extra=config.toml"];
+    let planned = fixture
+        .plan(&fixture.project, Mode::Check, &override_args)
+        .unwrap();
+    assert_eq!(planned.target_directory(), fixture.root.join("file output"));
+    assert_cargo_target(&fixture, &planned, &override_args);
+}
+
+fn assert_cargo_target(fixture: &Fixture, plan: &Plan, args: &[&str]) {
+    let command = cargo_command(&plan.launcher, &fixture.project, &fixture.environment);
+    let args: Vec<_> = std::iter::once(OsStr::new("--offline"))
+        .chain(args.iter().map(OsStr::new))
+        .collect();
+    let direct = Workspace::discover(command, &args).unwrap();
+    assert_eq!(
+        directories::path_identity(plan.target_directory()),
+        directories::path_identity(&direct.target_dir),
+    );
+}
+
+#[test]
+fn rejects_conflicting_targets_across_explicit_sources() {
+    let mut fixture = Fixture::new();
+    fixture.write(".cargo/config.toml", "build.target-dir = 'configured'\n");
+    fixture.set("CARGO_TARGET_DIR", "from env");
+    let error = fixture
+        .plan(&fixture.project, Mode::Check, &[])
+        .err()
+        .unwrap();
+    assert!(matches!(error, Error::ConflictingTarget(_)), "{error}");
+    fixture
+        .environment
+        .retain(|(key, _)| key != "CARGO_TARGET_DIR");
+    let error = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &["--config", "build.target-dir='other'"],
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(error, Error::ConflictingTarget(_)), "{error}");
+    fs::remove_file(fixture.project.join(".cargo/config.toml")).unwrap();
+    let error = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &[
+                "--config",
+                "build.target-dir='first'",
+                "--config",
+                "build.target-dir='second'",
+            ],
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(error, Error::ConflictingTarget(_)), "{error}");
+    fixture.set("CARGO_TARGET_DIR", "same");
+    fixture.set("CARGO_BUILD_TARGET_DIR", "different");
+    let error = fixture
+        .plan(&fixture.project, Mode::Check, &["--target-dir", "same"])
+        .err()
+        .unwrap();
+    assert!(matches!(error, Error::ConflictingTarget(_)), "{error}");
+    fixture.set("CARGO_BUILD_TARGET_DIR", "same");
+    let plan = fixture
+        .plan(&fixture.project, Mode::Check, &["--target-dir", "./same"])
+        .unwrap();
+    assert_eq!(plan.target_directory(), fixture.project.join("same"));
+    fixture.set("CARGO_TARGET_DIR", "");
+    assert!(matches!(
+        fixture.plan(&fixture.project, Mode::Check, &[]),
+        Err(Error::Configuration(_))
+    ));
+}
+
+#[test]
+fn rejects_reserved_environment_keys_and_rechecks_config_before_launch() {
+    let mut fixture = Fixture::new();
+    for text in [
+        "env = { FOO = { value = 'safe', force = true }, RUSTC_BOOTSTRAP = '1' }",
+        "env = { FOO = 'safe', RUVEK_CARGO_ACTIVE = { value = '', force = true } }",
+        "[env.RUSTC_BOOTSTRAP]\nvalue = '1'",
+        "include = ['other.toml']",
+    ] {
+        fixture.write(".cargo/config.toml", text);
+        assert!(
+            matches!(
+                fixture.plan(&fixture.project, Mode::Check, &[]),
+                Err(Error::Configuration(_))
+            ),
+            "{text}"
+        );
+    }
+    fixture.write(".cargo/config.toml", "[env]\nLABEL = 'RUSTC_BOOTSTRAP'\n");
+    let plan = fixture.plan(&fixture.project, Mode::Check, &FLAGS).unwrap();
+    fixture.write(".cargo/config.toml", "[build]\nprofile = 'release'\n");
+    assert!(matches!(plan.execute(), Err(Error::Configuration(_))));
+    for variable in ["RUSTC_BOOTSTRAP", "RUSTC"] {
+        fixture.set(variable, "override");
+        assert!(matches!(
+            fixture.plan(&fixture.project, Mode::Check, &[]),
+            Err(Error::Configuration(_))
+        ));
+        fixture.environment.retain(|(key, _)| key != variable);
+    }
+}
+
+#[test]
+fn rejects_incompatible_arguments() {
+    let fixture = Fixture::new();
+    for args in [
+        &["-Z", "unstable-options"][..],
+        &["-C", "."],
+        &["--release", "--profile", "dev"],
+        &["--target-dir", "same", "--target-dir", "same"],
+    ] {
+        assert!(
+            matches!(
+                fixture.plan(&fixture.project, Mode::Check, args),
+                Err(Error::InvalidArgument(_))
+            ),
+            "{args:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_handles_missing_target_case_and_wrapper_aliases() {
+    let mut fixture = Fixture::new();
+    fixture.set("CARGO_TARGET_DIR", "buildout");
+    let plan = fixture
+        .plan(&fixture.project, Mode::Check, &["--target-dir", "BuildOut"])
+        .unwrap();
+    assert_eq!(plan.target_directory(), fixture.project.join("BuildOut"));
+    assert!(!plan.target_directory().exists());
+
+    let wrapper = fixture.project.join("wrapper.v1.exe");
+    let alias = fixture.project.join("alias.exe");
+    fs::write(&wrapper, "fixture").unwrap();
+    fs::hard_link(&wrapper, &alias).unwrap();
+    fixture.set("RUSTC_WRAPPER", "./wrapper.v1");
+    fixture.set("RUSTC_WORKSPACE_WRAPPER", &alias);
+    assert!(matches!(
+        fixture.plan(&fixture.project, Mode::Check, &FLAGS),
+        Err(Error::WrapperRecursion(_))
+    ));
+
+    let wrapper = fixture.project.join("wrapper.cmd");
+    fs::write(
+        &wrapper,
+        "@echo off\r\necho wrapper >> \"%WRAPPER_LOG%\"\r\n%*\r\n",
+    )
+    .unwrap();
+    let log = fixture.project.join("wrapper log");
+    fixture.set("RUSTC_WRAPPER", &wrapper);
+    fixture.set("RUSTC_WORKSPACE_WRAPPER", "");
+    fixture.set("WRAPPER_LOG", &log);
+    run(&fixture.plan(&fixture.project, Mode::Check, &FLAGS).unwrap());
+    assert!(log.is_file());
+}
+
+#[test]
+fn accepts_cargo_metadata_nested_beyond_the_old_limit() {
+    let fixture = Fixture::new();
+    let dotted = ["key"; 24].join(".");
+    fixture.write(
+        "Cargo.toml",
+        &format!("{MANIFEST}\n[package.metadata.{dotted}]\nvalue = true\n"),
+    );
+    fixture.plan(&fixture.project, Mode::Check, &FLAGS).unwrap();
+}

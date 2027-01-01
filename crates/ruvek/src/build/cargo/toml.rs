@@ -1,5 +1,4 @@
-//! A minimal TOML lexer: enough to find the `[workspace]` table of a
-//! manifest and read its string arrays exactly, or to say that it cannot.
+//! A minimal TOML lexer for inspecting Cargo configuration.
 
 /// One TOML token. Values that are neither strings nor punctuation (numbers,
 /// booleans, dates, bare keys) are [`Token::Bare`].

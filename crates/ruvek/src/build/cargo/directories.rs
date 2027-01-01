@@ -50,7 +50,7 @@ pub(super) fn check_target_overrides(choices: &[(&str, PathBuf)]) -> Result<(), 
     if let Some(((first, path), rest)) = choices.split_first() {
         let identity = path_identity(path);
         for (other, other_path) in rest {
-            if identity != path_identity(other_path) {
+            if !same_target(&identity, &path_identity(other_path)) {
                 return Err(Error::ConflictingTarget(format!(
                     "{first} ({}) and {other} ({}) disagree; use one target directory",
                     path.display(),
@@ -62,7 +62,17 @@ pub(super) fn check_target_overrides(choices: &[(&str, PathBuf)]) -> Result<(), 
     Ok(())
 }
 
-fn path_identity(path: &Path) -> PathBuf {
+#[cfg(windows)]
+fn same_target(first: &Path, second: &Path) -> bool {
+    first == second || super::windows::same_target(first, second)
+}
+
+#[cfg(not(windows))]
+fn same_target(first: &Path, second: &Path) -> bool {
+    first == second
+}
+
+pub(super) fn path_identity(path: &Path) -> PathBuf {
     // New targets may not exist yet. Resolve symlinks in the existing prefix.
     if let Ok(resolved) = fs::canonicalize(path) {
         return resolved;

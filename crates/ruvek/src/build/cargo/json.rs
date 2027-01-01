@@ -3,7 +3,7 @@
 //! Reads machine-readable Cargo project metadata.
 
 /// Maximum nesting depth accepted while parsing untrusted JSON metadata.
-const MAX_DEPTH: usize = 16;
+const MAX_DEPTH: usize = 128;
 
 /// A parsed JSON value.
 #[derive(Clone, Debug, PartialEq)]
@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn parses_32kib_multibyte_utf8_in_linear_time() {
         let payload = "é".repeat(16_384);
-        let doc = format!(r#"{{"note":"{payload}","verdicts":{{"hits":7,"misses":3}}}}"#);
+        let doc = format!(r#"{{"note":"{payload}","metadata":{{"count":7,"other":3}}}}"#);
         let start = Instant::now();
         let parsed = parse(&doc).unwrap();
         let elapsed = start.elapsed();

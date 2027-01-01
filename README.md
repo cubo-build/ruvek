@@ -12,7 +12,11 @@ Suppose an agent changes how a library loads its configuration. Ruvek should hel
 
 Ruvek has a Rust source verifier and hosted CI on Linux and Windows. Local macOS validation is described in the [contributing guide](CONTRIBUTING.md#local-macos-validation).
 
-The Rust SDK exposes the check through the optional `ruvek::check` module. Benchmarking (`bench`) and sandbox modules are planned.
+The Rust SDK exposes optional `ruvek::check` and `ruvek::build` modules. Benchmarking (`bench`) and sandbox modules are planned.
+
+## Plan and run Cargo builds
+
+Run `ruvek cargo check`, `ruvek cargo test`, or `ruvek cargo build` from your checkout. Arguments after the Cargo operation are passed through with their original boundaries. Library consumers can select `default-features = false, features = ["build"]` and use `ruvek::build::cargo::Request` to inspect the plan before executing it.
 
 ## Check Rust tests
 

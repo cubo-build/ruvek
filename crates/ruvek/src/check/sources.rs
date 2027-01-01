@@ -5,28 +5,33 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{CheckReport, Kind};
+use super::{CheckErrorKind, CheckReport};
 
 const EXCLUDED: &[&str] = &[".git", "target", "fixtures", "testdata", "test-data"];
 
 pub(super) fn discover(root: &Path, report: &mut CheckReport) -> Vec<PathBuf> {
     if let Err(error) = validate_root(root) {
-        report.record(root, None, Kind::Discovery, error.to_string());
+        report.record(
+            Path::new("."),
+            None,
+            Some(CheckErrorKind::Discovery),
+            error.to_string(),
+        );
         return Vec::new();
     }
 
-    let mut pending = vec![PathBuf::new()];
+    let mut pending = vec![PathBuf::from(".")];
     let mut files = Vec::new();
     while let Some(directory) = pending.pop() {
         let entries = match fs::read_dir(root.join(&directory)) {
             Ok(entries) => entries,
             Err(error) => {
-                let path = if directory.as_os_str().is_empty() {
-                    root
-                } else {
-                    &directory
-                };
-                report.record(path, None, Kind::Discovery, error.to_string());
+                report.record(
+                    &directory,
+                    None,
+                    Some(CheckErrorKind::Discovery),
+                    error.to_string(),
+                );
                 continue;
             }
         };
@@ -34,7 +39,12 @@ pub(super) fn discover(root: &Path, report: &mut CheckReport) -> Vec<PathBuf> {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    report.record(&directory, None, Kind::Discovery, error.to_string());
+                    report.record(
+                        &directory,
+                        None,
+                        Some(CheckErrorKind::Discovery),
+                        error.to_string(),
+                    );
                     continue;
                 }
             };
@@ -42,7 +52,11 @@ pub(super) fn discover(root: &Path, report: &mut CheckReport) -> Vec<PathBuf> {
             if excluded(&name) {
                 continue;
             }
-            let path = directory.join(name);
+            let path = if directory == Path::new(".") {
+                PathBuf::from(name)
+            } else {
+                directory.join(name)
+            };
             match entry.file_type() {
                 Ok(kind) if kind.is_symlink() => {}
                 Ok(kind) if kind.is_dir() => pending.push(path),
@@ -50,11 +64,21 @@ pub(super) fn discover(root: &Path, report: &mut CheckReport) -> Vec<PathBuf> {
                     if kind.is_file() {
                         files.push(path);
                     } else {
-                        report.record(&path, None, Kind::Read, "expected a regular file");
+                        report.record(
+                            &path,
+                            None,
+                            Some(CheckErrorKind::Read),
+                            "expected a regular file",
+                        );
                     }
                 }
                 Ok(_) => {}
-                Err(error) => report.record(&path, None, Kind::Discovery, error.to_string()),
+                Err(error) => report.record(
+                    &path,
+                    None,
+                    Some(CheckErrorKind::Discovery),
+                    error.to_string(),
+                ),
             }
         }
     }

@@ -5,6 +5,15 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+[features]
+default = ["check", "build"]
+check = ["dep:proc-macro2", "dep:syn"]
+build = []
+
+[[bin]]
+name = "ruvek"
+required-features = ["check"]
+
 [dependencies]
-proc-macro2 = { version = "1.0.113", default-features = false, features = ["span-locations"] }
-syn = { version = "3.0.14", default-features = false, features = ["full", "parsing", "visit"] }
+proc-macro2 = { version = "1.0.113", optional = true, default-features = false, features = ["span-locations"] }
+syn = { version = "3.0.14", optional = true, default-features = false, features = ["full", "parsing", "visit"] }

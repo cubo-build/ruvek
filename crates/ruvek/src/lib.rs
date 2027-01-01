@@ -1,6 +1,6 @@
 //! Ruvek is an agent-first engineering framework for Rust.
 
+#[cfg(feature = "build")]
 pub mod build;
-mod check;
-
-pub use check::{CheckDiagnostic, CheckOutcome, CheckReport, check};
+#[cfg(feature = "check")]
+pub mod check;

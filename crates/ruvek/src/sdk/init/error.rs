@@ -56,6 +56,15 @@ pub enum InitError {
     },
     /// The configuration path is not a regular file (for example a directory or symlink).
     NotRegularFile(PathBuf),
+    /// The project root path is empty or malformed.
+    InvalidRoot {
+        /// Rejected project root path.
+        path: PathBuf,
+        /// Explanation of why the path is invalid.
+        reason: &'static str,
+    },
+    /// The project root path exists but is not a directory.
+    NotDirectory(PathBuf),
     /// The configuration file is not valid TOML within the supported schema.
     Syntax {
         /// One-based line number where parsing failed.
@@ -120,6 +129,12 @@ impl fmt::Display for InitError {
                     "`{}` is not a regular file and cannot be read or modified",
                     path.display()
                 )
+            }
+            Self::InvalidRoot { path, reason } => {
+                write!(f, "invalid project root `{}`: {reason}", path.display())
+            }
+            Self::NotDirectory(path) => {
+                write!(f, "`{}` is not a directory", path.display())
             }
             Self::Syntax { line, message } => {
                 write!(f, "syntax error on line {line}: {message}")

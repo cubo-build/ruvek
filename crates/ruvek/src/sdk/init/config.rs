@@ -387,7 +387,25 @@ impl LoadedProject {
 /// Returns an error if the path is not a regular file, cannot be read, or
 /// fails schema validation.
 pub fn load_project(root: impl AsRef<Path>) -> Result<LoadedProject, InitError> {
-    let path = root.as_ref().join(CONFIG_FILE_NAME);
+    let root = root.as_ref();
+    if root.as_os_str().is_empty() {
+        return Err(InitError::InvalidRoot {
+            path: root.to_path_buf(),
+            reason: "path cannot be empty",
+        });
+    }
+    match fs::symlink_metadata(root) {
+        Err(source) => {
+            return Err(InitError::Read {
+                path: root.to_path_buf(),
+                source,
+            });
+        }
+        Ok(meta) if !meta.is_dir() => return Err(InitError::NotDirectory(root.to_path_buf())),
+        Ok(_) => {}
+    }
+
+    let path = root.join(CONFIG_FILE_NAME);
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LoadedProject {
             path,

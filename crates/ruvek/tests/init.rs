@@ -250,6 +250,108 @@ fn preserves_disabled_modules_and_matches_cli_and_sdk_after_override_expires() {
     );
 }
 
+#[test]
+fn rejects_malformed_root_paths_before_modifying_project() {
+    let project = Project::new("malformed-root");
+    project.write("Cargo.toml", "[package]\nname = \"sample\"\n");
+    let request = InitRequest::new().enable_module(Module::Check).unwrap();
+
+    // Empty root path fails immediately.
+    assert!(matches!(
+        plan_init("", &request),
+        Err(InitError::InvalidRoot { .. })
+    ));
+
+    // Missing directory fails before preview or write.
+    let missing = project.0.join("does-not-exist");
+    assert!(matches!(
+        plan_init(&missing, &request),
+        Err(InitError::Read { .. })
+    ));
+    assert!(!missing.exists());
+
+    // Regular file passed as root fails before preview or write.
+    let file_as_root = project.0.join("Cargo.toml");
+    assert!(matches!(
+        plan_init(&file_as_root, &request),
+        Err(InitError::NotDirectory(_))
+    ));
+
+    // Directory at `ruvek.toml` path fails closed on both Unix and Windows.
+    fs::create_dir(project.0.join(CONFIG_FILE_NAME)).unwrap();
+    assert!(matches!(
+        plan_init(&project.0, &request),
+        Err(InitError::NotRegularFile(_))
+    ));
+}
+
+#[test]
+fn preserves_crlf_line_endings_and_repeats_with_empty_diff() {
+    let project = Project::new("crlf");
+    project.write(
+        CONFIG_FILE_NAME,
+        "# Windows CRLF config\r\nversion = 1\r\npreset = \"strict\"\r\n\r\n[modules]\r\nbench = false\r\n",
+    );
+
+    let request = InitRequest::new().enable_module(Module::Check).unwrap();
+    let plan = plan_init(&project.0, &request).unwrap();
+    assert!(plan.proposed_text().contains("\r\n"));
+    assert!(matches!(
+        plan.apply(Confirmation::Confirmed).unwrap(),
+        ApplyOutcome::Written { .. }
+    ));
+
+    let persisted = project.read(CONFIG_FILE_NAME);
+    assert!(persisted.contains("# Windows CRLF config\r\n"));
+    assert!(persisted.contains("bench = false\r\n"));
+    assert!(persisted.contains("check = true\r\n"));
+
+    let repeat = plan_init(&project.0, &request).unwrap();
+    assert!(repeat.is_empty());
+    assert!(repeat.diff().is_empty());
+}
+
+#[test]
+fn sdk_consumer_workflow_requires_no_cli_or_optional_features() {
+    let project = Project::new("sdk-consumer");
+    let request = InitRequest::new()
+        .with_preset(Preset::Strict)
+        .unwrap()
+        .enable_module(Module::Check)
+        .unwrap()
+        .disable_module(Module::Bench)
+        .unwrap();
+
+    let preview = plan_init(&project.0, &request).unwrap();
+    assert!(!project.0.join(CONFIG_FILE_NAME).exists());
+    assert!(matches!(
+        preview.apply(Confirmation::PreviewOnly),
+        Err(InitError::ConfirmationRequired)
+    ));
+    assert!(!project.0.join(CONFIG_FILE_NAME).exists());
+
+    assert!(matches!(
+        preview.apply(Confirmation::Confirmed).unwrap(),
+        ApplyOutcome::Written { .. }
+    ));
+
+    let loaded = load_project(&project.0).unwrap();
+    assert!(loaded.exists());
+    let overrides = InvocationOverrides::new()
+        .with_module(Module::Bench, true)
+        .unwrap();
+    let temporary = resolve_effective(Some(loaded.config()), &overrides);
+    assert!(temporary.is_module_enabled(Module::Bench));
+    assert_eq!(
+        temporary.module_source(Module::Bench),
+        ValueSource::InvocationOverride
+    );
+
+    let baseline = resolve_effective(Some(loaded.config()), &InvocationOverrides::new());
+    assert!(!baseline.is_module_enabled(Module::Bench));
+    assert_eq!(baseline.module_source(Module::Bench), ValueSource::Project);
+}
+
 #[cfg(unix)]
 #[test]
 fn rejects_dangling_symlink_as_config_file() {

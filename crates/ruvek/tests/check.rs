@@ -159,12 +159,6 @@ fn unconditional_assertion() {
 }
 
 #[test]
-fn early_return_before_unconditional_assertion() {
-    if ready() { return; }
-    assert_eq!(2 + 2, 4);
-}
-
-#[test]
 fn known_true() {
     if true { assert_eq!(2 + 2, 4); }
 }
@@ -225,6 +219,107 @@ fn ordinary_function() {
 }
 
 #[test]
+fn scopes_if_let_bindings_to_the_matching_branch() {
+    let project = Project::new();
+    project.write(
+        "bindings.rs",
+        r#"
+fn read() -> Option<bool> { std::env::var_os("READY").map(|_| true) }
+fn fallback() -> bool { true }
+
+#[test]
+fn unknown_binding_shadows_outer_false() {
+    let flag = false;
+    if let Some(flag) = read() {
+        if flag { assert!(flag); }
+    } else {
+        assert!(fallback());
+    }
+}
+
+#[test]
+fn true_binding_shadows_outer_false() {
+    let flag = false;
+    if let Some(flag @ true) = read() {
+        if flag { assert!(flag); }
+    } else {
+        assert!(fallback());
+    }
+}
+
+#[test]
+fn unsupported_pattern_is_conservative() {
+    let flag = false;
+    if let Some(flag @ (true | false)) = read() {
+        if flag { assert!(flag); }
+    } else {
+        assert!(fallback());
+    }
+}
+"#,
+    );
+    let output = project.check();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(stdout(&output), PASSED);
+}
+
+#[test]
+fn reports_proven_bypasses_with_scoped_bindings_and_setup() {
+    let project = Project::new();
+    project.write(
+        "bypasses.rs",
+        r#"
+fn read() -> Option<bool> { std::env::var_os("READY").map(|_| false) }
+fn ready() -> bool { read().is_some() }
+
+#[test]
+fn false_binding_shadows_outer_true() {
+    let flag = true;
+    if let Some(flag @ false) = read() {
+        if flag { assert!(flag); }
+    } else {
+        assert!(flag);
+    }
+}
+
+#[test]
+fn else_uses_outer_binding() {
+    let flag = false;
+    if let Some(flag @ true) = read() {
+        if flag { assert!(flag); }
+    } else if flag {
+        assert!(flag);
+    }
+}
+
+#[test]
+fn outer_binding_is_restored_after_if_let() {
+    let flag = false;
+    if let Some(flag @ true) = read() {
+        if flag { assert!(flag); }
+    }
+    if flag { assert!(flag); }
+}
+
+#[test]
+fn early_return_before_unconditional_assertion() {
+    if ready() { return; }
+    assert_eq!(2 + 2, 4);
+}
+
+#[test]
+fn call_initializer_before_a_bypass() {
+    let flag = ready();
+    if flag { assert!(flag); }
+}
+"#,
+    );
+    let output = project.check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stderr(&output).matches(HEADLINE).count(), 5, "{output:?}");
+}
+
+#[test]
 fn fails_when_required_analysis_is_incomplete() {
     let project = Project::new();
 
@@ -249,6 +344,70 @@ fn fails_when_required_analysis_is_incomplete() {
     assert!(stderr(&partial).contains(&format!("{INCOMPLETE} unreadable.rs")));
     assert!(stderr(&partial).contains("readable UTF-8 Rust source"));
     assert!(stderr(&partial).contains(&format!("{HEADLINE} valid.rs:3")));
+    let diagnostics: Vec<_> = stderr(&partial)
+        .lines()
+        .filter(|line| !line.starts_with(' '))
+        .collect();
+    assert_eq!(diagnostics.len(), 3);
+    assert!(diagnostics[0].starts_with(&format!("{INCOMPLETE} broken.rs:")));
+    assert!(diagnostics[1].starts_with(&format!("{INCOMPLETE} unreadable.rs")));
+    assert!(diagnostics[2].starts_with(&format!("{HEADLINE} valid.rs:3")));
+    assert_eq!(partial.stderr, project.check().stderr);
+
+    let file = command().arg(project.0.join("valid.rs")).output().unwrap();
+    assert_eq!(file.status.code(), Some(2), "{file:?}");
+    assert!(stdout(&file).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_source_makes_a_scan_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    project.write("locked.rs", BYPASS);
+    project.write("clean.rs", "fn clean() {}");
+    let path = project.0.join("locked.rs");
+    let original = fs::metadata(&path).unwrap().permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let can_read = fs::read(&path).is_ok();
+    let output = project.check();
+    fs::set_permissions(&path, original).unwrap();
+    // A privileged test runner may bypass the permission bits.
+    if !can_read {
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(stdout(&output).is_empty());
+        assert!(stderr(&output).contains(&format!("{INCOMPLETE} locked.rs")));
+    }
+}
+
+#[test]
+fn scans_an_explicit_nested_path_with_spaces() {
+    let project = Project::new();
+    project.write("source folder/nested/example.rs", BYPASS);
+    let output = command()
+        .current_dir(&project.0)
+        .arg("source folder")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let path = Path::new("nested").join("example.rs");
+    assert!(stderr(&output).contains(&format!("{HEADLINE} {}:3", path.display())));
+}
+
+#[test]
+fn help_describes_scope_and_exit_codes() {
+    let output = command().arg("--help").output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    for text in [
+        "if let",
+        "symbolic links",
+        "0  Scan completed",
+        "1  Scan completed",
+        "2  Scan incomplete",
+    ] {
+        assert!(stdout(&output).contains(text), "{output:?}");
+    }
 }
 
 #[test]
@@ -273,6 +432,7 @@ fn does_not_follow_file_or_directory_symlinks() {
     project.write("lib.rs", "fn example() {}\n");
     outside.write("outside.rs", BYPASS);
     symlink(outside.0.join("outside.rs"), project.0.join("link.rs")).unwrap();
+    symlink(outside.0.join("missing.rs"), project.0.join("dangling.rs")).unwrap();
     symlink(&outside.0, project.0.join("outside")).unwrap();
     let output = project.check();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -284,6 +444,35 @@ fn does_not_follow_file_or_directory_symlinks() {
         .output()
         .unwrap();
     assert_eq!(nested.status.code(), Some(2), "{nested:?}");
+    let links_only = Project::new();
+    symlink(outside.0.join("outside.rs"), links_only.0.join("link.rs")).unwrap();
+    let empty = links_only.check();
+    assert_eq!(empty.status.code(), Some(2), "{empty:?}");
+    assert!(stderr(&empty).contains("no Rust source files were selected"));
+}
+
+#[cfg(windows)]
+#[test]
+fn skips_windows_directory_symlinks_when_available() {
+    use std::os::windows::fs::symlink_dir;
+
+    let project = Project::new();
+    let outside = Project::new();
+    project.write("clean.rs", "fn clean() {}");
+    outside.write("outside.rs", BYPASS);
+    let link = project.0.join("linked source");
+    match symlink_dir(&outside.0, &link) {
+        Ok(()) => {}
+        // Windows can require Developer Mode or explicit symlink privileges.
+        Err(error) if error.raw_os_error() == Some(1314) => return,
+        Err(error) => panic!("could not create directory symlink: {error}"),
+    }
+    let scan = project.check();
+    let explicit = command().arg(&link).output().unwrap();
+    fs::remove_dir(link).unwrap();
+    assert_eq!(scan.status.code(), Some(0), "{scan:?}");
+    assert_eq!(stdout(&scan), PASSED);
+    assert_eq!(explicit.status.code(), Some(2), "{explicit:?}");
 }
 
 #[test]

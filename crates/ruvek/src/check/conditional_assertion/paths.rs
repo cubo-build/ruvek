@@ -47,10 +47,8 @@ enum Value {
 pub(super) struct Paths<'ast> {
     returns: Value,
     literals: Vec<(&'ast syn::Ident, Option<bool>)>,
-    branching: usize,
     forked: bool,
-    conditional_assertion: bool,
-    outside_assertion: bool,
+    assertion: bool,
 }
 
 impl<'ast> Paths<'ast> {
@@ -62,16 +60,14 @@ impl<'ast> Paths<'ast> {
                 Value::Discard
             },
             literals: Vec::new(),
-            branching: 0,
             forked: false,
-            conditional_assertion: false,
-            outside_assertion: false,
+            assertion: false,
         }
     }
 
     pub(super) fn can_finish(&mut self, block: &'ast Block) -> bool {
         let flow = self.block(block, self.returns);
-        !flow.0.is_empty() && self.conditional_assertion && !self.outside_assertion
+        !flow.0.is_empty() && self.forked && self.assertion
     }
 
     fn block(&mut self, block: &'ast Block, value: Value) -> Flow {
@@ -105,7 +101,7 @@ impl<'ast> Paths<'ast> {
             && binding.subpat.is_none()
             && let Some(init) = &local.init
             && init.diverge.is_none()
-            && leaf(&init.expr)
+            && guard(&init.expr)
         {
             self.literals
                 .push((&binding.ident, self.boolean(&init.expr)));
@@ -143,19 +139,34 @@ impl<'ast> Paths<'ast> {
     }
 
     fn if_expr(&mut self, node: &'ast syn::ExprIf, value: Value) -> Flow {
+        let mut binding = Binding::Unnamed;
         let condition = self.boolean(&node.cond);
         if condition.is_none() {
             // One unresolved choice avoids combining incompatible branch assumptions.
-            if self.forked || !guard(&node.cond) {
+            if self.forked {
                 return Flow::default();
             }
+            match peel_expr(&node.cond) {
+                Expr::Let(test) => {
+                    let Some(pattern_binding) = if_let_binding(test) else {
+                        return Flow::default();
+                    };
+                    binding = pattern_binding;
+                }
+                expr if guard(expr) => {}
+                _ => return Flow::default(),
+            }
             self.forked = true;
-            self.branching += 1;
         }
 
         let mut flow = Flow::default();
         if condition != Some(false) {
+            let boundary = self.literals.len();
+            if let Binding::Named(name, literal) = binding {
+                self.literals.push((name, literal));
+            }
             flow = self.block(&node.then_branch, value);
+            self.literals.truncate(boundary);
         }
         if condition != Some(true) {
             let otherwise = match &node.else_branch {
@@ -164,9 +175,6 @@ impl<'ast> Paths<'ast> {
                 None => Flow::default(),
             };
             flow = flow.join(otherwise);
-        }
-        if condition.is_none() {
-            self.branching -= 1;
         }
         flow
     }
@@ -199,21 +207,10 @@ impl<'ast> Paths<'ast> {
             return Flow::default();
         };
         if matches_path(&mac.path, &[&name], &[&name])
-            && matches!(
-                name.as_str(),
-                "assert"
-                    | "assert_eq"
-                    | "assert_ne"
-                    | "debug_assert"
-                    | "debug_assert_eq"
-                    | "debug_assert_ne"
-            )
+            && matches!(name.as_str(), "assert" | "assert_eq" | "assert_ne")
+            && !status_only(mac, &name)
         {
-            if self.branching == 0 {
-                self.outside_assertion = true;
-            } else if !name.starts_with("debug_") && !status_only(mac, &name) {
-                self.conditional_assertion = true;
-            }
+            self.assertion = true;
         }
         // Assertions, explicit failure macros, and opaque macros yield no proven bypass.
         Flow::default()
@@ -246,21 +243,64 @@ fn guard(expr: &Expr) -> bool {
         Expr::MethodCall(call) => {
             call.attrs.is_empty() && guard(&call.receiver) && call.args.iter().all(leaf)
         }
-        Expr::Let(binding) => {
-            binding.attrs.is_empty()
-                && matches!(&*binding.pat, Pat::TupleStruct(pattern) if pattern.attrs.is_empty()
-                    && pattern.qself.is_none()
-                    && pattern.elems.len() == 1
-                    && pattern.elems.iter().all(|pat| matches!(pat, Pat::Ident(_) | Pat::Wild(_)))
-                    && (pattern.path.is_ident("Some") || pattern.path.is_ident("Ok") || pattern.path.is_ident("Err")))
-                && matches!(peel_expr(&binding.expr), Expr::Call(call)
-                    if matches!(peel_expr(&call.func), Expr::Path(path)
-                        if path.path.segments.last().is_some_and(|segment|
-                            !matches!(segment.ident.to_string().as_str(), "Some" | "Ok" | "Err"))))
-                && guard(&binding.expr)
+        expr => leaf(expr),
+    }
+}
+
+enum Binding<'ast> {
+    Unnamed,
+    Named(&'ast syn::Ident, Option<bool>),
+}
+
+fn if_let_binding(test: &syn::ExprLet) -> Option<Binding<'_>> {
+    let Pat::TupleStruct(pattern) = &*test.pat else {
+        return None;
+    };
+    let Expr::Call(call) = peel_expr(&test.expr) else {
+        return None;
+    };
+    let Expr::Path(callee) = peel_expr(&call.func) else {
+        return None;
+    };
+    if !test.attrs.is_empty()
+        || !pattern.attrs.is_empty()
+        || pattern.qself.is_some()
+        || pattern.elems.len() != 1
+        || !["Some", "Ok", "Err"]
+            .iter()
+            .any(|name| pattern.path.is_ident(name))
+        || ["Some", "Ok", "Err"].iter().any(|name| {
+            callee
+                .path
+                .segments
+                .last()
+                .is_some_and(|part| part.ident == *name)
+        })
+        || !guard(&test.expr)
+    {
+        return None;
+    }
+
+    match pattern.elems.first()? {
+        Pat::Wild(wild) if wild.attrs.is_empty() => Some(Binding::Unnamed),
+        Pat::Ident(binding)
+            if binding.attrs.is_empty()
+                && binding.by_ref.is_none()
+                && binding.mutability.is_none() =>
+        {
+            let literal = match &binding.subpat {
+                None => None,
+                Some((_, pattern)) => match pattern.as_ref() {
+                    Pat::Lit(lit) if lit.attrs.is_empty() => match &lit.lit {
+                        Lit::Bool(value) => Some(value.value),
+                        _ => return None,
+                    },
+                    _ => return None,
+                },
+            };
+            Some(Binding::Named(&binding.ident, literal))
         }
-        Expr::Path(_) => leaf(expr),
-        _ => false,
+        _ => None,
     }
 }
 

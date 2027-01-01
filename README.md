@@ -10,8 +10,22 @@ Suppose an agent changes how a library loads its configuration. Ruvek should hel
 
 ## Project status
 
-This initial foundation contains the project philosophy, a minimal Cargo workspace, and hosted CI on Linux and Windows. Local macOS validation is described in the [contributing guide](CONTRIBUTING.md#local-macos-validation).
+Ruvek has a Rust source verifier and hosted CI on Linux and Windows. Local macOS validation is described in the [contributing guide](CONTRIBUTING.md#local-macos-validation).
 
-The planned CLI and Rust SDK will expose the same operations. Projects will be able to adopt optional modules incrementally through the `ruvek` facade, including planned benchmarking (`bench`) and sandbox modules.
+The planned Rust SDK will expose the same operations as the CLI. Projects will be able to adopt optional modules incrementally through the `ruvek` facade, including planned benchmarking (`bench`) and sandbox modules.
+
+## Check Rust tests
+
+Run `ruvek check [DIRECTORY]` to scan Rust sources recursively. The default is the current directory. The scan excludes `.git`, `target`, `fixtures`, `testdata`, `test-data`, and symbolic links.
+
+The rule reports a syntactic path that can finish without a recognized assertion in supported `if` and `if let` shapes in native `#[test]` functions. It considers one unresolved branch choice and models explicit unit returns and simple `Result` returns. Supported `if let` patterns use `Some`, `Ok`, or `Err` with a wildcard, a plain binding, or a binding constrained to a boolean literal. The rule recognizes simple calls and immutable locals initialized by such calls as possible scrutinees, leaving constructor results outside this case.
+
+The rule skips expected panics and paths that require analysis of unsupported syntax. Its scope excludes match expressions, loops, callbacks, macro expansion, name resolution, and the behavior of called functions. A clean scan covers only this rule and its supported shapes.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The scan completed without a violation in scope. |
+| `1` | The scan completed with a violation. |
+| `2` | The scan was incomplete because the input was missing, unreadable, invalid, or empty, or the invocation was invalid. An incomplete scan takes precedence over any violations it also reports. |
 
 Read the [philosophy](PHILOSOPHY.md) and [contributing guide](CONTRIBUTING.md). Ruvek is licensed under the [Apache License 2.0](LICENSE).

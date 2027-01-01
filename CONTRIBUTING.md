@@ -2,9 +2,10 @@
 
 Every feature, including optional modules, must build and pass its tests with the official Rust stable toolchain. No component requires another compiler. Use Rustfmt and Clippy from the stable toolchain.
 
-Hosted CI runs on Linux and Windows. From the repository root, run the same checks locally.
+Hosted CI runs on Linux and Windows. From the repository root, fetch the locked dependencies before running the checks on a cold Cargo cache.
 
 ```sh
+cargo +stable fetch --locked
 cargo +stable metadata --locked --offline --format-version 1
 cargo +stable fmt --all -- --check
 cargo +stable clippy --workspace --all-targets --locked --offline -- -D warnings

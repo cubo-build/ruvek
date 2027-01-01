@@ -485,6 +485,7 @@ mod tests {
                 .excluded_paths
                 .contains(&Path::new("src").join("skip.gen.rs"))
         );
+        assert!(discovery.skipped_symlinks.is_empty());
     }
 
     #[test]
@@ -494,8 +495,11 @@ mod tests {
         outside.write("lib.rs", "fn clean() {}\n");
 
         let mut report = CheckReport::default();
-        let discovery =
-            discover_roots_in_workspace(Some(&workspace.0), &[outside.0.clone()], &mut report);
+        let discovery = discover_roots_in_workspace(
+            Some(workspace.0.as_path()),
+            &[outside.0.clone()],
+            &mut report,
+        );
         assert!(discovery.files.is_empty());
         assert_eq!(discovery.discovery_errors, 1);
         assert_eq!(report.outcome(), CheckOutcome::Incomplete);

@@ -131,13 +131,12 @@ where
         .collect();
     let mut report = CheckReport::default();
     let discovery = sources::discover_roots(&roots, &mut report);
-    scan_files(
-        discovery.files,
-        &mut report,
-        fs::read_to_string,
-        syn::parse_file,
-    );
+    scan_files(discovery.files, &mut report, read_source, syn::parse_file);
     report
+}
+
+fn read_source(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path)
 }
 
 fn scan_files(

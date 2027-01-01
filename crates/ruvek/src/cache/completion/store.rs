@@ -1,0 +1,571 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Atomic persistence for complete invocation receipts.
+//!
+//! Receipts are written to a unique sibling temporary file, synced to disk, and
+//! atomically renamed into place so a fresh reader never observes a partial or
+//! in-progress write. Files missing the terminal `END` marker are rejected as
+//! truncated.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::build::process::{DescendantState, TerminationProof};
+
+use super::receipt::Receipt;
+use super::{
+    ArtifactRecord, CompletionReceipt, InvocationId, TargetId, TargetKind, TargetReceipt,
+    TargetReceiptInit,
+};
+
+const FORMAT_HEADER: &str = "ruvek-completion-receipt-v1";
+const FORMAT_END: &str = "END";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Error returned when reading or publishing a receipt in [`ReceiptStore`].
+#[derive(Debug)]
+pub enum StoreError {
+    /// Underlying filesystem I/O failure.
+    Io(io::Error),
+    /// Stored receipt file was truncated before its terminal marker.
+    TruncatedReceipt { path: PathBuf },
+    /// Stored receipt file could not be decoded as a valid complete receipt.
+    CorruptReceipt { path: PathBuf, detail: String },
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "receipt store I/O error: {error}"),
+            Self::TruncatedReceipt { path } => {
+                write!(f, "truncated receipt at '{}'", path.display())
+            }
+            Self::CorruptReceipt { path, detail } => {
+                write!(f, "corrupt receipt at '{}': {detail}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::TruncatedReceipt { .. } | Self::CorruptReceipt { .. } => None,
+        }
+    }
+}
+
+impl From<io::Error> for StoreError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Directory-backed atomic store for complete [`CompletionReceipt`] records.
+#[derive(Clone, Debug)]
+pub struct ReceiptStore {
+    root: PathBuf,
+}
+
+impl ReceiptStore {
+    /// Creates a store rooted at `root`.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Root directory where committed receipts are stored.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Canonical file path for `invocation`.
+    #[must_use]
+    pub fn receipt_path(&self, invocation: &InvocationId) -> PathBuf {
+        self.root.join(format!(
+            "{}.receipt",
+            encode_hex(invocation.as_str().as_bytes())
+        ))
+    }
+
+    /// Atomically publishes `receipt` into the store and returns its final path.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Io`] if directory creation, temp-file writing,
+    /// syncing, or atomic rename fails.
+    pub fn publish(&self, receipt: &CompletionReceipt) -> Result<PathBuf, StoreError> {
+        fs::create_dir_all(&self.root)?;
+        let final_path = self.receipt_path(receipt.invocation());
+        let encoded = encode_receipt(receipt);
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = self.root.join(format!(
+            ".tmp-{}-{}-{seq}",
+            encode_hex(receipt.invocation().as_str().as_bytes()),
+            std::process::id()
+        ));
+
+        let write_result = (|| -> io::Result<()> {
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(encoded.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, &final_path)?;
+            Ok(())
+        })();
+
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(StoreError::Io(error));
+        }
+
+        Ok(final_path)
+    }
+
+    /// Reads the committed receipt for `invocation`, if one exists.
+    ///
+    /// Returns `Ok(None)` when no receipt has been published for `invocation`.
+    /// Returns [`StoreError::TruncatedReceipt`] or [`StoreError::CorruptReceipt`]
+    /// if an existing file is incomplete or malformed.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on I/O failure or invalid/truncated content.
+    pub fn read(&self, invocation: &InvocationId) -> Result<Option<CompletionReceipt>, StoreError> {
+        let path = self.receipt_path(invocation);
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StoreError::Io(error)),
+        };
+        let receipt = decode_receipt(&path, &content)?;
+        if receipt.invocation() != invocation {
+            return Err(StoreError::CorruptReceipt {
+                path,
+                detail: format!(
+                    "invocation mismatch: expected '{}', found '{}'",
+                    invocation.as_str(),
+                    receipt.invocation().as_str()
+                ),
+            });
+        }
+        Ok(Some(receipt))
+    }
+}
+
+fn encode_receipt(receipt: &CompletionReceipt) -> String {
+    let mut out = String::new();
+    out.push_str(FORMAT_HEADER);
+    out.push('\n');
+    out.push_str("invocation\t");
+    out.push_str(&encode_hex(receipt.invocation().as_str().as_bytes()));
+    out.push('\n');
+    out.push_str(&format!(
+        "summary\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        receipt.summary().listed,
+        receipt.summary().picked,
+        receipt.summary().executed,
+        receipt.summary().passed,
+        receipt.summary().failed,
+        receipt.summary().skipped,
+        receipt.summary().cached,
+    ));
+    out.push_str(&format!("target_count\t{}\n", receipt.targets().len()));
+
+    for target_receipt in receipt.targets().values() {
+        let target = target_receipt.target();
+        out.push_str(&format!(
+            "target\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            encode_hex(target.package().as_bytes()),
+            encode_target_kind(target.kind()),
+            encode_hex(target.name().as_bytes()),
+            target_receipt.exit_code(),
+            target_receipt.receipt().listed,
+            target_receipt.receipt().picked,
+            target_receipt.receipt().executed,
+            target_receipt.receipt().passed,
+            target_receipt.receipt().failed,
+            target_receipt.receipt().skipped,
+            target_receipt.receipt().cached,
+        ));
+        if let Some(artifact) = target_receipt.artifact() {
+            let exe = artifact
+                .executable()
+                .map(|path| encode_hex(path.to_string_lossy().as_bytes()))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "artifact\t{exe}\t{}\t{}\n",
+                u8::from(artifact.is_fresh()),
+                u8::from(artifact.has_doctests()),
+            ));
+        }
+        for name in target_receipt.completed_tests() {
+            out.push_str("passed\t");
+            out.push_str(&encode_hex(name.as_bytes()));
+            out.push('\n');
+        }
+        for name in target_receipt.ignored_tests() {
+            out.push_str("ignored\t");
+            out.push_str(&encode_hex(name.as_bytes()));
+            out.push('\n');
+        }
+        for name in target_receipt.failed_tests() {
+            out.push_str("failed\t");
+            out.push_str(&encode_hex(name.as_bytes()));
+            out.push('\n');
+        }
+    }
+
+    out.push_str(FORMAT_END);
+    out.push('\n');
+    out
+}
+
+fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, StoreError> {
+    let mut lines = content.lines();
+    let Some(header) = lines.next() else {
+        return Err(StoreError::TruncatedReceipt {
+            path: path.to_path_buf(),
+        });
+    };
+    if header != FORMAT_HEADER {
+        return Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: format!("unexpected format header '{header}'"),
+        });
+    }
+
+    let mut invocation: Option<InvocationId> = None;
+    let mut summary: Option<Receipt> = None;
+    let mut expected_targets: Option<usize> = None;
+    let mut targets: BTreeMap<TargetId, TargetReceipt> = BTreeMap::new();
+    let mut current: Option<TargetBuilder> = None;
+    let mut saw_end = false;
+
+    for line in lines {
+        if line == FORMAT_END {
+            if let Some(builder) = current.take() {
+                let target_receipt = builder.finish(path)?;
+                targets.insert(target_receipt.target().clone(), target_receipt);
+            }
+            saw_end = true;
+            break;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts.as_slice() {
+            ["invocation", hex] => {
+                let raw = decode_hex_string(path, hex)?;
+                invocation =
+                    Some(
+                        InvocationId::new(raw).ok_or_else(|| StoreError::CorruptReceipt {
+                            path: path.to_path_buf(),
+                            detail: "empty invocation id".to_owned(),
+                        })?,
+                    );
+            }
+            [
+                "summary",
+                listed,
+                picked,
+                executed,
+                passed,
+                failed,
+                skipped,
+                cached,
+            ] => {
+                summary = Some(parse_receipt_counts(
+                    path,
+                    [
+                        *listed, *picked, *executed, *passed, *failed, *skipped, *cached,
+                    ],
+                )?);
+            }
+            ["target_count", count] => {
+                let count = count
+                    .parse::<usize>()
+                    .map_err(|_| StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!("invalid target_count '{count}'"),
+                    })?;
+                expected_targets = Some(count);
+            }
+            [
+                "target",
+                pkg_hex,
+                kind_str,
+                name_hex,
+                exit_code,
+                listed,
+                picked,
+                executed,
+                passed,
+                failed,
+                skipped,
+                cached,
+            ] => {
+                if let Some(builder) = current.take() {
+                    let target_receipt = builder.finish(path)?;
+                    targets.insert(target_receipt.target().clone(), target_receipt);
+                }
+                let inv = invocation
+                    .clone()
+                    .ok_or_else(|| StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: "target appeared before invocation".to_owned(),
+                    })?;
+                let package = decode_hex_string(path, pkg_hex)?;
+                let kind = decode_target_kind(path, kind_str)?;
+                let name = decode_hex_string(path, name_hex)?;
+                let exit_code =
+                    exit_code
+                        .parse::<i32>()
+                        .map_err(|_| StoreError::CorruptReceipt {
+                            path: path.to_path_buf(),
+                            detail: format!("invalid exit_code '{exit_code}'"),
+                        })?;
+                let receipt = parse_receipt_counts(
+                    path,
+                    [
+                        *listed, *picked, *executed, *passed, *failed, *skipped, *cached,
+                    ],
+                )?;
+                current = Some(TargetBuilder {
+                    target: TargetId::new(package, kind, name),
+                    invocation: inv,
+                    artifact: None,
+                    receipt,
+                    exit_code,
+                    completed_tests: BTreeSet::new(),
+                    ignored_tests: BTreeSet::new(),
+                    failed_tests: BTreeSet::new(),
+                });
+            }
+            ["artifact", exe_hex, fresh, has_doctests] => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "artifact appeared outside a target block".to_owned(),
+                })?;
+                let executable = if exe_hex.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(decode_hex_string(path, exe_hex)?))
+                };
+                let fresh = parse_bool_flag(path, fresh)?;
+                let has_doctests = parse_bool_flag(path, has_doctests)?;
+                builder.artifact = Some(ArtifactRecord::new(
+                    builder.target.clone(),
+                    executable,
+                    fresh,
+                    has_doctests,
+                ));
+            }
+            ["passed", hex] => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "passed test appeared outside a target block".to_owned(),
+                })?;
+                builder
+                    .completed_tests
+                    .insert(decode_hex_string(path, hex)?);
+            }
+            ["ignored", hex] => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "ignored test appeared outside a target block".to_owned(),
+                })?;
+                builder.ignored_tests.insert(decode_hex_string(path, hex)?);
+            }
+            ["failed", hex] => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "failed test appeared outside a target block".to_owned(),
+                })?;
+                builder.failed_tests.insert(decode_hex_string(path, hex)?);
+            }
+            _ => {
+                return Err(StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: format!("unrecognized record line '{line}'"),
+                });
+            }
+        }
+    }
+
+    if !saw_end {
+        return Err(StoreError::TruncatedReceipt {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let invocation = invocation.ok_or_else(|| StoreError::CorruptReceipt {
+        path: path.to_path_buf(),
+        detail: "missing invocation field".to_owned(),
+    })?;
+    let summary = summary.ok_or_else(|| StoreError::CorruptReceipt {
+        path: path.to_path_buf(),
+        detail: "missing summary field".to_owned(),
+    })?;
+    let expected_targets = expected_targets.ok_or_else(|| StoreError::CorruptReceipt {
+        path: path.to_path_buf(),
+        detail: "missing target_count field".to_owned(),
+    })?;
+    if targets.len() != expected_targets {
+        return Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: format!(
+                "expected {expected_targets} targets, decoded {}",
+                targets.len()
+            ),
+        });
+    }
+
+    Ok(CompletionReceipt::from_parts(invocation, targets, summary))
+}
+
+struct TargetBuilder {
+    target: TargetId,
+    invocation: InvocationId,
+    artifact: Option<ArtifactRecord>,
+    receipt: Receipt,
+    exit_code: i32,
+    completed_tests: BTreeSet<String>,
+    ignored_tests: BTreeSet<String>,
+    failed_tests: BTreeSet<String>,
+}
+
+impl TargetBuilder {
+    fn finish(self, path: &Path) -> Result<TargetReceipt, StoreError> {
+        if self.exit_code != 0 {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!("committed target had non-zero exit code {}", self.exit_code),
+            });
+        }
+        Ok(TargetReceipt::from_parts(TargetReceiptInit {
+            target: self.target,
+            invocation: self.invocation,
+            artifact: self.artifact,
+            receipt: self.receipt,
+            completed_tests: self.completed_tests,
+            ignored_tests: self.ignored_tests,
+            failed_tests: self.failed_tests,
+            exit_code: self.exit_code,
+            proof: TerminationProof::Complete,
+            descendant_state: DescendantState::AccountedFor,
+        }))
+    }
+}
+
+fn parse_receipt_counts(path: &Path, raw: [&str; 7]) -> Result<Receipt, StoreError> {
+    let mut vals = [0u64; 7];
+    for (idx, part) in raw.iter().enumerate() {
+        vals[idx] = part
+            .parse::<u64>()
+            .map_err(|_| StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!("invalid count '{part}'"),
+            })?;
+    }
+    Ok(Receipt {
+        listed: vals[0],
+        picked: vals[1],
+        executed: vals[2],
+        passed: vals[3],
+        failed: vals[4],
+        skipped: vals[5],
+        cached: vals[6],
+    })
+}
+
+fn parse_bool_flag(path: &Path, raw: &str) -> Result<bool, StoreError> {
+    match raw {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: format!("invalid boolean flag '{raw}'"),
+        }),
+    }
+}
+
+fn encode_target_kind(kind: TargetKind) -> &'static str {
+    match kind {
+        TargetKind::Lib => "lib",
+        TargetKind::Bin => "bin",
+        TargetKind::IntegrationTest => "test",
+        TargetKind::Example => "example",
+        TargetKind::Bench => "bench",
+        TargetKind::Doctest => "doctest",
+        TargetKind::CustomHarness => "custom",
+    }
+}
+
+fn decode_target_kind(path: &Path, raw: &str) -> Result<TargetKind, StoreError> {
+    match raw {
+        "lib" => Ok(TargetKind::Lib),
+        "bin" => Ok(TargetKind::Bin),
+        "test" => Ok(TargetKind::IntegrationTest),
+        "example" => Ok(TargetKind::Example),
+        "bench" => Ok(TargetKind::Bench),
+        "doctest" => Ok(TargetKind::Doctest),
+        "custom" => Ok(TargetKind::CustomHarness),
+        _ => Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: format!("unknown target kind '{raw}'"),
+        }),
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_string(path: &Path, hex: &str) -> Result<String, StoreError> {
+    let (chunks, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: "odd hex length".to_owned(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(chunks.len());
+    for &[hi_byte, lo_byte] in chunks {
+        let hi = hex_nibble(hi_byte).ok_or_else(|| StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: "invalid hex digit".to_owned(),
+        })?;
+        let lo = hex_nibble(lo_byte).ok_or_else(|| StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: "invalid hex digit".to_owned(),
+        })?;
+        bytes.push((hi << 4) | lo);
+    }
+    String::from_utf8(bytes).map_err(|_| StoreError::CorruptReceipt {
+        path: path.to_path_buf(),
+        detail: "invalid UTF-8 in receipt field".to_owned(),
+    })
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}

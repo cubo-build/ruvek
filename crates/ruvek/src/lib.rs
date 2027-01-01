@@ -2,4 +2,4 @@
 
 mod check;
 
-pub use check::{CheckDiagnostic, CheckOutcome, CheckReport, check};
+pub use check::{CheckDiagnostic, CheckOutcome, CheckReport, check, check_roots};

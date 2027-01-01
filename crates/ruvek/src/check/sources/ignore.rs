@@ -2,8 +2,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{Host, ScanError};
-
 use super::glob::Glob;
 
 #[derive(Debug)]
@@ -27,29 +25,23 @@ impl Ignore {
             .unwrap_or(false)
     }
 
-    pub(super) fn load(location: &Path, directory: &Path, host: &Host) -> io::Result<Option<Self>> {
+    pub(super) fn load(location: &Path, directory: &Path) -> io::Result<Option<Self>> {
         let path = location.join(".gitignore");
-        Self::read(&path, directory, host.symlink_metadata(&path), host)
-    }
-
-    pub(super) fn external(path: &Path, host: &Host) -> io::Result<Option<Self>> {
-        Self::read(path, Path::new(""), host.metadata(path), host)
+        Self::read(&path, directory, fs::symlink_metadata(&path))
     }
 
     fn read(
         path: &Path,
         directory: &Path,
         metadata: io::Result<fs::Metadata>,
-        host: &Host,
     ) -> io::Result<Option<Self>> {
-        let failed = |error: io::Error| io::Error::new(error.kind(), ScanError::new(path, error));
         match metadata {
             Ok(meta) if meta.is_file() => (),
             Ok(_) => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(failed(error)),
+            Err(error) => return Err(error),
         }
-        let contents = host.read(path).map_err(failed)?;
+        let contents = fs::read(path)?;
         let rules = contents
             .strip_prefix(b"\xef\xbb\xbf")
             .unwrap_or(&contents)

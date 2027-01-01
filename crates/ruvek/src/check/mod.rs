@@ -116,47 +116,50 @@ impl CheckReport {
 
 /// Scan a directory for supported test assertion bypasses.
 pub fn check(root: &Path) -> CheckReport {
-    let root: PathBuf = root.components().collect();
-    let root = root.as_path();
+    check_roots([root])
+}
+
+/// Scan one or more source directories for supported test assertion bypasses.
+pub fn check_roots<I, P>(roots: I) -> CheckReport
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let roots: Vec<PathBuf> = roots
+        .into_iter()
+        .map(|root| root.as_ref().components().collect())
+        .collect();
     let mut report = CheckReport::default();
-    let files = sources::discover(root, &mut report);
-    if files.is_empty() && report.diagnostics.is_empty() {
-        report.record(
-            root,
-            None,
-            Kind::Empty,
-            "no Rust source files were selected",
-        );
-    }
+    let discovery = sources::discover_roots(&roots, &mut report);
     scan_files(
-        files,
+        discovery.files,
         &mut report,
-        |path| fs::read_to_string(root.join(path)),
+        fs::read_to_string,
         syn::parse_file,
     );
     report
 }
 
 fn scan_files(
-    files: Vec<PathBuf>,
+    files: Vec<sources::DiscoveredFile>,
     report: &mut CheckReport,
     mut read: impl FnMut(&Path) -> io::Result<String>,
     mut parse: impl FnMut(&str) -> syn::Result<syn::File>,
 ) {
-    for path in files {
-        let text = match read(&path) {
+    for file in files {
+        let text = match read(&file.disk_path) {
             Ok(text) => text,
             Err(error) => {
-                report.record(&path, None, Kind::Read, error.to_string());
+                report.record(&file.display_path, None, Kind::Read, error.to_string());
                 continue;
             }
         };
         match parse(&text) {
-            Ok(file) => {
+            Ok(parsed) => {
                 report.examined += 1;
-                conditional_assertion::check(&file, |position| {
+                conditional_assertion::check(&parsed, |position| {
                     report.record(
-                        &path,
+                        &file.display_path,
                         Some(position),
                         Kind::Violation,
                         "test can pass without running an assertion",
@@ -164,7 +167,7 @@ fn scan_files(
                 });
             }
             Err(error) => report.record(
-                &path,
+                &file.display_path,
                 Some(position(error.span())),
                 Kind::Parse,
                 error.to_string(),
@@ -183,14 +186,25 @@ fn position(span: proc_macro2::Span) -> (usize, usize) {
 mod tests {
     use super::*;
 
+    fn discovered(paths: &[&str]) -> Vec<sources::DiscoveredFile> {
+        paths
+            .iter()
+            .map(|path| sources::DiscoveredFile {
+                disk_path: PathBuf::from(path),
+                display_path: PathBuf::from(path),
+            })
+            .collect()
+    }
+
     #[test]
     fn attempts_one_read_and_one_parse_per_readable_source() {
-        let files = ["a.rs", "b.rs", "c.rs", "d.rs"].map(PathBuf::from);
+        let names = ["a.rs", "b.rs", "c.rs", "d.rs"];
+        let files = names.map(PathBuf::from);
         let mut reads = Vec::new();
         let mut parses = Vec::new();
         let mut report = CheckReport::default();
         scan_files(
-            files.to_vec(),
+            discovered(&names),
             &mut report,
             |path| {
                 reads.push(path.to_owned());
@@ -224,5 +238,75 @@ mod tests {
         assert_eq!(diagnostics[0].position(), Some((1, 12)));
         assert_eq!(diagnostics[1].path(), Path::new("b.rs"));
         assert_eq!(diagnostics[2].path(), Path::new("c.rs"));
+    }
+
+    #[test]
+    fn overlapping_and_alias_roots_read_and_parse_each_file_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = loop {
+            let candidate = temp.join(format!(
+                "ruvek-single-pass-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("could not create temp dir: {error}"),
+            }
+        };
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            root.join("top.rs"),
+            "#[test] fn top() { if ready() { assert!(ready()); } }\n",
+        )
+        .unwrap();
+        fs::write(
+            sub.join("nested.rs"),
+            "#[test] fn nested() { if ready() { assert!(ready()); } }\n",
+        )
+        .unwrap();
+
+        let requested = vec![
+            root.clone(),
+            sub.clone(),
+            sub.join("."),
+            root.join("sub").join("..").join("sub"),
+        ];
+        let mut report = CheckReport::default();
+        let discovery = sources::discover_roots(&requested, &mut report);
+        let mut reads = Vec::new();
+        let mut parses = Vec::new();
+        scan_files(
+            discovery.files,
+            &mut report,
+            |path| {
+                reads.push(path.to_owned());
+                fs::read_to_string(path)
+            },
+            |text| {
+                parses.push(text.to_owned());
+                syn::parse_file(text)
+            },
+        );
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(reads.len(), 2);
+        assert_eq!(parses.len(), 2);
+        assert_eq!(report.examined(), 2);
+        assert_eq!(report.outcome(), CheckOutcome::Violation);
+        let paths: Vec<PathBuf> = report
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.path().to_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            [Path::new("sub").join("nested.rs"), PathBuf::from("top.rs")]
+        );
     }
 }

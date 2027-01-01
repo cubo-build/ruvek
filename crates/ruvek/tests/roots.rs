@@ -1,0 +1,403 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use ruvek::{CheckDiagnostic, CheckOutcome, check, check_roots};
+
+const INCOMPLETE: &str = "incomplete [test-conditional-assertion]";
+
+const BYPASS: &str = r#"
+#[test]
+fn subject() {
+    if std::env::var_os("RUN_EXTRA_ASSERTION").is_some() {
+        assert_eq!(2 + 2, 4);
+    }
+}
+"#;
+
+const CLEAN: &str = "fn clean() {}\n";
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        loop {
+            let path = temp.join(format!(
+                "ruvek-roots-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("could not create fixture: {error}"),
+            }
+        }
+    }
+
+    fn write(&self, relative: &str, content: impl AsRef<[u8]>) {
+        let path = self.0.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn mkdir(&self, relative: &str) -> PathBuf {
+        let path = self.0.join(relative);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn check_cmd() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ruvek"));
+    command.arg("check");
+    command
+}
+
+fn stderr(output: &Output) -> &str {
+    std::str::from_utf8(&output.stderr).unwrap()
+}
+
+fn diagnostic_keys(
+    diagnostics: &[CheckDiagnostic],
+) -> Vec<(PathBuf, Option<(usize, usize)>, bool)> {
+    diagnostics
+        .iter()
+        .map(|item| (item.path().to_owned(), item.position(), item.is_violation()))
+        .collect()
+}
+
+#[test]
+fn overlapping_and_alias_roots_deduplicate_and_preserve_order() {
+    let fixture = Fixture::new("overlap");
+    fixture.write("top.rs", BYPASS);
+    fixture.write("sub/nested.rs", BYPASS);
+    fixture.write("sub/clean.rs", CLEAN);
+
+    let root = &fixture.0;
+    let sub = root.join("sub");
+    let alias_cur = sub.join(".");
+    let alias_parent = root.join("sub").join("..").join("sub");
+
+    let parent_first = check_roots([root, &sub, &alias_cur, &alias_parent]);
+    let child_first = check_roots([&alias_parent, &sub, root]);
+
+    assert_eq!(parent_first.outcome(), CheckOutcome::Violation);
+    assert_eq!(parent_first.examined(), 3);
+    assert_eq!(child_first.outcome(), CheckOutcome::Violation);
+    assert_eq!(child_first.examined(), 3);
+
+    let expected = vec![
+        (Path::new("sub").join("nested.rs"), Some((3, 4)), true),
+        (PathBuf::from("top.rs"), Some((3, 4)), true),
+    ];
+    assert_eq!(diagnostic_keys(parent_first.diagnostics()), expected);
+    assert_eq!(diagnostic_keys(child_first.diagnostics()), expected);
+}
+
+#[test]
+fn disjoint_roots_preserve_relative_display_names_in_reproducible_order() {
+    let fixture = Fixture::new("disjoint");
+    fixture.write("alpha/lib.rs", BYPASS);
+    fixture.write("beta/lib.rs", BYPASS);
+
+    let alpha = fixture.0.join("alpha");
+    let beta = fixture.0.join("beta");
+
+    let forward = check_roots([&alpha, &beta]);
+    let reversed = check_roots([&beta, &alpha]);
+
+    assert_eq!(forward.outcome(), CheckOutcome::Violation);
+    assert_eq!(forward.examined(), 2);
+    assert_eq!(
+        diagnostic_keys(forward.diagnostics()),
+        diagnostic_keys(reversed.diagnostics())
+    );
+    let paths: Vec<PathBuf> = forward
+        .diagnostics()
+        .iter()
+        .map(|item| item.path().to_owned())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            Path::new("alpha").join("lib.rs"),
+            Path::new("beta").join("lib.rs"),
+        ]
+    );
+}
+
+#[test]
+fn gitignored_and_excluded_requested_roots_identify_path_and_exit_two() {
+    let fixture = Fixture::new("ignored-root");
+    fixture.write(".gitignore", "/ignored/\n");
+    fixture.write("ignored/nested/clean.rs", CLEAN);
+    fixture.write("target/clean.rs", CLEAN);
+    fixture.write("fixtures/clean.rs", CLEAN);
+    fixture.write("src/clean.rs", CLEAN);
+
+    let ignored_nested = fixture.0.join("ignored/nested");
+    let report = check(&ignored_nested);
+    assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(report.examined(), 0);
+    assert_eq!(report.diagnostics().len(), 1);
+    assert_eq!(report.diagnostics()[0].path(), ignored_nested.as_path());
+    assert!(
+        report.diagnostics()[0]
+            .message()
+            .contains("ignored by .gitignore")
+    );
+
+    for rel in ["ignored", "ignored/nested", "target", "fixtures"] {
+        let output = check_cmd()
+            .current_dir(&fixture.0)
+            .arg(rel)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{rel}: {output:?}");
+        assert!(stderr(&output).contains(INCOMPLETE), "{rel}: {output:?}");
+        assert!(
+            stderr(&output).contains("Provide a readable directory"),
+            "{rel}: {output:?}"
+        );
+        assert!(
+            !stderr(&output).contains("no Rust source files were selected"),
+            "{rel}: {output:?}"
+        );
+    }
+
+    // Repeat the control after failures to verify no state leaked.
+    let control = check_cmd()
+        .current_dir(&fixture.0)
+        .arg("src")
+        .output()
+        .unwrap();
+    assert_eq!(control.status.code(), Some(0), "{control:?}");
+}
+
+#[test]
+fn nested_gitignores_prune_excluded_files_and_keep_negated_matches() {
+    let fixture = Fixture::new("nested-gitignore");
+    fixture.write(
+        ".gitignore",
+        "# comment\n/root.rs\n*.gen.rs\nblocked/\n!blocked/keep.rs\n**/cache[0-9].rs\n",
+    );
+    fixture.write("root.rs", "fn broken(\n");
+    fixture.write("sub/root.rs", CLEAN);
+    fixture.write("sub/.gitignore", "!keep.gen.rs\n/drop.rs\n");
+    fixture.write("sub/keep.gen.rs", CLEAN);
+    fixture.write("sub/skip.gen.rs", "fn broken(\n");
+    fixture.write("sub/drop.rs", "fn broken(\n");
+    fixture.write("sub/nested/drop.rs", CLEAN);
+    fixture.write("blocked/keep.rs", "fn broken(\n");
+    fixture.write("sub/deep/cache4.rs", "fn broken(\n");
+    fixture.write("sub/deep/cachea.rs", CLEAN);
+
+    let report = check(&fixture.0);
+    assert_eq!(report.outcome(), CheckOutcome::Passed);
+    assert_eq!(report.examined(), 4);
+    assert!(report.diagnostics().is_empty());
+}
+
+#[test]
+fn relative_root_escaping_workspace_boundary_exits_two() {
+    let parent = Fixture::new("escape-parent");
+    let workspace = parent.mkdir("workspace");
+    parent.write("workspace/lib.rs", CLEAN);
+    parent.write("outside/secret.rs", BYPASS);
+
+    let output = check_cmd()
+        .current_dir(&workspace)
+        .arg("../outside")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(stderr(&output).contains(INCOMPLETE), "{output:?}");
+    assert!(
+        stderr(&output).contains("escapes the workspace boundary"),
+        "{output:?}"
+    );
+
+    // Repeat the control after failure to verify no state leaked.
+    let control = check_cmd().current_dir(&workspace).output().unwrap();
+    assert_eq!(control.status.code(), Some(0), "{control:?}");
+}
+
+#[test]
+fn distinguishes_valid_empty_directory_from_failed_traversal() {
+    let fixture = Fixture::new("empty-vs-failed");
+    let empty_dir = fixture.mkdir("empty");
+    let valid_dir = fixture.mkdir("valid");
+    fixture.write("valid/lib.rs", CLEAN);
+    let missing_dir = fixture.0.join("missing");
+
+    let empty_report = check(&empty_dir);
+    assert_eq!(empty_report.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(empty_report.diagnostics().len(), 1);
+    assert_eq!(empty_report.diagnostics()[0].path(), empty_dir.as_path());
+    assert_eq!(
+        empty_report.diagnostics()[0].message(),
+        "no Rust source files were selected"
+    );
+    assert_eq!(
+        empty_report.diagnostics()[0].action(),
+        "Choose a directory containing Rust source and retry."
+    );
+
+    let missing_report = check(&missing_dir);
+    assert_eq!(missing_report.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(missing_report.diagnostics().len(), 1);
+    assert_eq!(
+        missing_report.diagnostics()[0].path(),
+        missing_dir.as_path()
+    );
+    assert_eq!(
+        missing_report.diagnostics()[0].action(),
+        "Provide a readable directory and retry."
+    );
+
+    // Multi-root accounts for the empty requested root even when another root has files.
+    let mixed = check_roots([&valid_dir, &empty_dir]);
+    assert_eq!(mixed.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(mixed.examined(), 1);
+    assert_eq!(mixed.diagnostics().len(), 1);
+    assert_eq!(mixed.diagnostics()[0].path(), empty_dir.as_path());
+    assert_eq!(
+        mixed.diagnostics()[0].message(),
+        "no Rust source files were selected"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_loops_escapes_and_aliases_never_loop_escape_or_duplicate() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new("symlinks");
+    let outside = Fixture::new("symlinks-outside");
+    fixture.write("src/lib.rs", BYPASS);
+    outside.write("secret.rs", BYPASS);
+    outside.write(".gitignore", "*.rs\n");
+
+    symlink(outside.0.as_path(), fixture.0.join("escape")).unwrap();
+    symlink(outside.0.join("secret.rs"), fixture.0.join("src/linked.rs")).unwrap();
+    symlink(outside.0.join(".gitignore"), fixture.0.join(".gitignore")).unwrap();
+    symlink(fixture.0.as_path(), fixture.0.join("src/cycle")).unwrap();
+    symlink(fixture.0.join("src"), fixture.0.join("src/self_loop")).unwrap();
+    symlink(fixture.0.join("src"), fixture.0.join("alias_dir")).unwrap();
+    symlink(
+        fixture.0.join("src/lib.rs"),
+        fixture.0.join("alias_file.rs"),
+    )
+    .unwrap();
+    symlink(fixture.0.join("gone"), fixture.0.join("dangling")).unwrap();
+
+    // Traversal skips all symlinks, does not follow symlinked .gitignore, and reports src/lib.rs once.
+    let report = check(&fixture.0);
+    assert_eq!(report.outcome(), CheckOutcome::Violation);
+    assert_eq!(report.examined(), 1);
+    assert_eq!(
+        diagnostic_keys(report.diagnostics()),
+        vec![(Path::new("src").join("lib.rs"), Some((3, 4)), true)]
+    );
+
+    // Direct symlink loop requested as a root fails closed with exit 2.
+    let loop_dir = Fixture::new("symlink-loop-root");
+    let loop_a = loop_dir.0.join("a");
+    let loop_b = loop_dir.0.join("b");
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+
+    let loop_output = check_cmd().arg(&loop_a).output().unwrap();
+    assert_eq!(loop_output.status.code(), Some(2), "{loop_output:?}");
+    assert!(stderr(&loop_output).contains(INCOMPLETE), "{loop_output:?}");
+    assert!(
+        stderr(&loop_output).contains("expected a directory without symbolic links"),
+        "{loop_output:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_root_and_subdirectory_are_distinguished_from_empty_coverage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("unreadable");
+    let locked_root = fixture.mkdir("locked_root");
+    fixture.write("locked_root/lib.rs", CLEAN);
+    let parent = fixture.mkdir("parent");
+    let locked_sub = fixture.mkdir("parent/locked_sub");
+    fixture.write("parent/locked_sub/lib.rs", CLEAN);
+
+    let root_original = fs::metadata(&locked_root).unwrap().permissions();
+    let sub_original = fs::metadata(&locked_sub).unwrap().permissions();
+    fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let root_denied = fs::read_dir(&locked_root).is_err();
+    let sub_denied = fs::read_dir(&locked_sub).is_err();
+
+    let root_report = check(&locked_root);
+    let sub_report = check(&parent);
+
+    fs::set_permissions(&locked_root, root_original).unwrap();
+    fs::set_permissions(&locked_sub, sub_original).unwrap();
+
+    // A privileged test runner may bypass mode 000 permission bits.
+    if root_denied {
+        assert_eq!(root_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(root_report.diagnostics().len(), 1);
+        assert_eq!(root_report.diagnostics()[0].path(), locked_root.as_path());
+        assert_eq!(
+            root_report.diagnostics()[0].action(),
+            "Provide a readable directory and retry."
+        );
+    }
+    if sub_denied {
+        assert_eq!(sub_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(sub_report.diagnostics().len(), 1);
+        assert_eq!(sub_report.diagnostics()[0].path(), Path::new("locked_sub"));
+        assert_eq!(
+            sub_report.diagnostics()[0].action(),
+            "Provide a readable directory and retry."
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_symlink_loop_is_skipped_without_failing_valid_scan() {
+    use std::os::windows::fs::symlink_dir;
+
+    let fixture = Fixture::new("win-loop");
+    fixture.write("src/lib.rs", CLEAN);
+    let link = fixture.0.join("src/cycle");
+    match symlink_dir(&fixture.0, &link) {
+        Ok(()) => {}
+        // Windows can require Developer Mode or explicit symlink privileges.
+        Err(error) if error.raw_os_error() == Some(1314) => return,
+        Err(error) => panic!("could not create directory symlink: {error}"),
+    }
+
+    let report = check(&fixture.0);
+    let _ = fs::remove_dir(&link);
+    assert_eq!(report.outcome(), CheckOutcome::Passed);
+    assert_eq!(report.examined(), 1);
+    assert!(report.diagnostics().is_empty());
+}

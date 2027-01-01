@@ -418,7 +418,7 @@ impl RuleRegistry {
             .aliases
             .iter()
             .filter_map(|(&former, targets)| match targets.as_slice() {
-                [&canonical] if self.rules.contains_key(canonical) => {
+                [canonical] if self.rules.contains_key(canonical) => {
                     Some(RuleAlias::new(former, canonical))
                 }
                 _ => None,
@@ -441,7 +441,7 @@ impl RuleRegistry {
             .collect();
         match registered.as_slice() {
             [] => LookupOutcome::Unknown,
-            [&canonical] => LookupOutcome::Alias(RuleAlias::new(former, canonical)),
+            [canonical] => LookupOutcome::Alias(RuleAlias::new(former, canonical)),
             _ => LookupOutcome::Ambiguous(registered),
         }
     }

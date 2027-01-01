@@ -11,7 +11,8 @@ use ruvek::check::profiles::{
     check_project, load_and_resolve, resolve_and_run, resolve_with_config,
 };
 use ruvek::sdk::init::{
-    InvocationOverrides as ConfigInvocationOverrides, Preset, load_project, resolve_effective,
+    InvocationOverrides as ConfigInvocationOverrides, Preset, ValueSource, load_project,
+    resolve_effective,
 };
 
 use super::{BYPASS, Project, command, stderr, stdout};
@@ -46,6 +47,46 @@ impl RuleModule for StubLayersModule {
         registry.register_alias(RuleAlias::new("layer-boundaries", STUB_LAYERS_RULE_ID));
         Ok(())
     }
+}
+
+#[test]
+fn missing_ruvek_toml_resolves_from_builtin_defaults_without_invented_project_layer() {
+    let project = Project::new();
+    project.write("src/lib.rs", "fn clean() {}\n");
+
+    let without_config = check_project(
+        &project.0,
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    assert_eq!(without_config.exit_code(), 0);
+    assert!(!without_config.loaded().unwrap().exists());
+    assert_eq!(
+        without_config.config().preset_source(),
+        ValueSource::BuiltinDefault
+    );
+    assert_eq!(
+        without_config.plan().framework_preset_source(),
+        Some(Precedence::Default)
+    );
+
+    project.write("ruvek.toml", "version = 1\npreset = \"recommended\"\n");
+    let with_config = check_project(
+        &project.0,
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    assert_eq!(with_config.exit_code(), 0);
+    assert!(with_config.loaded().unwrap().exists());
+    assert_eq!(with_config.config().preset_source(), ValueSource::Project);
+    assert_eq!(
+        with_config.plan().framework_preset_source(),
+        Some(Precedence::Project)
+    );
 }
 
 #[test]
@@ -303,7 +344,10 @@ fn disabled_fake_sql_rule_reads_no_files_even_after_shared_project_load() {
     registry.register(FAKE_SQL_RULE).unwrap();
 
     let loaded = load_project(&project.0).unwrap();
-    let config = resolve_effective(loaded.config(), &ConfigInvocationOverrides::new());
+    let config = resolve_effective(
+        loaded.exists().then_some(loaded.config()),
+        &ConfigInvocationOverrides::new(),
+    );
     let plan = resolve_with_config(
         &registry,
         &config,

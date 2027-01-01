@@ -653,7 +653,7 @@ impl ExecutionResult {
         match self.outcome {
             CheckOutcome::Passed => 0,
             CheckOutcome::Violation => 1,
-            _ => 2,
+            CheckOutcome::Incomplete => 2,
         }
     }
 }
@@ -1104,9 +1104,13 @@ impl ProjectCheckOutcome {
         match self.outcome() {
             CheckOutcome::Passed => 0,
             CheckOutcome::Violation => 1,
-            _ => 2,
+            CheckOutcome::Incomplete => 2,
         }
     }
+}
+
+fn project_config_ref(loaded: &LoadedProject) -> Option<&ProjectConfig> {
+    loaded.exists().then_some(loaded.config())
 }
 
 /// Loads `ruvek.toml` once via `sdk::init::load_project`, resolves the shared [`EffectiveConfig`]
@@ -1123,7 +1127,7 @@ pub fn load_and_resolve(
     invocation_rules: &InvocationOverrides,
 ) -> Result<(LoadedProject, EffectiveConfig, EffectivePlan), ProjectCheckError> {
     let loaded = load_project(root)?;
-    let config = resolve_effective(loaded.config(), config_overrides);
+    let config = resolve_effective(project_config_ref(&loaded), config_overrides);
     let plan = resolve_with_config(registry, &config, project_rules, invocation_rules)?;
     Ok((loaded, config, plan))
 }
@@ -1147,7 +1151,7 @@ pub fn check_project(
     let registry = RuleRegistry::builtin();
     match load_project(root) {
         Ok(loaded) => {
-            let config = resolve_effective(loaded.config(), config_overrides);
+            let config = resolve_effective(project_config_ref(&loaded), config_overrides);
             let plan = resolve_with_config(&registry, &config, project_rules, invocation_rules)?;
             let report = plan
                 .rule(TEST_CONDITIONAL_ASSERTION_ID)
@@ -1161,8 +1165,7 @@ pub fn check_project(
             })
         }
         Err(error) if is_root_discovery_error(&error, root) => {
-            let default_project = ProjectConfig::default();
-            let config = resolve_effective(&default_project, config_overrides);
+            let config = resolve_effective(None, config_overrides);
             let plan = resolve_with_config(&registry, &config, project_rules, invocation_rules)?;
             if plan
                 .rule(TEST_CONDITIONAL_ASSERTION_ID)
@@ -1303,6 +1306,5 @@ fn combine_outcome(current: CheckOutcome, next: CheckOutcome) -> CheckOutcome {
         (CheckOutcome::Incomplete, _) | (_, CheckOutcome::Incomplete) => CheckOutcome::Incomplete,
         (CheckOutcome::Violation, _) | (_, CheckOutcome::Violation) => CheckOutcome::Violation,
         (CheckOutcome::Passed, CheckOutcome::Passed) => CheckOutcome::Passed,
-        _ => CheckOutcome::Incomplete,
     }
 }

@@ -696,3 +696,96 @@ fn checks_the_ruvek_workspace() {
     assert!(stdout(&output).starts_with("passed [test-conditional-assertion] — examined "));
     assert!(stderr(&output).is_empty());
 }
+
+fn postgres(project: &Project, paths: &[&str]) -> Output {
+    command()
+        .arg("--postgres-migration")
+        .args(paths)
+        .current_dir(&project.0)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn postgres_checks_only_explicitly_selected_migrations() {
+    let project = Project::new();
+    project.write("rust.rs", "fn malformed(");
+    project.write("sqlite.sql", b"\xff");
+    project.write(
+        "other.sql",
+        "BEGIN; CREATE INDEX CONCURRENTLY ignored ON t (id);",
+    );
+    project.write(
+        "selected migration.sql",
+        "BEGIN; CREATE INDEX ordinary ON t (id); COMMIT; \
+         CREATE INDEX CONCURRENTLY outside ON t (id);",
+    );
+    let output = postgres(&project, &["selected migration.sql"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(stderr(&output).is_empty());
+    assert!(stdout(&output).contains("examined 1 PostgreSQL migration file(s)"));
+    assert_eq!(project.check().status.code(), Some(2));
+    project.write("rust.rs", "fn valid() {}");
+    assert_eq!(project.check().status.code(), Some(0));
+}
+
+#[test]
+fn postgres_reports_create_locations_in_deterministic_order() {
+    let project = Project::new();
+    project.write(
+        "z.sql",
+        "BEGIN;\n  CREATE INDEX CONCURRENTLY x ON t (id); ROLLBACK;",
+    );
+    project.write(
+        "a.sql",
+        "START /* PostgreSQL */ TRANSACTION;\n\
+         /* café /* nested */ */ cReAtE /* safe */ UNIQUE INDEX CONCURRENTLY a ON t (id);\n\
+         SELECT $$ROLLBACK; CREATE INDEX CONCURRENTLY decoy ON t (id);$$;\n\
+         CREATE INDEX CONCURRENTLY b ON t (id); COMMIT;",
+    );
+    let output = postgres(&project, &["z.sql", "a.sql"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let locations: Vec<_> = stderr(&output)
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("violation [postgres-concurrent-index-in-transaction] ")
+        })
+        .map(|line| line.split_once(" — ").unwrap().0)
+        .collect();
+    assert_eq!(locations, ["a.sql:2:25", "a.sql:4:1", "z.sql:2:3"]);
+    assert_eq!(
+        output.stderr,
+        postgres(&project, &["a.sql", "z.sql", "a.sql"]).stderr
+    );
+}
+
+#[test]
+fn postgres_incomplete_input_takes_priority_over_findings() {
+    let project = Project::new();
+    project.write(
+        "a.sql",
+        "BEGIN; CREATE INDEX CONCURRENTLY x ON t (id); COMMIT;",
+    );
+    project.write("b.sql", "BEGIN; SELECT 1;");
+    project.write("c.sql", "SELECT $body$COMMIT;");
+    let output = postgres(&project, &["missing.sql", "c.sql", "b.sql", "a.sql"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let diagnostics = stderr(&output);
+    assert!(diagnostics.contains("violation [postgres-concurrent-index-in-transaction] a.sql:1:8"));
+    assert!(diagnostics.contains("b.sql:1:1 — explicit transaction has no closing boundary"));
+    assert!(diagnostics.contains("c.sql:1:1 — unterminated dollar quote"));
+    assert!(
+        diagnostics.contains("incomplete [postgres-concurrent-index-in-transaction] missing.sql")
+    );
+    let missing_declaration = postgres(&project, &[]);
+    assert_eq!(
+        missing_declaration.status.code(),
+        Some(2),
+        "{missing_declaration:?}"
+    );
+    assert!(
+        stderr(&missing_declaration).contains("at least one PostgreSQL migration file is required")
+    );
+    project.write("control.sql", "CREATE INDEX CONCURRENTLY x ON t (id);");
+    assert_eq!(postgres(&project, &["control.sql"]).status.code(), Some(0));
+}

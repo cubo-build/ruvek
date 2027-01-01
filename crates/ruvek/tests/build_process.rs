@@ -270,9 +270,10 @@ fn output_limit_truncates_after_success_line_and_rejects_success() {
         run_supervised(fixture_command("truncate-after-success"), &policy, &cancel).unwrap();
 
     assert!(!outcome.is_success());
+    assert!(!outcome.terminal_record().is_complete_success());
     assert_eq!(outcome.reason(), TerminationReason::OutputLimitExceeded);
     assert!(outcome.stdout().truncated());
-    assert!(outcome.stdout().has_truncation_marker());
+    assert!(outcome.terminal_record().stdout_truncated());
     assert!(outcome.stdout().bytes().len() <= cap);
     assert!(outcome.stdout().total_bytes() > u64::try_from(cap).unwrap());
     assert!(

@@ -163,7 +163,6 @@ mod tests {
         let capture = drain(Cursor::new(data), 17, &monitor);
         assert_eq!(capture.bytes(), b"test result: ok.\n");
         assert!(capture.truncated());
-        assert!(capture.has_truncation_marker());
         assert_eq!(capture.total_bytes(), u64::try_from(data.len()).unwrap());
         assert!(monitor.limit_exceeded());
     }

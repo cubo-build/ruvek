@@ -822,3 +822,96 @@ fn normalizes_opening_crlf_in_multiline_target_dir_config() {
         "{crlf_conflict}"
     );
 }
+
+#[test]
+fn supervised_plan_reports_complete_terminal_record() {
+    use crate::build::process::{DescendantState, TerminationProof, TerminationReason};
+
+    let fixture = Fixture::new();
+    let plan = fixture.plan(&fixture.project, Mode::Check, &FLAGS).unwrap();
+    let outcome = plan
+        .execute_supervised(&ProcessPolicy::new(), &CancellationToken::new())
+        .unwrap();
+
+    assert!(outcome.status.success());
+    let record = outcome.terminal_record();
+    assert!(record.is_complete_success());
+    assert_eq!(record.reason(), TerminationReason::Exited);
+    assert_eq!(record.exit_code(), Some(0));
+    assert!(!record.stdout_truncated());
+    assert!(!record.stderr_truncated());
+    assert_eq!(record.descendant_state(), DescendantState::AccountedFor);
+    assert_eq!(record.proof(), TerminationProof::Complete);
+    assert!(!outcome.transitions().is_empty());
+}
+
+#[test]
+fn supervised_plan_propagates_precancellation_as_supervision_error() {
+    use crate::build::process::TerminationReason;
+
+    let fixture = Fixture::new();
+    let plan = fixture.plan(&fixture.project, Mode::Check, &FLAGS).unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let error = plan
+        .execute_supervised(&ProcessPolicy::new(), &cancel)
+        .unwrap_err();
+    match error {
+        Error::Supervision(outcome) => {
+            assert_eq!(outcome.reason(), TerminationReason::Cancelled);
+            assert!(!outcome.is_success());
+        }
+        other => panic!("expected supervision cancellation error, got {other}"),
+    }
+}
+
+#[test]
+fn supervised_plan_rejects_uncontained_and_truncated_runs() {
+    use crate::build::process::{
+        ContainmentMode, IncompleteReason, TerminationProof, TerminationReason,
+    };
+
+    let fixture = Fixture::new();
+    let uncontained_plan = fixture.plan(&fixture.project, Mode::Check, &FLAGS).unwrap();
+    let uncontained_error = uncontained_plan
+        .execute_supervised(
+            &ProcessPolicy::new().with_containment(ContainmentMode::Uncontained),
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    match uncontained_error {
+        Error::Supervision(outcome) => {
+            assert_eq!(
+                outcome.proof(),
+                TerminationProof::Incomplete {
+                    reason: IncompleteReason::UnsupportedContainment,
+                }
+            );
+            assert!(!outcome.is_success());
+        }
+        other => panic!("expected incomplete containment error, got {other}"),
+    }
+
+    let json_plan = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &["--offline", "--jobs", "1", "--message-format", "json"],
+        )
+        .unwrap();
+    let truncated_error = json_plan
+        .execute_supervised(
+            &ProcessPolicy::new().with_max_stdout_bytes(8),
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    match truncated_error {
+        Error::Supervision(outcome) => {
+            assert_eq!(outcome.reason(), TerminationReason::OutputLimitExceeded);
+            assert!(outcome.stdout().truncated());
+            assert!(!outcome.is_success());
+        }
+        other => panic!("expected output-limit supervision error, got {other}"),
+    }
+}

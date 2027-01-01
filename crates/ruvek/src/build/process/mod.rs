@@ -14,7 +14,7 @@ use std::process::Child;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 mod state;
 mod stream;
@@ -242,11 +242,6 @@ impl StreamCapture {
         self.truncated
     }
 
-    /// Alias for [`Self::truncated`] indicating whether a truncation boundary was recorded.
-    pub fn has_truncation_marker(&self) -> bool {
-        self.truncated
-    }
-
     /// Total number of bytes drained from the stream, including bytes dropped after truncation.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
@@ -307,10 +302,79 @@ pub enum TerminationProof {
     Incomplete { reason: IncompleteReason },
 }
 
+/// Compact terminal proof record produced by the supervisor for downstream consumers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalRecord {
+    started_at: SystemTime,
+    finished_at: SystemTime,
+    reason: TerminationReason,
+    exit_code: Option<i32>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    descendant_state: DescendantState,
+    proof: TerminationProof,
+}
+
+impl TerminalRecord {
+    /// Wall-clock timestamp recorded when supervision started.
+    pub fn started_at(self) -> SystemTime {
+        self.started_at
+    }
+
+    /// Wall-clock timestamp recorded when supervision and cleanup finished.
+    pub fn finished_at(self) -> SystemTime {
+        self.finished_at
+    }
+
+    /// Primary reason the supervised run ended.
+    pub fn reason(self) -> TerminationReason {
+        self.reason
+    }
+
+    /// Numeric exit code reported by the direct child, when available.
+    pub fn exit_code(self) -> Option<i32> {
+        self.exit_code
+    }
+
+    /// Whether standard output was truncated at the capture bound.
+    pub fn stdout_truncated(self) -> bool {
+        self.stdout_truncated
+    }
+
+    /// Whether standard error was truncated at the capture bound.
+    pub fn stderr_truncated(self) -> bool {
+        self.stderr_truncated
+    }
+
+    /// Accounting state of descendant processes at completion.
+    pub fn descendant_state(self) -> DescendantState {
+        self.descendant_state
+    }
+
+    /// Whether termination and descendant cleanup were proved complete.
+    pub fn proof(self) -> TerminationProof {
+        self.proof
+    }
+
+    /// Returns `true` only when the run exited with status 0, neither stream was truncated,
+    /// all descendants were accounted for, and termination proof is [`TerminationProof::Complete`].
+    pub fn is_complete_success(self) -> bool {
+        self.reason == TerminationReason::Exited
+            && self.exit_code == Some(0)
+            && !self.stdout_truncated
+            && !self.stderr_truncated
+            && self.descendant_state == DescendantState::AccountedFor
+            && self.proof == TerminationProof::Complete
+    }
+}
+
 /// Full outcome of a supervised process run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessOutcome {
+    started_at: SystemTime,
+    finished_at: SystemTime,
     reason: TerminationReason,
+    exit_status: Option<ExitStatus>,
     exit_code: Option<i32>,
     stdout: StreamCapture,
     stderr: StreamCapture,
@@ -323,6 +387,11 @@ impl ProcessOutcome {
     /// Primary reason the run ended.
     pub fn reason(&self) -> TerminationReason {
         self.reason
+    }
+
+    /// Raw exit status reported by the direct child, when available.
+    pub fn exit_status(&self) -> Option<ExitStatus> {
+        self.exit_status
     }
 
     /// Exit code reported by the direct child, if it exited normally.
@@ -355,15 +424,64 @@ impl ProcessOutcome {
         &self.transitions
     }
 
-    /// Returns `true` only when the child exited with status 0, no stream was truncated,
-    /// all descendants are accounted for, and termination proof is [`TerminationProof::Complete`].
-    pub fn is_success(&self) -> bool {
+    /// Compact terminal record for downstream completion-evidence consumers.
+    pub fn terminal_record(&self) -> TerminalRecord {
+        TerminalRecord {
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            reason: self.reason,
+            exit_code: self.exit_code,
+            stdout_truncated: self.stdout.truncated(),
+            stderr_truncated: self.stderr.truncated(),
+            descendant_state: self.descendant_state,
+            proof: self.proof,
+        }
+    }
+
+    /// Returns `true` when the child exited on its own with an observed status,
+    /// neither stream was truncated, all descendants were accounted for, and
+    /// termination proof is [`TerminationProof::Complete`].
+    pub fn is_complete_exit(&self) -> bool {
         self.reason == TerminationReason::Exited
-            && self.exit_code == Some(0)
+            && self.exit_status.is_some()
             && !self.stdout.truncated()
             && !self.stderr.truncated()
             && self.descendant_state == DescendantState::AccountedFor
             && self.proof == TerminationProof::Complete
+    }
+
+    /// Returns `true` only when the child exited with status 0, no stream was truncated,
+    /// all descendants are accounted for, and termination proof is [`TerminationProof::Complete`].
+    pub fn is_success(&self) -> bool {
+        self.terminal_record().is_complete_success()
+    }
+
+    pub(crate) fn into_complete_parts(
+        self,
+    ) -> Result<
+        (
+            ExitStatus,
+            Vec<u8>,
+            Vec<u8>,
+            TerminalRecord,
+            Vec<Transition>,
+        ),
+        Self,
+    > {
+        if !self.is_complete_exit() {
+            return Err(self);
+        }
+        let Some(status) = self.exit_status else {
+            return Err(self);
+        };
+        let record = self.terminal_record();
+        Ok((
+            status,
+            self.stdout.bytes,
+            self.stderr.bytes,
+            record,
+            self.transitions,
+        ))
     }
 }
 
@@ -383,11 +501,15 @@ pub fn run_supervised(
     cancel: &CancellationToken,
 ) -> io::Result<ProcessOutcome> {
     let mut state = ProcessStateMachine::new();
+    let started_at = SystemTime::now();
 
     if cancel.is_cancelled() {
         let _ = state.apply(ProcessEvent::Cancel);
         return Ok(ProcessOutcome {
+            started_at,
+            finished_at: SystemTime::now(),
             reason: TerminationReason::Cancelled,
+            exit_status: None,
             exit_code: None,
             stdout: StreamCapture::empty(),
             stderr: StreamCapture::empty(),
@@ -494,7 +616,10 @@ pub fn run_supervised(
     });
 
     Ok(ProcessOutcome {
+        started_at,
+        finished_at: SystemTime::now(),
         reason: final_reason,
+        exit_status,
         exit_code: exit_status.and_then(|status| status.code()),
         stdout,
         stderr,
@@ -620,8 +745,12 @@ mod tests {
 
     #[test]
     fn truncated_success_prefix_never_counts_as_success() {
+        let now = SystemTime::now();
         let outcome = ProcessOutcome {
+            started_at: now,
+            finished_at: now,
             reason: TerminationReason::OutputLimitExceeded,
+            exit_status: None,
             exit_code: Some(0),
             stdout: StreamCapture::new(b"test result: ok.\n".to_vec(), true, 128),
             stderr: StreamCapture::empty(),
@@ -629,14 +758,19 @@ mod tests {
             proof: TerminationProof::Complete,
             transitions: Vec::new(),
         };
-        assert!(outcome.stdout().has_truncation_marker());
+        assert!(outcome.stdout().truncated());
         assert!(!outcome.is_success());
+        assert!(!outcome.terminal_record().is_complete_success());
     }
 
     #[test]
     fn incomplete_proof_prevents_success_even_with_exit_zero() {
+        let now = SystemTime::now();
         let outcome = ProcessOutcome {
+            started_at: now,
+            finished_at: now,
             reason: TerminationReason::Exited,
+            exit_status: None,
             exit_code: Some(0),
             stdout: StreamCapture::new(b"ok\n".to_vec(), false, 3),
             stderr: StreamCapture::empty(),
@@ -647,6 +781,7 @@ mod tests {
             transitions: Vec::new(),
         };
         assert!(!outcome.is_success());
+        assert!(!outcome.terminal_record().is_complete_success());
     }
 
     #[test]

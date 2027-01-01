@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "ruvek-baseline-fixture"
 version = "0.1.0"

@@ -232,10 +232,10 @@ pub struct ScanError {
 }
 
 impl ScanError {
-    pub fn new(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
+    pub fn new(path: impl Into<PathBuf>, message: impl fmt::Display) -> Self {
         Self {
             path: path.into(),
-            message: message.into(),
+            message: message.to_string(),
         }
     }
 
@@ -268,8 +268,12 @@ pub mod source {
 pub struct Host;
 
 impl Host {
-    pub fn command(&self, program: &OsStr) -> io::Result<Command> {
+    pub fn command(&self, program: impl AsRef<OsStr>) -> io::Result<Command> {
         Ok(Command::new(program))
+    }
+
+    pub fn wall_time(&self) -> io::Result<std::time::SystemTime> {
+        Ok(std::time::SystemTime::now())
     }
 
     pub fn create_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
@@ -325,7 +329,7 @@ impl Host {
     }
 
     #[cfg(unix)]
-    pub fn symlink(&self, original: &Path, link: &Path) -> io::Result<()> {
+    pub fn symlink(&self, original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
         std::os::unix::fs::symlink(original, link)
     }
 

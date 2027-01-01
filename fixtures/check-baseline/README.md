@@ -21,8 +21,9 @@ Lightweight Git diff verification (no Rust build required):
 sh fixtures/check-baseline/git-diff/run_scenarios.sh
 ```
 
-Rust fixture verification (when local builds are permitted):
+Rust fixture verification (standalone workspace, when local builds are permitted):
 
 ```sh
 cargo +stable test --manifest-path fixtures/check-baseline/Cargo.toml
+cargo +stable clippy --manifest-path fixtures/check-baseline/Cargo.toml --all-targets -- -D warnings
 ```

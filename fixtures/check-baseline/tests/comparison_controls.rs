@@ -424,17 +424,19 @@ fn duplicate_moved_into_renamed_module_with_weakened_head_policy_retains_debt_an
 
 #[test]
 fn regression_ambiguous_mapping_reports_incomplete_coverage() {
+    // Distinct base files mapped onto the same head target isolate path-mapping
+    // ambiguity from identical-content candidate-origin ambiguity.
     let base = write_tree(
         "ambig-base",
         &[
             ("Cargo.toml", "[package]\nname = \"fx\"\n"),
             (
                 "src/a.rs",
-                "#[test]\nfn t() { if ready() { assert!(true); } }\n",
+                "#[test]\nfn from_a() { if ready() { assert!(true); } }\n",
             ),
             (
                 "src/b.rs",
-                "#[test]\nfn t() { if ready() { assert!(true); } }\n",
+                "#[test]\nfn from_b() { if ready() { assert!(true); } }\n",
             ),
         ],
     );
@@ -444,7 +446,7 @@ fn regression_ambiguous_mapping_reports_incomplete_coverage() {
             ("Cargo.toml", "[package]\nname = \"fx\"\n"),
             (
                 "src/merged.rs",
-                "#[test]\nfn t() { if ready() { assert!(true); } }\n",
+                "#[test]\nfn merged() { if ready() { assert!(true); } }\n",
             ),
         ],
     );
@@ -490,10 +492,13 @@ fn regression_ambiguous_mapping_reports_incomplete_coverage() {
 
     assert_eq!(decision.outcome, ReportOutcome::Incomplete);
     assert!(!decision.complete);
-    assert!(matches!(
-        decision.coverage_gaps.as_slice(),
-        [CoverageGap::AmbiguousPathMapping { .. }]
-    ));
+    assert_eq!(
+        decision.coverage_gaps,
+        vec![CoverageGap::AmbiguousPathMapping {
+            base_paths: vec![PathBuf::from("src/a.rs"), PathBuf::from("src/b.rs")],
+            head_path: PathBuf::from("src/merged.rs"),
+        }]
+    );
 }
 
 #[test]

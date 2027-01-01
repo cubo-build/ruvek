@@ -70,6 +70,10 @@ impl GitFixture {
     }
 
     fn write(&self, rel: &str, contents: &str) {
+        self.write_bytes(rel, contents.as_bytes());
+    }
+
+    fn write_bytes(&self, rel: &str, contents: &[u8]) {
         let path = self.dir.path().join(rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");
@@ -231,6 +235,8 @@ impl GitFixture {
 enum CoverageGap {
     MissingBaseRevision,
     IncompleteScan,
+    InvalidBasePolicy(String),
+    InvalidHeadPolicy(String),
     AmbiguousCandidateOrigins {
         base_paths: Vec<String>,
         head_path: String,
@@ -264,23 +270,52 @@ fn wire_path(path: &Path) -> String {
         .join("/")
 }
 
-fn parse_policy_rules(text: &str) -> BTreeSet<String> {
+fn parse_policy_rules(text: &str) -> Result<BTreeSet<String>, String> {
+    let mut found_key = false;
     let mut rules = BTreeSet::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("required_rules") else {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
+        }
+        let Some((key, rhs)) = trimmed.split_once('=') else {
+            return Err(format!("invalid policy line: `{trimmed}`"));
         };
-        let Some((_, rhs)) = rest.split_once('=') else {
+        if key.trim() != "required_rules" {
+            return Err(format!("unknown policy key: `{}`", key.trim()));
+        }
+        if found_key {
+            return Err("duplicate `required_rules` key".to_owned());
+        }
+        found_key = true;
+        let rhs = rhs.trim();
+        let Some(inner) = rhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err("`required_rules` must be a bracketed array".to_owned());
+        };
+        let inner = inner.trim();
+        if inner.is_empty() {
             continue;
-        };
-        for part in rhs.split('"').skip(1).step_by(2) {
-            if !part.is_empty() {
-                rules.insert(part.to_owned());
+        }
+        for item in inner.split(',') {
+            let item = item.trim();
+            let Some(rule) = item.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                return Err(format!("invalid rule entry: `{item}`"));
+            };
+            if rule.is_empty() || rule.contains('"') {
+                return Err(format!("invalid rule id: `{item}`"));
             }
+            rules.insert(rule.to_owned());
         }
     }
-    rules
+    if !found_key {
+        return Err("missing `required_rules` key".to_owned());
+    }
+    Ok(rules)
+}
+
+fn load_policy_rules(path: &Path) -> Result<BTreeSet<String>, String> {
+    let text = fs::read_to_string(path).map_err(|err| format!("cannot read policy: {err}"))?;
+    parse_policy_rules(&text)
 }
 
 fn detect_ambiguous_origins(
@@ -378,13 +413,34 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
         coverage_gaps.push(CoverageGap::IncompleteScan);
     }
 
-    let base_policy_text =
-        fs::read_to_string(base_tree.path().join(POLICY_FILE)).unwrap_or_default();
-    let head_policy_text =
-        fs::read_to_string(head_tree.path().join(POLICY_FILE)).unwrap_or_default();
-    let base_rules = parse_policy_rules(&base_policy_text);
-    let head_rules = parse_policy_rules(&head_policy_text);
-    let weakened_policy_rules: Vec<String> = base_rules.difference(&head_rules).cloned().collect();
+    let base_rules = match load_policy_rules(&base_tree.path().join(POLICY_FILE)) {
+        Ok(rules) => rules,
+        Err(err) => {
+            coverage_gaps.push(CoverageGap::InvalidBasePolicy(err));
+            let introduced = head_report
+                .diagnostics()
+                .iter()
+                .filter(|diag| diag.is_violation())
+                .count();
+            return ComparisonDecision {
+                schema_version: head_report.schema_version(),
+                outcome: CheckOutcome::Incomplete,
+                complete: false,
+                existing_debt: 0,
+                introduced,
+                fixed_count: 0,
+                weakened_policy_rules: Vec::new(),
+                coverage_gaps,
+            };
+        }
+    };
+    let weakened_policy_rules = match load_policy_rules(&head_tree.path().join(POLICY_FILE)) {
+        Ok(head_rules) => base_rules.difference(&head_rules).cloned().collect(),
+        Err(err) => {
+            coverage_gaps.push(CoverageGap::InvalidHeadPolicy(err));
+            Vec::new()
+        }
+    };
 
     // Always evaluate both snapshots under the protected base policy.
     let base_counts = report_keys(&base_report, &base_rules, Some(&renames));
@@ -565,4 +621,92 @@ fn missing_base_reports_incomplete_and_deletion_records_fixed_debt() {
     assert_eq!(deleted.existing_debt, 0);
     assert_eq!(deleted.introduced, 0);
     assert_eq!(deleted.fixed_count, 1);
+}
+
+#[test]
+fn missing_invalid_or_unreadable_base_policy_reports_incomplete() {
+    let source = "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+                  #[test]\nfn alpha() {\n    if ready() { assert!(true); }\n}\n";
+
+    // Missing protected base policy file.
+    let missing_repo = GitFixture::new("missing-policy");
+    missing_repo.write("src/lib.rs", source);
+    missing_repo.remove(POLICY_FILE);
+    let base = missing_repo.commit("base without policy");
+    let missing = evaluate_git_revisions(&missing_repo, &base, &base);
+    assert_eq!(missing.outcome, CheckOutcome::Incomplete);
+    assert!(!missing.complete);
+    assert_eq!(missing.introduced, 1);
+    assert!(matches!(
+        missing.coverage_gaps.as_slice(),
+        [CoverageGap::InvalidBasePolicy(_)]
+    ));
+
+    // Malformed protected base policy syntax.
+    let invalid_repo = GitFixture::new("invalid-policy");
+    invalid_repo.write("src/lib.rs", source);
+    invalid_repo.write(POLICY_FILE, "required_rules = [\"unterminated\n");
+    let base = invalid_repo.commit("base malformed policy");
+    let invalid = evaluate_git_revisions(&invalid_repo, &base, &base);
+    assert_eq!(invalid.outcome, CheckOutcome::Incomplete);
+    assert!(!invalid.complete);
+    assert!(matches!(
+        invalid.coverage_gaps.as_slice(),
+        [CoverageGap::InvalidBasePolicy(_)]
+    ));
+
+    // Unreadable non-UTF-8 protected base policy bytes.
+    let unreadable_repo = GitFixture::new("unreadable-policy");
+    unreadable_repo.write("src/lib.rs", source);
+    unreadable_repo.write_bytes(POLICY_FILE, &[0xff, 0xfe]);
+    let base = unreadable_repo.commit("base non-utf8 policy");
+    let unreadable = evaluate_git_revisions(&unreadable_repo, &base, &base);
+    assert_eq!(unreadable.outcome, CheckOutcome::Incomplete);
+    assert!(!unreadable.complete);
+    assert!(matches!(
+        unreadable.coverage_gaps.as_slice(),
+        [CoverageGap::InvalidBasePolicy(_)]
+    ));
+}
+
+#[test]
+fn partial_scan_with_syntax_error_reports_incomplete() {
+    let repo = GitFixture::new("partial-scan");
+    repo.write("src/lib.rs", "fn clean() {}\n");
+    let base = repo.commit("base clean");
+
+    repo.write("src/broken.rs", "fn broken(\n");
+    let head = repo.commit("head syntax error");
+
+    let decision = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(decision.outcome, CheckOutcome::Incomplete);
+    assert!(!decision.complete);
+    assert_eq!(decision.coverage_gaps, vec![CoverageGap::IncompleteScan]);
+}
+
+#[test]
+fn valid_policy_control_passes_and_head_policy_change_blocks() {
+    let repo = GitFixture::new("policy-control");
+    let source = "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+                  #[test]\nfn existing_case() {\n    if ready() { assert!(true); }\n}\n";
+    repo.write("src/lib.rs", source);
+    let base = repo.commit("base");
+
+    // Control: valid unchanged policy and unchanged existing debt passes.
+    let control = evaluate_git_revisions(&repo, &base, &base);
+    assert_eq!(control.outcome, CheckOutcome::Passed);
+    assert!(control.complete);
+    assert_eq!(control.existing_debt, 1);
+    assert_eq!(control.introduced, 0);
+    assert!(control.weakened_policy_rules.is_empty());
+
+    // Head weakens policy on identical code: blocks without erasing existing debt.
+    repo.write(POLICY_FILE, "required_rules = []\n");
+    let head = repo.commit("head weakens policy");
+    let weakened = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(weakened.outcome, CheckOutcome::Violation);
+    assert!(weakened.complete);
+    assert_eq!(weakened.existing_debt, 1);
+    assert_eq!(weakened.introduced, 0);
+    assert_eq!(weakened.weakened_policy_rules, vec![RULE_ID.to_owned()]);
 }

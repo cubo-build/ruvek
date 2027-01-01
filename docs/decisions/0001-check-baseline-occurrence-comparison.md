@@ -1,8 +1,8 @@
 # ADR 0001: Occurrence-Level Baseline Comparison Against a Trusted Git Base
 
 - **Issue**: `cubo-build/ruvek#8`
-- **Status**: **Deferred** (insufficient local execution evidence; Rust build/test execution is delegated to hosted CI on the draft PR)
-- **Scope**: Fixture and decision record only; production code in `crates/ruvek/src/` and CI workflows are unchanged.
+- **Status**: **Deferred** (insufficient full-matrix execution evidence; standalone fixture crate and local macOS runs are still pending)
+- **Scope**: Fixture and decision record only; production code in `crates/ruvek/src/`, product dependencies, and CI workflows are unchanged.
 - **Proposed integration point**: `crates/ruvek/src/check/baseline`
 - **Report contract compatibility**: Reconciled with `ruvek::check` report schema v1 merged on `main` (`f543a3fb`, PR #90)
 
@@ -14,61 +14,72 @@ A count-only baseline allows a newly introduced violation to cancel out a fixed 
 
 Production behavior under `crates/ruvek/src/` is untouched. The candidate is evaluated through two complementary fixture layers:
 
-1. **CI-exercised integration fixture (`crates/ruvek/tests/baseline_fixture.rs`)**:
+1. **Workspace integration fixture (`crates/ruvek/tests/baseline_fixture.rs`) — exercised by default CI**:
    - Invokes `ruvek::check::check` directly on materialized immutable `BASE` and `HEAD` Git snapshots using the delivered `CheckReport` schema v1 contract (`SCHEMA_VERSION`, `CheckOutcome`, `CheckReport`, `CheckDiagnostic::excerpt`).
+   - Loads `.ruvek-policy.toml` strictly from immutable `BASE`; missing, malformed, or unreadable protected base policy fails closed with `CheckOutcome::Incomplete` (`CoverageGap::InvalidBasePolicy`) instead of defaulting to empty rules.
    - Uses both immutable tree snapshots (`git ls-tree -r -z BASE` and `HEAD` blob OIDs) to detect when a `git diff --find-renames` target has multiple disappeared base-file candidates of identical content, rejecting Git's arbitrary tie-break (`R100` + `D`) as proof of correspondence and reporting `CheckOutcome::Incomplete`.
-   - Covers unambiguous rename control, duplicate-content origin ambiguity regression, flat-count remove+add swap with head policy weakening, multiplicity with moved duplicate and weakened head policy, missing base, and deletion.
-2. **Isolated occurrence-matcher fixture crate (`fixtures/check-baseline/`)**:
-   - Staged outside `[workspace].members` using only Rust Stable (`edition = "2024"`) and existing workspace dependencies (`proc-macro2`, `syn`).
-   - Houses the protected-base ratchet (`src/baseline/`), syntax-level item/module occurrence matcher (`src/new_since/`), PR #90 report bridge (`src/report_bridge.rs`, including two-snapshot `detect_ambiguous_candidate_origins`), and control tests (`tests/comparison_controls.rs`).
+   - Covers eight integration tests: unambiguous rename control, duplicate-content origin ambiguity regression, flat-count remove+add swap with head policy weakening, multiplicity and moved duplicate into renamed module with weakened head policy, missing base + deletion, missing/invalid/unreadable base policy, partial scan with syntax error, and valid policy control vs. head policy change.
+2. **Standalone isolated fixture crate (`fixtures/check-baseline/`) — outside `[workspace].members`**:
+   - Has its own `[workspace]` table in `fixtures/check-baseline/Cargo.toml` so it builds and tests independently using only Rust Stable (`edition = "2024"`) and the same dependencies as `crates/ruvek` (`proc-macro2`, `syn`).
+   - Houses the protected-base ratchet (`src/baseline/`, including `BaseSnapshot::integrity` / `BASE_RATCHET_INTEGRITY` for baseline-file tampering), syntax-level item/module occurrence matcher (`src/new_since/`), PR #90 report bridge (`src/report_bridge.rs`, separating `AmbiguousPathMapping` from `AmbiguousCandidateOrigins`), and standalone tests (`tests/baseline.rs`, `tests/comparison_controls.rs`).
 
-## Control vs. Candidate Comparison
+## Control vs. Candidate Comparison on Identical Inputs
 
-All seven scenarios are encoded in [`fixtures/check-baseline/git-diff/run_scenarios.sh`](../../fixtures/check-baseline/git-diff/run_scenarios.sh) (executed against real Git) and [`fixtures/check-baseline/tests/comparison_controls.rs`](../../fixtures/check-baseline/tests/comparison_controls.rs) (Rust tests pending execution).
+Controls and candidate are evaluated on identical repository revisions, varying one factor at a time:
 
-| # | Scenario (single-factor variation) | Control: Full Scan (`HEAD` only) | Control: File-Count Baseline | Candidate: Protected-Base Occurrence Comparison | Real `git diff --find-renames` Observation |
+| # | Single-factor scenario | Control: Full Scan (`HEAD` only) | Control: File-Count Baseline | Candidate: Protected-Base Occurrence Comparison | Real `git diff --find-renames` / Observed Outcome |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Verified rename of unchanged code (`src/old_mod.rs -> src/new_mod.rs`) | Fails on existing debt (1 violation) | Fails unless entry key is renamed | **Expected**: `passed`, `existing_debt = 1`, `introduced = 0` | Observed `R100 src/old_mod.rs -> src/new_mod.rs` |
-| 2 | Remove 1 finding (`old_case`) + add 1 different finding (`new_case`), flat count `1 -> 1`, plus head-only policy/baseline edit | Reports 1 violation (cannot distinguish debt vs. new) | **False pass** (`1 == 1`) if count-only; vulnerable if head baseline trusted | **Expected**: `violation`, `introduced = 1`, `fixed_count = 1`, plus `BASE_RATCHET_INTEGRITY` / weakened-policy violation | Observed `M .ruvek-policy.toml` and `M src/lib.rs` (4 lines changed) |
-| 3 | Multiplicity: duplicate identical lines (`2 -> 3` in `fn dup`) | Reports 3 violations | Detects `+1` count, loses per-occurrence identity | **Expected**: `violation`, `existing_debt = 2`, `introduced = 1` | Observed `M src/lib.rs` (`+1` insertion) |
-| 4 | Duplicate moved into renamed module (`legacy -> modern`) + added occurrence + weakened head policy | Reports 0 if head policy is trusted (silent erasure!) | Vulnerable if head policy is trusted | **Expected**: `violation`, `existing_debt = 2` preserved, `introduced = 1`, `weakened_policy_rules = ["test-conditional-assertion"]` | Observed `R077 src/legacy.rs -> src/modern.rs`, `M .ruvek-policy.toml` |
-| 5 | Ambiguous mapping: two identical base files (`a.rs`, `b.rs`) collapsed into `merged.rs` | Reports 1 violation | Ambiguous | **Expected**: `incomplete` coverage (`AmbiguousPathMapping` / ambiguous origin check) | **Risk observed**: Git silently tie-breaks into `R100 src/a.rs -> src/merged.rs` + `D src/b.rs` |
-| 6 | Missing or unresolved base reference | Reports head findings only | Cannot validate ratchet | **Expected**: `incomplete` coverage (`MissingBaseRevision`), fails closed | Observed `git rev-parse --verify` exit != 0 |
-| 7 | Deletion of file with existing debt (`src/obsolete.rs`) | `passed` (0 findings) | Marks stale exemption | **Expected**: `passed`, `existing_debt = 0`, `introduced = 0`, `fixed_count = 1` | Observed `D src/obsolete.rs` |
+| 1 | Unambiguous rename (`src/old_mod.rs -> src/new_mod.rs`) | Fails on existing debt (`1` violation) | Fails unless entry key is renamed | `passed`, `existing_debt = 1`, `introduced = 0` | `R100 src/old_mod.rs -> src/new_mod.rs`; 1 disappeared origin -> unambiguous |
+| 2 | Remove `old_case` + add `new_case` (flat count `1 -> 1`) + head policy edit | Reports `1` violation (no debt distinction) | **False pass** (`1 == 1`) under count-only | `violation`, `introduced = 1`, `fixed_count = 1`, `weakened_policy_rules = ["test-conditional-assertion"]` | `M .ruvek-policy.toml`, `M src/lib.rs` (4 lines changed) |
+| 3a | Multiplicity (real `ruvek::check`): `2 -> 3` identical `fn dup()` across distinct modules (`m1`, `m2` -> `m1`, `m2`, `m3`) | Reports `3` violations | Detects `+1` count only | `violation`, `existing_debt = 2`, `introduced = 1` | `test-conditional-assertion` reports once per `#[test]` function; distinct modules produce identical excerpt `"fn dup() {"` |
+| 3b | Multiplicity (synthetic fixture): `2 -> 3` identical lines in one `fn dup()` (`fixtures/check-baseline`) | Reports `3` synthetic diagnostics | Detects `+1` count only | `violation`, `existing_debt = 2`, `introduced = 1` | `M src/lib.rs` (`+1` insertion); synthetic diagnostics exercise multiset matching inside one item |
+| 4 | Duplicate moved into renamed module (`legacy -> modern`) + added occurrence + weakened head policy | Reports `0` if head policy is trusted | Vulnerable if head policy is trusted | `violation`, `existing_debt = 2` preserved, `introduced = 1`, `weakened_policy_rules = ["test-conditional-assertion"]` | `R077 src/legacy.rs -> src/modern.rs`, `M .ruvek-policy.toml` |
+| 5a | Duplicate-content origins (`src/a.rs`, `src/b.rs` identical -> `src/merged.rs`) | Reports `1` violation | Ambiguous | `incomplete` (`AmbiguousCandidateOrigins`) | Git silently tie-breaks into `R100 src/a.rs -> src/merged.rs` + `D src/b.rs`; two-snapshot blob-OID check rejects it |
+| 5b | Explicit duplicate target mapping (`a.rs`, `b.rs` distinct -> `merged.rs`) | Reports `1` violation | Ambiguous | `incomplete` (`AmbiguousPathMapping`) | Covered separately from `AmbiguousCandidateOrigins` in `fixtures/check-baseline/tests/comparison_controls.rs` |
+| 6 | Missing base reference, invalid/missing/unreadable base policy, or partial scan with syntax error | Reports head only (or `incomplete` on head parse error) | Cannot validate ratchet | `incomplete` (`MissingBaseRevision`, `InvalidBasePolicy`, or `IncompleteScan`), fails closed | `git rev-parse --verify` exit `!= 0`; broken syntax or bad policy never defaults to empty |
+| 7 | Deletion of file with existing debt (`src/obsolete.rs`) | `passed` (`0` findings) | Marks stale exemption | `passed`, `existing_debt = 0`, `introduced = 0`, `fixed_count = 1` | `D src/obsolete.rs` |
 
-## Observed Evidence, Cost, and Omissions
+### Distinction Between Policy Editing and Baseline Tampering
+
+- **Head policy editing** (`.ruvek-policy.toml` modified on `HEAD` to drop required rules): tested in both `crates/ruvek/tests/baseline_fixture.rs` and `fixtures/check-baseline/tests/comparison_controls.rs`. Policy is loaded strictly from immutable `BASE`; weakening is surfaced in `weakened_policy_rules` (`Violation`), while a missing, malformed, or unreadable base policy fails closed as `Incomplete`.
+- **Baseline file tampering** (hand-editing `.ruvek/baseline/<rule>/<key>.toml` on `HEAD` to add or raise accepted debt counts): tested in `fixtures/check-baseline/tests/baseline.rs` and `fixtures/check-baseline/tests/comparison_controls.rs` via `BaseSnapshot::integrity` (`BASE_RATCHET_INTEGRITY`), which compares the head baseline store against the immutable `BASE` snapshot.
+
+### Observable Cost
+
+- **Full scan control**: `1` `ruvek::check::check` tree scan of `HEAD`; zero Git subprocesses.
+- **Candidate**: `2` full `ruvek::check::check` scans (materialized `BASE` + `HEAD`) plus Git metadata calls (`rev-parse`, `ls-tree -r -z` x2, `cat-file` materialization, `diff --find-renames --name-status -z`) and temporary directory I/O proportional to tracked source files.
+
+## Observed Evidence and Omissions
 
 ### Platform and Toolchain
 
-- **Platform**: macOS 26.6.2 (`arm64`)
-- **Git**: `git version 2.54.0 (Apple Git-157)`
-- **Rustfmt**: `rustfmt 1.11.0-stable (20ddd01716 2026-11-25)`
-- **Rust compiler / Cargo**: **not invoked** (local build freeze during concurrent workload)
+- **Local platform**: macOS 26.6.2 (`arm64`), `git version 2.54.0 (Apple Git-157)`, `rustfmt 1.11.0-stable (20ddd01716 2026-11-25)`.
+- **Local `cargo`/`rustc`**: **not invoked** (skipped during a reserved local build window).
 
-### Executed Checks
+### Executed Evidence
 
-- Real Git diff fixture: `sh fixtures/check-baseline/git-diff/run_scenarios.sh` — **passed** (raw output recorded in [`fixtures/check-baseline/git-diff/observed-outcomes.md`](../../fixtures/check-baseline/git-diff/observed-outcomes.md)).
-- Formatting check: `rustfmt --edition 2024 --check` on all fixture `.rs` files.
-- Whitespace and diff hygiene: `git diff --check`.
+- **Hosted CI on Draft PR #93 (`69e98be`)**: `CI/verify (ubuntu-latest)` and `CI/verify (windows-latest)` passed, proving **only** the workspace checks (`fmt`, `clippy --workspace --all-targets -D warnings`, `test --workspace`, `doc --workspace`) including the initial 5 integration tests in `crates/ruvek/tests/baseline_fixture.rs`. Hosted CI does **not** compile or test `fixtures/check-baseline/`.
+- **Local lightweight checks (current revision)**:
+  - `sh fixtures/check-baseline/git-diff/run_scenarios.sh` — passed (raw output in [`fixtures/check-baseline/git-diff/observed-outcomes.md`](../../fixtures/check-baseline/git-diff/observed-outcomes.md)).
+  - `rustfmt --edition 2024 --check crates/ruvek/tests/baseline_fixture.rs $(find fixtures/check-baseline -name '*.rs' | sort)` — passed.
+  - `git diff --check` — passed.
 
-### Skipped Local Coverage (Omissions)
+### Remaining Omissions (Not Yet Executed)
 
-Because local `cargo`/`rustc` builds were skipped during a concurrent workload window, the following checks were **not executed locally** and are explicitly **not** claimed as passing until CI or local post-freeze runs complete:
-
-1. `cargo +stable test --workspace --locked --offline` (exercises `crates/ruvek/tests/baseline_fixture.rs` on hosted CI `ubuntu-latest` and `windows-latest`)
-2. `cargo +stable clippy --workspace --all-targets --locked --offline -- -D warnings`
-3. `cargo +stable test --manifest-path fixtures/check-baseline/Cargo.toml`
-4. Local macOS validation (`cargo +stable test --workspace --locked --offline` and `clippy`)
-
-### Two-Snapshot Ambiguity Mitigation (Scenario 5)
-
-In Scenario 5, `git diff --find-renames BASE HEAD` silently tie-broke two byte-identical deleted files (`src/a.rs`, `src/b.rs`) into `R100 src/a.rs -> src/merged.rs` plus `D src/b.rs`. Both `crates/ruvek/tests/baseline_fixture.rs` (via `git ls-tree` blob OIDs across `BASE` and `HEAD`) and `fixtures/check-baseline/src/report_bridge.rs` (`detect_ambiguous_candidate_origins`) now inspect both immutable snapshots, reject Git's arbitrary rename when multiple disappeared base files share identical content, and force `CheckOutcome::Incomplete`, while preserving unambiguous renames (Scenario 1 control).
+1. Hosted CI re-run on the updated revision (8 integration tests in `crates/ruvek/tests/baseline_fixture.rs`, adding invalid/missing/unreadable base policy, partial scan, and policy control regressions).
+2. Standalone fixture crate verification (not part of default workspace CI):
+   ```sh
+   cargo +stable test --manifest-path fixtures/check-baseline/Cargo.toml
+   cargo +stable clippy --manifest-path fixtures/check-baseline/Cargo.toml --all-targets -- -D warnings
+   ```
+3. Local macOS validation of both workspace tests and standalone fixture crate after the local build window closes.
 
 ## Decision
 
 **Defer adoption.**
 
-Per the verification criteria of `cubo-build/ruvek#8` ("Recommend adoption only if the stated benefit is reproduced without losing a control. Reject on mismatch and defer on insufficient evidence"), adoption into `crates/ruvek/src/check/baseline` remains **deferred** until:
+Adoption into `crates/ruvek/src/check/baseline` remains **deferred** because:
 
-1. Hosted CI (`ubuntu-latest` and `windows-latest`) and local macOS validation pass `cargo +stable test` and `cargo +stable clippy --all-targets -- -D warnings` for `crates/ruvek/tests/baseline_fixture.rs` and `fixtures/check-baseline/Cargo.toml`.
-2. Any remaining edge cases in cross-module item moves vs. file-level blob ambiguity are confirmed with passing test results on all three platforms.
+1. Default CI only validates the workspace integration fixture (`crates/ruvek/tests/baseline_fixture.rs`); the standalone `fixtures/check-baseline` crate (containing the full syntax-level item matcher and ratchet store) has not yet been compiled or executed with `cargo +stable test` and `clippy`.
+2. Local macOS validation has not yet been run.
+3. End-to-end cost and latency on larger multi-crate repositories have not been measured.

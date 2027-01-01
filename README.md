@@ -18,7 +18,7 @@ The planned Rust SDK will expose the same operations as the CLI. Projects will b
 
 Run `ruvek check [DIRECTORY]` to scan Rust sources recursively. The default is the current directory. The scan excludes `.git`, `target`, `fixtures`, `testdata`, `test-data`, and symbolic links.
 
-The rule reports a syntactic path that can finish without a recognized assertion in supported `if` and `if let` shapes in native `#[test]` functions. It considers one unresolved branch choice and models explicit unit returns and simple `Result` returns. Supported `if let` patterns use `Some`, `Ok`, or `Err` with a wildcard, a plain binding, or a binding constrained to a boolean literal.
+The rule reports a syntactic path that can finish without a recognized assertion in supported `if` and `if let` shapes in native `#[test]` functions. It considers one unresolved branch choice and models explicit unit returns and simple `Result` returns. Supported `if let` patterns use `Some`, `Ok`, or `Err` with a wildcard, a plain binding, or a binding constrained to a boolean literal. The rule recognizes simple calls and immutable locals initialized by such calls as possible scrutinees, leaving constructor results outside this case.
 
 The rule skips expected panics and paths that require analysis of unsupported syntax. Its scope excludes match expressions, loops, callbacks, macro expansion, name resolution, and the behavior of called functions. A clean scan covers only this rule and its supported shapes.
 

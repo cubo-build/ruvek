@@ -5,11 +5,11 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{Kind, Report};
+use super::{CheckReport, Kind};
 
 const EXCLUDED: &[&str] = &[".git", "target", "fixtures", "testdata", "test-data"];
 
-pub(super) fn discover(root: &Path, report: &mut Report) -> Vec<PathBuf> {
+pub(super) fn discover(root: &Path, report: &mut CheckReport) -> Vec<PathBuf> {
     if let Err(error) = validate_root(root) {
         report.record(root, None, Kind::Discovery, error.to_string());
         return Vec::new();

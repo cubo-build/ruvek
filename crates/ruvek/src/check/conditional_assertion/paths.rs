@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use syn::{Block, Expr, Lit, Macro, Pat, Stmt, Token, punctuated::Punctuated};
+use syn::{Block, Expr, Lit, Macro, Pat, Stmt};
 
 use super::{matches_path, peel_expr};
 
@@ -42,11 +42,19 @@ impl Flow {
 enum Value {
     Discard,
     TestResult,
+    Initializer,
+}
+
+#[derive(Clone, Copy)]
+enum LocalValue {
+    Unknown,
+    Bool(bool),
+    Call,
 }
 
 pub(super) struct Paths<'ast> {
     returns: Value,
-    literals: Vec<(&'ast syn::Ident, Option<bool>)>,
+    locals: Vec<(&'ast syn::Ident, LocalValue)>,
     forked: bool,
     assertion: bool,
 }
@@ -59,7 +67,7 @@ impl<'ast> Paths<'ast> {
             } else {
                 Value::Discard
             },
-            literals: Vec::new(),
+            locals: Vec::new(),
             forked: false,
             assertion: false,
         }
@@ -71,7 +79,7 @@ impl<'ast> Paths<'ast> {
     }
 
     fn block(&mut self, block: &'ast Block, value: Value) -> Flow {
-        let boundary = self.literals.len();
+        let boundary = self.locals.len();
         let mut flow = Flow::next();
         let mut statements = block.stmts.iter().peekable();
         while let Some(statement) = statements.next() {
@@ -89,7 +97,7 @@ impl<'ast> Paths<'ast> {
         if value == Value::TestResult && !matches!(block.stmts.last(), Some(Stmt::Expr(_, None))) {
             flow = flow.then(Flow::default);
         }
-        self.literals.truncate(boundary);
+        self.locals.truncate(boundary);
         flow
     }
 
@@ -101,11 +109,12 @@ impl<'ast> Paths<'ast> {
             && binding.subpat.is_none()
             && let Some(init) = &local.init
             && init.diverge.is_none()
-            && guard(&init.expr)
         {
-            self.literals
-                .push((&binding.ident, self.boolean(&init.expr)));
-            Flow::next()
+            self.expr(&init.expr, Value::Initializer).then(|| {
+                let value = self.local_value(&init.expr);
+                self.locals.push((&binding.ident, value));
+                Flow::next()
+            })
         } else {
             Flow::default()
         }
@@ -130,17 +139,23 @@ impl<'ast> Paths<'ast> {
                 Flow::next()
             }
             Expr::Tuple(tuple)
-                if value == Value::Discard && tuple.attrs.is_empty() && tuple.elems.is_empty() =>
+                if value != Value::TestResult
+                    && tuple.attrs.is_empty()
+                    && tuple.elems.is_empty() =>
             {
                 Flow::next()
             }
+            expr if value == Value::Initializer && guard(expr) => Flow::next(),
             _ => Flow::default(),
         }
     }
 
     fn if_expr(&mut self, node: &'ast syn::ExprIf, value: Value) -> Flow {
         let mut binding = Binding::Unnamed;
-        let condition = self.boolean(&node.cond);
+        let condition = match self.local_value(&node.cond) {
+            LocalValue::Bool(value) => Some(value),
+            _ => None,
+        };
         if condition.is_none() {
             // One unresolved choice avoids combining incompatible branch assumptions.
             if self.forked {
@@ -148,7 +163,8 @@ impl<'ast> Paths<'ast> {
             }
             match peel_expr(&node.cond) {
                 Expr::Let(test) => {
-                    let Some(pattern_binding) = if_let_binding(test) else {
+                    let Some(pattern_binding) = if_let_binding(test, self.local_value(&test.expr))
+                    else {
                         return Flow::default();
                     };
                     binding = pattern_binding;
@@ -161,12 +177,12 @@ impl<'ast> Paths<'ast> {
 
         let mut flow = Flow::default();
         if condition != Some(false) {
-            let boundary = self.literals.len();
+            let boundary = self.locals.len();
             if let Binding::Named(name, literal) = binding {
-                self.literals.push((name, literal));
+                self.locals.push((name, literal));
             }
             flow = self.block(&node.then_branch, value);
-            self.literals.truncate(boundary);
+            self.locals.truncate(boundary);
         }
         if condition != Some(true) {
             let otherwise = match &node.else_branch {
@@ -179,21 +195,19 @@ impl<'ast> Paths<'ast> {
         flow
     }
 
-    fn boolean(&self, expr: &Expr) -> Option<bool> {
+    fn local_value(&self, expr: &Expr) -> LocalValue {
         match peel_expr(expr) {
             Expr::Lit(literal) if literal.attrs.is_empty() => match &literal.lit {
-                Lit::Bool(value) => Some(value.value),
-                _ => None,
+                Lit::Bool(value) => LocalValue::Bool(value.value),
+                _ => LocalValue::Unknown,
             },
-            Expr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => {
-                let name = path.path.get_ident()?;
-                self.literals
-                    .iter()
-                    .rev()
-                    .find(|(ident, _)| *ident == name)?
-                    .1
-            }
-            _ => None,
+            Expr::Path(path) if path.attrs.is_empty() && path.qself.is_none() => path
+                .path
+                .get_ident()
+                .and_then(|name| self.locals.iter().rev().find(|(ident, _)| *ident == name))
+                .map_or(LocalValue::Unknown, |(_, value)| *value),
+            Expr::Call(call) if opaque_call(call) => LocalValue::Call,
+            _ => LocalValue::Unknown,
         }
     }
 
@@ -208,7 +222,6 @@ impl<'ast> Paths<'ast> {
         };
         if matches_path(&mac.path, &[&name], &[&name])
             && matches!(name.as_str(), "assert" | "assert_eq" | "assert_ne")
-            && !status_only(mac, &name)
         {
             self.assertion = true;
         }
@@ -249,17 +262,22 @@ fn guard(expr: &Expr) -> bool {
 
 enum Binding<'ast> {
     Unnamed,
-    Named(&'ast syn::Ident, Option<bool>),
+    Named(&'ast syn::Ident, LocalValue),
 }
 
-fn if_let_binding(test: &syn::ExprLet) -> Option<Binding<'_>> {
+const VARIANTS: &[&str] = &["Some", "Ok", "Err", "None"];
+
+fn opaque_call(call: &syn::ExprCall) -> bool {
+    matches!(peel_expr(&call.func), Expr::Path(callee)
+        if callee.path.segments.last().is_some_and(|part|
+            !VARIANTS.iter().any(|name| part.ident == *name)))
+        && call.attrs.is_empty()
+        && leaf(&call.func)
+        && call.args.iter().all(leaf)
+}
+
+fn if_let_binding(test: &syn::ExprLet, value: LocalValue) -> Option<Binding<'_>> {
     let Pat::TupleStruct(pattern) = &*test.pat else {
-        return None;
-    };
-    let Expr::Call(call) = peel_expr(&test.expr) else {
-        return None;
-    };
-    let Expr::Path(callee) = peel_expr(&call.func) else {
         return None;
     };
     if !test.attrs.is_empty()
@@ -269,14 +287,7 @@ fn if_let_binding(test: &syn::ExprLet) -> Option<Binding<'_>> {
         || !["Some", "Ok", "Err"]
             .iter()
             .any(|name| pattern.path.is_ident(name))
-        || ["Some", "Ok", "Err"].iter().any(|name| {
-            callee
-                .path
-                .segments
-                .last()
-                .is_some_and(|part| part.ident == *name)
-        })
-        || !guard(&test.expr)
+        || !matches!(value, LocalValue::Call)
     {
         return None;
     }
@@ -289,10 +300,10 @@ fn if_let_binding(test: &syn::ExprLet) -> Option<Binding<'_>> {
                 && binding.mutability.is_none() =>
         {
             let literal = match &binding.subpat {
-                None => None,
+                None => LocalValue::Unknown,
                 Some((_, pattern)) => match pattern.as_ref() {
                     Pat::Lit(lit) if lit.attrs.is_empty() => match &lit.lit {
-                        Lit::Bool(value) => Some(value.value),
+                        Lit::Bool(value) => LocalValue::Bool(value.value),
                         _ => return None,
                     },
                     _ => return None,
@@ -302,19 +313,4 @@ fn if_let_binding(test: &syn::ExprLet) -> Option<Binding<'_>> {
         }
         _ => None,
     }
-}
-
-fn status_only(mac: &Macro, name: &str) -> bool {
-    name == "assert"
-        && mac
-            .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
-            .is_ok_and(|args| {
-                matches!(args.first().map(peel_expr), Some(Expr::MethodCall(call))
-                    if call.args.is_empty()
-                    && matches!(call.method.to_string().as_str(), "is_ok" | "is_some" | "is_err"))
-                    || matches!(args.first().map(peel_expr), Some(Expr::Unary(node))
-                        if matches!(node.op, syn::UnOp::Not(_))
-                        && matches!(peel_expr(&node.expr), Expr::MethodCall(call)
-                            if call.args.is_empty() && call.method == "is_empty"))
-            })
 }

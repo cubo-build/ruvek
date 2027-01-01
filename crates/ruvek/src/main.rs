@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 
-mod check;
+use ruvek::{CheckOutcome, CheckReport, check};
 
 const USAGE: &str = "Usage: ruvek check [DIRECTORY]";
 const CHECK_HELP: &str = "\
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
                     println!("{USAGE}\n\n{CHECK_HELP}");
                     ExitCode::SUCCESS
                 }
-                (directory, None) => check::run(directory.map_or(Path::new("."), Path::new)),
+                (directory, None) => render(&check(directory.map_or(Path::new("."), Path::new))),
                 _ => usage_error(),
             }
         }
@@ -36,6 +36,35 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => usage_error(),
+    }
+}
+
+fn render(report: &CheckReport) -> ExitCode {
+    let rule = report.rule();
+    for diagnostic in report.diagnostics() {
+        let status = if diagnostic.is_violation() {
+            "violation"
+        } else {
+            "incomplete"
+        };
+        let path = diagnostic.path().display();
+        let location = diagnostic.position().map_or_else(
+            || path.to_string(),
+            |(line, column)| format!("{path}:{line}:{column}"),
+        );
+        eprintln!("{status} [{rule}] {location} — {}", diagnostic.message());
+        eprintln!("  action: {}", diagnostic.action());
+    }
+    match report.outcome() {
+        CheckOutcome::Passed => {
+            println!(
+                "passed [{rule}] — examined {} Rust source file(s)",
+                report.examined()
+            );
+            ExitCode::SUCCESS
+        }
+        CheckOutcome::Violation => ExitCode::from(1),
+        CheckOutcome::Incomplete => ExitCode::from(2),
     }
 }
 

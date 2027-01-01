@@ -83,8 +83,8 @@ fn reports_and_orders_paths_with_a_successful_assertion_bypass() {
     assert_eq!(
         stderr(&output),
         format!(
-            "{HEADLINE} a.rs:3 — test can pass without running an assertion\n{ACTION}\n\
-             {HEADLINE} z.rs:3 — test can pass without running an assertion\n{ACTION}\n"
+            "{HEADLINE} a.rs:3:4 — test can pass without running an assertion\n{ACTION}\n\
+             {HEADLINE} z.rs:3:4 — test can pass without running an assertion\n{ACTION}\n"
         )
     );
     assert_eq!(output.stderr, project.check().stderr);
@@ -187,11 +187,6 @@ fn invoked_closure() {
 #[test]
 fn deferred_future() {
     let _unused = async { if ready() { assert_eq!(2 + 2, 4); } };
-}
-
-#[test]
-fn status_only() {
-    if ready() { assert!(std::env::var_os("VALUE").is_some()); }
 }
 
 #[test]
@@ -473,6 +468,122 @@ fn skips_windows_directory_symlinks_when_available() {
     assert_eq!(scan.status.code(), Some(0), "{scan:?}");
     assert_eq!(stdout(&scan), PASSED);
     assert_eq!(explicit.status.code(), Some(2), "{explicit:?}");
+}
+
+#[test]
+fn reports_conditional_status_assertion() {
+    let project = Project::new();
+    project.write(
+        "status.rs",
+        r#"
+#[test]
+fn status() {
+    let value = std::env::var_os("VALUE");
+    if value.is_some() { assert!(value.is_some()); }
+}
+"#,
+    );
+    let output = project.check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr(&output).contains(&format!("{HEADLINE} status.rs:3")));
+}
+
+#[test]
+fn reports_if_let_bypass_on_a_local_call_result() {
+    let project = Project::new();
+    project.write(
+        "call_result.rs",
+        r#"
+fn read() -> Option<usize> { std::env::var_os("VALUE").map(|_| 2) }
+
+#[test]
+fn local_scrutinee() {
+    let value = read();
+    if let Some(x) = value { assert_eq!(x, 2); }
+}
+"#,
+    );
+    let output = project.check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr(&output).contains(&format!("{HEADLINE} call_result.rs:5")));
+}
+
+#[test]
+fn conserves_constructor_and_assertion_controls_after_a_violation() {
+    let project = Project::new();
+    let control = r#"
+fn read() -> Option<usize> { std::env::var_os("VALUE").map(|_| 2) }
+
+#[test]
+fn constructor_is_not_an_opaque_call() {
+    let value = Some(2);
+    if let Some(x) = value { assert_eq!(x, 2); }
+}
+
+#[test]
+fn constructor_shadow_replaces_call_origin() {
+    let _value = read();
+    {
+        let _value = Some(2);
+        if let Some(x) = _value { assert!(x <= 2); }
+    }
+}
+
+#[test]
+fn both_arms_assert() {
+    let value = read();
+    if let Some(x) = value { assert_eq!(x, 2); } else { assert!(value.is_none()); }
+}
+
+#[test]
+fn assertion_after_conditional_is_unconditional() {
+    let value = read();
+    if value.is_some() { assert!(value.is_some()); }
+    assert!(value.is_none() || value == Some(2));
+}
+
+#[test]
+fn initializer_panic_is_not_success() {
+    let flag = if read().is_some() { panic!(); } else { true };
+    assert!(flag);
+}
+"#;
+    project.write("control.rs", control);
+    let before = project.check();
+    assert_eq!(before.status.code(), Some(0), "{before:?}");
+    project.write("control.rs", BYPASS);
+    assert_eq!(project.check().status.code(), Some(1));
+    project.write("control.rs", control);
+    let output = project.check();
+    assert_eq!(output.status, before.status, "{output:?}");
+    assert_eq!(output.stdout, before.stdout);
+    assert_eq!(output.stderr, before.stderr);
+    assert_eq!(stdout(&output), PASSED);
+}
+
+#[test]
+fn reports_early_success_inside_initializer() {
+    let project = Project::new();
+    project.write(
+        "initializer.rs",
+        r#"
+#[test]
+fn unit() {
+    let flag = if std::env::var_os("VALUE").is_some() { return; } else { true };
+    assert!(flag);
+}
+
+#[test]
+fn result() -> Result<(), &'static str> {
+    let flag = if std::env::var_os("VALUE").is_some() { return Ok(()); } else { true };
+    assert!(flag);
+    Ok(())
+}
+"#,
+    );
+    let output = project.check();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stderr(&output).matches(HEADLINE).count(), 2, "{output:?}");
 }
 
 #[test]

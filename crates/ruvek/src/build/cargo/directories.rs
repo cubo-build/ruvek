@@ -1,0 +1,82 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::{Error, json};
+
+pub(super) struct Workspace {
+    pub(super) root: PathBuf,
+    pub(super) target_dir: PathBuf,
+}
+
+impl Workspace {
+    pub(super) fn discover(mut command: Command, args: &[&OsStr]) -> Result<Self, Error> {
+        command
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .args(args);
+        let output = super::probe(command, "metadata")?;
+        let data = std::str::from_utf8(&output)
+            .ok()
+            .and_then(json::parse)
+            .filter(|value| value.field("version").and_then(json::JsonValue::as_u64) == Some(1))
+            .ok_or(Error::InvalidMetadata)?;
+        let path = |name| {
+            data.field(name)?
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        Ok(Self {
+            root: path("workspace_root").ok_or(Error::InvalidMetadata)?,
+            target_dir: path("target_directory").ok_or(Error::InvalidMetadata)?,
+        })
+    }
+}
+
+pub(super) fn locate_manifest(mut command: Command) -> Result<PathBuf, Error> {
+    command.arg("locate-project");
+    let output = super::probe(command, "locate-project")?;
+    let data = std::str::from_utf8(&output).ok().and_then(json::parse);
+    data.as_ref()
+        .and_then(|data| data.field("root"))
+        .and_then(json::JsonValue::as_str)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or(Error::InvalidMetadata)
+}
+
+pub(super) fn check_target_overrides(choices: &[(&str, PathBuf)]) -> Result<(), Error> {
+    if let Some(((first, path), rest)) = choices.split_first() {
+        let identity = path_identity(path);
+        for (other, other_path) in rest {
+            if identity != path_identity(other_path) {
+                return Err(Error::ConflictingTarget(format!(
+                    "{first} ({}) and {other} ({}) disagree; use one target directory",
+                    path.display(),
+                    other_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn path_identity(path: &Path) -> PathBuf {
+    // New targets may not exist yet. Resolve symlinks in the existing prefix.
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let mut prefix = path_identity(parent);
+    match path.components().next_back() {
+        Some(std::path::Component::ParentDir) => {
+            prefix.pop();
+        }
+        Some(std::path::Component::Normal(name)) => prefix.push(name),
+        _ => {}
+    }
+    prefix
+}

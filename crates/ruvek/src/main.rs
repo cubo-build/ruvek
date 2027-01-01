@@ -1,10 +1,13 @@
+mod cargo_cli;
+
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 
 use ruvek::{CheckOutcome, CheckReport, check};
 
-const USAGE: &str = "Usage: ruvek check [DIRECTORY]";
+const USAGE: &str =
+    "Usage: ruvek check [DIRECTORY]\n       ruvek cargo [--] <check|test|build> [CARGO_ARGS...]";
 const CHECK_HELP: &str = "\
 Scan Rust source files in DIRECTORY (default: current directory).
 Check for assertion bypasses in supported if and if let shapes in native #[test] functions.
@@ -20,6 +23,7 @@ Exit codes:
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref() {
+        Some(command) if command == OsStr::new("cargo") => cargo_cli::run(args),
         Some(command) if command == OsStr::new("check") => {
             let directory = args.next();
             match (directory.as_deref(), args.next()) {

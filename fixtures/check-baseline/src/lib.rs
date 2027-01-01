@@ -320,6 +320,10 @@ impl Host {
         fs::remove_file(path)
     }
 
+    pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
     pub fn remove_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
         fs::remove_dir_all(path)
     }

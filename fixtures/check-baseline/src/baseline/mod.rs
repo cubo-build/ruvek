@@ -43,7 +43,6 @@ pub use base::{
     BASE_RATCHET_INTEGRITY, BaseLoader, BaseSnapshot, InMemoryBaseLoader, STALE_EXEMPTIONS,
     stale_exemptions,
 };
-pub(crate) use entry::valid_rule_id;
 pub use entry::{BaselineDiff, BaselineEntry};
 pub use error::BaselineError;
 pub use fs_store::{BASELINE_DIR, FsBaselineStore};

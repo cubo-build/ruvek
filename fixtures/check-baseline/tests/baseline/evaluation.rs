@@ -1,4 +1,4 @@
-use ruvek_baseline_fixture::{Finding, Location, Preset, RuleMetadata, Severity};
+use ruvek_baseline_fixture::{FILE_READ_ERROR, Finding, Location};
 
 use super::{Baseline, InMemoryBaselineStore, frozen, panics, rendered, soup};
 
@@ -30,14 +30,8 @@ fn baselined_debt_is_accepted() {
 
 #[test]
 fn a_file_read_diagnostic_cannot_be_baselined() {
-    let metadata = RuleMetadata::new(
-        "core-file-read-error",
-        "Make the file readable.",
-        Severity::Warning,
-        Preset::Recommended,
-    );
     let findings = [Finding::new(
-        &metadata,
+        &FILE_READ_ERROR,
         Location::new("src/a.rs", 1, 1),
         "cannot read file: permission denied",
     )];
@@ -50,14 +44,8 @@ fn a_file_read_diagnostic_cannot_be_baselined() {
 
 #[test]
 fn unreadable_paths_keep_their_baseline_entries() {
-    let metadata = RuleMetadata::new(
-        "core-file-read-error",
-        "Make the file readable.",
-        Severity::Warning,
-        Preset::Recommended,
-    );
     let unreadable = Finding::new(
-        &metadata,
+        &FILE_READ_ERROR,
         Location::new("src/a.rs", 1, 1),
         "cannot read file: permission denied",
     );

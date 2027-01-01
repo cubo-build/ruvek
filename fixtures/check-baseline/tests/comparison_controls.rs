@@ -248,6 +248,72 @@ fn negative_remove_and_add_with_flat_count_still_blocks_even_with_head_baseline_
         decision.integrity_violations[0].rule_id(),
         BASE_RATCHET_INTEGRITY.id()
     );
+    assert!(
+        decision.integrity_violations[0]
+            .message()
+            .contains("raised from 1 to 2")
+    );
+}
+
+#[test]
+fn negative_head_only_added_baseline_entry_blocks_even_without_new_findings() {
+    let base = write_tree(
+        "tamper-add-base",
+        &[
+            ("Cargo.toml", "[package]\nname = \"fx\"\n"),
+            ("src/lib.rs", "fn clean() {}\n"),
+        ],
+    );
+    let head = write_tree(
+        "tamper-add-head",
+        &[
+            ("Cargo.toml", "[package]\nname = \"fx\"\n"),
+            ("src/lib.rs", "fn clean() {}\n"),
+        ],
+    );
+    let layout = BaseLayout::new("base-rev");
+    let base_rep = report("base-rev", 1, Vec::new());
+    let head_rep = report("head-rev", 1, Vec::new());
+
+    // Base has an empty baseline, while head hand-adds an unauthorized entry.
+    let empty_base_snapshot = BaseSnapshot::new("base-rev", Vec::<EntryFile>::new());
+    let added_finding = Finding::new(
+        &RULE_META,
+        Location::new("src/lib.rs", 1, 1),
+        "test can pass without running an assertion",
+    );
+    let tampered_head_baseline =
+        Baseline::initialize(InMemoryBaselineStore::new(), &[added_finding])
+            .expect("init tampered head baseline");
+
+    let (policy, head_rules) = strict_policy();
+    let decision = evaluate_against_base(
+        &policy,
+        &head_rules,
+        &layout,
+        base.path(),
+        Some(&base_rep),
+        head.path(),
+        &head_rep,
+        Some(&empty_base_snapshot),
+        Some(&tampered_head_baseline),
+        &RuleAliases::default(),
+        ruvek_baseline_fixture::test_host(),
+    );
+
+    assert_eq!(decision.outcome, ReportOutcome::Violation);
+    assert!(decision.complete);
+    assert!(decision.introduced.is_empty());
+    assert_eq!(decision.integrity_violations.len(), 1);
+    assert_eq!(
+        decision.integrity_violations[0].rule_id(),
+        BASE_RATCHET_INTEGRITY.id()
+    );
+    assert!(
+        decision.integrity_violations[0]
+            .message()
+            .contains("was added since `base-rev`")
+    );
 }
 
 #[test]

@@ -243,24 +243,37 @@ enum CoverageGap {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OccurrenceKey {
+    rule: String,
+    path: String,
+    enclosing_modules: Vec<String>,
+    excerpt: String,
+    message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OccurrenceRecord {
+    key: OccurrenceKey,
+    raw_path: String,
+    line: Option<usize>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ComparisonDecision {
     schema_version: u32,
+    base_revision: Option<String>,
+    head_revision: String,
     outcome: CheckOutcome,
     complete: bool,
     existing_debt: usize,
     introduced: usize,
     fixed_count: usize,
+    existing_records: Vec<OccurrenceRecord>,
+    introduced_records: Vec<OccurrenceRecord>,
+    unmatched_base_records: Vec<OccurrenceRecord>,
     weakened_policy_rules: Vec<String>,
     coverage_gaps: Vec<CoverageGap>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct OccurrenceKey {
-    rule: String,
-    path: String,
-    excerpt: String,
-    message: String,
 }
 
 fn wire_path(path: &Path) -> String {
@@ -348,12 +361,53 @@ fn detect_ambiguous_origins(
     gaps
 }
 
-fn report_keys(
+fn enclosing_modules(source: &str, target_line: usize) -> Vec<String> {
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut depth = 0usize;
+    for (idx, line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        if line_no == target_line {
+            return stack.into_iter().map(|(name, _)| name).collect();
+        }
+        let trimmed = line.trim();
+        let mod_rest = trimmed
+            .strip_prefix("pub mod ")
+            .or_else(|| trimmed.strip_prefix("mod "));
+        if let Some(rest) = mod_rest
+            && let Some((name, after)) = rest.split_once('{')
+        {
+            let name = name.trim();
+            if !name.is_empty() && !after.contains('}') {
+                stack.push((name.to_owned(), depth + 1));
+            }
+        }
+        for ch in line.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    while stack
+                        .last()
+                        .is_some_and(|(_, open_depth)| depth < *open_depth)
+                    {
+                        stack.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn report_records(
+    tree_root: &Path,
     report: &CheckReport,
     required_rules: &BTreeSet<String>,
     renames: Option<&BTreeMap<String, String>>,
-) -> BTreeMap<OccurrenceKey, usize> {
-    let mut counts = BTreeMap::new();
+) -> Vec<OccurrenceRecord> {
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut records = Vec::new();
     for diag in report.diagnostics() {
         if !diag.is_violation() || !required_rules.contains(diag.rule()) {
             continue;
@@ -362,19 +416,76 @@ fn report_keys(
         let mapped_path = renames
             .and_then(|map| map.get(&raw_path))
             .cloned()
-            .unwrap_or(raw_path);
+            .unwrap_or_else(|| raw_path.clone());
+        let line = diag.location().position().map(|(line, _)| line);
+        let modules = line.map_or_else(Vec::new, |target_line| {
+            let source = sources.entry(raw_path.clone()).or_insert_with(|| {
+                fs::read_to_string(tree_root.join(diag.location().path())).unwrap_or_default()
+            });
+            enclosing_modules(source, target_line)
+        });
         let excerpt = diag
             .excerpt()
             .map_or_else(String::new, |item| item.text().trim().to_owned());
         let key = OccurrenceKey {
             rule: diag.rule().to_owned(),
             path: mapped_path,
+            enclosing_modules: modules,
             excerpt,
             message: diag.message().to_owned(),
         };
-        *counts.entry(key).or_insert(0) += 1;
+        records.push(OccurrenceRecord {
+            key,
+            raw_path,
+            line,
+        });
     }
-    counts
+    records
+}
+
+fn evaluate_count_only_control(repo: &GitFixture, base_ref: &str, head_ref: &str) -> CheckOutcome {
+    let head_commit = repo
+        .resolve_commit(head_ref)
+        .expect("head revision must resolve");
+    let Some(base_commit) = repo.resolve_commit(base_ref) else {
+        return CheckOutcome::Incomplete;
+    };
+    let base_blobs = repo.snapshot_blobs(&base_commit);
+    let head_blobs = repo.snapshot_blobs(&head_commit);
+    let base_tree = repo.materialize_tree(&base_commit, &base_blobs);
+    let head_tree = repo.materialize_tree(&head_commit, &head_blobs);
+    let base_report = check(base_tree.path());
+    let head_report = check(head_tree.path());
+    if !base_report.is_complete() || !head_report.is_complete() {
+        return CheckOutcome::Incomplete;
+    }
+    let Ok(base_rules) = load_policy_rules(&base_tree.path().join(POLICY_FILE)) else {
+        return CheckOutcome::Incomplete;
+    };
+    let mut base_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for diag in base_report.diagnostics() {
+        if diag.is_violation() && base_rules.contains(diag.rule()) {
+            *base_counts
+                .entry((diag.rule().to_owned(), wire_path(diag.location().path())))
+                .or_insert(0) += 1;
+        }
+    }
+    let mut head_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for diag in head_report.diagnostics() {
+        if diag.is_violation() && base_rules.contains(diag.rule()) {
+            *head_counts
+                .entry((diag.rule().to_owned(), wire_path(diag.location().path())))
+                .or_insert(0) += 1;
+        }
+    }
+    let exceeded = head_counts
+        .iter()
+        .any(|(key, count)| *count > base_counts.get(key).copied().unwrap_or(0));
+    if exceeded {
+        CheckOutcome::Violation
+    } else {
+        CheckOutcome::Passed
+    }
 }
 
 fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> ComparisonDecision {
@@ -386,18 +497,25 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
     let head_report = check(head_tree.path());
 
     let Some(base_commit) = repo.resolve_commit(base_ref) else {
-        let introduced = head_report
+        let all_rules: BTreeSet<String> = head_report
             .diagnostics()
             .iter()
             .filter(|diag| diag.is_violation())
-            .count();
+            .map(|diag| diag.rule().to_owned())
+            .collect();
+        let introduced_records = report_records(head_tree.path(), &head_report, &all_rules, None);
         return ComparisonDecision {
             schema_version: head_report.schema_version(),
+            base_revision: None,
+            head_revision: head_commit,
             outcome: CheckOutcome::Incomplete,
             complete: false,
             existing_debt: 0,
-            introduced,
+            introduced: introduced_records.len(),
             fixed_count: 0,
+            existing_records: Vec::new(),
+            introduced_records,
+            unmatched_base_records: Vec::new(),
             weakened_policy_rules: Vec::new(),
             coverage_gaps: vec![CoverageGap::MissingBaseRevision],
         };
@@ -417,18 +535,26 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
         Ok(rules) => rules,
         Err(err) => {
             coverage_gaps.push(CoverageGap::InvalidBasePolicy(err));
-            let introduced = head_report
+            let all_rules: BTreeSet<String> = head_report
                 .diagnostics()
                 .iter()
                 .filter(|diag| diag.is_violation())
-                .count();
+                .map(|diag| diag.rule().to_owned())
+                .collect();
+            let introduced_records =
+                report_records(head_tree.path(), &head_report, &all_rules, None);
             return ComparisonDecision {
                 schema_version: head_report.schema_version(),
+                base_revision: Some(base_commit),
+                head_revision: head_commit,
                 outcome: CheckOutcome::Incomplete,
                 complete: false,
                 existing_debt: 0,
-                introduced,
+                introduced: introduced_records.len(),
                 fixed_count: 0,
+                existing_records: Vec::new(),
+                introduced_records,
+                unmatched_base_records: Vec::new(),
                 weakened_policy_rules: Vec::new(),
                 coverage_gaps,
             };
@@ -442,23 +568,47 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
         }
     };
 
-    // Always evaluate both snapshots under the protected base policy.
-    let base_counts = report_keys(&base_report, &base_rules, Some(&renames));
-    let head_counts = report_keys(&head_report, &base_rules, None);
+    // Always evaluate both snapshots under the protected base policy, preserving
+    // full records and both revisions.
+    let base_records = report_records(base_tree.path(), &base_report, &base_rules, Some(&renames));
+    let head_records = report_records(head_tree.path(), &head_report, &base_rules, None);
 
-    let mut existing_debt = 0;
-    let mut introduced = 0;
-    for (key, head_count) in &head_counts {
-        let base_count = base_counts.get(key).copied().unwrap_or(0);
-        let matched = (*head_count).min(base_count);
-        existing_debt += matched;
-        introduced += head_count - matched;
+    let mut base_buckets: BTreeMap<OccurrenceKey, Vec<OccurrenceRecord>> = BTreeMap::new();
+    for record in base_records {
+        base_buckets
+            .entry(record.key.clone())
+            .or_default()
+            .push(record);
     }
-    let mut fixed_count = 0;
-    for (key, base_count) in &base_counts {
-        let head_count = head_counts.get(key).copied().unwrap_or(0);
-        fixed_count += base_count.saturating_sub(head_count);
+    for bucket in base_buckets.values_mut() {
+        bucket.reverse();
     }
+
+    let mut existing_records = Vec::new();
+    let mut introduced_records = Vec::new();
+    for record in head_records {
+        if base_buckets
+            .get_mut(&record.key)
+            .and_then(Vec::pop)
+            .is_some()
+        {
+            existing_records.push(record);
+        } else {
+            introduced_records.push(record);
+        }
+    }
+    let mut unmatched_base_records: Vec<OccurrenceRecord> = base_buckets
+        .into_values()
+        .flat_map(|mut bucket| {
+            bucket.reverse();
+            bucket
+        })
+        .collect();
+    unmatched_base_records.sort_by(|a, b| a.key.cmp(&b.key));
+
+    let existing_debt = existing_records.len();
+    let introduced = introduced_records.len();
+    let fixed_count = unmatched_base_records.len();
 
     let complete = coverage_gaps.is_empty();
     let outcome = if !complete {
@@ -471,11 +621,16 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
 
     ComparisonDecision {
         schema_version: head_report.schema_version(),
+        base_revision: Some(base_commit),
+        head_revision: head_commit,
         outcome,
         complete,
         existing_debt,
         introduced,
         fixed_count,
+        existing_records,
+        introduced_records,
+        unmatched_base_records,
         weakened_policy_rules,
         coverage_gaps,
     }
@@ -709,4 +864,57 @@ fn valid_policy_control_passes_and_head_policy_change_blocks() {
     assert_eq!(weakened.existing_debt, 1);
     assert_eq!(weakened.introduced, 0);
     assert_eq!(weakened.weakened_policy_rules, vec![RULE_ID.to_owned()]);
+}
+
+#[test]
+fn moving_violation_from_m1_to_m2_with_flat_count_and_intact_policy_blocks() {
+    let repo = GitFixture::new("m1-to-m2-flat-swap");
+    repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         mod m1 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n\
+         mod m2 {\n    #[test]\n    fn dup() { assert!(true); }\n}\n",
+    );
+    let base = repo.commit("base m1 violation");
+
+    repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         mod m1 {\n    #[test]\n    fn dup() { assert!(true); }\n}\n\
+         mod m2 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n",
+    );
+    let head = repo.commit("head m2 violation");
+
+    // Control (count-only baseline) on identical inputs falsely passes (1 <= 1).
+    assert_eq!(
+        evaluate_count_only_control(&repo, &base, &head),
+        CheckOutcome::Passed
+    );
+
+    // Candidate distinguishes m1::dup from m2::dup, preserves both revisions
+    // and full records, and blocks even with intact policy and flat count.
+    let decision = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(decision.base_revision.as_deref(), Some(base.as_str()));
+    assert_eq!(decision.head_revision, head);
+    assert_eq!(decision.outcome, CheckOutcome::Violation);
+    assert!(decision.complete);
+    assert!(decision.weakened_policy_rules.is_empty());
+    assert_eq!(decision.existing_debt, 0);
+    assert_eq!(decision.introduced, 1);
+    assert_eq!(decision.fixed_count, 1);
+    assert!(decision.existing_records.is_empty());
+    assert_eq!(decision.introduced_records.len(), 1);
+    assert_eq!(
+        decision.introduced_records[0].key.enclosing_modules,
+        vec!["m2".to_owned()]
+    );
+    assert_eq!(decision.introduced_records[0].raw_path, "src/lib.rs");
+    assert_eq!(decision.introduced_records[0].line, Some(9));
+    assert_eq!(decision.unmatched_base_records.len(), 1);
+    assert_eq!(
+        decision.unmatched_base_records[0].key.enclosing_modules,
+        vec!["m1".to_owned()]
+    );
+    assert_eq!(decision.unmatched_base_records[0].raw_path, "src/lib.rs");
+    assert_eq!(decision.unmatched_base_records[0].line, Some(5));
 }

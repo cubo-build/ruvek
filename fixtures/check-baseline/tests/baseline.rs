@@ -1,3 +1,4 @@
+#[path = "baseline/evaluation.rs"]
 mod evaluation;
 
 use std::cell::RefCell;

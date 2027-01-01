@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg(feature = "check")]
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use ruvek::{CheckDiagnostic, CheckOutcome, check, check_roots};
+use ruvek::check::{
+    CheckDiagnostic, CheckErrorKind, CheckOutcome, CheckReport, check, check_roots,
+};
 
 const INCOMPLETE: &str = "incomplete [test-conditional-assertion]";
 
@@ -70,8 +74,20 @@ fn check_cmd() -> Command {
     command
 }
 
+fn stdout(output: &Output) -> &str {
+    std::str::from_utf8(&output.stdout).unwrap()
+}
+
 fn stderr(output: &Output) -> &str {
     std::str::from_utf8(&output.stderr).unwrap()
+}
+
+fn summary_stderr(report: &CheckReport, root: &Path) -> String {
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    report.write_summary(root, &mut out, &mut errors).unwrap();
+    assert!(out.is_empty());
+    String::from_utf8(errors).unwrap()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,8 +101,8 @@ fn diagnostic_keys(diagnostics: &[CheckDiagnostic]) -> Vec<DiagnosticKey> {
     diagnostics
         .iter()
         .map(|item| DiagnosticKey {
-            path: item.path().to_owned(),
-            position: item.position(),
+            path: item.location().path().to_owned(),
+            position: item.location().position(),
             is_violation: item.is_violation(),
         })
         .collect()
@@ -117,9 +133,9 @@ fn overlapping_and_alias_roots_deduplicate_and_preserve_order() {
     let child_first = check_roots([&alias_parent, &sub, root]);
 
     assert_eq!(parent_first.outcome(), CheckOutcome::Violation);
-    assert_eq!(parent_first.examined(), 3);
+    assert_eq!(parent_first.coverage().examined(), 3);
     assert_eq!(child_first.outcome(), CheckOutcome::Violation);
-    assert_eq!(child_first.examined(), 3);
+    assert_eq!(child_first.coverage().examined(), 3);
 
     let expected = vec![
         DiagnosticKey {
@@ -150,7 +166,7 @@ fn disjoint_roots_preserve_relative_display_names_in_reproducible_order() {
     let reversed = check_roots([&beta, &alpha]);
 
     assert_eq!(forward.outcome(), CheckOutcome::Violation);
-    assert_eq!(forward.examined(), 2);
+    assert_eq!(forward.coverage().examined(), 2);
     assert_eq!(
         diagnostic_keys(forward.diagnostics()),
         diagnostic_keys(reversed.diagnostics())
@@ -158,7 +174,7 @@ fn disjoint_roots_preserve_relative_display_names_in_reproducible_order() {
     let paths: Vec<PathBuf> = forward
         .diagnostics()
         .iter()
-        .map(|item| item.path().to_owned())
+        .map(|item| item.location().path().to_owned())
         .collect();
     assert_eq!(
         paths,
@@ -181,16 +197,33 @@ fn gitignored_and_excluded_requested_roots_identify_path_and_exit_two() {
     let ignored_nested = fixture.0.join("ignored").join("nested");
     let report = check(&ignored_nested);
     assert_eq!(report.outcome(), CheckOutcome::Incomplete);
-    assert_eq!(report.examined(), 0);
+    assert_eq!(report.coverage().examined(), 0);
+    assert_eq!(report.coverage().discovery_errors(), 1);
     assert_eq!(report.diagnostics().len(), 1);
-    assert_eq!(report.diagnostics()[0].path(), ignored_nested.as_path());
+    assert_eq!(report.diagnostics()[0].location().path(), Path::new("."));
+    assert_eq!(
+        report.diagnostics()[0].error_kind(),
+        Some(CheckErrorKind::Discovery)
+    );
     assert!(
         report.diagnostics()[0]
             .message()
             .contains("ignored by .gitignore")
     );
+    assert!(
+        summary_stderr(&report, &ignored_nested).contains(&ignored_nested.display().to_string())
+    );
+
+    let multi_report = check_roots([&ignored_nested]);
+    assert_eq!(multi_report.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(multi_report.coverage().discovery_errors(), 1);
+    assert_eq!(
+        multi_report.diagnostics()[0].location().path(),
+        ignored_nested.as_path()
+    );
 
     for rel in ["ignored", "ignored/nested", "target", "fixtures"] {
+        let expected_rel: PathBuf = Path::new(rel).components().collect();
         let output = check_cmd()
             .current_dir(&fixture.0)
             .arg(rel)
@@ -199,12 +232,27 @@ fn gitignored_and_excluded_requested_roots_identify_path_and_exit_two() {
         assert_eq!(output.status.code(), Some(2), "{rel}: {output:?}");
         assert!(stderr(&output).contains(INCOMPLETE), "{rel}: {output:?}");
         assert!(
+            stderr(&output).contains(&expected_rel.display().to_string()),
+            "{rel}: {output:?}"
+        );
+        assert!(
             stderr(&output).contains("Provide a readable directory"),
             "{rel}: {output:?}"
         );
         assert!(
             !stderr(&output).contains("no Rust source files were selected"),
             "{rel}: {output:?}"
+        );
+
+        let json_output = check_cmd()
+            .current_dir(&fixture.0)
+            .args(["--json", rel])
+            .output()
+            .unwrap();
+        assert_eq!(json_output.status.code(), Some(2), "{rel}: {json_output:?}");
+        assert!(
+            stdout(&json_output).contains(r#""error_category":"discovery""#),
+            "{rel}: {json_output:?}"
         );
     }
 
@@ -237,7 +285,7 @@ fn nested_gitignores_prune_excluded_files_and_keep_negated_matches() {
 
     let report = check(&fixture.0);
     assert_eq!(report.outcome(), CheckOutcome::Passed);
-    assert_eq!(report.examined(), 4);
+    assert_eq!(report.coverage().examined(), 4);
     assert!(report.diagnostics().is_empty());
 }
 
@@ -275,8 +323,17 @@ fn distinguishes_valid_empty_directory_from_failed_traversal() {
 
     let empty_report = check(&empty_dir);
     assert_eq!(empty_report.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(empty_report.coverage().selected(), 0);
+    assert_eq!(empty_report.coverage().discovery_errors(), 0);
     assert_eq!(empty_report.diagnostics().len(), 1);
-    assert_eq!(empty_report.diagnostics()[0].path(), empty_dir.as_path());
+    assert_eq!(
+        empty_report.diagnostics()[0].location().path(),
+        Path::new(".")
+    );
+    assert_eq!(
+        empty_report.diagnostics()[0].error_kind(),
+        Some(CheckErrorKind::Empty)
+    );
     assert_eq!(
         empty_report.diagnostics()[0].message(),
         "no Rust source files were selected"
@@ -285,28 +342,59 @@ fn distinguishes_valid_empty_directory_from_failed_traversal() {
         empty_report.diagnostics()[0].action(),
         "Choose a directory containing Rust source and retry."
     );
+    assert!(summary_stderr(&empty_report, &empty_dir).contains(&empty_dir.display().to_string()));
 
     let missing_report = check(&missing_dir);
     assert_eq!(missing_report.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(missing_report.coverage().discovery_errors(), 1);
     assert_eq!(missing_report.diagnostics().len(), 1);
     assert_eq!(
-        missing_report.diagnostics()[0].path(),
-        missing_dir.as_path()
+        missing_report.diagnostics()[0].location().path(),
+        Path::new(".")
+    );
+    assert_eq!(
+        missing_report.diagnostics()[0].error_kind(),
+        Some(CheckErrorKind::Discovery)
     );
     assert_eq!(
         missing_report.diagnostics()[0].action(),
         "Provide a readable directory and retry."
     );
+    assert!(
+        summary_stderr(&missing_report, &missing_dir).contains(&missing_dir.display().to_string())
+    );
 
     // Multi-root accounts for the empty requested root even when another root has files.
     let mixed = check_roots([&valid_dir, &empty_dir]);
     assert_eq!(mixed.outcome(), CheckOutcome::Incomplete);
-    assert_eq!(mixed.examined(), 1);
+    assert_eq!(mixed.coverage().examined(), 1);
+    assert_eq!(mixed.coverage().discovery_errors(), 0);
     assert_eq!(mixed.diagnostics().len(), 1);
-    assert_eq!(mixed.diagnostics()[0].path(), empty_dir.as_path());
+    assert_eq!(
+        mixed.diagnostics()[0].location().path(),
+        empty_dir.as_path()
+    );
+    assert_eq!(
+        mixed.diagnostics()[0].error_kind(),
+        Some(CheckErrorKind::Empty)
+    );
     assert_eq!(
         mixed.diagnostics()[0].message(),
         "no Rust source files were selected"
+    );
+
+    let mixed_missing = check_roots([&valid_dir, &missing_dir]);
+    assert_eq!(mixed_missing.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(mixed_missing.coverage().examined(), 1);
+    assert_eq!(mixed_missing.coverage().discovery_errors(), 1);
+    assert_eq!(mixed_missing.diagnostics().len(), 1);
+    assert_eq!(
+        mixed_missing.diagnostics()[0].location().path(),
+        missing_dir.as_path()
+    );
+    assert_eq!(
+        mixed_missing.diagnostics()[0].error_kind(),
+        Some(CheckErrorKind::Discovery)
     );
 }
 
@@ -337,7 +425,7 @@ fn symlink_loops_escapes_and_aliases_never_loop_escape_or_duplicate() {
     // Traversal skips all symlinks, does not follow symlinked .gitignore, and reports src/lib.rs once.
     let report = check(&fixture.0);
     assert_eq!(report.outcome(), CheckOutcome::Violation);
-    assert_eq!(report.examined(), 1);
+    assert_eq!(report.coverage().examined(), 1);
     assert_eq!(
         diagnostic_keys(report.diagnostics()),
         vec![DiagnosticKey {
@@ -384,6 +472,7 @@ fn unreadable_root_and_subdirectory_are_distinguished_from_empty_coverage() {
     let sub_denied = fs::read_dir(&locked_sub).is_err();
 
     let root_report = check(&locked_root);
+    let multi_root_report = check_roots([&locked_root]);
     let sub_report = check(&parent);
 
     fs::set_permissions(&locked_root, root_original).unwrap();
@@ -392,17 +481,40 @@ fn unreadable_root_and_subdirectory_are_distinguished_from_empty_coverage() {
     // A privileged test runner may bypass mode 000 permission bits.
     if root_denied {
         assert_eq!(root_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(root_report.coverage().discovery_errors(), 1);
         assert_eq!(root_report.diagnostics().len(), 1);
-        assert_eq!(root_report.diagnostics()[0].path(), locked_root.as_path());
+        assert_eq!(
+            root_report.diagnostics()[0].location().path(),
+            Path::new(".")
+        );
+        assert_eq!(
+            root_report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Discovery)
+        );
         assert_eq!(
             root_report.diagnostics()[0].action(),
             "Provide a readable directory and retry."
         );
+        assert!(
+            summary_stderr(&root_report, &locked_root).contains(&locked_root.display().to_string())
+        );
+        assert_eq!(
+            multi_root_report.diagnostics()[0].location().path(),
+            locked_root.as_path()
+        );
     }
     if sub_denied {
         assert_eq!(sub_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(sub_report.coverage().discovery_errors(), 1);
         assert_eq!(sub_report.diagnostics().len(), 1);
-        assert_eq!(sub_report.diagnostics()[0].path(), Path::new("locked_sub"));
+        assert_eq!(
+            sub_report.diagnostics()[0].location().path(),
+            Path::new("locked_sub")
+        );
+        assert_eq!(
+            sub_report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Discovery)
+        );
         assert_eq!(
             sub_report.diagnostics()[0].action(),
             "Provide a readable directory and retry."
@@ -428,6 +540,6 @@ fn windows_symlink_loop_is_skipped_without_failing_valid_scan() {
     let report = check(&fixture.0);
     let _ = fs::remove_dir(&link);
     assert_eq!(report.outcome(), CheckOutcome::Passed);
-    assert_eq!(report.examined(), 1);
+    assert_eq!(report.coverage().examined(), 1);
     assert!(report.diagnostics().is_empty());
 }

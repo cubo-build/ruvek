@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use self::ignore::Ignore;
-use super::{CheckReport, Kind};
+use super::{CheckErrorKind, CheckReport};
 
 const EXCLUDED: &[&str] = &[".git", "target", "fixtures", "testdata", "test-data"];
 
@@ -28,8 +28,21 @@ pub(super) struct Discovery {
     pub(super) excluded_paths: Vec<PathBuf>,
     #[cfg(test)]
     pub(super) skipped_symlinks: Vec<PathBuf>,
-    #[cfg(test)]
-    pub(super) discovery_errors: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeMode {
+    SingleRoot,
+    MultiRoot,
+}
+
+impl ScopeMode {
+    fn root_path(self, requested: &Path) -> &Path {
+        match self {
+            Self::SingleRoot => Path::new("."),
+            Self::MultiRoot => requested,
+        }
+    }
 }
 
 struct ValidRoot<'a> {
@@ -39,13 +52,23 @@ struct ValidRoot<'a> {
     ignore_layers: Vec<Ignore>,
 }
 
-pub(super) fn discover_roots(roots: &[PathBuf], report: &mut CheckReport) -> Discovery {
-    discover_roots_in_workspace(None, roots, report)
+pub(super) fn discover_single_root(root: &Path, report: &mut CheckReport) -> Discovery {
+    discover_roots_in_workspace(
+        None,
+        std::slice::from_ref(&root),
+        ScopeMode::SingleRoot,
+        report,
+    )
 }
 
-fn discover_roots_in_workspace(
+pub(super) fn discover_roots(roots: &[PathBuf], report: &mut CheckReport) -> Discovery {
+    discover_roots_in_workspace(None, roots, ScopeMode::MultiRoot, report)
+}
+
+fn discover_roots_in_workspace<P: AsRef<Path>>(
     workspace: Option<&Path>,
-    roots: &[PathBuf],
+    roots: &[P],
+    mode: ScopeMode,
     report: &mut CheckReport,
 ) -> Discovery {
     let mut discovery = Discovery::default();
@@ -53,13 +76,9 @@ fn discover_roots_in_workspace(
         report.record(
             Path::new("."),
             None,
-            Kind::Discovery,
+            Some(CheckErrorKind::Discovery),
             "no source roots were requested",
         );
-        #[cfg(test)]
-        {
-            discovery.discovery_errors += 1;
-        }
         return discovery;
     }
 
@@ -67,11 +86,12 @@ fn discover_roots_in_workspace(
         Some(path) => match path.canonicalize() {
             Ok(canonical) => Some(canonical),
             Err(error) => {
-                report.record(path, None, Kind::Discovery, error.to_string());
-                #[cfg(test)]
-                {
-                    discovery.discovery_errors += 1;
-                }
+                report.record(
+                    mode.root_path(path),
+                    None,
+                    Some(CheckErrorKind::Discovery),
+                    error.to_string(),
+                );
                 return discovery;
             }
         },
@@ -80,20 +100,23 @@ fn discover_roots_in_workspace(
 
     let mut valid_roots = Vec::new();
     for root in roots {
+        let root = root.as_ref();
         match validate_root(root, canonical_workspace.as_deref()) {
             Ok(valid) => valid_roots.push(valid),
             Err(error) => {
-                report.record(root, None, Kind::Discovery, error.to_string());
-                #[cfg(test)]
-                {
-                    discovery.discovery_errors += 1;
-                }
+                report.record(
+                    mode.root_path(root),
+                    None,
+                    Some(CheckErrorKind::Discovery),
+                    error.to_string(),
+                );
             }
         }
     }
 
     let display_base = common_ancestor(valid_roots.iter().map(|root| root.canonical.as_path()));
     let mut state = WalkState {
+        mode,
         display_base: display_base.as_deref(),
         files: BTreeMap::new(),
         visited_dirs: BTreeSet::new(),
@@ -117,11 +140,11 @@ fn discover_roots_in_workspace(
         let has_error = failed_dirs
             .iter()
             .any(|path| path.starts_with(&valid_root.canonical));
-        if !has_files && !has_error && reported_empty.insert(valid_root.canonical.clone()) {
+        if !has_files && !has_error && reported_empty.insert(valid_root.canonical.as_path()) {
             report.record(
-                valid_root.requested,
+                mode.root_path(valid_root.requested),
                 None,
-                Kind::Empty,
+                Some(CheckErrorKind::Empty),
                 "no Rust source files were selected",
             );
         }
@@ -149,6 +172,7 @@ fn discover_roots_in_workspace(
 }
 
 struct WalkState<'a> {
+    mode: ScopeMode,
     display_base: Option<&'a Path>,
     files: BTreeMap<PathBuf, PathBuf>,
     visited_dirs: BTreeSet<PathBuf>,
@@ -159,14 +183,10 @@ struct WalkState<'a> {
 }
 
 impl WalkState<'_> {
-    fn record_error(&mut self, canonical_dir: PathBuf, display_path: &Path, message: String) {
-        self.failed_dirs.insert(canonical_dir);
+    fn record_error(&mut self, canonical_dir: &Path, display_path: &Path, message: String) {
+        self.failed_dirs.insert(canonical_dir.to_path_buf());
         self.report
-            .record(display_path, None, Kind::Discovery, message);
-        #[cfg(test)]
-        {
-            self.discovery.discovery_errors += 1;
-        }
+            .record(display_path, None, Some(CheckErrorKind::Discovery), message);
     }
 
     fn walk_root(&mut self, valid_root: &mut ValidRoot<'_>) {
@@ -188,14 +208,14 @@ impl WalkState<'_> {
                 continue;
             }
             let display_dir = if directory.as_os_str().is_empty() {
-                valid_root.requested.to_path_buf()
+                self.mode.root_path(valid_root.requested).to_path_buf()
             } else {
                 relative_display(self.display_base, &canonical_dir)
             };
             let entries = match fs::read_dir(&canonical_dir) {
                 Ok(entries) => entries,
                 Err(error) => {
-                    self.record_error(canonical_dir, &display_dir, error.to_string());
+                    self.record_error(&canonical_dir, &display_dir, error.to_string());
                     continue;
                 }
             };
@@ -212,12 +232,9 @@ impl WalkState<'_> {
                 Ok(Some(layer)) => layers.push(layer),
                 Ok(None) => {}
                 Err(error) => {
-                    let ignore_display = if directory.as_os_str().is_empty() {
-                        PathBuf::from(".gitignore")
-                    } else {
-                        display_dir.join(".gitignore")
-                    };
-                    self.record_error(canonical_dir.clone(), &ignore_display, error.to_string());
+                    let ignore_display =
+                        relative_display(self.display_base, &canonical_dir.join(".gitignore"));
+                    self.record_error(&canonical_dir, &ignore_display, error.to_string());
                 }
             }
 
@@ -225,7 +242,7 @@ impl WalkState<'_> {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
-                        self.record_error(canonical_dir.clone(), &display_dir, error.to_string());
+                        self.record_error(&canonical_dir, &display_dir, error.to_string());
                         continue;
                     }
                 };
@@ -243,7 +260,7 @@ impl WalkState<'_> {
                 let kind = match entry.file_type() {
                     Ok(kind) => kind,
                     Err(error) => {
-                        self.record_error(canonical_dir.clone(), &display_entry, error.to_string());
+                        self.record_error(&canonical_dir, &display_entry, error.to_string());
                         continue;
                     }
                 };
@@ -267,7 +284,7 @@ impl WalkState<'_> {
                         self.report.record(
                             &display_entry,
                             None,
-                            Kind::Read,
+                            Some(CheckErrorKind::Read),
                             "expected a regular file",
                         );
                     }
@@ -413,7 +430,7 @@ fn excluded(name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CheckOutcome;
+    use crate::check::CheckOutcome;
 
     struct TempTree(PathBuf);
 
@@ -462,9 +479,9 @@ mod tests {
         tree.write("ignored/hidden.rs", "fn broken(\n");
         tree.write("target/generated.rs", "fn broken(\n");
 
-        let mut report = CheckReport::default();
-        let discovery = discover_roots(&[tree.0.clone()], &mut report);
-        assert_eq!(discovery.discovery_errors, 0);
+        let mut report = CheckReport::new();
+        let discovery = discover_roots(std::slice::from_ref(&tree.0), &mut report);
+        assert_eq!(report.coverage().discovery_errors(), 0);
         assert!(report.diagnostics().is_empty());
         let selected: Vec<_> = discovery
             .files
@@ -494,17 +511,25 @@ mod tests {
         let outside = TempTree::new("outside");
         outside.write("lib.rs", "fn clean() {}\n");
 
-        let mut report = CheckReport::default();
+        let mut report = CheckReport::new();
         let discovery = discover_roots_in_workspace(
             Some(workspace.0.as_path()),
-            &[outside.0.clone()],
+            std::slice::from_ref(&outside.0),
+            ScopeMode::MultiRoot,
             &mut report,
         );
         assert!(discovery.files.is_empty());
-        assert_eq!(discovery.discovery_errors, 1);
+        assert_eq!(report.coverage().discovery_errors(), 1);
         assert_eq!(report.outcome(), CheckOutcome::Incomplete);
         assert_eq!(report.diagnostics().len(), 1);
-        assert_eq!(report.diagnostics()[0].path(), outside.0.as_path());
+        assert_eq!(
+            report.diagnostics()[0].location().path(),
+            outside.0.as_path()
+        );
+        assert_eq!(
+            report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Discovery)
+        );
         assert!(
             report.diagnostics()[0]
                 .message()
@@ -514,11 +539,16 @@ mod tests {
 
     #[test]
     fn rejects_empty_root_list() {
-        let mut report = CheckReport::default();
+        let mut report = CheckReport::new();
         let discovery = discover_roots(&[], &mut report);
         assert!(discovery.files.is_empty());
-        assert_eq!(discovery.discovery_errors, 1);
+        assert_eq!(report.coverage().discovery_errors(), 1);
         assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(report.diagnostics()[0].location().path(), Path::new("."));
+        assert_eq!(
+            report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Discovery)
+        );
         assert!(
             report.diagnostics()[0]
                 .message()

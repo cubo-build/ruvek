@@ -12,7 +12,7 @@ Suppose an agent changes how a library loads its configuration. Ruvek should hel
 
 Ruvek has a Rust source verifier and hosted CI on Linux and Windows. Local macOS validation is described in the [contributing guide](CONTRIBUTING.md#local-macos-validation).
 
-The planned Rust SDK will expose the same operations as the CLI. Projects will be able to adopt optional modules incrementally through the `ruvek` facade, including planned benchmarking (`bench`) and sandbox modules.
+The Rust SDK exposes the check through the optional `ruvek::check` module. Benchmarking (`bench`) and sandbox modules are planned.
 
 ## Check Rust tests
 
@@ -27,5 +27,38 @@ The rule skips expected panics and paths that require analysis of unsupported sy
 | `0` | The scan completed without a violation in scope. |
 | `1` | The scan completed with a violation. |
 | `2` | The scan was incomplete because the input was missing, unreadable, invalid, or empty, or the invocation was invalid. An incomplete scan takes precedence over any violations it also reports. |
+
+### Check reports
+
+`ruvek check [DIRECTORY] --format text` shows the full report. Use `--format json`
+or its shorthand `--json` for the same evidence as a single JSON document on
+stdout. The default command prints a terminal summary. A valid invocation that
+encounters a scan error still produces a report and exits 2.
+
+A Rust consumer can use `ruvek` with `default-features = false, features = ["check"]`.
+Call `ruvek::check::check(root)` with a directory path, then inspect the returned
+`CheckReport` or pass a writer to `write_text` or `write_json`. The report owns its
+evidence and can be rendered again after the input changes.
+
+The version 1 JSON report contains the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Integer `1`. Readers should check this before interpreting the report. |
+| `scope` | `"."` identifies the requested directory as the root of relative locations. |
+| `revision` | `"unavailable"` for a filesystem scan without verified revision provenance. |
+| `tool` | Effective tool `name` and package `version`. |
+| `outcome`, `complete` | `passed`, `violation`, or `incomplete`, plus a boolean indicating whether required analysis finished. |
+| `coverage` | Counts of `selected` and `examined` source files, `read_errors`, `parse_errors`, and `discovery_errors`. Selected files include read and parse failures. Discovery errors can make that count partial. |
+| `diagnostics` | Ordered entries with a stable `id`, `rule`, `status`, `message`, suggested `action`, `error_category`, `location`, and `excerpt`. |
+
+Error categories are `discovery`, `read`, `parse`, and `empty`. A violation has
+`null` as its error category. A location contains a root-relative `path` with
+forward slashes and a `position` when available. Path strings replace non-Unicode
+units with the Unicode replacement character. Positions use one-based `line` and
+Unicode scalar `column`, with a zero-based UTF-8 byte range from `byte_start`
+to exclusive `byte_end`. An excerpt contains `text` from the original source line,
+its starting `column`, and a `truncated` flag. At most 120 Unicode scalars are kept
+per excerpt. Unavailable positions and excerpts are `null`.
 
 Read the [philosophy](PHILOSOPHY.md) and [contributing guide](CONTRIBUTING.md). Ruvek is licensed under the [Apache License 2.0](LICENSE).

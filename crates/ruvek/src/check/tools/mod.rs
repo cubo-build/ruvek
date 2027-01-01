@@ -8,6 +8,7 @@
 //! distinct. Disabled tools never start, confirmed findings are preserved even when
 //! execution is incomplete, and incomplete execution always takes precedence (exit 2).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ pub use format::FormatConfig;
 pub use runner::{CommandRunner, OsCommandRunner, ToolOutput};
 pub use workspace::{CargoTarget, TargetIdentity, TargetRequest};
 
+use crate::check::report::{ToolDiagnosticRecord, ToolEvidenceEntry};
 use crate::check::{CheckErrorKind, CheckOutcome, CheckReport};
 use workspace::{MetadataError, WorkspaceMetadata};
 
@@ -53,6 +55,19 @@ pub enum ToolStatus {
     Passed,
     Violation,
     Incomplete,
+}
+
+impl ToolStatus {
+    /// Stable wire label for this tool status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Passed => "passed",
+            Self::Violation => "violation",
+            Self::Incomplete => "incomplete",
+        }
+    }
 }
 
 /// Severity of a normalized tool diagnostic.
@@ -226,20 +241,12 @@ pub fn check_tools_with_runner(
     let mut tools = Vec::new();
 
     if !config.format.enabled && !config.clippy.enabled {
-        tools.push(ToolSummary {
-            tool: ToolId::Rustfmt,
-            status: ToolStatus::Disabled,
-            invocations: Vec::new(),
-            coverage: TargetCoverage::default(),
-            diagnostics: Vec::new(),
-        });
-        tools.push(ToolSummary {
-            tool: ToolId::Clippy,
-            status: ToolStatus::Disabled,
-            invocations: Vec::new(),
-            coverage: TargetCoverage::default(),
-            diagnostics: Vec::new(),
-        });
+        let disabled_fmt = ToolRunResult::disabled(ToolId::Rustfmt);
+        let disabled_clippy = ToolRunResult::disabled(ToolId::Clippy);
+        record_into_report(&mut report, &disabled_fmt);
+        record_into_report(&mut report, &disabled_clippy);
+        tools.push(into_summary(disabled_fmt));
+        tools.push(into_summary(disabled_clippy));
         return ToolsReport { report, tools };
     }
 
@@ -272,14 +279,17 @@ pub fn check_tools_with_runner(
             }
             MetadataError::Malformed(msg) => (CheckErrorKind::ToolMalformed, msg.clone()),
         };
-        report.record_tool(
-            "cargo-metadata",
-            PathBuf::from("Cargo.toml"),
-            None,
-            None,
-            Some(error_kind),
+        report.record_tool(ToolDiagnosticRecord {
+            rule: Cow::Borrowed("cargo-metadata"),
+            path: PathBuf::from("Cargo.toml"),
+            start: None,
+            bytes: None,
+            error_kind: Some(error_kind),
             message,
-        );
+            tool: "cargo",
+            invocation: None,
+            target: None,
+        });
     }
 
     let format_result = match format_probe {
@@ -309,32 +319,75 @@ pub fn check_tools_with_runner(
     ToolsReport { report, tools }
 }
 
+fn format_target_label(target: &CargoTarget) -> String {
+    let kinds = target.kinds.join("+");
+    if target.package_name.is_empty() {
+        format!("{} ({kinds})", target.name)
+    } else {
+        format!("{}:{} ({kinds})", target.package_name, target.name)
+    }
+}
+
 fn record_into_report(report: &mut CheckReport, result: &ToolRunResult) {
+    report.record_tool_evidence(ToolEvidenceEntry {
+        name: result.tool.as_str(),
+        status: result.status.as_str(),
+        invocations: result.invocations.clone(),
+        required_targets: result
+            .coverage
+            .required
+            .iter()
+            .map(format_target_label)
+            .collect(),
+        checked_targets: result
+            .coverage
+            .checked
+            .iter()
+            .map(format_target_label)
+            .collect(),
+        missing_targets: result
+            .coverage
+            .missing
+            .iter()
+            .map(format_target_label)
+            .collect(),
+    });
     for diagnostic in &result.diagnostics {
         if diagnostic.level == DiagnosticLevel::Error {
             let start = match (diagnostic.line, diagnostic.column) {
                 (Some(line), Some(column)) => Some((line, column)),
                 _ => None,
             };
-            report.record_tool(
-                diagnostic.rule.clone(),
-                diagnostic.path.clone(),
+            report.record_tool(ToolDiagnosticRecord {
+                rule: Cow::Owned(diagnostic.rule.clone()),
+                path: diagnostic.path.clone(),
                 start,
-                diagnostic.byte_range,
-                None,
-                diagnostic.message.clone(),
-            );
+                bytes: diagnostic.byte_range,
+                error_kind: None,
+                message: diagnostic.message.clone(),
+                tool: diagnostic.tool.as_str(),
+                invocation: Some(diagnostic.invocation_id.clone()),
+                target: diagnostic.target.as_ref().map(format_target_label),
+            });
         }
     }
+    let fallback_invocation = if result.invocations.len() == 1 {
+        Some(result.invocations[0].clone())
+    } else {
+        None
+    };
     for issue in &result.issues {
-        report.record_tool(
-            issue.rule.clone(),
-            issue.path.clone(),
-            None,
-            None,
-            Some(issue.error_kind),
-            issue.message.clone(),
-        );
+        report.record_tool(ToolDiagnosticRecord {
+            rule: Cow::Owned(issue.rule.clone()),
+            path: issue.path.clone(),
+            start: None,
+            bytes: None,
+            error_kind: Some(issue.error_kind),
+            message: issue.message.clone(),
+            tool: result.tool.as_str(),
+            invocation: fallback_invocation.clone(),
+            target: None,
+        });
     }
 }
 

@@ -28,6 +28,10 @@ impl Default for FormatConfig {
     }
 }
 
+pub(crate) fn probe_rustfmt(root: &Path, runner: &dyn CommandRunner) -> Result<bool, String> {
+    probe_cargo_subcommand(root, "fmt", runner)
+}
+
 pub(crate) fn run_format_probed(
     root: &Path,
     probe: Result<bool, String>,
@@ -35,8 +39,8 @@ pub(crate) fn run_format_probed(
     workspace: Option<&WorkspaceMetadata>,
     runner: &dyn CommandRunner,
 ) -> ToolRunResult {
-    let required_targets = workspace
-        .map(|meta| meta.required_targets(request))
+    let (required_targets, request_errors) = workspace
+        .map(|meta| meta.resolve_targets(request))
         .unwrap_or_default();
     let mut result = ToolRunResult::new(ToolId::Rustfmt, required_targets);
 
@@ -64,7 +68,29 @@ pub(crate) fn run_format_probed(
         }
     }
 
-    let invocation_id = "rustfmt:0".to_owned();
+    let mut request_invalid = false;
+    for error in request_errors {
+        result.issues.push(ToolIssue {
+            error_kind: CheckErrorKind::ToolCoverage,
+            rule: "rustfmt".to_owned(),
+            path: PathBuf::from("."),
+            message: error,
+        });
+        request_invalid = true;
+    }
+
+    let invocation_id = if request.packages.is_empty() {
+        "rustfmt:0:all".to_owned()
+    } else {
+        let pkgs = request
+            .packages
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("rustfmt:0:packages={pkgs}")
+    };
+
     let mut args: Vec<String> = vec!["fmt".to_owned()];
     if request.packages.is_empty() {
         args.push("--all".to_owned());
@@ -109,23 +135,34 @@ pub(crate) fn run_format_probed(
     }
 
     let workspace_root = workspace.map_or(root, |meta| meta.root.as_path());
-    if output.succeeded() {
-        result.coverage = TargetCoverage::all_checked(result.coverage.required);
-        result.status = ToolStatus::Passed;
+    let stderr_has_error = has_stderr_error(&output.stderr);
+
+    if output.succeeded() && !stderr_has_error {
+        if request_invalid {
+            result.status = ToolStatus::Incomplete;
+        } else {
+            result.coverage = TargetCoverage::all_checked(result.coverage.required);
+            result.status = ToolStatus::Passed;
+        }
         return result;
     }
 
     let diagnostics = parse_diff_diagnostics(&output, workspace_root, root, &invocation_id);
-    if output.status == Some(1) && !diagnostics.is_empty() {
-        result.coverage = TargetCoverage::all_checked(result.coverage.required);
+    if output.status == Some(1) && !diagnostics.is_empty() && !stderr_has_error {
         result.diagnostics = diagnostics;
-        result.status = ToolStatus::Violation;
+        if request_invalid {
+            result.status = ToolStatus::Incomplete;
+        } else {
+            result.coverage = TargetCoverage::all_checked(result.coverage.required);
+            result.status = ToolStatus::Violation;
+        }
         return result;
     }
 
-    // Preserve any parsed formatting diagnostics even when execution failed abnormally.
+    // Preserve any confirmed formatting diagnostics, do not presume coverage, and fail closed.
     result.diagnostics = diagnostics;
-    let detail = first_non_empty_line(&output.stderr)
+    let detail = first_error_line(&output.stderr)
+        .or_else(|| first_non_empty_line(&output.stderr))
         .or_else(|| first_non_empty_line(&output.stdout))
         .unwrap_or("formatting check exited without a complete diff report");
     result.issues.push(ToolIssue {
@@ -141,8 +178,15 @@ pub(crate) fn run_format_probed(
     result
 }
 
-pub(crate) fn probe_rustfmt(root: &Path, runner: &dyn CommandRunner) -> Result<bool, String> {
-    probe_cargo_subcommand(root, "fmt", runner)
+fn has_stderr_error(stderr: &str) -> bool {
+    first_error_line(stderr).is_some()
+}
+
+fn first_error_line(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("Warning:"))
 }
 
 fn parse_diff_diagnostics(
@@ -175,10 +219,18 @@ fn parse_diff_diagnostics(
     diagnostics
 }
 
-fn parse_diff_header(line: &str) -> Option<(&str, usize)> {
-    let rest = line.strip_prefix("Diff in ")?;
-    let (path, tail) = rest.rsplit_once(" at line ")?;
-    let line_str = tail.strip_suffix(':')?;
+/// Parses both modern (`Diff in <path>:<line>:`) and legacy (`Diff in <path> at line <line>:`)
+/// rustfmt headers from the right, preserving spaces and Windows drive letters.
+pub(crate) fn parse_diff_header(line: &str) -> Option<(&str, usize)> {
+    let body = line.strip_prefix("Diff in ")?.strip_suffix(':')?;
+    if let Some((path, line_str)) = body.rsplit_once(" at line ")
+        && let Ok(line_number) = line_str.parse::<usize>()
+        && line_number > 0
+        && !path.is_empty()
+    {
+        return Some((path, line_number));
+    }
+    let (path, line_str) = body.rsplit_once(':')?;
     let line_number = line_str.parse::<usize>().ok().filter(|n| *n > 0)?;
     if path.is_empty() {
         return None;

@@ -98,16 +98,29 @@ pub(crate) fn run_clippy_probed(
     workspace: &WorkspaceMetadata,
     runner: &dyn CommandRunner,
 ) -> ToolRunResult {
-    let required_targets = workspace.required_targets(request);
+    let (required_targets, request_errors) = workspace.resolve_targets(request);
     let mut result = ToolRunResult::new(ToolId::Clippy, required_targets.clone());
+    let mut any_incomplete = false;
 
-    if required_targets.is_empty() {
+    for error in request_errors {
         result.issues.push(ToolIssue {
             error_kind: CheckErrorKind::ToolCoverage,
             rule: "clippy".to_owned(),
             path: PathBuf::from("."),
-            message: "no eligible Cargo targets matched the requested scope".to_owned(),
+            message: error,
         });
+        any_incomplete = true;
+    }
+
+    if required_targets.is_empty() {
+        if !any_incomplete {
+            result.issues.push(ToolIssue {
+                error_kind: CheckErrorKind::ToolCoverage,
+                rule: "clippy".to_owned(),
+                path: PathBuf::from("."),
+                message: "no eligible Cargo targets matched the requested scope".to_owned(),
+            });
+        }
         result.status = ToolStatus::Incomplete;
         return result;
     }
@@ -116,7 +129,6 @@ pub(crate) fn run_clippy_probed(
     let mut checked_identities: BTreeSet<TargetIdentity> = BTreeSet::new();
     let mut seen_per_target: BTreeSet<DedupKey> = BTreeSet::new();
     let mut observed_levels: BTreeMap<String, BTreeSet<DiagnosticLevel>> = BTreeMap::new();
-    let mut any_incomplete = false;
 
     for invocation in invocations {
         result.invocations.push(invocation.id.clone());
@@ -148,7 +160,14 @@ pub(crate) fn run_clippy_probed(
             &required_targets,
         );
 
-        checked_identities.extend(parsed.checked);
+        // Only credit targets that this invocation was explicitly responsible for checking.
+        // A library built as a dependency of an example does not prove an empty `--lib` run.
+        for expected in &invocation.expected_targets {
+            if parsed.checked.contains(expected) {
+                checked_identities.insert(expected.clone());
+            }
+        }
+
         for diagnostic in parsed.diagnostics {
             observed_levels
                 .entry(diagnostic.rule.clone())
@@ -215,15 +234,26 @@ pub(crate) fn run_clippy_probed(
     result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliLintLevel {
+    Allow,
+    Warn,
+    Deny,
+    Forbid,
+}
+
 fn verify_required_rules(
     rules: &RuleSelection,
     observed_levels: &BTreeMap<String, BTreeSet<DiagnosticLevel>>,
     issues: &mut Vec<ToolIssue>,
 ) -> bool {
     let mut incomplete = false;
+    let cap_lints = parse_cap_lints(&rules.extra_args);
+
     for required in &rules.required_rules {
         let observed = observed_levels.get(&required.id);
         let configured = rules.active_rules.get(&required.id).copied();
+        let cli_override = effective_cli_override(&required.id, &rules.extra_args);
 
         match required.level {
             RuleLevel::Deny => {
@@ -232,7 +262,29 @@ fn verify_required_rules(
                 let saw_error =
                     observed.is_some_and(|levels| levels.contains(&DiagnosticLevel::Error));
 
-                if saw_warning {
+                if matches!(cap_lints, Some(CliLintLevel::Allow | CliLintLevel::Warn)) {
+                    issues.push(ToolIssue {
+                        error_kind: CheckErrorKind::ToolCoverage,
+                        rule: required.id.clone(),
+                        path: PathBuf::from("."),
+                        message: format!(
+                            "required blocking rule `{}` was capped below deny by `--cap-lints`",
+                            required.id
+                        ),
+                    });
+                    incomplete = true;
+                } else if matches!(cli_override, Some(CliLintLevel::Allow | CliLintLevel::Warn)) {
+                    issues.push(ToolIssue {
+                        error_kind: CheckErrorKind::ToolCoverage,
+                        rule: required.id.clone(),
+                        path: PathBuf::from("."),
+                        message: format!(
+                            "required blocking rule `{}` was neutralized or weakened by CLI arguments",
+                            required.id
+                        ),
+                    });
+                    incomplete = true;
+                } else if saw_warning {
                     issues.push(ToolIssue {
                         error_kind: CheckErrorKind::ToolCoverage,
                         rule: required.id.clone(),
@@ -244,7 +296,12 @@ fn verify_required_rules(
                     });
                     incomplete = true;
                 } else if let Some(actual) = configured {
-                    if actual < RuleLevel::Deny {
+                    if actual < RuleLevel::Deny
+                        && !matches!(
+                            cli_override,
+                            Some(CliLintLevel::Deny | CliLintLevel::Forbid)
+                        )
+                    {
                         issues.push(ToolIssue {
                             error_kind: CheckErrorKind::ToolCoverage,
                             rule: required.id.clone(),
@@ -256,7 +313,12 @@ fn verify_required_rules(
                         });
                         incomplete = true;
                     }
-                } else if !saw_error {
+                } else if !saw_error
+                    && !matches!(
+                        cli_override,
+                        Some(CliLintLevel::Deny | CliLintLevel::Forbid)
+                    )
+                {
                     issues.push(ToolIssue {
                         error_kind: CheckErrorKind::ToolCoverage,
                         rule: required.id.clone(),
@@ -271,7 +333,20 @@ fn verify_required_rules(
             }
             RuleLevel::Warn => {
                 let saw_any = observed.is_some_and(|levels| !levels.is_empty());
-                if configured.is_none() && !saw_any {
+                if matches!(cap_lints, Some(CliLintLevel::Allow))
+                    || matches!(cli_override, Some(CliLintLevel::Allow))
+                {
+                    issues.push(ToolIssue {
+                        error_kind: CheckErrorKind::ToolCoverage,
+                        rule: required.id.clone(),
+                        path: PathBuf::from("."),
+                        message: format!(
+                            "required rule `{}` was neutralized by CLI arguments",
+                            required.id
+                        ),
+                    });
+                    incomplete = true;
+                } else if configured.is_none() && !saw_any && cli_override.is_none() {
                     issues.push(ToolIssue {
                         error_kind: CheckErrorKind::ToolCoverage,
                         rule: required.id.clone(),
@@ -287,4 +362,132 @@ fn verify_required_rules(
         }
     }
     incomplete
+}
+
+fn parse_cap_lints(extra_args: &[String]) -> Option<CliLintLevel> {
+    let mut cap = None;
+    let mut index = 0;
+    while index < extra_args.len() {
+        let arg = extra_args[index].as_str();
+        let value = if arg == "--cap-lints" {
+            index += 1;
+            extra_args.get(index).map(String::as_str)
+        } else {
+            arg.strip_prefix("--cap-lints=")
+        };
+        if let Some(level) = value.and_then(parse_lint_level_name) {
+            cap = Some(level);
+        }
+        index += 1;
+    }
+    cap
+}
+
+fn parse_lint_level_name(name: &str) -> Option<CliLintLevel> {
+    match name {
+        "allow" => Some(CliLintLevel::Allow),
+        "warn" => Some(CliLintLevel::Warn),
+        "deny" => Some(CliLintLevel::Deny),
+        "forbid" => Some(CliLintLevel::Forbid),
+        _ => None,
+    }
+}
+
+fn effective_cli_override(rule_id: &str, extra_args: &[String]) -> Option<CliLintLevel> {
+    let normalized_rule = normalize_lint_name(rule_id);
+    let mut effective = None;
+    let mut forbid_locked = false;
+    let mut index = 0;
+
+    while index < extra_args.len() {
+        let arg = extra_args[index].as_str();
+        let parsed = match arg {
+            "-A" | "--allow" => {
+                index += 1;
+                extra_args
+                    .get(index)
+                    .map(|val| (CliLintLevel::Allow, val.as_str()))
+            }
+            "-W" | "--warn" => {
+                index += 1;
+                extra_args
+                    .get(index)
+                    .map(|val| (CliLintLevel::Warn, val.as_str()))
+            }
+            "-D" | "--deny" => {
+                index += 1;
+                extra_args
+                    .get(index)
+                    .map(|val| (CliLintLevel::Deny, val.as_str()))
+            }
+            "-F" | "--forbid" => {
+                index += 1;
+                extra_args
+                    .get(index)
+                    .map(|val| (CliLintLevel::Forbid, val.as_str()))
+            }
+            _ => arg
+                .strip_prefix("-A")
+                .or_else(|| arg.strip_prefix("--allow="))
+                .map(|val| (CliLintLevel::Allow, val))
+                .or_else(|| {
+                    arg.strip_prefix("-W")
+                        .or_else(|| arg.strip_prefix("--warn="))
+                        .map(|val| (CliLintLevel::Warn, val))
+                })
+                .or_else(|| {
+                    arg.strip_prefix("-D")
+                        .or_else(|| arg.strip_prefix("--deny="))
+                        .map(|val| (CliLintLevel::Deny, val))
+                })
+                .or_else(|| {
+                    arg.strip_prefix("-F")
+                        .or_else(|| arg.strip_prefix("--forbid="))
+                        .map(|val| (CliLintLevel::Forbid, val))
+                }),
+        };
+
+        if let Some((level, target)) = parsed
+            && cli_flag_applies_to_rule(level, target, &normalized_rule)
+        {
+            if level == CliLintLevel::Forbid {
+                forbid_locked = true;
+                effective = Some(CliLintLevel::Forbid);
+            } else if !forbid_locked {
+                effective = Some(level);
+            }
+        }
+        index += 1;
+    }
+    effective
+}
+
+fn normalize_lint_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('-', "_")
+}
+
+fn cli_flag_applies_to_rule(level: CliLintLevel, flag_target: &str, normalized_rule: &str) -> bool {
+    let target = normalize_lint_name(flag_target);
+    if target == normalized_rule {
+        return true;
+    }
+    if matches!(level, CliLintLevel::Allow | CliLintLevel::Warn)
+        && normalized_rule.starts_with("clippy::")
+    {
+        return matches!(
+            target.as_str(),
+            "warnings"
+                | "clippy::all"
+                | "clippy::complexity"
+                | "clippy::correctness"
+                | "clippy::suspicious"
+                | "clippy::style"
+                | "clippy::perf"
+                | "clippy::pedantic"
+                | "clippy::restriction"
+                | "clippy::nursery"
+                | "clippy::cargo"
+        );
+    }
+    false
 }

@@ -42,6 +42,7 @@ pub struct CargoTarget {
     pub name: String,
     pub kinds: Vec<String>,
     pub required_features: Vec<String>,
+    pub available_features: Option<BTreeSet<String>>,
 }
 
 impl CargoTarget {
@@ -181,6 +182,60 @@ impl WorkspaceMetadata {
             .cloned()
             .collect()
     }
+
+    /// Resolves required targets and validates that every explicitly requested package
+    /// and target exists and has its `required-features` satisfied.
+    pub(crate) fn resolve_targets(
+        &self,
+        request: &TargetRequest,
+    ) -> (BTreeSet<CargoTarget>, Vec<String>) {
+        let mut errors = Vec::new();
+        let member_packages: BTreeSet<&str> = self
+            .targets
+            .iter()
+            .map(|target| target.package_name.as_str())
+            .collect();
+
+        for package in &request.packages {
+            if !member_packages.contains(package.as_str()) {
+                errors.push(format!(
+                    "requested Cargo package `{package}` was not found in workspace metadata"
+                ));
+            }
+        }
+
+        for name in &request.target_names {
+            let matching: Vec<&CargoTarget> = self
+                .targets
+                .iter()
+                .filter(|target| {
+                    request.packages.is_empty() || request.packages.contains(&target.package_name)
+                })
+                .filter(|target| target.name == *name)
+                .collect();
+            if matching.is_empty() {
+                errors.push(format!(
+                    "requested Cargo target `{name}` was not found in workspace metadata"
+                ));
+            } else if !matching
+                .iter()
+                .any(|target| target.features_satisfied(&request.features))
+            {
+                let missing_features: Vec<&str> = matching[0]
+                    .required_features
+                    .iter()
+                    .filter(|feature| !request.features.contains(*feature))
+                    .map(String::as_str)
+                    .collect();
+                errors.push(format!(
+                    "requested Cargo target `{name}` requires feature(s) [{}] that were not enabled",
+                    missing_features.join(", ")
+                ));
+            }
+        }
+
+        (self.required_targets(request), errors)
+    }
 }
 
 pub(crate) fn required_text<'a>(json: &'a Json, key: &str) -> Result<&'a str, String> {
@@ -236,6 +291,7 @@ fn parse_workspace_targets(metadata: &Json) -> Result<BTreeSet<CargoTarget>, Str
             .find(|pkg| pkg.get("id").and_then(Json::text) == Some(id))
             .ok_or_else(|| format!("Cargo metadata omitted workspace member `{id}`"))?;
         let package_name = required_text(package, "name")?;
+        let available_features = parse_package_features(package);
         for target in required_array(package, "targets")? {
             let name = required_text(target, "name")?;
             let kinds = string_array(target, "kind")?;
@@ -248,9 +304,17 @@ fn parse_workspace_targets(metadata: &Json) -> Result<BTreeSet<CargoTarget>, Str
                 name: name.to_owned(),
                 kinds,
                 required_features,
+                available_features: available_features.clone(),
             });
         }
     }
 
     Ok(targets)
+}
+
+fn parse_package_features(package: &Json) -> Option<BTreeSet<String>> {
+    let Json::Object(members) = package.get("features")? else {
+        return None;
+    };
+    Some(members.iter().map(|(name, _)| name.clone()).collect())
 }

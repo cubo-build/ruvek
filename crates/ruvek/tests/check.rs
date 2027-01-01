@@ -5,6 +5,8 @@
 
 #[path = "check/report.rs"]
 mod report;
+#[path = "check/tools.rs"]
+mod tools;
 
 use std::fs;
 use std::path::{Path, PathBuf};

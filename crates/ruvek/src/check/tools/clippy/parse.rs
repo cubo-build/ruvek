@@ -18,6 +18,8 @@ use crate::check::tools::{
 pub(super) struct ParsedInvocation {
     pub(super) diagnostics: Vec<NormalizedDiagnostic>,
     pub(super) checked: BTreeSet<TargetIdentity>,
+    denied_targets: BTreeSet<CargoTarget>,
+    denied_error_count: usize,
     finished: Option<bool>,
     pub(super) issues: Vec<ToolIssue>,
 }
@@ -187,27 +189,39 @@ fn parse_compiler_message(
         return;
     };
 
-    let target = match TargetIdentity::from_record(record) {
-        Ok(identity) => {
-            if diagnostic_level == DiagnosticLevel::Error {
-                parsed.checked.insert(identity.clone());
-            }
-            required_targets
-                .iter()
-                .find(|candidate| candidate.identity() == identity)
-                .cloned()
-                .or_else(|| {
-                    Some(CargoTarget {
-                        package_id: identity.package_id,
-                        package_name: String::new(),
-                        name: identity.name,
-                        kinds: identity.kinds,
-                        required_features: Vec::new(),
-                    })
-                })
+    let identity = match TargetIdentity::from_record(record) {
+        Ok(identity) => identity,
+        Err(reason) => {
+            parsed.issues.push(ToolIssue {
+                error_kind: CheckErrorKind::ToolMalformed,
+                rule: rule.to_owned(),
+                path: PathBuf::from("."),
+                message: format!(
+                    "Clippy diagnostic has missing or invalid target identity: {reason}"
+                ),
+            });
+            return;
         }
-        Err(_) => None,
     };
+
+    let target = required_targets
+        .iter()
+        .find(|candidate| candidate.identity() == identity)
+        .cloned()
+        .unwrap_or_else(|| CargoTarget {
+            package_id: identity.package_id.clone(),
+            package_name: String::new(),
+            name: identity.name.clone(),
+            kinds: identity.kinds.clone(),
+            required_features: Vec::new(),
+            available_features: None,
+        });
+
+    if diagnostic_level == DiagnosticLevel::Error {
+        parsed.checked.insert(identity);
+        parsed.denied_targets.insert(target.clone());
+        parsed.denied_error_count += 1;
+    }
 
     let (path, line, column, byte_range) =
         match extract_location(record, message, rule, workspace_root, root) {
@@ -226,7 +240,7 @@ fn parse_compiler_message(
     parsed.diagnostics.push(NormalizedDiagnostic {
         tool: ToolId::Clippy,
         invocation_id: invocation_id.to_owned(),
-        target,
+        target: Some(target),
         rule: rule.to_owned(),
         level: diagnostic_level,
         path,
@@ -251,7 +265,7 @@ fn classify_completion(output: &ToolOutput, parsed: &mut ParsedInvocation) {
         return;
     }
 
-    if parsed.finished == Some(false) && stopped_by_denied_lints(output, &parsed.diagnostics) {
+    if parsed.finished == Some(false) && stopped_by_denied_lints(output, parsed) {
         return;
     }
 
@@ -280,42 +294,137 @@ fn classify_completion(output: &ToolOutput, parsed: &mut ParsedInvocation) {
     });
 }
 
-fn stopped_by_denied_lints(output: &ToolOutput, diagnostics: &[NormalizedDiagnostic]) -> bool {
-    let has_denied = diagnostics
-        .iter()
-        .any(|item| item.level == DiagnosticLevel::Error && is_clippy_rule(&item.rule));
-    if !has_denied {
+fn stopped_by_denied_lints(output: &ToolOutput, parsed: &ParsedInvocation) -> bool {
+    if parsed.denied_error_count == 0 || parsed.denied_targets.is_empty() {
         return false;
     }
     match output.status {
-        Some(101) => denied_lint_summaries(&output.stderr),
-        Some(1) => !has_unexpected_stderr_error(&output.stderr),
+        Some(101) => reconcile_cargo_stderr(&output.stderr, parsed),
+        Some(1) => reconcile_driver_stderr(&output.stderr, parsed),
         _ => false,
     }
 }
 
-fn denied_lint_summaries(stderr: &str) -> bool {
-    let mut errors = stderr.lines().filter(|line| line.starts_with("error:"));
-    errors.next().is_some_and(compile_summary) && errors.all(compile_summary)
+fn is_error_line(line: &str) -> bool {
+    line.starts_with("error:") || line.starts_with("error[")
 }
 
-fn has_unexpected_stderr_error(stderr: &str) -> bool {
-    stderr
+fn reconcile_cargo_stderr(stderr: &str, parsed: &ParsedInvocation) -> bool {
+    let mut summary_count = 0usize;
+    let mut total_errors = 0usize;
+
+    for line in stderr
         .lines()
-        .filter(|line| line.starts_with("error:"))
-        .any(|line| !compile_summary(line))
+        .map(str::trim)
+        .filter(|line| is_error_line(line))
+    {
+        let Some(summary) = parse_compile_summary(line) else {
+            return false;
+        };
+        if !parsed
+            .denied_targets
+            .iter()
+            .any(|target| summary_matches_target(&summary, target))
+        {
+            return false;
+        }
+        summary_count += 1;
+        total_errors += summary.count;
+    }
+
+    summary_count > 0 && total_errors == parsed.denied_error_count
 }
 
-fn compile_summary(line: &str) -> bool {
-    line.starts_with("error: could not compile `")
-        && line.rsplit_once(" due to ").is_some_and(|(_, reason)| {
-            let errors = reason.split_once("; ").map_or(reason, |(errors, _)| errors);
-            errors
-                .split_once(" previous ")
-                .is_some_and(|(count, kind)| {
-                    count.parse::<u32>().is_ok() && matches!(kind, "error" | "errors")
-                })
-        })
+fn reconcile_driver_stderr(stderr: &str, parsed: &ParsedInvocation) -> bool {
+    let mut summary_count = 0usize;
+    let mut total_errors = 0usize;
+
+    for line in stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_error_line(line))
+    {
+        let Some(summary) = parse_compile_summary(line) else {
+            return false;
+        };
+        if !parsed
+            .denied_targets
+            .iter()
+            .any(|target| summary_matches_target(&summary, target))
+        {
+            return false;
+        }
+        summary_count += 1;
+        total_errors += summary.count;
+    }
+
+    summary_count == 0 || total_errors == parsed.denied_error_count
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CompileSummary<'a> {
+    package: &'a str,
+    target_desc: &'a str,
+    count: usize,
+}
+
+fn parse_compile_summary(line: &str) -> Option<CompileSummary<'_>> {
+    let rest = line.strip_prefix("error: could not compile `")?;
+    let (package, tail) = rest.split_once("` (")?;
+    let (target_desc, reason_part) = tail.split_once(") due to ")?;
+    let errors = reason_part
+        .split_once("; ")
+        .map_or(reason_part, |(errors, _)| errors);
+    let (count_str, kind) = errors.split_once(" previous ")?;
+    if !matches!(kind, "error" | "errors") {
+        return None;
+    }
+    let count = count_str.parse::<usize>().ok().filter(|n| *n > 0)?;
+    if package.is_empty() || target_desc.is_empty() {
+        return None;
+    }
+    Some(CompileSummary {
+        package,
+        target_desc,
+        count,
+    })
+}
+
+fn summary_matches_target(summary: &CompileSummary<'_>, target: &CargoTarget) -> bool {
+    let pkg_matches = if !target.package_name.is_empty() {
+        target.package_name == summary.package
+    } else {
+        target.name == summary.package || target.package_id.contains(summary.package)
+    };
+    if !pkg_matches {
+        return false;
+    }
+    let desc = summary
+        .target_desc
+        .strip_suffix(" test")
+        .unwrap_or(summary.target_desc);
+    if desc == "lib" {
+        return target.kinds.iter().any(|kind| {
+            matches!(
+                kind.as_str(),
+                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+            )
+        });
+    }
+    if desc == "build script" {
+        return target.kinds.iter().any(|kind| kind == "custom-build");
+    }
+    for (prefix, expected_kind) in [
+        ("bin \"", "bin"),
+        ("example \"", "example"),
+        ("test \"", "test"),
+        ("bench \"", "bench"),
+    ] {
+        if let Some(name) = desc.strip_prefix(prefix).and_then(|s| s.strip_suffix('"')) {
+            return target.name == name && target.kinds.iter().any(|kind| kind == expected_kind);
+        }
+    }
+    false
 }
 
 fn is_clippy_rule(id: &str) -> bool {

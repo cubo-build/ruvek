@@ -125,11 +125,29 @@ pub struct CheckDiagnostic {
     error_kind: Option<CheckErrorKind>,
     message: String,
     excerpt: Option<Excerpt>,
+    tool: Option<&'static str>,
+    invocation: Option<String>,
+    target: Option<String>,
 }
 
 impl CheckDiagnostic {
     pub fn rule(&self) -> &str {
         &self.rule
+    }
+
+    /// Tool name that produced this diagnostic, when reported by `check::tools`.
+    pub fn tool(&self) -> Option<&str> {
+        self.tool
+    }
+
+    /// Invocation identity that produced this diagnostic, when reported by `check::tools`.
+    pub fn invocation(&self) -> Option<&str> {
+        self.invocation.as_deref()
+    }
+
+    /// Target identity (`package:target (kinds)`) that produced this diagnostic, when available.
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
     }
 
     /// Stable diagnostic code. Violations use their rule ID.
@@ -225,12 +243,35 @@ impl Coverage {
     }
 }
 
+#[derive(Debug)]
+pub(in crate::check) struct ToolDiagnosticRecord {
+    pub(in crate::check) rule: Cow<'static, str>,
+    pub(in crate::check) path: PathBuf,
+    pub(in crate::check) start: Option<(usize, usize)>,
+    pub(in crate::check) bytes: Option<(usize, usize)>,
+    pub(in crate::check) error_kind: Option<CheckErrorKind>,
+    pub(in crate::check) message: String,
+    pub(in crate::check) tool: &'static str,
+    pub(in crate::check) invocation: Option<String>,
+    pub(in crate::check) target: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::check) struct ToolEvidenceEntry {
+    pub(in crate::check) name: &'static str,
+    pub(in crate::check) status: &'static str,
+    pub(in crate::check) invocations: Vec<String>,
+    pub(in crate::check) required_targets: Vec<String>,
+    pub(in crate::check) checked_targets: Vec<String>,
+    pub(in crate::check) missing_targets: Vec<String>,
+}
+
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
-    tool_report: bool,
+    tool_evidence: Option<Vec<ToolEvidenceEntry>>,
 }
 
 impl CheckReport {
@@ -238,7 +279,7 @@ impl CheckReport {
         Self {
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
-            tool_report: false,
+            tool_evidence: None,
         }
     }
 
@@ -246,12 +287,18 @@ impl CheckReport {
         Self {
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
-            tool_report: true,
+            tool_evidence: Some(Vec::new()),
         }
     }
 
-    pub(super) fn is_tool_report(&self) -> bool {
-        self.tool_report
+    pub(super) fn tool_evidence(&self) -> Option<&[ToolEvidenceEntry]> {
+        self.tool_evidence.as_deref()
+    }
+
+    pub(in crate::check) fn record_tool_evidence(&mut self, entry: ToolEvidenceEntry) {
+        if let Some(entries) = &mut self.tool_evidence {
+            entries.push(entry);
+        }
     }
 
     pub(in crate::check) fn record(
@@ -282,24 +329,26 @@ impl CheckReport {
             error_kind,
             message: message.into(),
             excerpt,
+            tool: None,
+            invocation: None,
+            target: None,
         });
     }
 
-    pub(in crate::check) fn record_tool(
-        &mut self,
-        rule: impl Into<Cow<'static, str>>,
-        path: PathBuf,
-        start: Option<(usize, usize)>,
-        bytes: Option<(usize, usize)>,
-        error_kind: Option<CheckErrorKind>,
-        message: impl Into<String>,
-    ) {
+    pub(in crate::check) fn record_tool(&mut self, record: ToolDiagnosticRecord) {
         self.diagnostics.push(CheckDiagnostic {
-            location: Location { path, start, bytes },
-            rule: rule.into(),
-            error_kind,
-            message: message.into(),
+            location: Location {
+                path: record.path,
+                start: record.start,
+                bytes: record.bytes,
+            },
+            rule: record.rule,
+            error_kind: record.error_kind,
+            message: record.message,
             excerpt: None,
+            tool: Some(record.tool),
+            invocation: record.invocation,
+            target: record.target,
         });
     }
 

@@ -1,0 +1,239 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end disposable workspace tests for `ruvek::check::tools` executed by CI.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ruvek::check::tools::{
+    ClippyConfig, FormatConfig, RuleSelection, TargetRequest, ToolId, ToolStatus, ToolsConfig,
+    check_tools,
+};
+use ruvek::check::{CheckErrorKind, CheckOutcome};
+
+struct DisposableWorkspace(PathBuf);
+
+impl DisposableWorkspace {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        loop {
+            let path = temp.join(format!(
+                "ruvek-tools-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("could not create disposable workspace: {error}"),
+            }
+        }
+    }
+
+    fn write(&self, rel: &str, contents: &str) {
+        let path = self.0.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for DisposableWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn seed_lockfileless_workspace(ws: &DisposableWorkspace) {
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/alpha", "crates/beta"]
+resolver = "3"
+"#,
+    );
+    ws.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+extra = []
+
+[[example]]
+name = "gated"
+required-features = ["extra"]
+"#,
+    );
+    ws.write(
+        "crates/alpha/src/lib.rs",
+        "pub fn value() -> usize {\n    42\n}\n",
+    );
+    ws.write(
+        "crates/alpha/examples/gated.rs",
+        "fn main() {\n    let _ = alpha::value();\n}\n",
+    );
+    ws.write(
+        "crates/beta/Cargo.toml",
+        r#"[package]
+name = "beta"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    ws.write(
+        "crates/beta/src/lib.rs",
+        "pub fn greet() -> &'static str {\n    \"ok\"\n}\n",
+    );
+}
+
+#[test]
+fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules() {
+    let ws = DisposableWorkspace::new("real");
+    seed_lockfileless_workspace(&ws);
+    assert!(!ws.path().join("Cargo.lock").exists());
+
+    // 1. Disabled tools never start and are distinct from clean checked targets.
+    let disabled_cfg = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: false },
+        ..ToolsConfig::default()
+    };
+    let disabled = check_tools(ws.path(), &disabled_cfg);
+    assert_eq!(disabled.outcome(), CheckOutcome::Passed);
+    assert_eq!(disabled.exit_code(), 0);
+    let mut disabled_summary = Vec::new();
+    let mut err_buf = Vec::new();
+    disabled
+        .report()
+        .write_summary(ws.path(), &mut disabled_summary, &mut err_buf)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(disabled_summary).unwrap(),
+        "passed [check-tools] — all Cargo quality tools disabled (0 targets checked)\n"
+    );
+
+    // 2. Clean control: library + feature-gated example both covered and repeatable without Cargo.lock.
+    let control_cfg = ToolsConfig {
+        format: FormatConfig { enabled: true },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            features: BTreeSet::from(["extra".to_owned()]),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+    let first = check_tools(ws.path(), &control_cfg);
+    assert_eq!(first.outcome(), CheckOutcome::Passed, "{first:?}");
+    assert_eq!(first.exit_code(), 0);
+    let clippy = first
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+    assert!(clippy.coverage.is_complete());
+    let checked_names: BTreeSet<&str> = clippy
+        .coverage
+        .checked
+        .iter()
+        .map(|target| target.name.as_str())
+        .collect();
+    assert!(checked_names.contains("alpha"), "{checked_names:?}");
+    assert!(checked_names.contains("gated"), "{checked_names:?}");
+    assert!(checked_names.contains("beta"), "{checked_names:?}");
+
+    let mut first_json = Vec::new();
+    first.report().write_json(&mut first_json).unwrap();
+    let second = check_tools(ws.path(), &control_cfg);
+    let mut second_json = Vec::new();
+    second.report().write_json(&mut second_json).unwrap();
+    assert_eq!(first_json, second_json);
+
+    // 3. Real rustfmt diff regression (isolated formatting violation).
+    ws.write(
+        "crates/beta/src/lib.rs",
+        "pub fn greet()->&'static str{\"ok\"}\n",
+    );
+    let fmt_only = ToolsConfig {
+        format: FormatConfig { enabled: true },
+        clippy: ClippyConfig { enabled: false },
+        ..ToolsConfig::default()
+    };
+    let fmt_violation = check_tools(ws.path(), &fmt_only);
+    assert_eq!(
+        fmt_violation.outcome(),
+        CheckOutcome::Violation,
+        "{fmt_violation:?}"
+    );
+    assert_eq!(fmt_violation.exit_code(), 1);
+    assert!(
+        fmt_violation
+            .report()
+            .diagnostics()
+            .iter()
+            .any(|item| item.is_violation() && item.rule() == "rustfmt::format")
+    );
+
+    // 4. Real rustfmt simultaneous diff + syntax error -> Incomplete (exit 2) preserving diff.
+    ws.write("crates/alpha/src/lib.rs", "pub fn broken(\n");
+    let fmt_incomplete = check_tools(ws.path(), &fmt_only);
+    assert_eq!(
+        fmt_incomplete.outcome(),
+        CheckOutcome::Incomplete,
+        "{fmt_incomplete:?}"
+    );
+    assert_eq!(fmt_incomplete.exit_code(), 2);
+    let fmt_summary = fmt_incomplete
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Rustfmt)
+        .unwrap();
+    assert_eq!(fmt_summary.status, ToolStatus::Incomplete);
+    assert!(fmt_summary.coverage.checked.is_empty());
+    assert!(
+        fmt_incomplete
+            .report()
+            .diagnostics()
+            .iter()
+            .any(|item| item.error_kind() == Some(CheckErrorKind::ToolExecution))
+    );
+
+    // 5. Restore clean formatting and isolate a single denied Clippy rule.
+    ws.write(
+        "crates/alpha/src/lib.rs",
+        "#[deny(clippy::needless_return)]\npub fn value() -> usize {\n    return 42;\n}\n",
+    );
+    ws.write(
+        "crates/beta/src/lib.rs",
+        "pub fn greet() -> &'static str {\n    \"ok\"\n}\n",
+    );
+    let clippy_only = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            packages: BTreeSet::from(["alpha".to_owned()]),
+            target_names: BTreeSet::from(["alpha".to_owned()]),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+    let denied = check_tools(ws.path(), &clippy_only);
+    assert_eq!(denied.outcome(), CheckOutcome::Violation, "{denied:?}");
+    assert_eq!(denied.exit_code(), 1);
+    assert!(denied.report().diagnostics().iter().any(|item| {
+        item.is_violation()
+            && item.rule() == "clippy::needless_return"
+            && item.tool() == Some("clippy")
+            && item.target() == Some("alpha:alpha (lib)")
+    }));
+}

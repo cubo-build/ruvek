@@ -7,11 +7,12 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::RuleSelection;
-use crate::check::tools::workspace::{CargoTarget, TargetRequest};
+use crate::check::tools::workspace::{CargoTarget, TargetIdentity, TargetRequest};
 
 #[derive(Debug)]
 pub(super) struct ClippyInvocation {
     pub(super) id: String,
+    pub(super) expected_targets: BTreeSet<TargetIdentity>,
     pub(super) args: Vec<String>,
 }
 
@@ -31,8 +32,10 @@ pub(super) fn build_invocations(
         || !request.features.is_empty();
 
     if !needs_explicit_targets {
+        let expected_targets = required_targets.iter().map(CargoTarget::identity).collect();
         return vec![ClippyInvocation {
-            id: "clippy:0".to_owned(),
+            id: "clippy:0:workspace".to_owned(),
+            expected_targets,
             args: base_clippy_args(locked, &request.features, &rules.extra_args, true),
         }];
     }
@@ -49,13 +52,24 @@ pub(super) fn build_invocations(
             target.package_name.clone(),
         ];
         args.extend(selector);
-        let mut combined_features = request.features.clone();
+        let mut combined_features: BTreeSet<String> = match &target.available_features {
+            Some(available) => request
+                .features
+                .iter()
+                .filter(|feature| available.contains(*feature))
+                .cloned()
+                .collect(),
+            None => request.features.clone(),
+        };
         combined_features.extend(target.required_features.iter().cloned());
-        if !combined_features.is_empty() {
+        let feature_csv = if combined_features.is_empty() {
+            None
+        } else {
             let csv = combined_features.into_iter().collect::<Vec<_>>().join(",");
             args.push("--features".to_owned());
-            args.push(csv);
-        }
+            args.push(csv.clone());
+            Some(csv)
+        };
         args.push("--keep-going".to_owned());
         if locked {
             args.push("--locked".to_owned());
@@ -70,15 +84,29 @@ pub(super) fn build_invocations(
             args.push("--".to_owned());
             args.extend(rules.extra_args.iter().cloned());
         }
+        let kinds = target.kinds.join("+");
+        let id = match feature_csv {
+            Some(csv) => format!(
+                "clippy:{index}:pkg={}:target={}:kind={kinds}:features={csv}",
+                target.package_name, target.name
+            ),
+            None => format!(
+                "clippy:{index}:pkg={}:target={}:kind={kinds}",
+                target.package_name, target.name
+            ),
+        };
         invocations.push(ClippyInvocation {
-            id: format!("clippy:{index}:{}", target.name),
+            id,
+            expected_targets: BTreeSet::from([target.identity()]),
             args,
         });
     }
 
     if invocations.is_empty() {
+        let expected_targets = required_targets.iter().map(CargoTarget::identity).collect();
         invocations.push(ClippyInvocation {
-            id: "clippy:0".to_owned(),
+            id: "clippy:0:workspace".to_owned(),
+            expected_targets,
             args: base_clippy_args(locked, &request.features, &rules.extra_args, true),
         });
     }

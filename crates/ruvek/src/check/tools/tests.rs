@@ -65,6 +65,36 @@ fn disabled_tools_never_start() {
     assert_eq!(result.tools().len(), 2);
     assert_eq!(result.tools()[0].status, ToolStatus::Disabled);
     assert_eq!(result.tools()[1].status, ToolStatus::Disabled);
+
+    let mut summary_out = Vec::new();
+    let mut summary_err = Vec::new();
+    result
+        .report()
+        .write_summary(Path::new("."), &mut summary_out, &mut summary_err)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(summary_out).unwrap(),
+        "passed [check-tools] — all Cargo quality tools disabled (0 targets checked)\n"
+    );
+    assert!(summary_err.is_empty());
+
+    let mut text = Vec::new();
+    result.report().write_text(&mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("rustfmt: disabled"), "{text}");
+    assert!(text.contains("clippy: disabled"), "{text}");
+
+    let mut json = Vec::new();
+    result.report().write_json(&mut json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    assert!(
+        json.contains(r#""name":"rustfmt","status":"disabled""#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""name":"clippy","status":"disabled""#),
+        "{json}"
+    );
 }
 
 #[test]
@@ -124,9 +154,24 @@ fn control_clean_library_and_feature_gated_example_both_appear_when_requested() 
         .unwrap();
     assert_eq!(
         String::from_utf8(summary_out).unwrap(),
-        "passed [check-tools] — all enabled Cargo quality tools passed\n"
+        "passed [check-tools] — checked 2 required target(s)\n"
     );
     assert!(summary_err.is_empty());
+
+    let mut text = Vec::new();
+    result.report().write_text(&mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("Tools:"), "{text}");
+    assert!(
+        text.contains("clippy: passed (invocations: 2, targets: 2/2 checked, 0 missing)"),
+        "{text}"
+    );
+    assert!(text.contains("demo:demo (lib)"), "{text}");
+    assert!(text.contains("demo:feature_demo (example)"), "{text}");
+    assert!(
+        text.contains("clippy:1:pkg=demo:target=feature_demo:kind=example:features=extra"),
+        "{text}"
+    );
 
     let mut json = Vec::new();
     result.report().write_json(&mut json).unwrap();
@@ -134,6 +179,18 @@ fn control_clean_library_and_feature_gated_example_both_appear_when_requested() 
     assert!(json.contains(r#""schema_version":1"#), "{json}");
     assert!(
         json.contains(r#""outcome":"passed","complete":true"#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""tools":[{"name":"rustfmt","status":"passed""#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""name":"clippy","status":"passed""#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""checked":["demo:demo (lib)","demo:feature_demo (example)"]"#),
         "{json}"
     );
 }
@@ -148,7 +205,12 @@ fn format_check_distinguishes_clean_diff_missing_and_execution_error() {
     assert_eq!(clean.outcome(), CheckOutcome::Passed);
     assert_eq!(clean.exit_code(), 0);
 
-    let diff_stdout = "Diff in /repo/src/lib.rs at line 4:\n-fn a(){}\n+fn a() {}\n";
+    let diff_stdout = concat!(
+        "Diff in /dev/fd/11:1:\n-fn a(){}\n+fn a() {}\n",
+        "Diff in /repo/dir with spaces/src/lib.rs:4:\n-fn b(){}\n+fn b() {}\n",
+        "Diff in C:\\repo\\my crate\\src\\win.rs:12:\n-fn c(){}\n+fn c() {}\n",
+        "Diff in /repo/src/legacy.rs at line 7:\n-fn d(){}\n+fn d() {}\n",
+    );
     let diff_runner = FakeCommandRunner::new()
         .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
         .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
@@ -161,11 +223,54 @@ fn format_check_distinguishes_clean_diff_missing_and_execution_error() {
         .iter()
         .find(|tool| tool.tool == ToolId::Rustfmt)
         .unwrap();
-    assert_eq!(fmt.diagnostics.len(), 1);
-    assert_eq!(fmt.diagnostics[0].tool, ToolId::Rustfmt);
-    assert_eq!(fmt.diagnostics[0].rule, "rustfmt::format");
-    assert_eq!(fmt.diagnostics[0].path, Path::new("src/lib.rs"));
-    assert_eq!(fmt.diagnostics[0].line, Some(4));
+    assert_eq!(fmt.diagnostics.len(), 4);
+    assert_eq!(fmt.diagnostics[0].path, Path::new("/dev/fd/11"));
+    assert_eq!(fmt.diagnostics[0].line, Some(1));
+    assert_eq!(
+        fmt.diagnostics[1].path,
+        Path::new("dir with spaces/src/lib.rs")
+    );
+    assert_eq!(fmt.diagnostics[1].line, Some(4));
+    assert_eq!(
+        fmt.diagnostics[2].path,
+        Path::new("C:\\repo\\my crate\\src\\win.rs")
+    );
+    assert_eq!(fmt.diagnostics[2].line, Some(12));
+    assert_eq!(fmt.diagnostics[3].path, Path::new("src/legacy.rs"));
+    assert_eq!(fmt.diagnostics[3].line, Some(7));
+
+    // Simultaneous diff + syntax error exits 1: preserve diff, do not presume coverage, incomplete.
+    let mixed_runner = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo fmt --all -- --check",
+            Some(1),
+            "Diff in /repo/src/lib.rs:3:\n-fn a(){}\n+fn a() {}\n",
+            "error: expected item, found `}`\n --> src/broken.rs:2:1\n",
+        );
+    let mixed = check_tools_with_runner(Path::new("/repo"), &format_only_config(), &mixed_runner);
+    assert_eq!(mixed.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(mixed.exit_code(), 2);
+    let mixed_fmt = mixed
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Rustfmt)
+        .unwrap();
+    assert_eq!(mixed_fmt.status, ToolStatus::Incomplete);
+    assert!(mixed_fmt.coverage.checked.is_empty());
+    assert!(!mixed_fmt.coverage.is_complete());
+    assert!(
+        mixed
+            .report()
+            .diagnostics()
+            .iter()
+            .any(|item| item.is_violation() && item.rule() == "rustfmt::format")
+    );
+    assert!(mixed.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolExecution)
+            && item.message().contains("expected item")
+    }));
 
     let missing_runner = FakeCommandRunner::new().respond_err(
         "cargo fmt --version",
@@ -621,7 +726,9 @@ fn deduplicates_within_target_while_preserving_coverage_across_targets() {
         r#"{"reason":"build-finished","success":false}"#,
         "\n",
     );
-    let stderr = "error: could not compile `demo` (lib) due to 1 previous error\n";
+    let lib_stderr = "error: could not compile `demo` (lib) due to 1 previous error\nerror: could not compile `demo` (lib test) due to 1 previous error\n";
+    let example_stderr =
+        "error: could not compile `demo` (example \"feature_demo\") due to 1 previous error\n";
 
     let runner = FakeCommandRunner::new()
         .respond("cargo clippy --version", 0, "clippy 0.1.101")
@@ -630,13 +737,13 @@ fn deduplicates_within_target_while_preserving_coverage_across_targets() {
             "cargo clippy --message-format=json --package demo --lib",
             Some(101),
             dup_lib,
-            stderr,
+            lib_stderr,
         )
         .output(
             "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
             Some(101),
             example_msg,
-            stderr,
+            example_stderr,
         );
 
     let config = ToolsConfig {
@@ -667,4 +774,235 @@ fn deduplicates_within_target_while_preserving_coverage_across_targets() {
         .filter_map(|diag| diag.target.as_ref().map(|t| t.name.as_str()))
         .collect();
     assert_eq!(targets, BTreeSet::from(["demo", "feature_demo"]));
+
+    let mut text = Vec::new();
+    result.report().write_text(&mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("  tool: clippy"), "{text}");
+    assert!(text.contains("  target: demo:demo (lib)"), "{text}");
+    assert!(
+        text.contains("  target: demo:feature_demo (example)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn nonexistent_requested_target_or_package_cannot_pass_with_valid_lib() {
+    let runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond(
+            "cargo clippy --message-format=json --package demo --lib",
+            0,
+            &format!("{LIB_ARTIFACT}\n{BUILD_OK}\n"),
+        );
+
+    let config = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            target_names: BTreeSet::from(["demo".to_owned(), "nonexistent".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+
+    let result = check_tools_with_runner(Path::new("."), &config, &runner);
+    assert_eq!(result.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(result.exit_code(), 2);
+    assert!(result.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+            && item.message().contains("nonexistent")
+    }));
+}
+
+#[test]
+fn library_dependency_artifact_does_not_prove_empty_lib_invocation() {
+    let runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        // `--lib` finishes without emitting its own compiler-artifact.
+        .respond(
+            "cargo clippy --message-format=json --package demo --lib",
+            0,
+            &format!("{BUILD_OK}\n"),
+        )
+        // `--example feature_demo` compiles `demo` (lib) as a dependency before the example.
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &format!("{LIB_ARTIFACT}\n{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+        );
+
+    let config = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            features: BTreeSet::from(["extra".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+
+    let result = check_tools_with_runner(Path::new("."), &config, &runner);
+    assert_eq!(result.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(result.exit_code(), 2);
+    let clippy = result
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+    assert!(clippy.coverage.missing.iter().any(|t| t.name == "demo"));
+    assert!(result.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage) && item.message().contains("demo")
+    }));
+}
+
+#[test]
+fn cli_allow_or_cap_lints_cannot_neutralize_required_deny_rule() {
+    let clean_stream = format!("{LIB_ARTIFACT}\n{BUILD_OK}\n");
+    for (extra_args, expected_reason) in [
+        (
+            vec!["-A".to_owned(), "clippy::cognitive_complexity".to_owned()],
+            "neutralized or weakened by CLI arguments",
+        ),
+        (
+            vec!["-Aclippy::all".to_owned()],
+            "neutralized or weakened by CLI arguments",
+        ),
+        (
+            vec!["--cap-lints".to_owned(), "warn".to_owned()],
+            "capped below deny by `--cap-lints`",
+        ),
+    ] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo clippy --message-format=json", 0, &clean_stream);
+        let config = ToolsConfig {
+            format: FormatConfig { enabled: false },
+            clippy: ClippyConfig { enabled: true },
+            targets: TargetRequest {
+                locked: Some(false),
+                ..TargetRequest::default()
+            },
+            rules: RuleSelection {
+                required_rules: vec![RequiredRule {
+                    id: "clippy::cognitive_complexity".to_owned(),
+                    level: RuleLevel::Deny,
+                }],
+                active_rules: BTreeMap::from([(
+                    "clippy::cognitive_complexity".to_owned(),
+                    RuleLevel::Deny,
+                )]),
+                extra_args,
+            },
+        };
+        let result = check_tools_with_runner(Path::new("."), &config, &runner);
+        assert_eq!(result.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(result.exit_code(), 2);
+        assert!(result.report().diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+                && item.rule() == "clippy::cognitive_complexity"
+                && item.message().contains(expected_reason)
+        }));
+    }
+}
+
+#[test]
+fn clippy_parse_rejects_missing_target_wrong_summary_target_and_error_count_mismatch() {
+    // 1. Missing target identity in compiler-message -> ToolMalformed.
+    let missing_target = concat!(
+        r#"{"reason":"compiler-message","message":{"message":"unneeded `return`","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":2,"column_start":5,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    let runner_missing = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo clippy --message-format=json",
+            Some(101),
+            missing_target,
+            "error: could not compile `demo` (lib) due to 1 previous error\n",
+        );
+    let res_missing =
+        check_tools_with_runner(Path::new("."), &clippy_only_config(), &runner_missing);
+    assert_eq!(res_missing.outcome(), CheckOutcome::Incomplete);
+    assert!(res_missing.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolMalformed)
+            && item.message().contains("target identity")
+    }));
+
+    // 2. Summary naming another target (`lib` when only `example "feature_demo"` had denied lint).
+    let example_denied = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"},"message":{"message":"unneeded `return`","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"examples/feature_demo.rs","line_start":2,"column_start":5,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    let runner_wrong_target = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            Some(101),
+            example_denied,
+            "error: could not compile `demo` (lib) due to 1 previous error\n",
+        );
+    let example_only = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            target_names: BTreeSet::from(["feature_demo".to_owned()]),
+            features: BTreeSet::from(["extra".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+    let res_wrong = check_tools_with_runner(Path::new("."), &example_only, &runner_wrong_target);
+    assert_eq!(res_wrong.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(res_wrong.exit_code(), 2);
+    assert!(
+        res_wrong
+            .report()
+            .diagnostics()
+            .iter()
+            .any(|item| item.is_violation() && item.rule() == "clippy::needless_return")
+    );
+
+    // 3. Error count mismatch (`due to 2 previous errors` when only 1 denied lint was emitted).
+    let lib_denied = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"unneeded `return`","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":2,"column_start":5,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    let runner_count_mismatch = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo clippy --message-format=json",
+            Some(101),
+            lib_denied,
+            "error: could not compile `demo` (lib) due to 2 previous errors\n",
+        );
+    let res_count = check_tools_with_runner(
+        Path::new("."),
+        &clippy_only_config(),
+        &runner_count_mismatch,
+    );
+    assert_eq!(res_count.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(res_count.exit_code(), 2);
+    assert!(
+        res_count
+            .report()
+            .diagnostics()
+            .iter()
+            .any(|item| item.is_violation() && item.rule() == "clippy::needless_return")
+    );
 }

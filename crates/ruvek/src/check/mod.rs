@@ -10,6 +10,7 @@ use std::{fs, io};
 mod conditional_assertion;
 mod report;
 mod sources;
+pub mod tools;
 
 use report::Snapshot;
 pub use report::{

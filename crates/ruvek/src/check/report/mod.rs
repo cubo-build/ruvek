@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +45,10 @@ pub enum CheckErrorKind {
     Read,
     Parse,
     Empty,
+    ToolMissing,
+    ToolExecution,
+    ToolMalformed,
+    ToolCoverage,
 }
 
 impl CheckErrorKind {
@@ -54,6 +59,10 @@ impl CheckErrorKind {
             Self::Read => "read",
             Self::Parse => "parse",
             Self::Empty => "empty",
+            Self::ToolMissing => "tool_missing",
+            Self::ToolExecution => "tool_execution",
+            Self::ToolMalformed => "tool_malformed",
+            Self::ToolCoverage => "tool_coverage",
         }
     }
 }
@@ -112,25 +121,29 @@ impl Excerpt {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CheckDiagnostic {
     location: Location,
-    rule: &'static str,
+    rule: Cow<'static, str>,
     error_kind: Option<CheckErrorKind>,
     message: String,
     excerpt: Option<Excerpt>,
 }
 
 impl CheckDiagnostic {
-    pub fn rule(&self) -> &'static str {
-        self.rule
+    pub fn rule(&self) -> &str {
+        &self.rule
     }
 
     /// Stable diagnostic code. Violations use their rule ID.
-    pub fn id(&self) -> &'static str {
+    pub fn id(&self) -> &str {
         match self.error_kind {
-            None => self.rule,
+            None => &self.rule,
             Some(CheckErrorKind::Discovery) => "check-discovery-error",
             Some(CheckErrorKind::Read) => "check-read-error",
             Some(CheckErrorKind::Parse) => "check-parse-error",
             Some(CheckErrorKind::Empty) => "check-empty-input",
+            Some(CheckErrorKind::ToolMissing) => "check-tool-missing",
+            Some(CheckErrorKind::ToolExecution) => "check-tool-execution",
+            Some(CheckErrorKind::ToolMalformed) => "check-tool-malformed",
+            Some(CheckErrorKind::ToolCoverage) => "check-tool-coverage",
         }
     }
 
@@ -156,11 +169,24 @@ impl CheckDiagnostic {
 
     pub fn action(&self) -> &'static str {
         match self.error_kind {
-            None => "Verify an outcome on every successful path.",
+            None if self.rule == RULE_ID => "Verify an outcome on every successful path.",
+            None => "Resolve the reported quality violation and retry.",
             Some(CheckErrorKind::Discovery) => "Provide a readable directory and retry.",
             Some(CheckErrorKind::Read) => "Restore the readable UTF-8 Rust source and retry.",
             Some(CheckErrorKind::Parse) => "Fix the Rust syntax and retry.",
             Some(CheckErrorKind::Empty) => "Choose a directory containing Rust source and retry.",
+            Some(CheckErrorKind::ToolMissing) => {
+                "Install the required Cargo quality tool and retry."
+            }
+            Some(CheckErrorKind::ToolExecution) => {
+                "Resolve the tool execution or build failure and retry."
+            }
+            Some(CheckErrorKind::ToolMalformed) => {
+                "Ensure the tool emits a complete, valid report and retry."
+            }
+            Some(CheckErrorKind::ToolCoverage) => {
+                "Ensure all required targets and blocking rules are covered and retry."
+            }
         }
     }
 }
@@ -238,10 +264,28 @@ impl CheckReport {
                 start,
                 bytes,
             },
-            rule: RULE_ID,
+            rule: Cow::Borrowed(RULE_ID),
             error_kind,
             message: message.into(),
             excerpt,
+        });
+    }
+
+    pub(in crate::check) fn record_tool(
+        &mut self,
+        rule: impl Into<Cow<'static, str>>,
+        path: PathBuf,
+        start: Option<(usize, usize)>,
+        bytes: Option<(usize, usize)>,
+        error_kind: Option<CheckErrorKind>,
+        message: impl Into<String>,
+    ) {
+        self.diagnostics.push(CheckDiagnostic {
+            location: Location { path, start, bytes },
+            rule: rule.into(),
+            error_kind,
+            message: message.into(),
+            excerpt: None,
         });
     }
 

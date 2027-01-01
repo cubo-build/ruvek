@@ -204,18 +204,20 @@ impl Settings {
     }
 }
 
+#[cfg(unix)]
 fn same_executable(first: &Path, second: &Path) -> bool {
-    if first == second {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(first), Ok(second)) = (first.metadata(), second.metadata()) {
-            return first.dev() == second.dev() && first.ino() == second.ino();
-        }
-    }
-    false
+    use std::os::unix::fs::MetadataExt;
+
+    first == second
+        || matches!(
+            (first.metadata(), second.metadata()),
+            (Ok(first), Ok(second)) if first.dev() == second.dev() && first.ino() == second.ino()
+        )
+}
+
+#[cfg(not(unix))]
+fn same_executable(first: &Path, second: &Path) -> bool {
+    first == second
 }
 
 pub(super) fn executable(

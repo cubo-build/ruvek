@@ -1,8 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
 use syn::UseTree;
 
-pub(crate) type Leaf = (Option<String>, Vec<String>);
+pub(super) type Leaf = (Option<String>, Vec<String>);
 
-pub(crate) fn leaves_of(tree: &UseTree, prefix: &[String], leaves: &mut Vec<Leaf>) {
+pub(super) fn leaves_of(tree: &UseTree, prefix: &[String], leaves: &mut Vec<Leaf>) {
     let full = |ident: &syn::Ident| {
         let mut path = prefix.to_vec();
         if ident != "self" || prefix.is_empty() {

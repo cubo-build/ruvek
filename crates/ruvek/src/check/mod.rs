@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 mod conditional_assertion;
+pub mod layers;
 pub mod profiles;
 mod report;
 mod sources;
@@ -128,12 +129,12 @@ fn scan_files(
     report.sort_diagnostics();
 }
 
-fn original_bytes(span: proc_macro2::Span, prefix: usize) -> Range<usize> {
+pub(in crate::check) fn original_bytes(span: proc_macro2::Span, prefix: usize) -> Range<usize> {
     let bytes = span.byte_range();
     prefix + bytes.start..prefix + bytes.end
 }
 
-fn failed_parse_prefix(source: &str) -> Option<usize> {
+pub(in crate::check) fn failed_parse_prefix(source: &str) -> Option<usize> {
     let Some(tail) = source.strip_prefix("#!") else {
         return Some(0);
     };

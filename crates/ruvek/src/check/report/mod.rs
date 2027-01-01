@@ -156,6 +156,9 @@ impl CheckDiagnostic {
 
     pub fn action(&self) -> &'static str {
         match self.error_kind {
+            None if self.rule == super::layers::RULE_ID => {
+                "Respect the declared layer direction or add an exact scoped exception."
+            }
             None => "Verify an outcome on every successful path.",
             Some(CheckErrorKind::Discovery) => "Provide a readable directory and retry.",
             Some(CheckErrorKind::Read) => "Restore the readable UTF-8 Rust source and retry.",
@@ -251,6 +254,7 @@ impl PolicySummary {
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
+    rule: &'static str,
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
     policy: Option<PolicySummary>,
@@ -258,7 +262,12 @@ pub struct CheckReport {
 
 impl CheckReport {
     pub(in crate::check) fn new() -> Self {
+        Self::for_rule(RULE_ID)
+    }
+
+    pub(in crate::check) fn for_rule(rule: &'static str) -> Self {
         Self {
+            rule,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: None,
@@ -276,6 +285,10 @@ impl CheckReport {
             diagnostics: Vec::new(),
             policy: Some(policy),
         }
+    }
+
+    pub(super) fn rule(&self) -> &'static str {
+        self.rule
     }
 
     pub(in crate::check) fn record(
@@ -302,7 +315,7 @@ impl CheckReport {
                 start,
                 bytes,
             },
-            rule: RULE_ID,
+            rule: self.rule,
             error_kind,
             message: message.into(),
             excerpt,

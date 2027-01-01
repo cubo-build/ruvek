@@ -77,106 +77,7 @@ impl ProjectConfig {
     /// or unsupported, any key or module is unknown, any key is duplicated, or
     /// any value has the wrong type.
     pub fn parse(text: &str) -> Result<Self, InitError> {
-        let mut config = Self::default();
-        let mut seen_version = false;
-        let mut seen_preset = false;
-        let mut seen_modules_table = false;
-        let mut section = Section::Root;
-
-        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-        for (index, raw_line) in body.lines().enumerate() {
-            let line_no = index + 1;
-            let stripped = strip_comment(raw_line, line_no)?;
-            let line = stripped.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(header) = line.strip_prefix('[') {
-                let Some(name) = header.strip_suffix(']') else {
-                    return Err(InitError::Syntax {
-                        line: line_no,
-                        message: "unterminated table header".to_owned(),
-                    });
-                };
-                let table = name.trim();
-                if table == "modules" {
-                    if seen_modules_table {
-                        return Err(InitError::DuplicateKey {
-                            key: "modules".to_owned(),
-                        });
-                    }
-                    seen_modules_table = true;
-                    section = Section::Modules;
-                    continue;
-                }
-                return Err(InitError::UnknownSetting {
-                    key: table.to_owned(),
-                });
-            }
-
-            let Some((raw_key, raw_value)) = line.split_once('=') else {
-                return Err(InitError::Syntax {
-                    line: line_no,
-                    message: "expected `key = value`".to_owned(),
-                });
-            };
-            let key = raw_key.trim();
-            let value = raw_value.trim();
-            if key.is_empty() || value.is_empty() {
-                return Err(InitError::Syntax {
-                    line: line_no,
-                    message: "expected non-empty key and value".to_owned(),
-                });
-            }
-
-            match section {
-                Section::Root => {
-                    if let Some(module_key) = key.strip_prefix("modules.") {
-                        parse_module_entry(&mut config, module_key, value, line_no)?;
-                    } else if key == "version" {
-                        if seen_version {
-                            return Err(InitError::DuplicateKey {
-                                key: "version".to_owned(),
-                            });
-                        }
-                        let parsed = parse_version(value)?;
-                        if parsed != u64::from(CONFIG_VERSION) {
-                            return Err(InitError::InvalidVersion {
-                                found: Some(parsed),
-                                expected: CONFIG_VERSION,
-                            });
-                        }
-                        config.version = CONFIG_VERSION;
-                        seen_version = true;
-                    } else if key == "preset" {
-                        if seen_preset {
-                            return Err(InitError::DuplicateKey {
-                                key: "preset".to_owned(),
-                            });
-                        }
-                        let name = parse_string("preset", value, line_no)?;
-                        let preset = name.parse::<Preset>().map_err(InitError::UnknownPreset)?;
-                        config.preset = Some(preset);
-                        seen_preset = true;
-                    } else {
-                        return Err(InitError::UnknownSetting {
-                            key: key.to_owned(),
-                        });
-                    }
-                }
-                Section::Modules => {
-                    parse_module_entry(&mut config, key, value, line_no)?;
-                }
-            }
-        }
-
-        if !seen_version {
-            return Err(InitError::InvalidVersion {
-                found: None,
-                expected: CONFIG_VERSION,
-            });
-        }
-        Ok(config)
+        parse_document(text).map(|(config, _)| config)
     }
 
     /// Renders this configuration in canonical TOML form.
@@ -210,12 +111,218 @@ enum Section {
     Modules,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedLine {
+    pub(crate) body: String,
+    pub(crate) eol: String,
+    pub(crate) kind: ParsedLineKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedLineKind {
+    BlankOrComment,
+    ModulesHeader,
+    Version,
+    Preset {
+        value_start: usize,
+        value_end: usize,
+    },
+    Module {
+        module: Module,
+        dotted: bool,
+        value_start: usize,
+        value_end: usize,
+    },
+}
+
+pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLine>), InitError> {
+    let mut config = ProjectConfig::default();
+    let mut seen_version = false;
+    let mut seen_preset = false;
+    let mut seen_modules_table = false;
+    let mut seen_dotted_modules = false;
+    let mut section = Section::Root;
+    let mut parsed_lines = Vec::new();
+
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for (index, raw_slice) in body.split_inclusive('\n').enumerate() {
+        let line_no = index + 1;
+        let (line_body, eol) = if let Some(stripped) = raw_slice.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_slice.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_slice, "")
+        };
+
+        let code = strip_comment(line_body, line_no)?;
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            parsed_lines.push(ParsedLine {
+                body: line_body.to_owned(),
+                eol: eol.to_owned(),
+                kind: ParsedLineKind::BlankOrComment,
+            });
+            continue;
+        }
+
+        if let Some(header) = trimmed.strip_prefix('[') {
+            if header.starts_with('[') {
+                return Err(InitError::Syntax {
+                    line: line_no,
+                    message: "array of tables is not supported".to_owned(),
+                });
+            }
+            let Some(name) = header.strip_suffix(']') else {
+                return Err(InitError::Syntax {
+                    line: line_no,
+                    message: "unterminated table header".to_owned(),
+                });
+            };
+            let table = name.trim();
+            if table == "modules" {
+                if seen_modules_table || seen_dotted_modules {
+                    return Err(InitError::DuplicateKey {
+                        key: "modules".to_owned(),
+                    });
+                }
+                seen_modules_table = true;
+                section = Section::Modules;
+                parsed_lines.push(ParsedLine {
+                    body: line_body.to_owned(),
+                    eol: eol.to_owned(),
+                    kind: ParsedLineKind::ModulesHeader,
+                });
+                continue;
+            }
+            return Err(InitError::UnknownSetting {
+                key: table.to_owned(),
+            });
+        }
+
+        let Some(eq_pos) = code.find('=') else {
+            return Err(InitError::Syntax {
+                line: line_no,
+                message: "expected `key = value`".to_owned(),
+            });
+        };
+        let key = code[..eq_pos].trim();
+        let after_eq = &code[eq_pos + 1..];
+        let leading_ws = after_eq.len() - after_eq.trim_start().len();
+        let value = after_eq.trim();
+        if key.is_empty() || value.is_empty() {
+            return Err(InitError::Syntax {
+                line: line_no,
+                message: "expected non-empty key and value".to_owned(),
+            });
+        }
+        let value_start = eq_pos + 1 + leading_ws;
+        let value_end = value_start + value.len();
+
+        let kind = match section {
+            Section::Root => {
+                if let Some(module_key) = parse_dotted_module_key(key, line_no)? {
+                    seen_dotted_modules = true;
+                    let module = parse_module_entry(&mut config, module_key, value, line_no)?;
+                    ParsedLineKind::Module {
+                        module,
+                        dotted: true,
+                        value_start,
+                        value_end,
+                    }
+                } else if key == "version" {
+                    if seen_version {
+                        return Err(InitError::DuplicateKey {
+                            key: "version".to_owned(),
+                        });
+                    }
+                    let parsed = parse_version(value, line_no)?;
+                    if parsed != u64::from(CONFIG_VERSION) {
+                        return Err(InitError::InvalidVersion {
+                            found: Some(parsed),
+                            expected: CONFIG_VERSION,
+                        });
+                    }
+                    config.version = CONFIG_VERSION;
+                    seen_version = true;
+                    ParsedLineKind::Version
+                } else if key == "preset" {
+                    if seen_preset {
+                        return Err(InitError::DuplicateKey {
+                            key: "preset".to_owned(),
+                        });
+                    }
+                    let name = parse_string("preset", value, line_no)?;
+                    let preset = name.parse::<Preset>().map_err(InitError::UnknownPreset)?;
+                    config.preset = Some(preset);
+                    seen_preset = true;
+                    ParsedLineKind::Preset {
+                        value_start,
+                        value_end,
+                    }
+                } else {
+                    return Err(InitError::UnknownSetting {
+                        key: key.to_owned(),
+                    });
+                }
+            }
+            Section::Modules => {
+                let module = parse_module_entry(&mut config, key, value, line_no)?;
+                ParsedLineKind::Module {
+                    module,
+                    dotted: false,
+                    value_start,
+                    value_end,
+                }
+            }
+        };
+
+        parsed_lines.push(ParsedLine {
+            body: line_body.to_owned(),
+            eol: eol.to_owned(),
+            kind,
+        });
+    }
+
+    if !seen_version {
+        return Err(InitError::InvalidVersion {
+            found: None,
+            expected: CONFIG_VERSION,
+        });
+    }
+    Ok((config, parsed_lines))
+}
+
+fn parse_dotted_module_key(key: &str, line_no: usize) -> Result<Option<&str>, InitError> {
+    if !key.contains('.') {
+        return Ok(None);
+    }
+    let mut parts = key.split('.');
+    let first = parts.next().unwrap_or("").trim();
+    if first != "modules" {
+        return Ok(None);
+    }
+    let second = parts.next().map_or("", str::trim);
+    if parts.next().is_some() {
+        return Err(InitError::UnknownSetting {
+            key: key.to_owned(),
+        });
+    }
+    if second.is_empty() {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected module name".to_owned(),
+        });
+    }
+    Ok(Some(second))
+}
+
 fn parse_module_entry(
     config: &mut ProjectConfig,
     key: &str,
     value: &str,
     line_no: usize,
-) -> Result<(), InitError> {
+) -> Result<Module, InitError> {
     if key.is_empty() {
         return Err(InitError::Syntax {
             line: line_no,
@@ -233,21 +340,54 @@ fn parse_module_entry(
             key: format!("modules.{key}"),
         });
     }
-    Ok(())
+    Ok(module)
 }
 
-fn parse_version(raw: &str) -> Result<u64, InitError> {
-    if raw.starts_with('"') || raw.starts_with('\'') || raw == "true" || raw == "false" {
+fn parse_version(raw: &str, line_no: usize) -> Result<u64, InitError> {
+    if raw.starts_with('"')
+        || raw.starts_with('\'')
+        || raw == "true"
+        || raw == "false"
+        || raw.starts_with('-')
+    {
         return Err(InitError::WrongType {
             key: "version".to_owned(),
             expected: "a positive integer",
         });
     }
+    if !is_valid_toml_unsigned_decimal(raw) {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "invalid integer literal for `version`".to_owned(),
+        });
+    }
     let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
-    cleaned.parse::<u64>().map_err(|_| InitError::WrongType {
-        key: "version".to_owned(),
-        expected: "a positive integer",
+    cleaned.parse::<u64>().map_err(|_| InitError::Syntax {
+        line: line_no,
+        message: "invalid integer literal for `version`".to_owned(),
     })
+}
+
+fn is_valid_toml_unsigned_decimal(raw: &str) -> bool {
+    if raw == "0" {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !matches!(first, b'1'..=b'9') || bytes.last() == Some(&b'_') {
+        return false;
+    }
+    let mut prev_underscore = false;
+    for &byte in &bytes[1..] {
+        match byte {
+            b'0'..=b'9' => prev_underscore = false,
+            b'_' if !prev_underscore => prev_underscore = true,
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn parse_bool(key: &str, raw: &str) -> Result<bool, InitError> {
@@ -405,7 +545,11 @@ pub fn load_project(root: impl AsRef<Path>) -> Result<LoadedProject, InitError> 
         Ok(_) => {}
     }
 
-    let path = root.join(CONFIG_FILE_NAME);
+    let abs_root = fs::canonicalize(root).map_err(|source| InitError::Read {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let path = abs_root.join(CONFIG_FILE_NAME);
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LoadedProject {
             path,
@@ -707,6 +851,27 @@ mod tests {
         assert!(matches!(
             ProjectConfig::parse("version = \"1\"\n"),
             Err(InitError::WrongType { key, .. }) if key == "version"
+        ));
+        for malformed in ["_1", "1_", "01", "1__0", "0_1"] {
+            assert!(
+                matches!(
+                    ProjectConfig::parse(&format!("version = {malformed}\n")),
+                    Err(InitError::Syntax { .. })
+                ),
+                "expected syntax error for version = {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_mixing_dotted_modules_and_modules_table() {
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\nmodules.bench = false\n[modules]\ncheck = true\n"),
+            Err(InitError::DuplicateKey { key }) if key == "modules"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\nmodules.bench = false\n[ modules ]\ncheck = true\n"),
+            Err(InitError::DuplicateKey { key }) if key == "modules"
         ));
     }
 

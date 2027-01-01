@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use super::config::{ParsedLine, ParsedLineKind, parse_document};
 use super::{
     EffectiveConfig, InitError, InvocationOverrides, Module, Preset, ProjectConfig, load_project,
     resolve_effective,
@@ -390,11 +391,9 @@ pub fn plan_init(root: impl AsRef<Path>, request: &InitRequest) -> Result<InitPl
     let original_text = loaded.raw_text().map(str::to_owned);
     let proposed_text = match (&original_text, &current_project) {
         (Some(original), Some(current)) if current == &proposed_project => original.clone(),
-        (Some(original), Some(current)) => patch_existing(original, current, &proposed_project)
-            .filter(|patched| {
-                ProjectConfig::parse(patched).ok().as_ref() == Some(&proposed_project)
-            })
-            .unwrap_or_else(|| proposed_project.render_canonical()),
+        (Some(original), Some(current)) => {
+            patch_existing(original, current, &proposed_project, loaded.path())?
+        }
         _ => proposed_project.render_canonical(),
     };
 
@@ -417,51 +416,63 @@ fn patch_existing(
     original: &str,
     current: &ProjectConfig,
     proposed: &ProjectConfig,
-) -> Option<String> {
+    path: &Path,
+) -> Result<String, InitError> {
     let eol = if original.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let (bom, body) = match original.strip_prefix('\u{feff}') {
-        Some(rest) => ("\u{feff}", rest),
-        None => ("", original),
+    let bom = if original.starts_with('\u{feff}') {
+        "\u{feff}"
+    } else {
+        ""
     };
-    let mut lines: Vec<String> = body.lines().map(str::to_owned).collect();
+    let (_, mut lines) = parse_document(original)?;
 
-    // Update or insert `preset` if changed.
+    // Update or insert `preset` if changed, replacing only the value token.
     if proposed.preset() != current.preset()
         && let Some(preset) = proposed.preset()
     {
-        let replacement = format!("preset = \"{preset}\"");
+        let value = format!("\"{preset}\"");
         let mut updated = false;
         let mut version_idx = None;
-        let mut in_modules = false;
         for (idx, line) in lines.iter_mut().enumerate() {
-            let trimmed = line.split('#').next().unwrap_or("").trim();
-            if trimmed.starts_with('[') {
-                in_modules = trimmed == "[modules]";
-                continue;
-            }
-            if !in_modules && let Some((key, _)) = trimmed.split_once('=') {
-                let key = key.trim();
-                if key == "version" {
-                    version_idx = Some(idx);
-                } else if key == "preset" {
-                    *line = replacement.clone();
+            match line.kind {
+                ParsedLineKind::Version => version_idx = Some(idx),
+                ParsedLineKind::Preset {
+                    value_start,
+                    value_end,
+                } => {
+                    line.body.replace_range(value_start..value_end, &value);
                     updated = true;
                     break;
                 }
+                _ => {}
             }
         }
         if !updated {
-            let insert_at = version_idx.map_or(0, |idx| idx + 1);
-            lines.insert(insert_at, replacement);
+            let Some(ver_idx) = version_idx else {
+                return Err(InitError::AmbiguousPatch {
+                    path: path.to_path_buf(),
+                });
+            };
+            if lines[ver_idx].eol.is_empty() {
+                lines[ver_idx].eol = eol.to_owned();
+            }
+            lines.insert(
+                ver_idx + 1,
+                ParsedLine {
+                    body: format!("preset = {value}"),
+                    eol: eol.to_owned(),
+                    kind: ParsedLineKind::BlankOrComment,
+                },
+            );
         }
     }
 
-    // Update or insert changed module entries.
-    let changed_modules: Vec<(Module, bool)> = proposed
+    // Update or insert changed module entries without reformatting unrelated text.
+    let mut pending: BTreeMap<Module, bool> = proposed
         .modules()
         .iter()
         .filter_map(|(&module, &enabled)| {
@@ -469,62 +480,91 @@ fn patch_existing(
         })
         .collect();
 
-    if !changed_modules.is_empty() {
-        let mut pending: BTreeMap<Module, bool> = changed_modules.into_iter().collect();
+    if !pending.is_empty() {
         let mut modules_header_idx = None;
-        let mut modules_end_idx = None;
-        let mut in_modules = false;
+        let mut last_dotted_idx = None;
 
         for (idx, line) in lines.iter_mut().enumerate() {
-            let trimmed = line.split('#').next().unwrap_or("").trim();
-            if trimmed.starts_with('[') {
-                if in_modules && modules_end_idx.is_none() {
-                    modules_end_idx = Some(idx);
-                }
-                if trimmed == "[modules]" {
-                    in_modules = true;
-                    modules_header_idx = Some(idx);
-                } else {
-                    in_modules = false;
-                }
-                continue;
-            }
-            if let Some((raw_key, _)) = trimmed.split_once('=') {
-                let key = raw_key.trim();
-                let target_module = if in_modules {
-                    key.parse::<Module>().ok()
-                } else {
-                    key.strip_prefix("modules.")
-                        .and_then(|name| name.parse::<Module>().ok())
-                };
-                if let Some(module) = target_module
-                    && let Some(enabled) = pending.remove(&module)
-                {
-                    if in_modules {
-                        *line = format!("{module} = {enabled}");
-                    } else {
-                        *line = format!("modules.{module} = {enabled}");
+            match line.kind {
+                ParsedLineKind::ModulesHeader => modules_header_idx = Some(idx),
+                ParsedLineKind::Module {
+                    module,
+                    dotted,
+                    value_start,
+                    value_end,
+                } => {
+                    if dotted {
+                        last_dotted_idx = Some(idx);
+                    }
+                    if let Some(enabled) = pending.remove(&module) {
+                        line.body
+                            .replace_range(value_start..value_end, &enabled.to_string());
                     }
                 }
+                _ => {}
             }
         }
 
         if !pending.is_empty() {
             if let Some(header_idx) = modules_header_idx {
-                let mut insert_at = modules_end_idx.unwrap_or(lines.len());
-                while insert_at > header_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+                let mut insert_at = lines.len();
+                while insert_at > header_idx + 1 && lines[insert_at - 1].body.trim().is_empty() {
                     insert_at -= 1;
                 }
+                if lines[insert_at - 1].eol.is_empty() {
+                    lines[insert_at - 1].eol = eol.to_owned();
+                }
                 for (offset, (module, enabled)) in pending.into_iter().enumerate() {
-                    lines.insert(insert_at + offset, format!("{module} = {enabled}"));
+                    lines.insert(
+                        insert_at + offset,
+                        ParsedLine {
+                            body: format!("{module} = {enabled}"),
+                            eol: eol.to_owned(),
+                            kind: ParsedLineKind::BlankOrComment,
+                        },
+                    );
+                }
+            } else if let Some(last_idx) = last_dotted_idx {
+                if lines[last_idx].eol.is_empty() {
+                    lines[last_idx].eol = eol.to_owned();
+                }
+                for (offset, (module, enabled)) in pending.into_iter().enumerate() {
+                    lines.insert(
+                        last_idx + 1 + offset,
+                        ParsedLine {
+                            body: format!("modules.{module} = {enabled}"),
+                            eol: eol.to_owned(),
+                            kind: ParsedLineKind::BlankOrComment,
+                        },
+                    );
                 }
             } else {
-                if lines.last().is_some_and(|line| !line.trim().is_empty()) {
-                    lines.push(String::new());
+                if let Some(last) = lines.last_mut()
+                    && last.eol.is_empty()
+                {
+                    last.eol = eol.to_owned();
                 }
-                lines.push("[modules]".to_owned());
+                if lines
+                    .last()
+                    .is_some_and(|line| !line.body.trim().is_empty())
+                {
+                    lines.push(ParsedLine {
+                        body: String::new(),
+                        eol: eol.to_owned(),
+                        kind: ParsedLineKind::BlankOrComment,
+                    });
+                }
+                lines.push(ParsedLine {
+                    body: "[modules]".to_owned(),
+                    eol: eol.to_owned(),
+                    kind: ParsedLineKind::ModulesHeader,
+                });
                 for (module, enabled) in pending {
-                    lines.push(format!("{module} = {enabled}"));
+                    lines.push(ParsedLine {
+                        body: format!("{module} = {enabled}"),
+                        eol: eol.to_owned(),
+                        kind: ParsedLineKind::BlankOrComment,
+                    });
                 }
             }
         }
@@ -532,10 +572,15 @@ fn patch_existing(
 
     let mut out = String::from(bom);
     for line in &lines {
-        out.push_str(line);
-        out.push_str(eol);
+        out.push_str(&line.body);
+        out.push_str(&line.eol);
     }
-    Some(out)
+    if ProjectConfig::parse(&out).ok().as_ref() != Some(proposed) {
+        return Err(InitError::AmbiguousPatch {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(out)
 }
 
 fn compute_diff(before: &str, after: &str) -> ConfigDiff {

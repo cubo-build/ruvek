@@ -112,6 +112,11 @@ pub enum InitError {
         /// Path whose contents no longer match the previewed snapshot.
         path: PathBuf,
     },
+    /// The existing configuration could not be updated in place without reformatting.
+    AmbiguousPatch {
+        /// Path that could not be patched unambiguously.
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for InitError {
@@ -167,6 +172,11 @@ impl fmt::Display for InitError {
             Self::StalePlan { path } => write!(
                 f,
                 "`{}` changed after preview; re-run preview before confirming",
+                path.display()
+            ),
+            Self::AmbiguousPatch { path } => write!(
+                f,
+                "cannot update `{}` unambiguously without reformatting",
                 path.display()
             ),
         }

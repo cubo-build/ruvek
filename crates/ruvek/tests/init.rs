@@ -352,6 +352,213 @@ fn sdk_consumer_workflow_requires_no_cli_or_optional_features() {
     assert_eq!(baseline.module_source(Module::Bench), ValueSource::Project);
 }
 
+#[test]
+fn preserves_dotted_module_style_and_rejects_invalid_mix_and_version_lexemes() {
+    let project = Project::new("dotted");
+    project.write(CONFIG_FILE_NAME, "version = 1\nmodules.bench = false\n");
+
+    let (code, _stdout, stderr) = project.run_cli(&["--module", "check", "--confirm"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let persisted = project.read(CONFIG_FILE_NAME);
+    assert_eq!(
+        persisted,
+        "version = 1\nmodules.bench = false\nmodules.check = true\n"
+    );
+    assert!(!persisted.contains("[modules]"), "{persisted}");
+
+    // Mixed dotted + [modules] is invalid TOML and must fail before writing.
+    project.write(
+        CONFIG_FILE_NAME,
+        "version = 1\nmodules.bench = false\n\n[modules]\ncheck = true\n",
+    );
+    let (code, _stdout, stderr) = project.run_cli(&["--module", "sandbox", "--confirm"]);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("duplicate setting `modules`"), "{stderr}");
+
+    // Malformed version integer lexemes must fail before writing.
+    for malformed in ["_1", "1_", "01"] {
+        let content = format!("version = {malformed}\n");
+        project.write(CONFIG_FILE_NAME, &content);
+        let (code, _stdout, stderr) = project.run_cli(&["--module", "check", "--confirm"]);
+        assert_eq!(code, 2, "malformed version {malformed} should fail");
+        assert!(stderr.contains("invalid integer literal"), "{stderr}");
+        assert_eq!(project.read(CONFIG_FILE_NAME), content);
+    }
+}
+
+#[test]
+fn preserves_spaced_modules_header_inline_comments_and_crlf_on_value_updates() {
+    let project = Project::new("spaced-comments");
+    project.write(
+        CONFIG_FILE_NAME,
+        "version = 1\r\npreset = \"recommended\" # keep preset comment\r\n[ modules ] # keep table comment\r\n  bench = false # keep bench comment\r\n",
+    );
+
+    let (code, _stdout, stderr) = project.run_cli(&[
+        "--preset",
+        "strict",
+        "--module",
+        "bench",
+        "--module",
+        "check",
+        "--confirm",
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let persisted = project.read(CONFIG_FILE_NAME);
+    assert_eq!(
+        persisted,
+        "version = 1\r\npreset = \"strict\" # keep preset comment\r\n[ modules ] # keep table comment\r\n  bench = true # keep bench comment\r\ncheck = true\r\n"
+    );
+
+    let (code, stdout, stderr) = project.run_cli(&[
+        "--preset", "strict", "--module", "bench", "--module", "check",
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("already up to date"), "{stdout}");
+}
+
+#[test]
+fn generated_and_patched_configs_parse_with_independent_toml_oracle() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let python = ["python3", "python"].into_iter().find(|bin| {
+        Command::new(bin)
+            .args(["-c", "import tomllib"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+
+    let project = Project::new("oracle");
+    let canonical = plan_init(
+        &project.0,
+        &InitRequest::new()
+            .with_preset(Preset::Recommended)
+            .unwrap()
+            .enable_module(Module::Check)
+            .unwrap(),
+    )
+    .unwrap()
+    .proposed_text()
+    .to_owned();
+
+    project.write(CONFIG_FILE_NAME, "version = 1\nmodules.bench = false\n");
+    let dotted = plan_init(
+        &project.0,
+        &InitRequest::new().enable_module(Module::Check).unwrap(),
+    )
+    .unwrap()
+    .proposed_text()
+    .to_owned();
+
+    project.write(
+        CONFIG_FILE_NAME,
+        "version = 1\r\npreset = \"recommended\" # note\r\n[ modules ]\r\n  bench = false # keep\r\n",
+    );
+    let spaced = plan_init(
+        &project.0,
+        &InitRequest::new()
+            .with_preset(Preset::Strict)
+            .unwrap()
+            .enable_module(Module::Check)
+            .unwrap(),
+    )
+    .unwrap()
+    .proposed_text()
+    .to_owned();
+
+    let Some(python) = python else {
+        return;
+    };
+
+    let run_oracle = |text: &str| -> bool {
+        let mut child = Command::new(python)
+            .args(["-c", "import sys, tomllib; tomllib.loads(sys.stdin.read())"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
+        drop(stdin);
+        child.wait().unwrap().success()
+    };
+
+    for valid in [&canonical, &dotted, &spaced] {
+        assert!(
+            run_oracle(valid),
+            "independent TOML oracle rejected:\n{valid}"
+        );
+    }
+    for invalid in [
+        "version = _1\n",
+        "version = 1_\n",
+        "version = 01\n",
+        "version = 1\nmodules.bench = false\n[modules]\ncheck = true\n",
+    ] {
+        assert!(
+            !run_oracle(invalid),
+            "independent TOML oracle unexpectedly accepted:\n{invalid}"
+        );
+    }
+}
+
+#[test]
+fn relative_plan_applies_to_original_directory_after_cwd_change() {
+    let dir_a = Project::new("cwd-a");
+    let dir_b = Project::new("cwd-b");
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "relative_plan_applies_to_original_directory_after_cwd_change_child",
+        ])
+        .env("RUVEK_INIT_CWD_CHILD", "1")
+        .env("RUVEK_INIT_DIR_A", &dir_a.0)
+        .env("RUVEK_INIT_DIR_B", &dir_b.0)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "isolated cwd child failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir_a.0.join(CONFIG_FILE_NAME).exists());
+    assert!(!dir_b.0.join(CONFIG_FILE_NAME).exists());
+}
+
+#[test]
+fn relative_plan_applies_to_original_directory_after_cwd_change_child() {
+    if std::env::var_os("RUVEK_INIT_CWD_CHILD").is_none() {
+        return;
+    }
+    let dir_a = PathBuf::from(std::env::var_os("RUVEK_INIT_DIR_A").unwrap());
+    let dir_b = PathBuf::from(std::env::var_os("RUVEK_INIT_DIR_B").unwrap());
+
+    std::env::set_current_dir(&dir_a).unwrap();
+    let request = InitRequest::new()
+        .with_preset(Preset::Recommended)
+        .unwrap()
+        .enable_module(Module::Check)
+        .unwrap();
+    let plan = plan_init(".", &request).unwrap();
+
+    std::env::set_current_dir(&dir_b).unwrap();
+    assert!(matches!(
+        plan.apply(Confirmation::Confirmed).unwrap(),
+        ApplyOutcome::Written { .. }
+    ));
+    assert!(dir_a.join(CONFIG_FILE_NAME).exists());
+    assert!(!dir_b.join(CONFIG_FILE_NAME).exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn rejects_dangling_symlink_as_config_file() {

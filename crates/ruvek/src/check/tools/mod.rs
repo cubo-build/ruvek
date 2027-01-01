@@ -222,7 +222,7 @@ pub fn check_tools_with_runner(
     config: &ToolsConfig,
     runner: &dyn CommandRunner,
 ) -> ToolsReport {
-    let mut report = CheckReport::new();
+    let mut report = CheckReport::new_tools();
     let mut tools = Vec::new();
 
     if !config.format.enabled && !config.clippy.enabled {

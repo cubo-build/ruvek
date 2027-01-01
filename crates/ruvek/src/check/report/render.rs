@@ -131,11 +131,18 @@ impl CheckReport {
             writeln!(errors, "  action: {}", item.action())?;
         }
         if self.outcome() == CheckOutcome::Passed {
-            writeln!(
-                out,
-                "passed [{RULE_ID}] — examined {} Rust source file(s)",
-                self.coverage().examined()
-            )?;
+            if self.is_tool_report() {
+                writeln!(
+                    out,
+                    "passed [check-tools] — all enabled Cargo quality tools passed"
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "passed [{RULE_ID}] — examined {} Rust source file(s)",
+                    self.coverage().examined()
+                )?;
+            }
         }
         Ok(())
     }

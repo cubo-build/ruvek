@@ -115,6 +115,27 @@ fn control_clean_library_and_feature_gated_example_both_appear_when_requested() 
         .map(|target| target.name.as_str())
         .collect();
     assert_eq!(checked_names, vec!["demo", "feature_demo"]);
+
+    let mut summary_out = Vec::new();
+    let mut summary_err = Vec::new();
+    result
+        .report()
+        .write_summary(Path::new("."), &mut summary_out, &mut summary_err)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(summary_out).unwrap(),
+        "passed [check-tools] — all enabled Cargo quality tools passed\n"
+    );
+    assert!(summary_err.is_empty());
+
+    let mut json = Vec::new();
+    result.report().write_json(&mut json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    assert!(json.contains(r#""schema_version":1"#), "{json}");
+    assert!(
+        json.contains(r#""outcome":"passed","complete":true"#),
+        "{json}"
+    );
 }
 
 #[test]
@@ -287,6 +308,14 @@ fn warning_alone_or_absent_required_blocking_rule_is_incomplete() {
             .iter()
             .any(|item| item.error_kind() == Some(CheckErrorKind::ToolCoverage))
     );
+
+    let mut text = Vec::new();
+    result.report().write_text(&mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("Check report v1 — incomplete"), "{text}");
+    assert!(text.contains("  id: clippy::needless_return"), "{text}");
+    assert!(text.contains("  id: check-tool-coverage"), "{text}");
+    assert!(text.contains("  error: tool_coverage"), "{text}");
 }
 
 #[test]
@@ -433,6 +462,14 @@ fn missing_required_target_is_incomplete_while_preserving_confirmed_findings() {
             .iter()
             .any(|item| item.error_kind() == Some(CheckErrorKind::ToolCoverage))
     );
+
+    let mut text = Vec::new();
+    result.report().write_text(&mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains("Check report v1 — incomplete"), "{text}");
+    assert!(text.contains("  id: clippy::needless_return"), "{text}");
+    assert!(text.contains("  id: check-tool-coverage"), "{text}");
+    assert!(text.contains("  error: tool_coverage"), "{text}");
 }
 
 #[test]

@@ -230,6 +230,7 @@ impl Coverage {
 pub struct CheckReport {
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
+    tool_report: bool,
 }
 
 impl CheckReport {
@@ -237,7 +238,20 @@ impl CheckReport {
         Self {
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
+            tool_report: false,
         }
+    }
+
+    pub(in crate::check) fn new_tools() -> Self {
+        Self {
+            coverage: Coverage::default(),
+            diagnostics: Vec::new(),
+            tool_report: true,
+        }
+    }
+
+    pub(super) fn is_tool_report(&self) -> bool {
+        self.tool_report
     }
 
     pub(in crate::check) fn record(

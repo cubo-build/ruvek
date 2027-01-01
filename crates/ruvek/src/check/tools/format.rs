@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::runner::{CommandRunner, ToolOutput, cargo_subcommand_missing};
+use super::runner::{CommandRunner, ToolOutput, first_non_empty_line, probe_cargo_subcommand};
 use super::workspace::{TargetRequest, WorkspaceMetadata};
 use super::{
     DiagnosticLevel, NormalizedDiagnostic, TargetCoverage, ToolId, ToolIssue, ToolRunResult,
@@ -142,16 +142,7 @@ pub(crate) fn run_format_probed(
 }
 
 pub(crate) fn probe_rustfmt(root: &Path, runner: &dyn CommandRunner) -> Result<bool, String> {
-    match runner.run(root, "cargo", &["fmt", "--version"]) {
-        Ok(output) if output.succeeded() => Ok(true),
-        Ok(output) if cargo_subcommand_missing(&output, "fmt") => Ok(false),
-        Ok(output) => {
-            let detail = first_non_empty_line(&output.stderr).unwrap_or("unknown probe error");
-            Err(format!("`cargo fmt --version` failed: {detail}"))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("`cargo fmt --version` could not run: {error}")),
-    }
+    probe_cargo_subcommand(root, "fmt", runner)
 }
 
 fn parse_diff_diagnostics(
@@ -193,8 +184,4 @@ fn parse_diff_header(line: &str) -> Option<(&str, usize)> {
         return None;
     }
     Some((path, line_number))
-}
-
-fn first_non_empty_line(text: &str) -> Option<&str> {
-    text.lines().map(str::trim).find(|line| !line.is_empty())
 }

@@ -301,21 +301,96 @@ fn warning_alone_or_absent_required_blocking_rule_is_incomplete() {
     let result = check_tools_with_runner(Path::new("."), &config, &runner);
     assert_eq!(result.outcome(), CheckOutcome::Incomplete);
     assert_eq!(result.exit_code(), 2);
-    assert!(
-        result
-            .report()
-            .diagnostics()
-            .iter()
-            .any(|item| item.error_kind() == Some(CheckErrorKind::ToolCoverage))
-    );
+    assert!(!result.report().is_complete());
+    assert!(result.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+            && item.rule() == "clippy::cognitive_complexity"
+            && item.id() == "check-tool-coverage"
+            && item
+                .message()
+                .contains("observed as a warning instead of deny")
+    }));
+    let clippy = result
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+    assert_eq!(clippy.status, ToolStatus::Incomplete);
+    assert_eq!(clippy.diagnostics.len(), 1);
+    assert_eq!(clippy.diagnostics[0].rule, "clippy::cognitive_complexity");
+    assert_eq!(clippy.diagnostics[0].level, DiagnosticLevel::Warning);
+    assert_eq!(clippy.diagnostics[0].path, Path::new("src/lib.rs"));
+    assert_eq!(clippy.diagnostics[0].line, Some(10));
+    assert_eq!(clippy.diagnostics[0].column, Some(1));
 
     let mut text = Vec::new();
     result.report().write_text(&mut text).unwrap();
     let text = String::from_utf8(text).unwrap();
     assert!(text.contains("Check report v1 — incomplete"), "{text}");
-    assert!(text.contains("  id: clippy::needless_return"), "{text}");
+    assert!(
+        text.contains("incomplete [clippy::cognitive_complexity]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("observed as a warning instead of deny"),
+        "{text}"
+    );
     assert!(text.contains("  id: check-tool-coverage"), "{text}");
     assert!(text.contains("  error: tool_coverage"), "{text}");
+
+    let mut json = Vec::new();
+    result.report().write_json(&mut json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    assert!(
+        json.contains(r#""outcome":"incomplete","complete":false"#),
+        "{json}"
+    );
+    assert!(
+        json.contains(
+            r#""id":"check-tool-coverage","rule":"clippy::cognitive_complexity","status":"incomplete""#
+        ),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""error_category":"tool_coverage""#),
+        "{json}"
+    );
+
+    // Configured below deny on a clean exit-0 run is also incomplete with a specific reason.
+    let clean_stream = format!("{LIB_ARTIFACT}\n{BUILD_OK}\n");
+    let mut below_deny = config.clone();
+    below_deny
+        .rules
+        .active_rules
+        .insert("clippy::cognitive_complexity".to_owned(), RuleLevel::Warn);
+    let below_runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond("cargo clippy --message-format=json", 0, &clean_stream);
+    let below_result = check_tools_with_runner(Path::new("."), &below_deny, &below_runner);
+    assert_eq!(below_result.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(below_result.exit_code(), 2);
+    assert!(below_result.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+            && item.rule() == "clippy::cognitive_complexity"
+            && item.message().contains("configured below deny")
+    }));
+
+    // Absent required blocking rule on a clean exit-0 run is incomplete with a specific reason.
+    let absent_runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond("cargo clippy --message-format=json", 0, &clean_stream);
+    let absent_result = check_tools_with_runner(Path::new("."), &config, &absent_runner);
+    assert_eq!(absent_result.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(absent_result.exit_code(), 2);
+    assert!(absent_result.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+            && item.rule() == "clippy::cognitive_complexity"
+            && item
+                .message()
+                .contains("was not verified as enabled at deny level")
+    }));
 }
 
 #[test]
@@ -372,13 +447,13 @@ fn collapsible_branch_diagnostic_cannot_establish_complexity_rule_coverage() {
             .iter()
             .any(|item| item.is_violation() && item.rule() == "clippy::collapsible_if")
     );
-    assert!(
-        incomplete
-            .report()
-            .diagnostics()
-            .iter()
-            .any(|item| item.error_kind() == Some(CheckErrorKind::ToolCoverage))
-    );
+    assert!(incomplete.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+            && item.rule() == "clippy::cognitive_complexity"
+            && item
+                .message()
+                .contains("was not verified as enabled at deny level")
+    }));
 
     // Repeat with only the complexity violation enabled at deny.
     let mut config_complexity = config;
@@ -455,13 +530,11 @@ fn missing_required_target_is_incomplete_while_preserving_confirmed_findings() {
             .iter()
             .any(|item| item.is_violation() && item.rule() == "clippy::needless_return")
     );
-    assert!(
-        result
-            .report()
-            .diagnostics()
-            .iter()
-            .any(|item| item.error_kind() == Some(CheckErrorKind::ToolCoverage))
-    );
+    assert!(result.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+            && item.rule() == "clippy"
+            && item.message().contains("feature_demo")
+    }));
 
     let mut text = Vec::new();
     result.report().write_text(&mut text).unwrap();
@@ -470,6 +543,17 @@ fn missing_required_target_is_incomplete_while_preserving_confirmed_findings() {
     assert!(text.contains("  id: clippy::needless_return"), "{text}");
     assert!(text.contains("  id: check-tool-coverage"), "{text}");
     assert!(text.contains("  error: tool_coverage"), "{text}");
+    assert!(text.contains("feature_demo"), "{text}");
+
+    let mut json = Vec::new();
+    result.report().write_json(&mut json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    assert!(
+        json.contains(r#""outcome":"incomplete","complete":false"#),
+        "{json}"
+    );
+    assert!(json.contains(r#""id":"clippy::needless_return""#), "{json}");
+    assert!(json.contains(r#""id":"check-tool-coverage""#), "{json}");
 }
 
 #[test]

@@ -195,23 +195,11 @@ pub enum CoverageGap {
         base_paths: Vec<PathBuf>,
         head_path: PathBuf,
     },
+    AmbiguousCandidateOrigins {
+        base_paths: Vec<PathBuf>,
+        head_path: PathBuf,
+    },
     UnresolvedBasePolicy(String),
-}
-
-/// Result of comparing head against a protected Git base while preserving existing debt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BaselineDecisionReport {
-    pub schema_version: u32,
-    pub base_revision: Option<String>,
-    pub head_revision: Option<String>,
-    pub outcome: ReportOutcome,
-    pub complete: bool,
-    pub existing_debt: Vec<Finding>,
-    pub introduced: Vec<Finding>,
-    pub fixed_count: usize,
-    pub integrity_violations: Vec<Finding>,
-    pub weakened_policy_rules: Vec<String>,
-    pub coverage_gaps: Vec<CoverageGap>,
 }
 
 /// Detects ambiguous rename mappings where multiple distinct base paths map to
@@ -241,13 +229,104 @@ pub fn detect_ambiguous_renames(renames: &BTreeMap<PathBuf, PathBuf>) -> Vec<Cov
         .collect()
 }
 
+/// Uses both immutable tree snapshots (`base_files` and `head_files`, mapping
+/// relative paths to raw bytes) to detect when a Git rename target has multiple
+/// disappeared base-file candidates with identical content.
+///
+/// An arbitrary Git rename tie-break (`R100` + `D`) is rejected as proof of
+/// correspondence and reported as `CoverageGap::AmbiguousCandidateOrigins`.
+#[must_use]
+pub fn detect_ambiguous_candidate_origins(
+    base_files: &BTreeMap<PathBuf, Vec<u8>>,
+    head_files: &BTreeMap<PathBuf, Vec<u8>>,
+    renames: &BTreeMap<PathBuf, PathBuf>,
+) -> Vec<CoverageGap> {
+    let mut gaps = Vec::new();
+    for (reported_base, head_path) in renames {
+        let Some(origin_bytes) = base_files.get(reported_base) else {
+            continue;
+        };
+        let head_bytes = head_files.get(head_path);
+        let mut candidates: Vec<PathBuf> = base_files
+            .iter()
+            .filter(|(base_path, bytes)| {
+                !head_files.contains_key(*base_path)
+                    && (*bytes == origin_bytes || head_bytes.is_some_and(|hb| *bytes == hb))
+            })
+            .map(|(base_path, _)| base_path.clone())
+            .collect();
+        if candidates.len() > 1 {
+            candidates.sort();
+            gaps.push(CoverageGap::AmbiguousCandidateOrigins {
+                base_paths: candidates,
+                head_path: head_path.clone(),
+            });
+        }
+    }
+    gaps
+}
+
+/// Reads regular files under `root` (excluding `.git` and `target`) into an
+/// immutable path-to-bytes snapshot map for two-snapshot origin verification.
+pub fn snapshot_files(root: &Path, host: &Host) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel_dir) = stack.pop() {
+        let Ok(entries) = host.read_dir(root.join(&rel_dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == ".git" || name == "target" {
+                continue;
+            }
+            let rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(rel);
+            } else if kind.is_file()
+                && let Ok(bytes) = std::fs::read(root.join(&rel))
+            {
+                files.insert(rel, bytes);
+            }
+        }
+    }
+    files
+}
+
+/// Result of comparing head against a protected Git base while preserving existing debt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaselineDecisionReport {
+    pub schema_version: u32,
+    pub base_revision: Option<String>,
+    pub head_revision: Option<String>,
+    pub outcome: ReportOutcome,
+    pub complete: bool,
+    pub existing_debt: Vec<Finding>,
+    pub introduced: Vec<Finding>,
+    pub fixed_count: usize,
+    pub integrity_violations: Vec<Finding>,
+    pub weakened_policy_rules: Vec<String>,
+    pub coverage_gaps: Vec<CoverageGap>,
+}
+
 /// Evaluates head findings against an immutable base report and protected base policy.
 ///
 /// - Existing debt is preserved in `existing_debt` without blocking.
 /// - Newly introduced occurrences go into `introduced` and block (`Violation`).
 /// - Head-only baseline tampering (`BaseSnapshot::integrity`) or policy weakening
 ///   blocks (`Violation`) without erasing existing debt.
-/// - Missing base, incomplete scans, or ambiguous path mappings force `Incomplete`.
+/// - Missing base, incomplete scans, ambiguous path mappings, or ambiguous
+///   duplicate-content candidate origins across the two snapshots force `Incomplete`.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn evaluate_against_base<S: BaselineStore>(
@@ -264,6 +343,15 @@ pub fn evaluate_against_base<S: BaselineStore>(
     host: Host,
 ) -> BaselineDecisionReport {
     let mut coverage_gaps = detect_ambiguous_renames(layout.renames());
+    if base_report.is_some() && !layout.renames().is_empty() {
+        let base_files = snapshot_files(base_root, &host);
+        let head_files = snapshot_files(head_root, &host);
+        coverage_gaps.extend(detect_ambiguous_candidate_origins(
+            &base_files,
+            &head_files,
+            layout.renames(),
+        ));
+    }
     let weakened_policy_rules = policy.weakened_rules(head_policy_rules);
 
     if !head_report.is_complete() {

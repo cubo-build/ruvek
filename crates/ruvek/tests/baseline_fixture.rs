@@ -1,0 +1,568 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reproducible occurrence-baseline comparison fixture for `cubo-build/ruvek#8`,
+//! reconciled directly with `ruvek::check` report schema v1.
+//!
+//! Kept strictly in test scope so production behavior remains unchanged.
+
+#![cfg(feature = "check")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ruvek::check::{CheckOutcome, CheckReport, SCHEMA_VERSION, check};
+
+const RULE_ID: &str = "test-conditional-assertion";
+const POLICY_FILE: &str = ".ruvek-policy.toml";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical temp dir");
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("ruvek-bf-{prefix}-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("failed to create temp dir: {err}"),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct GitFixture {
+    dir: TempDir,
+}
+
+impl GitFixture {
+    fn new(name: &str) -> Self {
+        let dir = TempDir::new(name);
+        let repo = Self { dir };
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.write(
+            "Cargo.toml",
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        repo.write(
+            POLICY_FILE,
+            "required_rules = [\"test-conditional-assertion\"]\n",
+        );
+        repo
+    }
+
+    fn write(&self, rel: &str, contents: &str) {
+        let path = self.dir.path().join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&path, contents).expect("write fixture file");
+    }
+
+    fn remove(&self, rel: &str) {
+        fs::remove_file(self.dir.path().join(rel)).expect("remove fixture file");
+    }
+
+    fn commit(&self, message: &str) -> String {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+        self.git_stdout(&["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    fn git_cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(self.dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .args([
+                "-c",
+                "user.name=Ruvek Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(args);
+        cmd
+    }
+
+    fn git(&self, args: &[&str]) {
+        let output = self.git_cmd(args).output().expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_stdout(&self, args: &[&str]) -> String {
+        let output = self.git_cmd(args).output().expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("utf-8 git output")
+    }
+
+    fn resolve_commit(&self, reference: &str) -> Option<String> {
+        let peeled = format!("{reference}^{{commit}}");
+        let output = self
+            .git_cmd(&["rev-parse", "--verify", "--quiet", &peeled])
+            .output()
+            .expect("run git rev-parse");
+        if output.status.success() {
+            Some(
+                String::from_utf8(output.stdout)
+                    .expect("utf-8 commit")
+                    .trim()
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn snapshot_blobs(&self, commit: &str) -> BTreeMap<String, String> {
+        let output = self
+            .git_cmd(&["ls-tree", "-r", "-z", commit])
+            .output()
+            .expect("run git ls-tree");
+        assert!(output.status.success(), "git ls-tree failed");
+        let mut blobs = BTreeMap::new();
+        for record in output.stdout.split(|byte| *byte == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let header = std::str::from_utf8(&record[..tab]).expect("utf-8 header");
+            let path = std::str::from_utf8(&record[tab + 1..]).expect("utf-8 path");
+            let mut fields = header.split_whitespace();
+            let _mode = fields.next();
+            let kind = fields.next();
+            let oid = fields.next();
+            if kind == Some("blob")
+                && let Some(oid) = oid
+            {
+                blobs.insert(path.to_owned(), oid.to_owned());
+            }
+        }
+        blobs
+    }
+
+    fn materialize_tree(&self, commit: &str, blobs: &BTreeMap<String, String>) -> TempDir {
+        let out = TempDir::new("snap");
+        for (rel, oid) in blobs {
+            let output = self
+                .git_cmd(&["cat-file", "blob", oid])
+                .output()
+                .expect("run git cat-file");
+            assert!(
+                output.status.success(),
+                "git cat-file failed for {commit}:{rel}"
+            );
+            let target = out.path().join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).expect("create snapshot parent dirs");
+            }
+            fs::write(target, output.stdout).expect("write snapshot file");
+        }
+        out
+    }
+
+    fn git_renames(&self, base: &str, head: &str) -> BTreeMap<String, String> {
+        let output = self
+            .git_cmd(&["diff", "--find-renames", "--name-status", "-z", base, head])
+            .output()
+            .expect("run git diff --find-renames");
+        assert!(output.status.success(), "git diff --find-renames failed");
+        let tokens: Vec<&str> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|slice| !slice.is_empty())
+            .map(|slice| std::str::from_utf8(slice).expect("utf-8 diff token"))
+            .collect();
+        let mut renames = BTreeMap::new();
+        let mut index = 0;
+        while index < tokens.len() {
+            let status = tokens[index];
+            index += 1;
+            if status.starts_with('R') {
+                let old_path = tokens[index];
+                let new_path = tokens[index + 1];
+                renames.insert(old_path.to_owned(), new_path.to_owned());
+                index += 2;
+            } else if status.starts_with('C') {
+                index += 2;
+            } else {
+                index += 1;
+            }
+        }
+        renames
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CoverageGap {
+    MissingBaseRevision,
+    IncompleteScan,
+    AmbiguousCandidateOrigins {
+        base_paths: Vec<String>,
+        head_path: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ComparisonDecision {
+    schema_version: u32,
+    outcome: CheckOutcome,
+    complete: bool,
+    existing_debt: usize,
+    introduced: usize,
+    fixed_count: usize,
+    weakened_policy_rules: Vec<String>,
+    coverage_gaps: Vec<CoverageGap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OccurrenceKey {
+    rule: String,
+    path: String,
+    excerpt: String,
+    message: String,
+}
+
+fn wire_path(path: &Path) -> String {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn parse_policy_rules(text: &str) -> BTreeSet<String> {
+    let mut rules = BTreeSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("required_rules") else {
+            continue;
+        };
+        let Some((_, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        for part in rhs.split('"').skip(1).step_by(2) {
+            if !part.is_empty() {
+                rules.insert(part.to_owned());
+            }
+        }
+    }
+    rules
+}
+
+fn detect_ambiguous_origins(
+    base_blobs: &BTreeMap<String, String>,
+    head_blobs: &BTreeMap<String, String>,
+    renames: &BTreeMap<String, String>,
+) -> Vec<CoverageGap> {
+    let mut gaps = Vec::new();
+    for (reported_base, head_path) in renames {
+        let Some(origin_oid) = base_blobs.get(reported_base) else {
+            continue;
+        };
+        let head_oid = head_blobs.get(head_path);
+        let mut candidates: Vec<String> = base_blobs
+            .iter()
+            .filter(|(base_path, oid)| {
+                !head_blobs.contains_key(*base_path)
+                    && (*oid == origin_oid || head_oid.is_some_and(|h| *oid == h))
+            })
+            .map(|(base_path, _)| base_path.clone())
+            .collect();
+        if candidates.len() > 1 {
+            candidates.sort();
+            gaps.push(CoverageGap::AmbiguousCandidateOrigins {
+                base_paths: candidates,
+                head_path: head_path.clone(),
+            });
+        }
+    }
+    gaps
+}
+
+fn report_keys(
+    report: &CheckReport,
+    required_rules: &BTreeSet<String>,
+    renames: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<OccurrenceKey, usize> {
+    let mut counts = BTreeMap::new();
+    for diag in report.diagnostics() {
+        if !diag.is_violation() || !required_rules.contains(diag.rule()) {
+            continue;
+        }
+        let raw_path = wire_path(diag.location().path());
+        let mapped_path = renames
+            .and_then(|map| map.get(&raw_path))
+            .cloned()
+            .unwrap_or(raw_path);
+        let excerpt = diag
+            .excerpt()
+            .map_or_else(String::new, |item| item.text().trim().to_owned());
+        let key = OccurrenceKey {
+            rule: diag.rule().to_owned(),
+            path: mapped_path,
+            excerpt,
+            message: diag.message().to_owned(),
+        };
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> ComparisonDecision {
+    let head_commit = repo
+        .resolve_commit(head_ref)
+        .expect("head revision must resolve");
+    let head_blobs = repo.snapshot_blobs(&head_commit);
+    let head_tree = repo.materialize_tree(&head_commit, &head_blobs);
+    let head_report = check(head_tree.path());
+
+    let Some(base_commit) = repo.resolve_commit(base_ref) else {
+        let introduced = head_report
+            .diagnostics()
+            .iter()
+            .filter(|diag| diag.is_violation())
+            .count();
+        return ComparisonDecision {
+            schema_version: head_report.schema_version(),
+            outcome: CheckOutcome::Incomplete,
+            complete: false,
+            existing_debt: 0,
+            introduced,
+            fixed_count: 0,
+            weakened_policy_rules: Vec::new(),
+            coverage_gaps: vec![CoverageGap::MissingBaseRevision],
+        };
+    };
+
+    let base_blobs = repo.snapshot_blobs(&base_commit);
+    let base_tree = repo.materialize_tree(&base_commit, &base_blobs);
+    let base_report = check(base_tree.path());
+    let renames = repo.git_renames(&base_commit, &head_commit);
+
+    let mut coverage_gaps = detect_ambiguous_origins(&base_blobs, &head_blobs, &renames);
+    if !base_report.is_complete() || !head_report.is_complete() {
+        coverage_gaps.push(CoverageGap::IncompleteScan);
+    }
+
+    let base_policy_text =
+        fs::read_to_string(base_tree.path().join(POLICY_FILE)).unwrap_or_default();
+    let head_policy_text =
+        fs::read_to_string(head_tree.path().join(POLICY_FILE)).unwrap_or_default();
+    let base_rules = parse_policy_rules(&base_policy_text);
+    let head_rules = parse_policy_rules(&head_policy_text);
+    let weakened_policy_rules: Vec<String> = base_rules.difference(&head_rules).cloned().collect();
+
+    // Always evaluate both snapshots under the protected base policy.
+    let base_counts = report_keys(&base_report, &base_rules, Some(&renames));
+    let head_counts = report_keys(&head_report, &base_rules, None);
+
+    let mut existing_debt = 0;
+    let mut introduced = 0;
+    for (key, head_count) in &head_counts {
+        let base_count = base_counts.get(key).copied().unwrap_or(0);
+        let matched = (*head_count).min(base_count);
+        existing_debt += matched;
+        introduced += head_count - matched;
+    }
+    let mut fixed_count = 0;
+    for (key, base_count) in &base_counts {
+        let head_count = head_counts.get(key).copied().unwrap_or(0);
+        fixed_count += base_count.saturating_sub(head_count);
+    }
+
+    let complete = coverage_gaps.is_empty();
+    let outcome = if !complete {
+        CheckOutcome::Incomplete
+    } else if introduced > 0 || !weakened_policy_rules.is_empty() {
+        CheckOutcome::Violation
+    } else {
+        CheckOutcome::Passed
+    };
+
+    ComparisonDecision {
+        schema_version: head_report.schema_version(),
+        outcome,
+        complete,
+        existing_debt,
+        introduced,
+        fixed_count,
+        weakened_policy_rules,
+        coverage_gaps,
+    }
+}
+
+#[test]
+fn unambiguous_rename_control_preserves_existing_debt() {
+    let repo = GitFixture::new("rename-control");
+    let source = "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+                  #[test]\nfn alpha() {\n    if ready() { assert!(true); }\n}\n";
+    repo.write("src/lib.rs", "mod old_mod;\n");
+    repo.write("src/old_mod.rs", source);
+    let base = repo.commit("base");
+
+    repo.remove("src/old_mod.rs");
+    repo.write("src/lib.rs", "mod new_mod;\n");
+    repo.write("src/new_mod.rs", source);
+    let head = repo.commit("rename");
+
+    let decision = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(decision.schema_version, SCHEMA_VERSION);
+    assert_eq!(decision.outcome, CheckOutcome::Passed);
+    assert!(decision.complete);
+    assert_eq!(decision.existing_debt, 1);
+    assert_eq!(decision.introduced, 0);
+    assert_eq!(decision.fixed_count, 0);
+    assert!(decision.coverage_gaps.is_empty());
+}
+
+#[test]
+fn duplicate_content_origins_reject_arbitrary_git_rename() {
+    let repo = GitFixture::new("dup-origin");
+    let identical = "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+                     #[test]\nfn shared() {\n    if ready() { assert!(true); }\n}\n";
+    repo.write("src/lib.rs", "mod a;\nmod b;\n");
+    repo.write("src/a.rs", identical);
+    repo.write("src/b.rs", identical);
+    let base = repo.commit("base");
+
+    repo.remove("src/a.rs");
+    repo.remove("src/b.rs");
+    repo.write("src/lib.rs", "mod merged;\n");
+    repo.write("src/merged.rs", identical);
+    let head = repo.commit("collapse");
+
+    let decision = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(decision.schema_version, SCHEMA_VERSION);
+    assert_eq!(decision.outcome, CheckOutcome::Incomplete);
+    assert!(!decision.complete);
+    assert_eq!(
+        decision.coverage_gaps,
+        vec![CoverageGap::AmbiguousCandidateOrigins {
+            base_paths: vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+            head_path: "src/merged.rs".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn remove_and_add_flat_count_with_head_policy_edit_still_blocks() {
+    let repo = GitFixture::new("flat-swap");
+    repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         #[test]\nfn old_case() {\n    if ready() { assert!(true); }\n}\n\
+         #[test]\nfn new_case() {\n    assert!(true);\n}\n",
+    );
+    let base = repo.commit("base");
+
+    repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         #[test]\nfn old_case() {\n    assert!(true);\n}\n\
+         #[test]\nfn new_case() {\n    if ready() { assert!(true); }\n}\n",
+    );
+    repo.write(POLICY_FILE, "required_rules = []\n");
+    let head = repo.commit("swap and weaken");
+
+    let decision = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(decision.outcome, CheckOutcome::Violation);
+    assert!(decision.complete);
+    assert_eq!(decision.existing_debt, 0);
+    assert_eq!(decision.introduced, 1);
+    assert_eq!(decision.fixed_count, 1);
+    assert_eq!(decision.weakened_policy_rules, vec![RULE_ID.to_owned()]);
+}
+
+#[test]
+fn multiplicity_and_moved_duplicate_with_weakened_policy_preserve_debt_and_block() {
+    let repo = GitFixture::new("dup-move-weaken");
+    let base_mod = "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+                    mod m1 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n\
+                    mod m2 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n";
+    let head_mod = "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+                    mod m1 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n\
+                    mod m2 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n\
+                    mod m3 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n";
+    repo.write("src/lib.rs", "mod legacy;\n");
+    repo.write("src/legacy.rs", base_mod);
+    let base = repo.commit("base");
+
+    repo.remove("src/legacy.rs");
+    repo.write("src/lib.rs", "mod modern;\n");
+    repo.write("src/modern.rs", head_mod);
+    repo.write(POLICY_FILE, "required_rules = []\n");
+    let head = repo.commit("rename add weaken");
+
+    let decision = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(decision.outcome, CheckOutcome::Violation);
+    assert!(decision.complete);
+    assert_eq!(decision.existing_debt, 2);
+    assert_eq!(decision.introduced, 1);
+    assert_eq!(decision.fixed_count, 0);
+    assert_eq!(decision.weakened_policy_rules, vec![RULE_ID.to_owned()]);
+}
+
+#[test]
+fn missing_base_reports_incomplete_and_deletion_records_fixed_debt() {
+    let repo = GitFixture::new("missing-and-delete");
+    repo.write("src/lib.rs", "mod obsolete;\n");
+    repo.write(
+        "src/obsolete.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         #[test]\nfn gone() {\n    if ready() { assert!(true); }\n}\n",
+    );
+    let base = repo.commit("base");
+
+    let missing = evaluate_git_revisions(&repo, "refs/heads/does-not-exist", &base);
+    assert_eq!(missing.outcome, CheckOutcome::Incomplete);
+    assert!(!missing.complete);
+    assert_eq!(
+        missing.coverage_gaps,
+        vec![CoverageGap::MissingBaseRevision]
+    );
+
+    repo.remove("src/obsolete.rs");
+    repo.write("src/lib.rs", "fn clean() {}\n");
+    let head = repo.commit("delete");
+
+    let deleted = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(deleted.outcome, CheckOutcome::Passed);
+    assert!(deleted.complete);
+    assert_eq!(deleted.existing_debt, 0);
+    assert_eq!(deleted.introduced, 0);
+    assert_eq!(deleted.fixed_count, 1);
+}

@@ -497,6 +497,86 @@ fn regression_ambiguous_mapping_reports_incomplete_coverage() {
 }
 
 #[test]
+fn regression_duplicate_content_origins_reject_arbitrary_git_rename() {
+    let identical = "#[test]\nfn shared() {\n    if ready() { assert!(true); }\n}\n";
+    let base = write_tree(
+        "dup-origin-base",
+        &[
+            ("Cargo.toml", "[package]\nname = \"fx\"\n"),
+            ("src/lib.rs", "mod a;\nmod b;\n"),
+            ("src/a.rs", identical),
+            ("src/b.rs", identical),
+        ],
+    );
+    let head = write_tree(
+        "dup-origin-head",
+        &[
+            ("Cargo.toml", "[package]\nname = \"fx\"\n"),
+            ("src/lib.rs", "mod merged;\n"),
+            ("src/merged.rs", identical),
+        ],
+    );
+    // Simulates Git's arbitrary tie-break: R100 src/a.rs -> src/merged.rs, D src/b.rs.
+    let layout = BaseLayout::new("base-rev").with_renames(BTreeMap::from([(
+        PathBuf::from("src/a.rs"),
+        PathBuf::from("src/merged.rs"),
+    )]));
+    let base_rep = report(
+        "base-rev",
+        3,
+        vec![
+            diag(
+                "src/a.rs",
+                3,
+                5,
+                "test can pass without running an assertion",
+            ),
+            diag(
+                "src/b.rs",
+                3,
+                5,
+                "test can pass without running an assertion",
+            ),
+        ],
+    );
+    let head_rep = report(
+        "head-rev",
+        2,
+        vec![diag(
+            "src/merged.rs",
+            3,
+            5,
+            "test can pass without running an assertion",
+        )],
+    );
+    let (policy, head_rules) = strict_policy();
+
+    let decision = evaluate_against_base::<InMemoryBaselineStore>(
+        &policy,
+        &head_rules,
+        &layout,
+        base.path(),
+        Some(&base_rep),
+        head.path(),
+        &head_rep,
+        None,
+        None,
+        &RuleAliases::default(),
+        ruvek_baseline_fixture::test_host(),
+    );
+
+    assert_eq!(decision.outcome, ReportOutcome::Incomplete);
+    assert!(!decision.complete);
+    assert_eq!(
+        decision.coverage_gaps,
+        vec![CoverageGap::AmbiguousCandidateOrigins {
+            base_paths: vec![PathBuf::from("src/a.rs"), PathBuf::from("src/b.rs")],
+            head_path: PathBuf::from("src/merged.rs"),
+        }]
+    );
+}
+
+#[test]
 fn regression_missing_base_reports_incomplete_coverage() {
     let head = write_tree(
         "missing-base-head",

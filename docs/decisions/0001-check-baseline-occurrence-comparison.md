@@ -1,22 +1,26 @@
 # ADR 0001: Occurrence-Level Baseline Comparison Against a Trusted Git Base
 
 - **Issue**: `cubo-build/ruvek#8`
-- **Status**: **Deferred** (insufficient execution evidence; Rust fixture build and test execution are pending)
-- **Scope**: Fixture and decision record only; production code in `crates/ruvek/src/` is unchanged.
+- **Status**: **Deferred** (insufficient local execution evidence; Rust build/test execution is delegated to hosted CI on the draft PR)
+- **Scope**: Fixture and decision record only; production code in `crates/ruvek/src/` and CI workflows are unchanged.
 - **Proposed integration point**: `crates/ruvek/src/check/baseline`
-- **Report contract compatibility**: Versioned `CheckReport` schema v1 (aligned with PR #90 `f6d825c05783ba278f5846fdf95f690e7f08abde`)
+- **Report contract compatibility**: Reconciled with `ruvek::check` report schema v1 merged on `main` (`f543a3fb`, PR #90)
 
 ## Context
 
 A count-only baseline allows a newly introduced violation to cancel out a fixed violation in the same file, keeping the count flat (`1 -> 1`) while silently admitting a regression. Issue `cubo-build/ruvek#8` evaluates comparing findings against an immutable Git base by occurrence (rule, verified path/module/item mapping, normalized context, and multiplicity) while loading policy from the protected base and preserving existing debt in the report.
 
-## Candidate Architecture (Isolated Fixture)
+## Candidate Architecture (Fixture Only)
 
-The candidate is staged strictly in an isolated fixture crate at [`fixtures/check-baseline/`](../../fixtures/check-baseline/README.md) using only Rust Stable (`edition = "2024"`) and the existing workspace dependencies (`proc-macro2` with `span-locations`, `syn` with `full`, `parsing`, `visit`):
+Production behavior under `crates/ruvek/src/` is untouched. The candidate is evaluated through two complementary fixture layers:
 
-- **Protected-base ratchet (`fixtures/check-baseline/src/baseline/`)**: immutable `GitBaseLoader` / `BaseSnapshot` reading `.ruvek/baseline/` directly from `BASE` via `git ls-tree` and `git show`/`git cat-file`, with monotonic ratchet updates and `BASE_RATCHET_INTEGRITY` detection for head-only baseline tampering.
-- **Occurrence matcher (`fixtures/check-baseline/src/new_since/`)**: materializes the merge-base tree into an isolated scratch directory via `git cat-file`, resolves Rust module and enclosing item identities with `syn`, applies Git rename mappings (`--find-renames`), normalizes numeric tokens in messages, and matches occurrences as multisets (preserving multiplicity) before checking unambiguous item moves.
-- **PR #90 Report Bridge (`fixtures/check-baseline/src/report_bridge.rs`)**: aligns with `CheckReport` schema v1 (`schema_version = 1`, `outcome` in `passed | violation | incomplete`, `complete`, `coverage`, `diagnostics` with `id`, `rule`, `status`, `message`, `action`, `error_category`, `location`, `excerpt`). Enforces `ProtectedBasePolicy` loaded from `BASE`, preserves `existing_debt`, isolates `introduced` occurrences, tracks `fixed_count`, and forces `outcome = incomplete` on missing base, incomplete base/head scans, or ambiguous path mappings.
+1. **CI-exercised integration fixture (`crates/ruvek/tests/baseline_fixture.rs`)**:
+   - Invokes `ruvek::check::check` directly on materialized immutable `BASE` and `HEAD` Git snapshots using the delivered `CheckReport` schema v1 contract (`SCHEMA_VERSION`, `CheckOutcome`, `CheckReport`, `CheckDiagnostic::excerpt`).
+   - Uses both immutable tree snapshots (`git ls-tree -r -z BASE` and `HEAD` blob OIDs) to detect when a `git diff --find-renames` target has multiple disappeared base-file candidates of identical content, rejecting Git's arbitrary tie-break (`R100` + `D`) as proof of correspondence and reporting `CheckOutcome::Incomplete`.
+   - Covers unambiguous rename control, duplicate-content origin ambiguity regression, flat-count remove+add swap with head policy weakening, multiplicity with moved duplicate and weakened head policy, missing base, and deletion.
+2. **Isolated occurrence-matcher fixture crate (`fixtures/check-baseline/`)**:
+   - Staged outside `[workspace].members` using only Rust Stable (`edition = "2024"`) and existing workspace dependencies (`proc-macro2`, `syn`).
+   - Houses the protected-base ratchet (`src/baseline/`), syntax-level item/module occurrence matcher (`src/new_since/`), PR #90 report bridge (`src/report_bridge.rs`, including two-snapshot `detect_ambiguous_candidate_origins`), and control tests (`tests/comparison_controls.rs`).
 
 ## Control vs. Candidate Comparison
 
@@ -47,31 +51,24 @@ All seven scenarios are encoded in [`fixtures/check-baseline/git-diff/run_scenar
 - Formatting check: `rustfmt --edition 2024 --check` on all fixture `.rs` files.
 - Whitespace and diff hygiene: `git diff --check`.
 
-### Skipped Coverage (Omissions)
+### Skipped Local Coverage (Omissions)
 
-The following checks were **not executed** and are explicitly **not** claimed as passing:
+Because local `cargo`/`rustc` builds were skipped during a concurrent workload window, the following checks were **not executed locally** and are explicitly **not** claimed as passing until CI or local post-freeze runs complete:
 
-1. `cargo +stable test --manifest-path fixtures/check-baseline/Cargo.toml`
-2. `cargo +stable clippy --manifest-path fixtures/check-baseline/Cargo.toml --all-targets -- -D warnings`
-3. `cargo +stable test --workspace --locked --offline`
-4. End-to-end execution of `ruvek check --format json` (from PR #90) piped into `report_bridge::evaluate_against_base` on real Git fixture revisions.
+1. `cargo +stable test --workspace --locked --offline` (exercises `crates/ruvek/tests/baseline_fixture.rs` on hosted CI `ubuntu-latest` and `windows-latest`)
+2. `cargo +stable clippy --workspace --all-targets --locked --offline -- -D warnings`
+3. `cargo +stable test --manifest-path fixtures/check-baseline/Cargo.toml`
+4. Local macOS validation (`cargo +stable test --workspace --locked --offline` and `clippy`)
 
-### Identified Risk From Real Git Evidence
+### Two-Snapshot Ambiguity Mitigation (Scenario 5)
 
-In Scenario 5, `git diff --find-renames BASE HEAD` silently resolved two byte-identical deleted files (`src/a.rs`, `src/b.rs`) into a single `R100` (`src/a.rs -> src/merged.rs`) plus `D src/b.rs`. Before adoption into `crates/ruvek/src/check/baseline`, the Git rename layer must detect duplicate-blob/ambiguous-origin rename ties from `git ls-tree` / blob OIDs rather than trusting `git diff --find-renames` alone to surface ambiguity.
+In Scenario 5, `git diff --find-renames BASE HEAD` silently tie-broke two byte-identical deleted files (`src/a.rs`, `src/b.rs`) into `R100 src/a.rs -> src/merged.rs` plus `D src/b.rs`. Both `crates/ruvek/tests/baseline_fixture.rs` (via `git ls-tree` blob OIDs across `BASE` and `HEAD`) and `fixtures/check-baseline/src/report_bridge.rs` (`detect_ambiguous_candidate_origins`) now inspect both immutable snapshots, reject Git's arbitrary rename when multiple disappeared base files share identical content, and force `CheckOutcome::Incomplete`, while preserving unambiguous renames (Scenario 1 control).
 
 ## Decision
 
 **Defer adoption.**
 
-Per the verification criteria of `cubo-build/ruvek#8` ("Recommend adoption only if the stated benefit is reproduced without losing a control. Reject on mismatch and defer on insufficient evidence"), adoption into `crates/ruvek/src/check/baseline` is **not recommended yet** because:
+Per the verification criteria of `cubo-build/ruvek#8` ("Recommend adoption only if the stated benefit is reproduced without losing a control. Reject on mismatch and defer on insufficient evidence"), adoption into `crates/ruvek/src/check/baseline` remains **deferred** until:
 
-1. The Rust fixture crate and its control/regression tests have not yet been compiled or executed with `cargo +stable test` and `cargo +stable clippy`.
-2. Scenario 5 demonstrated that raw `git diff --find-renames` silently tie-breaks identical base files; ambiguous-origin detection at the Git blob/tree layer needs to be added and verified before promotion.
-3. End-to-end integration against PR #90's `CheckReport` producer on `origin/main` (once merged) has not yet been executed.
-
-## Conditions to Revisit and Promote
-
-1. Run `cargo +stable test` and `cargo +stable clippy --all-targets -- -D warnings` on `fixtures/check-baseline/Cargo.toml` on Linux, Windows, and macOS and record raw outcomes.
-2. Add blob-OID ambiguity detection for deleted+renamed base files so Scenario 5 triggers `CoverageGap::AmbiguousPathMapping` directly from real Git trees.
-3. Wire `crates/ruvek/src/check/baseline` directly to PR #90's `CheckReport` once PR #90 lands on `main`, preserving `CheckOutcome::Incomplete` precedence over violations.
+1. Hosted CI (`ubuntu-latest` and `windows-latest`) and local macOS validation pass `cargo +stable test` and `cargo +stable clippy --all-targets -- -D warnings` for `crates/ruvek/tests/baseline_fixture.rs` and `fixtures/check-baseline/Cargo.toml`.
+2. Any remaining edge cases in cross-module item moves vs. file-level blob ambiguity are confirmed with passing test results on all three platforms.

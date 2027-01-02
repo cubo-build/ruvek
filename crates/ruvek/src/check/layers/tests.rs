@@ -2324,17 +2324,20 @@ fn local_multi_glob_reexport_preserves_distinct_origins_as_incomplete_and_allows
     //    `use local::*;` and `use local::o;` (as well as `local::o::Order` and distinct named
     //    re-exports `pub use crate::x as o` vs `pub use crate::y as o`).
     for import_stmt in ["use local::*;", "use local::o;"] {
-        let distinct_submods = format!(concat!(
-            "pub mod a {{ pub mod o {{ pub struct Order; }} }}\n",
-            "pub mod b {{ pub mod o {{ pub struct Order; }} }}\n",
-            "mod domain {{\n",
-            "    fn run() {{\n",
-            "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
-            "        {import_stmt}\n",
-            "        let _ = o::Order;\n",
-            "    }}\n",
-            "}}\n",
-        ));
+        let distinct_submods = format!(
+            concat!(
+                "pub mod a {{ pub mod o {{ pub struct Order; }} }}\n",
+                "pub mod b {{ pub mod o {{ pub struct Order; }} }}\n",
+                "mod domain {{\n",
+                "    fn run() {{\n",
+                "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
+                "        {import_stmt}\n",
+                "        let _ = o::Order;\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            import_stmt = import_stmt,
+        );
         let rep = check_sources(&sources(&[("src/lib.rs", &distinct_submods)]), &policy);
         assert_eq!(
             rep.outcome(),
@@ -2347,19 +2350,22 @@ fn local_multi_glob_reexport_preserves_distinct_origins_as_incomplete_and_allows
                 && item.message().contains("unresolved module reference")
         }));
 
-        let distinct_named_aliases = format!(concat!(
-            "pub mod x {{ pub struct Order; }}\n",
-            "pub mod y {{ pub struct Order; }}\n",
-            "pub mod a {{ pub use crate::x as o; }}\n",
-            "pub mod b {{ pub use crate::y as o; }}\n",
-            "mod domain {{\n",
-            "    fn run() {{\n",
-            "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
-            "        {import_stmt}\n",
-            "        let _ = o::Order;\n",
-            "    }}\n",
-            "}}\n",
-        ));
+        let distinct_named_aliases = format!(
+            concat!(
+                "pub mod x {{ pub struct Order; }}\n",
+                "pub mod y {{ pub struct Order; }}\n",
+                "pub mod a {{ pub use crate::x as o; }}\n",
+                "pub mod b {{ pub use crate::y as o; }}\n",
+                "mod domain {{\n",
+                "    fn run() {{\n",
+                "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
+                "        {import_stmt}\n",
+                "        let _ = o::Order;\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            import_stmt = import_stmt,
+        );
         let alias_rep = check_sources(
             &sources(&[("src/lib.rs", &distinct_named_aliases)]),
             &policy,
@@ -2380,18 +2386,23 @@ fn local_multi_glob_reexport_preserves_distinct_origins_as_incomplete_and_allows
         ("pub use crate::shared::o;", "pub use crate::shared::o;"),
     ] {
         for import_stmt in ["use local::*;", "use local::o;"] {
-            let same_origin_allowed = format!(concat!(
-                "pub mod shared {{ pub mod o {{ pub struct Order; }} }}\n",
-                "pub mod a {{ {a_reexport} }}\n",
-                "pub mod b {{ {b_reexport} }}\n",
-                "mod domain {{\n",
-                "    fn run() {{\n",
-                "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
-                "        {import_stmt}\n",
-                "        let _ = o::Order;\n",
-                "    }}\n",
-                "}}\n",
-            ));
+            let same_origin_allowed = format!(
+                concat!(
+                    "pub mod shared {{ pub mod o {{ pub struct Order; }} }}\n",
+                    "pub mod a {{ {a_reexport} }}\n",
+                    "pub mod b {{ {b_reexport} }}\n",
+                    "mod domain {{\n",
+                    "    fn run() {{\n",
+                    "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
+                    "        {import_stmt}\n",
+                    "        let _ = o::Order;\n",
+                    "    }}\n",
+                    "}}\n",
+                ),
+                a_reexport = a_reexport,
+                b_reexport = b_reexport,
+                import_stmt = import_stmt,
+            );
             let rep = check_sources(&sources(&[("src/lib.rs", &same_origin_allowed)]), &policy);
             assert_eq!(
                 rep.outcome(),
@@ -2429,18 +2440,21 @@ fn local_multi_glob_reexport_preserves_distinct_origins_as_incomplete_and_allows
     //    forbidden `crate::forbidden_shared::o`, BOTH `use local::*;` and `use local::o;` block
     //    with Violation (`domain -> infra`).
     for import_stmt in ["use local::*;", "use local::o;"] {
-        let same_origin_forbidden = format!(concat!(
-            "pub mod forbidden_shared {{ pub mod o {{ pub struct Order; }} }}\n",
-            "pub mod a {{ pub use crate::forbidden_shared::*; }}\n",
-            "pub mod b {{ pub use crate::forbidden_shared::*; }}\n",
-            "mod domain {{\n",
-            "    fn run() {{\n",
-            "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
-            "        {import_stmt}\n",
-            "        let _ = o::Order;\n",
-            "    }}\n",
-            "}}\n",
-        ));
+        let same_origin_forbidden = format!(
+            concat!(
+                "pub mod forbidden_shared {{ pub mod o {{ pub struct Order; }} }}\n",
+                "pub mod a {{ pub use crate::forbidden_shared::*; }}\n",
+                "pub mod b {{ pub use crate::forbidden_shared::*; }}\n",
+                "mod domain {{\n",
+                "    fn run() {{\n",
+                "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
+                "        {import_stmt}\n",
+                "        let _ = o::Order;\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            import_stmt = import_stmt,
+        );
         let rep = check_sources(&sources(&[("src/lib.rs", &same_origin_forbidden)]), &policy);
         assert_eq!(
             rep.outcome(),

@@ -133,15 +133,15 @@ impl FeatureConfig {
         declared: Option<&crate::project::manifests::DeclaredFeatures>,
     ) -> ResolvedFeatureConfig<'a> {
         let mut effective = BTreeSet::new();
+        let has_manifest = declared.is_some();
         if let Some(declared) = declared {
             if self.all_features {
-                effective.insert("default".to_owned());
                 effective.extend(declared.explicit().keys().cloned());
                 effective.extend(declared.implicit_features().iter().cloned());
                 effective.extend(self.enabled_features.iter().cloned());
             } else {
                 let mut queue: Vec<String> = Vec::new();
-                if !self.no_default_features {
+                if !self.no_default_features && declared.explicit().contains_key("default") {
                     effective.insert("default".to_owned());
                     queue.push("default".to_owned());
                 }
@@ -175,14 +175,12 @@ impl FeatureConfig {
                 }
             }
         } else {
-            if !self.no_default_features {
-                effective.insert("default".to_owned());
-            }
             effective.extend(self.enabled_features.iter().cloned());
         }
         ResolvedFeatureConfig {
             base: self,
             effective_features: effective,
+            has_manifest,
         }
     }
 
@@ -246,10 +244,14 @@ impl FeatureConfig {
 pub(super) struct ResolvedFeatureConfig<'a> {
     base: &'a FeatureConfig,
     effective_features: BTreeSet<String>,
+    has_manifest: bool,
 }
 
 impl ResolvedFeatureConfig<'_> {
     pub(super) fn is_feature_enabled(&self, feature: &str) -> bool {
+        if self.has_manifest {
+            return self.effective_features.contains(feature);
+        }
         if self.base.all_features {
             return true;
         }

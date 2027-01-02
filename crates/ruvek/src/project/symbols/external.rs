@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use super::provenance::{FeatureConfig, SnapshotRevision};
 
 /// Scope within which an [`ExternalRecord`] is allowed to contribute supplementary facts.
+///
+/// Every scope requires matching revision fingerprint, revision label, and feature
+/// configuration so external facts can never leak across revisions or feature sets.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum ValidityScope {
-    /// Valid only when both revision fingerprint and feature configuration match exactly.
+    /// Valid when revision fingerprint, revision label, and feature configuration match exactly.
     ExactRevisionAndFeatures,
-    /// Valid when the revision fingerprint matches, regardless of feature configuration.
-    RevisionOnly,
     /// Valid only for symbols inside the given module prefix with matching revision and features.
     ModulePrefix(String),
 }
@@ -26,7 +27,6 @@ impl ValidityScope {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::ExactRevisionAndFeatures => "exact_revision_and_features",
-            Self::RevisionOnly => "revision_only",
             Self::ModulePrefix(_) => "module_prefix",
         }
     }

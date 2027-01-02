@@ -116,11 +116,20 @@ pub(super) fn evaluate_attrs(
             }
         } else if attr.path().is_ident("cfg_attr") {
             let attr_span = attr.path().segments.first().map(|s| s.ident.span());
+            let mut ctx = CfgAttrCtx {
+                state: &mut state,
+                predicates: &mut predicates,
+                path_attr: &mut path_attr,
+                generated_gaps: &mut cfg_attr_generated_gaps,
+                unresolved_gaps: &mut cfg_attr_unresolved_gaps,
+                config,
+                attr_span,
+            };
             let mut index = 0usize;
             let mut cond: Option<(Tri, String)> = None;
             let parse_status = attr.parse_nested_meta(|meta| {
                 if index == 0 {
-                    let (tri, label) = eval_meta(&meta, config)?;
+                    let (tri, label) = eval_meta(&meta, ctx.config)?;
                     cond = Some((tri, label));
                     index += 1;
                     return Ok(());
@@ -129,89 +138,7 @@ pub(super) fn evaluate_attrs(
                 let Some((ref cond_tri, ref cond_label)) = cond else {
                     return Ok(());
                 };
-                if *cond_tri == Tri::False {
-                    // Inactive cfg_attr branch: consume tokens safely and ignore.
-                    consume_nested_value(&meta)?;
-                    return Ok(());
-                }
-
-                let inner_name = path_to_string(&meta.path);
-                if meta.path.is_ident("cfg") {
-                    let mut inner_tri = Tri::True;
-                    let mut inner_parts = Vec::new();
-                    meta.parse_nested_meta(|nested| {
-                        let (t, l) = eval_meta(&nested, config)?;
-                        inner_parts.push(l);
-                        inner_tri = match (inner_tri.clone(), t) {
-                            (Tri::False, _) | (_, Tri::False) => Tri::False,
-                            (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
-                            (Tri::True, Tri::True) => Tri::True,
-                        };
-                        Ok(())
-                    })?;
-                    let label = format!("cfg_attr({cond_label}, cfg({}))", inner_parts.join(", "));
-                    predicates.push(label.clone());
-                    match cond_tri {
-                        Tri::True => {
-                            state = state.combine(inner_tri.into_state());
-                        }
-                        Tri::Unknown => {
-                            state = state.combine(CfgState::Unknown);
-                            cfg_attr_unresolved_gaps.push((
-                                attr_span,
-                                format!("unresolved conditional attribute '{label}'"),
-                            ));
-                        }
-                        Tri::False => {}
-                    }
-                } else if meta.path.is_ident("path") {
-                    let value = meta.value()?;
-                    let lit: LitStr = value.parse()?;
-                    match cond_tri {
-                        Tri::True => {
-                            path_attr = Some(lit.value());
-                        }
-                        Tri::Unknown => {
-                            cfg_attr_unresolved_gaps.push((
-                                attr_span,
-                                format!(
-                                    "unresolved conditional module path '#[cfg_attr({cond_label}, path = \"{}\")]'",
-                                    lit.value()
-                                ),
-                            ));
-                        }
-                        Tri::False => {}
-                    }
-                } else if meta.path.is_ident("derive") {
-                    let mut custom = Vec::new();
-                    meta.parse_nested_meta(|nested| {
-                        let d_name = path_to_string(&nested.path);
-                        if !is_builtin_derive(&d_name) {
-                            custom.push(d_name);
-                        }
-                        Ok(())
-                    })?;
-                    if !custom.is_empty() {
-                        cfg_attr_generated_gaps.push((
-                            attr_span,
-                            format!(
-                                "conditional derive macro(s) '{}' in #[cfg_attr({cond_label}, ...)] may generate declarations",
-                                custom.join(", ")
-                            ),
-                        ));
-                    }
-                } else {
-                    consume_nested_value(&meta)?;
-                    if !is_builtin_attribute(&inner_name) {
-                        cfg_attr_generated_gaps.push((
-                            attr_span,
-                            format!(
-                                "conditional attribute macro '#[{inner_name}]' in #[cfg_attr({cond_label}, ...)] may transform or generate declarations"
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                ctx.eval_inner(&meta, cond_tri, cond_label, 0)
             });
             if parse_status.is_err() || cond.is_none() {
                 cfg_attr_unresolved_gaps.push((
@@ -228,6 +155,148 @@ pub(super) fn evaluate_attrs(
         path_attr,
         cfg_attr_generated_gaps,
         cfg_attr_unresolved_gaps,
+    }
+}
+
+const MAX_CFG_ATTR_DEPTH: usize = 16;
+
+struct CfgAttrCtx<'a, 'b> {
+    state: &'a mut CfgState,
+    predicates: &'a mut Vec<String>,
+    path_attr: &'a mut Option<String>,
+    generated_gaps: &'a mut Vec<(Option<proc_macro2::Span>, String)>,
+    unresolved_gaps: &'a mut Vec<(Option<proc_macro2::Span>, String)>,
+    config: &'a ResolvedFeatureConfig<'b>,
+    attr_span: Option<proc_macro2::Span>,
+}
+
+impl CfgAttrCtx<'_, '_> {
+    fn eval_inner(
+        &mut self,
+        meta: &ParseNestedMeta<'_>,
+        cond_tri: &Tri,
+        cond_label: &str,
+        depth: usize,
+    ) -> syn::Result<()> {
+        if *cond_tri == Tri::False {
+            consume_nested_value(meta)?;
+            return Ok(());
+        }
+        if depth >= MAX_CFG_ATTR_DEPTH {
+            consume_nested_value(meta)?;
+            self.unresolved_gaps.push((
+                self.attr_span,
+                format!(
+                    "nested #[cfg_attr({cond_label}, ...)] exceeded maximum nesting depth of {MAX_CFG_ATTR_DEPTH}"
+                ),
+            ));
+            return Ok(());
+        }
+
+        let inner_name = path_to_string(&meta.path);
+        if meta.path.is_ident("cfg_attr") {
+            let mut inner_index = 0usize;
+            let mut nested_cond: Option<(Tri, String)> = None;
+            meta.parse_nested_meta(|nested| {
+                if inner_index == 0 {
+                    let (t, l) = eval_meta(&nested, self.config)?;
+                    let combined_tri = match (cond_tri, t) {
+                        (Tri::False, _) | (_, Tri::False) => Tri::False,
+                        (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
+                        (Tri::True, Tri::True) => Tri::True,
+                    };
+                    nested_cond = Some((combined_tri, format!("all({cond_label}, {l})")));
+                    inner_index += 1;
+                    return Ok(());
+                }
+                inner_index += 1;
+                let Some((ref next_tri, ref next_label)) = nested_cond else {
+                    return Ok(());
+                };
+                self.eval_inner(&nested, next_tri, next_label, depth + 1)
+            })?;
+            if nested_cond.is_none() {
+                self.unresolved_gaps.push((
+                    self.attr_span,
+                    format!("unparsed nested #[cfg_attr({cond_label}, cfg_attr(...))]"),
+                ));
+            }
+        } else if meta.path.is_ident("cfg") {
+            let mut inner_tri = Tri::True;
+            let mut inner_parts = Vec::new();
+            meta.parse_nested_meta(|nested| {
+                let (t, l) = eval_meta(&nested, self.config)?;
+                inner_parts.push(l);
+                inner_tri = match (inner_tri.clone(), t) {
+                    (Tri::False, _) | (_, Tri::False) => Tri::False,
+                    (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
+                    (Tri::True, Tri::True) => Tri::True,
+                };
+                Ok(())
+            })?;
+            let label = format!("cfg_attr({cond_label}, cfg({}))", inner_parts.join(", "));
+            self.predicates.push(label.clone());
+            match cond_tri {
+                Tri::True => {
+                    *self.state = self.state.combine(inner_tri.into_state());
+                }
+                Tri::Unknown => {
+                    *self.state = self.state.combine(CfgState::Unknown);
+                    self.unresolved_gaps.push((
+                        self.attr_span,
+                        format!("unresolved conditional attribute '{label}'"),
+                    ));
+                }
+                Tri::False => {}
+            }
+        } else if meta.path.is_ident("path") {
+            let value = meta.value()?;
+            let lit: LitStr = value.parse()?;
+            match cond_tri {
+                Tri::True => {
+                    *self.path_attr = Some(lit.value());
+                }
+                Tri::Unknown => {
+                    self.unresolved_gaps.push((
+                        self.attr_span,
+                        format!(
+                            "unresolved conditional module path '#[cfg_attr({cond_label}, path = \"{}\")]'",
+                            lit.value()
+                        ),
+                    ));
+                }
+                Tri::False => {}
+            }
+        } else if meta.path.is_ident("derive") {
+            let mut custom = Vec::new();
+            meta.parse_nested_meta(|nested| {
+                let d_name = path_to_string(&nested.path);
+                if !is_builtin_derive(&d_name) {
+                    custom.push(d_name);
+                }
+                Ok(())
+            })?;
+            if !custom.is_empty() {
+                self.generated_gaps.push((
+                    self.attr_span,
+                    format!(
+                        "conditional derive macro(s) '{}' in #[cfg_attr({cond_label}, ...)] may generate declarations",
+                        custom.join(", ")
+                    ),
+                ));
+            }
+        } else {
+            consume_nested_value(meta)?;
+            if !is_builtin_attribute(&inner_name) {
+                self.generated_gaps.push((
+                    self.attr_span,
+                    format!(
+                        "conditional attribute macro '#[{inner_name}]' in #[cfg_attr({cond_label}, ...)] may transform or generate declarations"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

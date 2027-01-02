@@ -288,7 +288,21 @@ impl SymbolSnapshot {
         // Orphan `.rs` files that are not attached via `mod` are never indexed as active modules.
         let mut symbols = Vec::new();
         let empty_deps = BTreeSet::new();
-        let crate_roots = discover_crate_roots(&package_roots, &parsed_map);
+        let crate_roots = discover_crate_roots(
+            &normalized_root,
+            &package_roots,
+            &parsed_map,
+            &unparsed_files,
+            &mut gaps,
+        );
+        if discovered_files > 0 && crate_roots.is_empty() {
+            gaps.push(CoverageGap::new(
+                PathBuf::from("."),
+                CoverageGapKind::Discovery,
+                None,
+                "no crate root (lib.rs, main.rs, or declared [lib]/[[bin]] path) was found for discovered Rust source files",
+            ));
+        }
         let mut walker = ModuleWalker {
             parsed_map: &parsed_map,
             unparsed_files: &unparsed_files,
@@ -475,7 +489,7 @@ struct ModuleWalker<'a> {
     unparsed_files: &'a BTreeSet<PathBuf>,
     symbols: &'a mut Vec<SymbolRecord>,
     gaps: &'a mut Vec<CoverageGap>,
-    visited: BTreeSet<(PathBuf, String)>,
+    visited: BTreeSet<(PathBuf, String, CfgState)>,
 }
 
 impl ModuleWalker<'_> {
@@ -503,10 +517,11 @@ impl ModuleWalker<'_> {
             ));
             return;
         }
-        if !self
-            .visited
-            .insert((file_path.to_path_buf(), module_root.to_owned()))
-        {
+        if !self.visited.insert((
+            file_path.to_path_buf(),
+            module_root.to_owned(),
+            inherited_cfg,
+        )) {
             return;
         }
         let Some(source) = self.parsed_map.get(file_path) else {
@@ -613,30 +628,120 @@ impl ModuleWalker<'_> {
 }
 
 fn discover_crate_roots(
+    workspace_root: &Path,
     package_roots: &[(PathBuf, String)],
     parsed_map: &BTreeMap<PathBuf, ParsedSource>,
+    unparsed_files: &BTreeSet<PathBuf>,
+    gaps: &mut Vec<CoverageGap>,
 ) -> Vec<CrateRoot> {
     let mut roots = Vec::new();
     let mut seen = BTreeSet::new();
 
     if !package_roots.is_empty() {
         for (pkg_dir, crate_name) in package_roots {
+            let manifest_disk = if pkg_dir.as_os_str().is_empty() {
+                workspace_root.join("Cargo.toml")
+            } else {
+                workspace_root.join(pkg_dir).join("Cargo.toml")
+            };
+            let manifest_targets = parse_manifest_targets(&manifest_disk);
+
             let src_dir = if pkg_dir.as_os_str().is_empty() {
                 PathBuf::from("src")
             } else {
                 pkg_dir.join("src")
             };
-            for candidate in [src_dir.join("lib.rs"), src_dir.join("main.rs")] {
-                if let Some(norm) = normalize_rel_path(&candidate)
-                    && parsed_map.contains_key(&norm)
-                    && seen.insert(norm.clone())
-                {
-                    roots.push(CrateRoot {
-                        file_path: norm,
-                        crate_name: Some(crate_name.clone()),
-                        module_root: crate_name.clone(),
-                    });
+
+            // Library root: explicit `[lib] path = "..."` overrides default `src/lib.rs`.
+            let lib_candidates: Vec<(PathBuf, String, bool)> =
+                if let Some((explicit_path, explicit_name)) = manifest_targets.lib {
+                    let full = if pkg_dir.as_os_str().is_empty() {
+                        PathBuf::from(explicit_path)
+                    } else {
+                        pkg_dir.join(explicit_path)
+                    };
+                    let mod_name = explicit_name
+                        .map(|n| n.replace('-', "_"))
+                        .unwrap_or_else(|| crate_name.clone());
+                    vec![(full, mod_name, true)]
+                } else {
+                    vec![(src_dir.join("lib.rs"), crate_name.clone(), false)]
+                };
+
+            for (candidate, mod_name, required) in lib_candidates {
+                if let Some(norm) = normalize_rel_path(&candidate) {
+                    if parsed_map.contains_key(&norm) {
+                        if seen.insert(norm.clone()) {
+                            roots.push(CrateRoot {
+                                file_path: norm,
+                                crate_name: Some(crate_name.clone()),
+                                module_root: mod_name,
+                            });
+                        }
+                    } else if required && !unparsed_files.contains(&norm) {
+                        gaps.push(CoverageGap::new(
+                            norm,
+                            CoverageGapKind::Discovery,
+                            None,
+                            format!(
+                                "declared [lib] path for package '{crate_name}' was not found among discovered Rust sources"
+                            ),
+                        ));
+                    }
+                } else if required {
+                    gaps.push(CoverageGap::new(
+                        candidate,
+                        CoverageGapKind::Discovery,
+                        None,
+                        format!(
+                            "declared [lib] path for package '{crate_name}' escapes workspace root"
+                        ),
+                    ));
                 }
+            }
+
+            // Explicit `[[bin]]` targets declared in `Cargo.toml`.
+            for (explicit_path, explicit_name) in manifest_targets.bins {
+                let full = if pkg_dir.as_os_str().is_empty() {
+                    PathBuf::from(&explicit_path)
+                } else {
+                    pkg_dir.join(&explicit_path)
+                };
+                let mod_name = explicit_name
+                    .map(|n| n.replace('-', "_"))
+                    .unwrap_or_else(|| crate_name.clone());
+                if let Some(norm) = normalize_rel_path(&full) {
+                    if parsed_map.contains_key(&norm) {
+                        if seen.insert(norm.clone()) {
+                            roots.push(CrateRoot {
+                                file_path: norm,
+                                crate_name: Some(crate_name.clone()),
+                                module_root: mod_name,
+                            });
+                        }
+                    } else if !unparsed_files.contains(&norm) {
+                        gaps.push(CoverageGap::new(
+                            norm,
+                            CoverageGapKind::Discovery,
+                            None,
+                            format!(
+                                "declared [[bin]] path for package '{crate_name}' was not found among discovered Rust sources"
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            // Conventional `src/main.rs` and `src/bin/*`.
+            if let Some(norm) = normalize_rel_path(&src_dir.join("main.rs"))
+                && parsed_map.contains_key(&norm)
+                && seen.insert(norm.clone())
+            {
+                roots.push(CrateRoot {
+                    file_path: norm,
+                    crate_name: Some(crate_name.clone()),
+                    module_root: crate_name.clone(),
+                });
             }
             let bin_dir = src_dir.join("bin");
             for path in parsed_map.keys() {
@@ -686,6 +791,124 @@ fn discover_crate_roots(
     }
 
     roots
+}
+
+#[derive(Default)]
+struct ManifestTargets {
+    lib: Option<(String, Option<String>)>,
+    bins: Vec<(String, Option<String>)>,
+}
+
+fn parse_manifest_targets(manifest_path: &Path) -> ManifestTargets {
+    let Ok(text) = fs::read_to_string(manifest_path) else {
+        return ManifestTargets::default();
+    };
+    let mut targets = ManifestTargets::default();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        Lib,
+        Bin,
+    }
+    let mut section = Section::Other;
+    let mut lib_path: Option<String> = None;
+    let mut lib_name: Option<String> = None;
+    let mut cur_bin_path: Option<String> = None;
+    let mut cur_bin_name: Option<String> = None;
+
+    let flush_bin = |path: &mut Option<String>,
+                     name: &mut Option<String>,
+                     bins: &mut Vec<(String, Option<String>)>| {
+        if let Some(p) = path.take() {
+            bins.push((p, name.take()));
+        } else {
+            *name = None;
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if section == Section::Bin {
+                flush_bin(&mut cur_bin_path, &mut cur_bin_name, &mut targets.bins);
+            }
+            section = match line {
+                "[lib]" => Section::Lib,
+                "[[bin]]" => Section::Bin,
+                _ => Section::Other,
+            };
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let val = val.trim();
+            if let Some(parsed) = parse_toml_string(val) {
+                match (section, key) {
+                    (Section::Lib, "path") => lib_path = Some(parsed),
+                    (Section::Lib, "name") => lib_name = Some(parsed),
+                    (Section::Bin, "path") => cur_bin_path = Some(parsed),
+                    (Section::Bin, "name") => cur_bin_name = Some(parsed),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if section == Section::Bin {
+        flush_bin(&mut cur_bin_path, &mut cur_bin_name, &mut targets.bins);
+    }
+    if let Some(p) = lib_path {
+        targets.lib = Some((p, lib_name));
+    }
+    targets
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_string(val: &str) -> Option<String> {
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Some(out)
+    } else {
+        val.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map(ToOwned::to_owned)
+    }
 }
 
 fn normalize_rel_path(path: &Path) -> Option<PathBuf> {

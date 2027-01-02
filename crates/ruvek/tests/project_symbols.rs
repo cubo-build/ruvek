@@ -424,12 +424,12 @@ fn external_records_cannot_override_source_or_leak_across_revisions_and_features
     .with_revision_label("rev-a")
     .with_note("stale note must not leak");
 
-    // 4. Record for another feature set is rejected even under RevisionOnly scope.
+    // 4. Record for another feature set is rejected.
     let wrong_features = ExternalRecord::new(
         "feature-provider",
         snap_clean.revision().source_fingerprint(),
         extra_features,
-        ValidityScope::RevisionOnly,
+        ValidityScope::ExactRevisionAndFeatures,
         "demo_app::alpha::compute",
     )
     .with_revision_label("rev-a")
@@ -829,6 +829,331 @@ pub mod backend;
         &["fact for backend_a only".to_owned()]
     );
     assert!(match_b.supplementary().is_empty());
+}
+
+#[test]
+fn complementary_mod_cfg_declarations_preserve_active_module_in_both_orders() {
+    for (label, lib_src) in [
+        (
+            "inactive-first",
+            r#"#[cfg(feature = "alt")]
+pub mod m;
+#[cfg(not(feature = "alt"))]
+pub mod m;
+"#,
+        ),
+        (
+            "active-first",
+            r#"#[cfg(not(feature = "alt"))]
+pub mod m;
+#[cfg(feature = "alt")]
+pub mod m;
+"#,
+        ),
+    ] {
+        let ws = TempWorkspace::new(label);
+        ws.write(
+            "Cargo.toml",
+            r#"[package]
+name = "comp-demo"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+alt = []
+"#,
+        );
+        ws.write("src/lib.rs", lib_src);
+        ws.write(
+            "src/m.rs",
+            r#"pub fn active_fn() -> u32 {
+    7
+}
+"#,
+        );
+
+        let snap = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+        let res = snap.query(&SymbolQuery::by_name("active_fn"));
+        assert_eq!(
+            res.status(),
+            LookupStatus::Found,
+            "failed for order {label}"
+        );
+        assert_eq!(
+            res.matches().len(),
+            1,
+            "expected 1 active match for {label}"
+        );
+        assert_eq!(
+            res.matches()[0].symbol().qualified_name(),
+            "comp_demo::m::active_fn"
+        );
+        assert_eq!(res.matches()[0].symbol().cfg_state(), CfgState::Active);
+    }
+}
+
+#[test]
+fn non_conventional_lib_path_and_missing_crate_root_never_certify_not_found() {
+    // 1. Non-conventional `[lib] path = "custom/entry.rs"` is discovered and indexed.
+    let ws = TempWorkspace::new("custom-lib-path");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "custom-lib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "custom/entry.rs"
+"#,
+    );
+    ws.write(
+        "custom/entry.rs",
+        r#"#[path = "nested_dir"]
+pub mod outer {
+    pub mod inner;
+}
+
+pub fn entry_point() -> bool {
+    true
+}
+"#,
+    );
+    ws.write(
+        "custom/nested_dir/inner.rs",
+        r#"pub fn inline_path_fn() -> usize {
+    9
+}
+"#,
+    );
+
+    let snap = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap.coverage().is_complete());
+    let entry_res = snap.query(&SymbolQuery::by_name("entry_point"));
+    assert_eq!(entry_res.status(), LookupStatus::Found);
+    assert_eq!(
+        entry_res.matches()[0].symbol().qualified_name(),
+        "custom_lib::entry_point"
+    );
+    // Inline `#[path = "nested_dir"] pub mod outer { pub mod inner; }` resolves `custom/nested_dir/inner.rs`.
+    let inner_res = snap.query(&SymbolQuery::by_name("inline_path_fn"));
+    assert_eq!(inner_res.status(), LookupStatus::Found);
+    assert_eq!(
+        inner_res.matches()[0].symbol().qualified_name(),
+        "custom_lib::outer::inner::inline_path_fn"
+    );
+
+    // 2. Discovered `.rs` files with no crate root must report Incomplete (`NotFoundIncomplete`), never `NotFound`.
+    let no_root = TempWorkspace::new("no-crate-root");
+    no_root.write("orphan_only.rs", "pub fn alone() {}\n");
+    let no_root_snap = SymbolSnapshot::build(no_root.path(), &IndexOptions::new());
+    assert!(!no_root_snap.coverage().is_complete());
+    assert!(
+        no_root_snap
+            .coverage()
+            .gaps()
+            .iter()
+            .any(|g| g.kind() == CoverageGapKind::Discovery)
+    );
+    assert_eq!(
+        no_root_snap.query(&SymbolQuery::by_name("alone")).status(),
+        LookupStatus::NotFoundIncomplete
+    );
+}
+
+#[test]
+fn nested_cfg_attr_absent_default_and_all_features_ghost_guard() {
+    let ws = TempWorkspace::new("nested-cfg-and-features");
+    // Manifest intentionally has NO `default` feature and only declares `a`, `b`, `c`.
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "strict-feat"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+a = []
+b = []
+c = []
+"#,
+    );
+    ws.write(
+        "src/lib.rs",
+        r#"#[cfg(feature = "default")]
+pub fn absent_default_fn() {}
+
+#[cfg(feature = "ghost")]
+pub fn ghost_feature_fn() {}
+
+#[cfg(feature = "a")]
+pub fn declared_a_fn() {}
+
+#[cfg_attr(feature = "a", cfg_attr(feature = "b", cfg(feature = "c")))]
+pub fn nested_cfg_fn() {}
+"#,
+    );
+
+    // With default options (no `default` declared in Cargo.toml), `absent_default_fn` is Inactive.
+    let snap_none = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert_eq!(
+        snap_none
+            .query(&SymbolQuery::by_name("absent_default_fn"))
+            .status(),
+        LookupStatus::NotFound
+    );
+
+    // With `all_features = true`: declared `a` is Active, `absent_default_fn` and `ghost_feature_fn` stay Inactive!
+    let snap_all = SymbolSnapshot::build(
+        ws.path(),
+        &IndexOptions::new().with_feature_config(FeatureConfig::new().with_all_features(true)),
+    );
+    assert_eq!(
+        snap_all
+            .query(&SymbolQuery::by_name("declared_a_fn"))
+            .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap_all
+            .query(&SymbolQuery::by_name("absent_default_fn"))
+            .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap_all
+            .query(&SymbolQuery::by_name("ghost_feature_fn"))
+            .status(),
+        LookupStatus::NotFound
+    );
+
+    // Nested `#[cfg_attr(feature = "a", cfg_attr(feature = "b", cfg(feature = "c")))]`:
+    // With `a` and `b` enabled but NOT `c`, `nested_cfg_fn` evaluates to Inactive!
+    let snap_ab = SymbolSnapshot::build(
+        ws.path(),
+        &IndexOptions::new().with_feature_config(FeatureConfig::new().with_features(["a", "b"])),
+    );
+    assert_eq!(
+        snap_ab
+            .query(&SymbolQuery::by_name("nested_cfg_fn"))
+            .status(),
+        LookupStatus::NotFound
+    );
+    // With `a`, `b`, and `c` enabled, `nested_cfg_fn` is Active!
+    let snap_abc = SymbolSnapshot::build(
+        ws.path(),
+        &IndexOptions::new()
+            .with_feature_config(FeatureConfig::new().with_features(["a", "b", "c"])),
+    );
+    assert_eq!(
+        snap_abc
+            .query(&SymbolQuery::by_name("nested_cfg_fn"))
+            .status(),
+        LookupStatus::Found
+    );
+}
+
+#[test]
+fn external_record_disambiguates_same_file_homonyms_without_double_counting() {
+    let ws = TempWorkspace::new("same-file-homonyms");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "same-file"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+alt = []
+"#,
+    );
+    ws.write(
+        "src/lib.rs",
+        r#"#[cfg(not(feature = "alt"))]
+pub fn dup(x: i32) -> i32 {
+    x
+}
+
+#[cfg(feature = "alt")]
+pub fn dup(x: &str) -> usize {
+    x.len()
+}
+"#,
+    );
+
+    let snap = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    let fp = snap.revision().source_fingerprint();
+
+    // 1. Disambiguated by `location_hint` + `signature_hint`: attached to ONLY one occurrence,
+    // counted as 1 accepted and 0 rejected (never both!).
+    let specific = ExternalRecord::new(
+        "exact-provider",
+        fp,
+        FeatureConfig::new(),
+        ValidityScope::ExactRevisionAndFeatures,
+        "same_file::dup",
+    )
+    .with_location_hint("src/lib.rs")
+    .with_signature_hint("pub fn dup(x: i32) -> i32")
+    .with_note("int variant note");
+
+    let res_specific = snap.query(
+        &SymbolQuery::by_qualified_name("same_file::dup")
+            .include_inactive_cfg(true)
+            .with_external_records([specific]),
+    );
+    assert_eq!(res_specific.matches().len(), 2);
+    let attached_count = res_specific
+        .matches()
+        .iter()
+        .filter(|m| !m.supplementary().is_empty())
+        .count();
+    assert_eq!(attached_count, 1);
+    assert!(res_specific.rejected_external().is_empty());
+    match res_specific.supplementary_coverage() {
+        SupplementaryCoverage::Available {
+            accepted_records,
+            rejected_records,
+            ..
+        } => {
+            assert_eq!(*accepted_records, 1);
+            assert_eq!(*rejected_records, 0);
+        }
+        other => panic!("expected Available, got {other:?}"),
+    }
+
+    // 2. Ambiguous record (only `location_hint`, no `signature_hint` for two same-file homonyms):
+    // rejected ONCE with SourceConflict and attached to NEITHER occurrence.
+    let ambiguous = ExternalRecord::new(
+        "ambiguous-provider",
+        fp,
+        FeatureConfig::new(),
+        ValidityScope::ExactRevisionAndFeatures,
+        "same_file::dup",
+    )
+    .with_location_hint("src/lib.rs")
+    .with_note("ambiguous note must not broadcast");
+
+    let res_ambiguous = snap.query(
+        &SymbolQuery::by_qualified_name("same_file::dup")
+            .include_inactive_cfg(true)
+            .with_external_records([ambiguous]),
+    );
+    assert_eq!(res_ambiguous.matches().len(), 2);
+    assert!(
+        res_ambiguous
+            .matches()
+            .iter()
+            .all(|m| m.supplementary().is_empty())
+    );
+    assert_eq!(res_ambiguous.rejected_external().len(), 1);
+    assert_eq!(
+        res_ambiguous.rejected_external()[0].reason(),
+        ExternalRejectionReason::SourceConflict
+    );
+    assert!(res_ambiguous.supplementary_coverage().is_unknown());
 }
 
 #[test]

@@ -717,7 +717,7 @@ impl<'a> ExtractContext<'a> {
                 );
                 if let Some((_, child_items)) = &item_mod.content {
                     let mut child_inline = inline_parents.to_vec();
-                    child_inline.push(name);
+                    child_inline.push(path_attr.unwrap_or(name));
                     self.visit_items(
                         child_items,
                         &child_module,

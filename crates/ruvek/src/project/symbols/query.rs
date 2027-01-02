@@ -384,7 +384,7 @@ impl QueryResult {
                 continue;
             }
 
-            let target_matches: Vec<usize> = if let Some(loc_hint) = record.location_hint() {
+            let mut target_matches: Vec<usize> = if let Some(loc_hint) = record.location_hint() {
                 let expected_path = wire_path(loc_hint);
                 let filtered: Vec<usize> = name_matches
                     .into_iter()
@@ -409,28 +409,44 @@ impl QueryResult {
                 name_matches
             };
 
-            let mut attached_any = false;
-            for idx in target_matches {
-                if let Some(hint) = record.signature_hint()
-                    && hint != matched[idx].symbol.signature()
-                {
+            if let Some(sig_hint) = record.signature_hint() {
+                let filtered: Vec<usize> = target_matches
+                    .into_iter()
+                    .filter(|&idx| matched[idx].symbol.signature() == sig_hint)
+                    .collect();
+                if filtered.is_empty() {
                     rejected_external.push(RejectedExternalRecord::new(
                         record.provider_id(),
                         record.qualified_name(),
                         ExternalRejectionReason::SourceConflict,
                         format!(
-                            "external signature hint '{hint}' conflicts with source signature '{}'",
-                            matched[idx].symbol.signature()
+                            "external signature hint '{sig_hint}' conflicts with source signature(s) for '{}'",
+                            record.qualified_name()
                         ),
                     ));
                     continue;
                 }
+                target_matches = filtered;
+            }
+
+            if target_matches.len() > 1 {
+                rejected_external.push(RejectedExternalRecord::new(
+                    record.provider_id(),
+                    record.qualified_name(),
+                    ExternalRejectionReason::SourceConflict,
+                    format!(
+                        "external record is ambiguous across {} matching occurrences of '{}'; provide location_hint and/or signature_hint to disambiguate",
+                        target_matches.len(),
+                        record.qualified_name()
+                    ),
+                ));
+                continue;
+            }
+
+            if let Some(&idx) = target_matches.first() {
                 matched[idx]
                     .supplementary
                     .push(SupplementaryFact::from_record(record));
-                attached_any = true;
-            }
-            if attached_any {
                 accepted_providers.insert(record.provider_id().to_owned());
                 accepted_count += 1;
             }

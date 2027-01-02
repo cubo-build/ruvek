@@ -1,7 +1,7 @@
 # ADR 0014: Compare Opt-In Development Reload with Ordinary Cargo Restart
 
 - **Issue**: `cubo-build/ruvek#80`
-- **Status**: **Deferred (Pending Remote CI Verification)** — isolated fixture and decision record prepared in Rust Stable (`edition = "2024"`) with zero external dependencies and standalone `rustfmt` verification; local macOS builds, tests, Clippy, and measurements were intentionally omitted under the remote-CI-only validation policy (`2027-01-02`), and hosted `.github/workflows/ci.yml` currently covers only the root workspace (`crates/ruvek`) rather than standalone `fixtures/build-reload/`. Adoption into `crates/ruvek/src/build/reload` remains deferred until remote CI executes the isolated fixture on the tested commit SHA and captures raw observed outcomes.
+- **Status**: **Deferred (Raw Observed Table Pending `--nocapture` Capture)** — isolated fixture verified on remote hosted CI run `53299827295` (`verify (ubuntu-latest)` job `165062931402` and `verify (windows-latest)` job `165062931143`) at commit `4b536f2914168607bd7bd2279b95c6e16ec5df3d` with `cargo +stable fmt --all -- --check`, `cargo +stable clippy --all-targets --locked --offline -- -D warnings`, and `11` tests passing per platform under `Verify isolated fixtures`. Local macOS builds, tests, Clippy, and measurements were intentionally omitted under the remote-CI-only validation policy (`2027-01-02`), and the raw comparison table from `observed_comparison_summary` remains unrecorded because the hosted CI step runs without `--nocapture`. Adoption into `crates/ruvek/src/build/reload` remains deferred and the final acceptance criterion of `#80` remains open until raw observed outcomes are captured and recorded.
 - **Scope**: Reproducible isolated fixture and decision record only; production code under `crates/ruvek/src/`, CLI commands, public API, root `[workspace].members`, root `Cargo.lock`, defaults, and hosted CI workflows are unchanged.
 - **Proposed integration point**: `crates/ruvek/src/build/reload` (reusing existing supervised process and watch boundaries in `crates/ruvek/src/build/process/` and `crates/ruvek/src/build/watch/` from `#24` and `#36`).
 - **Explicit exclusions**: Binary patching, `dlopen`/symbol-table ABI guarantees, and protocol-specific behavior.
@@ -77,26 +77,20 @@ Production code under `crates/ruvek/src/` is untouched. The investigation lives 
 
 ## Observed Outcomes and Cost
 
-> **Status: Pending Remote CI Execution — No Fabricated Results.**
+> **Remote CI Verification (`53299827295` — Passed on Ubuntu and Windows); Raw Table Pending `--nocapture`.**
 >
-> Per the `2027-01-02` remote-CI-only validation policy, no `cargo` builds, tests, Clippy runs, or local measurements were executed on macOS. Only standalone `rustfmt +stable --edition 2024 --check` was executed locally on the 5 fixture source files (`0` diffs).
+> Hosted `.github/workflows/ci.yml` (`Verify isolated fixtures`) verified `fixtures/build-reload/Cargo.toml` on commit `4b536f2914168607bd7bd2279b95c6e16ec5df3d` in workflow run `53299827295` (https://github.com/cubo-build/ruvek/actions/runs/53299827295):
+> - `verify (ubuntu-latest)` (Job `165062931402`): **passed** (`cargo +stable fmt --all -- --check`, `cargo +stable clippy --all-targets --locked --offline -- -D warnings`, and `cargo +stable test --locked --offline -- --test-threads=1` — `11` tests passed, `0` failed).
+> - `verify (windows-latest)` (Job `165062931143`): **passed** (`cargo +stable fmt --all -- --check`, `cargo +stable clippy --all-targets --locked --offline -- -D warnings`, and `cargo +stable test --locked --offline -- --test-threads=1` — `11` tests passed, `0` failed).
 >
-> Furthermore, hosted `.github/workflows/ci.yml` runs only on the root workspace (`crates/ruvek`) and does not currently invoke standalone manifests under `fixtures/*`. Until remote CI executes the standalone fixture commands below on this revision and records the raw output of `observed_comparison_summary`, the observed-outcomes table remains intentionally unpopulated.
+> Per the `2027-01-02` remote-CI-only validation policy, no `cargo` builds, tests, Clippy runs, or local measurements were executed on macOS (only standalone `rustfmt +stable --edition 2024 --check` was run locally, `0` diffs). Because the hosted `Verify isolated fixtures` step does not pass `--nocapture`, the stdout table from `observed_comparison_summary` was not captured in the CI log; the raw observed-outcomes table therefore remains intentionally unpopulated and the final acceptance criterion of `#80` remains open until `--nocapture` output is recorded from a remote run.
 
-### Required Remote CI Commands for Complete Verification
+### Remote CI Command to Capture Raw Observed Outcomes Table
 
 ```sh
-# 1. Formatting check (standalone fixture)
-rustfmt +stable --edition 2024 --check $(find fixtures/build-reload -name '*.rs' | sort)
-
-# 2. Isolated fixture unit + integration tests (Control vs. Candidate + WatchSession boundary)
-cargo +stable test --manifest-path fixtures/build-reload/Cargo.toml --locked --offline -- --test-threads=1
-
-# 3. Raw paired comparison table output (for populating Observed Outcomes)
+# Hosted CI already executes fmt, clippy -D warnings, and cargo test on fixtures/build-reload/Cargo.toml.
+# To capture the raw 13-column Markdown table from observed_comparison_summary without local Mac execution:
 cargo +stable test --manifest-path fixtures/build-reload/Cargo.toml --locked --offline --test reload_investigation observed_comparison_summary -- --nocapture --test-threads=1
-
-# 4. Clippy strict lint check on isolated fixture
-cargo +stable clippy --manifest-path fixtures/build-reload/Cargo.toml --all-targets --locked --offline -- -D warnings
 ```
 
 ## Analysis of Trade-offs, Costs, and Omissions
@@ -104,7 +98,7 @@ cargo +stable clippy --manifest-path fixtures/build-reload/Cargo.toml --all-targ
 1. **Structural trade-off**: A consumer-supplied opt-in adapter can avoid process stop/reap/startup downtime only when the consumer owns a protocol-neutral generation boundary (such as per-request generation snapshots) and classifies incompatible edits accurately. Any failure to classify an incompatible edit, drain/pin in-flight work, or detect stale output invalidates process retention and must fail closed to ordinary supervised restart.
 2. **Expected cost model**: In the synthetic model, compatible edits pay `adapter_apply_cost_ms` (`20 ms`) with zero restarts and zero lost requests, whereas incompatible edits, removed adapters, and apply failures pay `compile_cost_ms + restart_cost_ms` (`350 ms`). Faulty adapters that fail the post-apply retention guard incur both `adapter_apply_cost_ms` and recovery restart cost (`370 ms`) before restoring a clean process.
 3. **Explicit omissions and skipped coverage**:
-   - **No executed test/lint/measurement evidence yet**: Neither local macOS nor hosted Linux/Windows CI has executed `fixtures/build-reload/Cargo.toml` on this commit SHA yet (local execution was skipped by policy; hosted CI only checks root `--workspace`).
+   - **Raw stdout table & macOS coverage omitted**: Hosted CI run `53299827295` verified `fmt`, `clippy -D warnings`, and all `11` fixture tests on `ubuntu-latest` and `windows-latest`, but ran without `--nocapture` so the raw `observed_comparison_summary` Markdown table is not yet recorded here (leaving the final acceptance criterion of `#80` open). Local macOS execution was intentionally skipped under the remote-CI-only validation policy.
    - **Synthetic discrete-event model**: Timestamps (`compile_cost_ms`, `restart_cost_ms`, `adapter_apply_cost_ms`) and request streams are deterministic synthetic inputs rather than live OS sockets, real Cargo incremental rebuild timings, or multi-crate workspace builds.
    - **Single-edit scope**: Multi-edit burst coalescing during an active reload apply, concurrent adapter cancellation, and real IPC transport between `build::watch` and a live consumer process are not yet exercised.
    - **No production integration**: Wiring `crates/ruvek/src/build/reload` into `WatchSession` or CLI flags is intentionally excluded.
@@ -113,4 +107,4 @@ cargo +stable clippy --manifest-path fixtures/build-reload/Cargo.toml --all-targ
 
 **Defer adoption.**
 
-The isolated fixture at [`fixtures/build-reload/`](../../fixtures/build-reload/) establishes a reproducible, pure-`std`, protocol-neutral harness covering the control, negative, regression, and `build::watch` boundary criteria without binary patching or ABI guarantees. However, because standalone fixture execution, Clippy validation, and raw observed outcomes have not yet been executed on remote CI (and live process/Cargo latency measurements remain outside this synthetic fixture), adoption into `crates/ruvek/src/build/reload` is **deferred** and remains blocked pending remote CI execution of `fixtures/build-reload/Cargo.toml` and subsequent evidence review.
+The isolated fixture at [`fixtures/build-reload/`](../../fixtures/build-reload/) establishes a reproducible, pure-`std`, protocol-neutral harness covering the control, negative, regression, and `build::watch` boundary criteria without binary patching or ABI guarantees, and passed `fmt`, `clippy -D warnings`, and `11` tests on both `ubuntu-latest` and `windows-latest` in CI run `53299827295`. However, because the raw `--nocapture` comparison table has not yet been captured and recorded (leaving the final acceptance criterion of `#80` open), macOS execution was omitted by policy, and live process/Cargo latency measurements remain outside this synthetic fixture, adoption into `crates/ruvek/src/build/reload` remains **deferred**.

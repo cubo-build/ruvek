@@ -12,23 +12,25 @@ use super::selection::SelectedPlan;
 /// This module never synthesizes completion proof on its own: when proof is absent or
 /// unverified, reconciliation marks the run [`RunStatus::Incomplete`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CompletionProof {
+#[non_exhaustive]
+pub enum CompletionProof {
     Verified { receipt_id: String },
     Missing { reason: String },
 }
 
 /// Receipt binding a target execution to its runner, exit status, and completion proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TargetReceipt {
-    pub(crate) target: TargetId,
-    pub(crate) runner: RunnerKind,
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) completion: CompletionProof,
+pub struct TargetReceipt {
+    pub target: TargetId,
+    pub runner: RunnerKind,
+    pub exit_code: Option<i32>,
+    pub completion: CompletionProof,
 }
 
 /// Raw outcome reported by a test harness for one qualified test identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ObservedOutcome {
+#[non_exhaustive]
+pub enum ObservedOutcome {
     Completed,
     Failed { message: Option<String> },
     Ignored,
@@ -36,14 +38,15 @@ pub(crate) enum ObservedOutcome {
 
 /// One test execution observation emitted by a harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ObservedTest {
-    pub(crate) id: TestId,
-    pub(crate) outcome: ObservedOutcome,
+pub struct ObservedTest {
+    pub id: TestId,
+    pub outcome: ObservedOutcome,
 }
 
 /// Normalized per-test outcome across the selected catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NormalizedOutcome {
+#[non_exhaustive]
+pub enum NormalizedOutcome {
     Completed,
     Failed,
     Ignored,
@@ -52,7 +55,8 @@ pub(crate) enum NormalizedOutcome {
 
 /// Overall verdict of reconciling selected tests against harness observations and receipts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RunStatus {
+#[non_exhaustive]
+pub enum RunStatus {
     /// Every selected test completed, every target receipt carried verified completion proof,
     /// and no completeness defects occurred.
     Passed,
@@ -65,17 +69,18 @@ pub(crate) enum RunStatus {
 
 /// Normalized counts across all selected tests.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct OutcomeCounts {
-    pub(crate) selected: usize,
-    pub(crate) completed: usize,
-    pub(crate) failed: usize,
-    pub(crate) ignored: usize,
-    pub(crate) missing: usize,
+pub struct OutcomeCounts {
+    pub selected: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub ignored: usize,
+    pub missing: usize,
 }
 
 /// Completeness or consistency defect detected during reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReconciliationIssue {
+#[non_exhaustive]
+pub enum ReconciliationIssue {
     EmptySelection,
     MissingRequestedFromCatalog {
         id: TestId,
@@ -122,15 +127,15 @@ pub(crate) enum ReconciliationIssue {
 
 /// Policy knobs controlling how reconciliation classifies optional edge cases.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ReconciliationPolicy {
+pub struct ReconciliationPolicy {
     /// When `false` (default), any ignored test in the selected set is flagged as an
     /// unexpected skip and marks the run [`RunStatus::Incomplete`].
-    pub(crate) allow_ignored: bool,
+    pub allow_ignored: bool,
 }
 
 /// Target-bound reconciliation summary for one test run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReconciliationSummary {
+pub struct ReconciliationSummary {
     status: RunStatus,
     counts: OutcomeCounts,
     outcomes: BTreeMap<TestId, NormalizedOutcome>,
@@ -139,33 +144,40 @@ pub(crate) struct ReconciliationSummary {
 }
 
 impl ReconciliationSummary {
-    pub(crate) const fn status(&self) -> RunStatus {
+    #[must_use]
+    pub const fn status(&self) -> RunStatus {
         self.status
     }
 
-    pub(crate) const fn counts(&self) -> OutcomeCounts {
+    #[must_use]
+    pub const fn counts(&self) -> OutcomeCounts {
         self.counts
     }
 
-    pub(crate) fn outcomes(&self) -> &BTreeMap<TestId, NormalizedOutcome> {
+    #[must_use]
+    pub fn outcomes(&self) -> &BTreeMap<TestId, NormalizedOutcome> {
         &self.outcomes
     }
 
-    pub(crate) fn outcome_of(&self, id: &TestId) -> Option<NormalizedOutcome> {
+    #[must_use]
+    pub fn outcome_of(&self, id: &TestId) -> Option<NormalizedOutcome> {
         self.outcomes.get(id).copied()
     }
 
-    pub(crate) fn target_receipts(&self) -> &BTreeMap<TargetId, TargetReceipt> {
+    #[must_use]
+    pub fn target_receipts(&self) -> &BTreeMap<TargetId, TargetReceipt> {
         &self.target_receipts
     }
 
-    pub(crate) fn issues(&self) -> &[ReconciliationIssue] {
+    #[must_use]
+    pub fn issues(&self) -> &[ReconciliationIssue] {
         &self.issues
     }
 }
 
 /// Reconciles every selected test identity against target receipts and harness observations.
-pub(crate) fn reconcile(
+#[must_use]
+pub fn reconcile(
     plan: &SelectedPlan,
     routing: &RoutingPlan,
     receipts: &[TargetReceipt],
@@ -277,7 +289,7 @@ pub(crate) fn reconcile(
 
     for target in &selected_targets {
         if let Some(receipt) = target_receipts.get(target) {
-            let target_failures = failures_by_target.get(target).copied().unwrap_or(0);
+            let target_failures = failures_by_target.get(&target).copied().unwrap_or(0);
             if receipt.exit_code != Some(0) && target_failures == 0 {
                 issues.push(ReconciliationIssue::UnexplainedNonZeroExit {
                     target: target.clone(),

@@ -3,13 +3,18 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::Path;
+use std::process::Command;
+
+use crate::build::process::{CancellationToken, ProcessPolicy, run_supervised};
 
 use super::identity::{TargetId, TestId};
 use super::selection::SelectedPlan;
 
 /// Supported Rust test runner backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum RunnerKind {
+#[non_exhaustive]
+pub enum RunnerKind {
     Cargo,
     Nextest,
 }
@@ -25,27 +30,30 @@ impl fmt::Display for RunnerKind {
 
 /// Availability status of a configured test runner backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RunnerAvailability {
+#[non_exhaustive]
+pub enum RunnerAvailability {
     Available,
     Unavailable { reason: String },
 }
 
 /// Probe result describing which test runners can execute in the current environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RunnerEnvironment {
-    pub(crate) cargo: RunnerAvailability,
-    pub(crate) nextest: RunnerAvailability,
+pub struct RunnerEnvironment {
+    pub cargo: RunnerAvailability,
+    pub nextest: RunnerAvailability,
 }
 
 impl RunnerEnvironment {
-    pub(crate) fn both_available() -> Self {
+    #[must_use]
+    pub fn both_available() -> Self {
         Self {
             cargo: RunnerAvailability::Available,
             nextest: RunnerAvailability::Available,
         }
     }
 
-    pub(crate) fn cargo_only(nextest_reason: impl Into<String>) -> Self {
+    #[must_use]
+    pub fn cargo_only(nextest_reason: impl Into<String>) -> Self {
         Self {
             cargo: RunnerAvailability::Available,
             nextest: RunnerAvailability::Unavailable {
@@ -54,7 +62,25 @@ impl RunnerEnvironment {
         }
     }
 
-    pub(crate) fn availability(&self, runner: RunnerKind) -> &RunnerAvailability {
+    /// Probes the local environment for `cargo` and `cargo nextest` using supervised execution.
+    #[must_use]
+    pub fn probe(cargo: &Path, policy: &ProcessPolicy, cancel: &CancellationToken) -> Self {
+        let cargo_status = probe_command(cargo, &["--version"], policy, cancel);
+        let nextest_status = if matches!(cargo_status, RunnerAvailability::Available) {
+            probe_command(cargo, &["nextest", "--version"], policy, cancel)
+        } else {
+            RunnerAvailability::Unavailable {
+                reason: "cargo is unavailable".to_owned(),
+            }
+        };
+        Self {
+            cargo: cargo_status,
+            nextest: nextest_status,
+        }
+    }
+
+    #[must_use]
+    pub fn availability(&self, runner: RunnerKind) -> &RunnerAvailability {
         match runner {
             RunnerKind::Cargo => &self.cargo,
             RunnerKind::Nextest => &self.nextest,
@@ -62,9 +88,34 @@ impl RunnerEnvironment {
     }
 }
 
+fn probe_command(
+    program: &Path,
+    args: &[&str],
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+) -> RunnerAvailability {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    match run_supervised(cmd, policy, cancel) {
+        Ok(outcome) if outcome.is_success() => RunnerAvailability::Available,
+        Ok(outcome) => RunnerAvailability::Unavailable {
+            reason: format!(
+                "`{} {}` exited with status {:?}",
+                program.display(),
+                args.join(" "),
+                outcome.terminal_record().exit_code()
+            ),
+        },
+        Err(error) => RunnerAvailability::Unavailable {
+            reason: format!("failed to launch `{}`: {error}", program.display()),
+        },
+    }
+}
+
 /// One routed execution phase. Doctests are always isolated into [`Phase::Doctest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Phase {
+#[non_exhaustive]
+pub enum Phase {
     Harness {
         runner: RunnerKind,
         targets: Vec<TargetId>,
@@ -79,35 +130,39 @@ pub(crate) enum Phase {
 
 /// Record of a required runner that could not be invoked without silently changing scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UnavailableRunner {
-    pub(crate) runner: RunnerKind,
-    pub(crate) reason: String,
-    pub(crate) targets: Vec<TargetId>,
-    pub(crate) tests: Vec<TestId>,
+pub struct UnavailableRunner {
+    pub runner: RunnerKind,
+    pub reason: String,
+    pub targets: Vec<TargetId>,
+    pub tests: Vec<TestId>,
 }
 
 /// Result of routing a [`SelectedPlan`] through Cargo or configured nextest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RoutingPlan {
+pub struct RoutingPlan {
     configured: RunnerKind,
     phases: Vec<Phase>,
     unavailable: Vec<UnavailableRunner>,
 }
 
 impl RoutingPlan {
-    pub(crate) const fn configured(&self) -> RunnerKind {
+    #[must_use]
+    pub const fn configured(&self) -> RunnerKind {
         self.configured
     }
 
-    pub(crate) fn phases(&self) -> &[Phase] {
+    #[must_use]
+    pub fn phases(&self) -> &[Phase] {
         &self.phases
     }
 
-    pub(crate) fn unavailable(&self) -> &[UnavailableRunner] {
+    #[must_use]
+    pub fn unavailable(&self) -> &[UnavailableRunner] {
         &self.unavailable
     }
 
-    pub(crate) fn is_runnable(&self) -> bool {
+    #[must_use]
+    pub fn is_runnable(&self) -> bool {
         self.unavailable.is_empty()
     }
 }
@@ -117,7 +172,8 @@ impl RoutingPlan {
 ///
 /// When a required runner is unavailable, this function records the unavailability instead of
 /// silently falling back or narrowing scope.
-pub(crate) fn route_plan(
+#[must_use]
+pub fn route_plan(
     plan: &SelectedPlan,
     configured: RunnerKind,
     env: &RunnerEnvironment,

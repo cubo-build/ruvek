@@ -1,26 +1,34 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Test catalog discovery, selection, runner routing, and completion-bound reconciliation.
+//! Test catalog discovery, selection, runner routing, supervised execution, and
+//! completion-bound reconciliation.
 //!
-//! This module owns the qualified test identity (`package`, `target`, `test`) and reconciles
-//! selected tests against harness observations and externally supplied target completion proofs.
-//! JUnit XML validation and independent completion-proof generation remain in their own modules.
+//! This module owns the qualified test identity (`package`, `target`, `test`),
+//! discovers catalogs from real Cargo targets, routes supported cases through
+//! Cargo or configured nextest while handling doctests explicitly, binds
+//! supervised target executions to [`crate::cache::completion`] receipts, and
+//! exposes a concrete shard expectation contract compatible with JUnit shard
+//! reconciliation.
 
-pub(crate) use catalog::{CatalogBuilder, CatalogEntry, TestCatalog};
-pub(crate) use identity::{IdentityError, TargetId, TargetKind, TestId, parse_doctest_path};
-pub(crate) use reconcile::{
+pub use catalog::{CatalogBuilder, CatalogEntry, DiscoveredTarget, TestCatalog};
+pub use discover::{DiscoveryError, discover_catalog};
+pub use execute::{ExecutionError, ExecutionOptions, ExecutionReport, execute_plan};
+pub use identity::{IdentityError, TargetId, TargetKind, TestId, parse_doctest_path};
+pub use reconcile::{
     CompletionProof, NormalizedOutcome, ObservedOutcome, ObservedTest, OutcomeCounts,
     ReconciliationIssue, ReconciliationPolicy, ReconciliationSummary, RunStatus, TargetReceipt,
     reconcile,
 };
-pub(crate) use routing::{
+pub use routing::{
     Phase, RoutingPlan, RunnerAvailability, RunnerEnvironment, RunnerKind, UnavailableRunner,
     route_plan,
 };
-pub(crate) use selection::{SelectedPlan, SelectionError, SelectionSpec, ShardExpectation};
+pub use selection::{SelectedPlan, SelectionError, SelectionSpec, ShardExpectation};
 
 mod catalog;
+mod discover;
+mod execute;
 mod identity;
 mod reconcile;
 mod routing;

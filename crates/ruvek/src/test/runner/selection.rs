@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
-use super::catalog::TestCatalog;
+use super::catalog::{DiscoveredTarget, TestCatalog};
 use super::identity::{TargetId, TestId, valid_package_name};
 use super::routing::{Phase, RoutingPlan, RunnerKind};
 
 /// Why a selection specification could not be constructed or resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SelectionError {
+#[non_exhaustive]
+pub enum SelectionError {
     EmptyPackageSelection,
     InvalidPackage(String),
     EmptySelection,
@@ -33,7 +34,7 @@ impl Error for SelectionError {}
 
 /// Declarative filter over a [`TestCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SelectionSpec {
+pub struct SelectionSpec {
     packages: Option<BTreeSet<String>>,
     targets: Option<BTreeSet<TargetId>>,
     tests: Option<BTreeSet<TestId>>,
@@ -49,7 +50,8 @@ impl Default for SelectionSpec {
 
 impl SelectionSpec {
     /// Selects every non-ignored test in the catalog, including doctests.
-    pub(crate) fn all() -> Self {
+    #[must_use]
+    pub fn all() -> Self {
         Self {
             packages: None,
             targets: None,
@@ -62,7 +64,7 @@ impl SelectionSpec {
     /// Restricts selection to the given validated Cargo package names.
     ///
     /// Rejects an empty package list so a misconfigured filter cannot silently run zero tests.
-    pub(crate) fn with_packages<I, S>(mut self, packages: I) -> Result<Self, SelectionError>
+    pub fn with_packages<I, S>(mut self, packages: I) -> Result<Self, SelectionError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -83,7 +85,8 @@ impl SelectionSpec {
     }
 
     /// Restricts selection to the specified qualified targets.
-    pub(crate) fn with_targets<I>(mut self, targets: I) -> Self
+    #[must_use]
+    pub fn with_targets<I>(mut self, targets: I) -> Self
     where
         I: IntoIterator<Item = TargetId>,
     {
@@ -92,7 +95,8 @@ impl SelectionSpec {
     }
 
     /// Restricts selection to an explicit set of qualified test identities.
-    pub(crate) fn with_tests<I>(mut self, tests: I) -> Self
+    #[must_use]
+    pub fn with_tests<I>(mut self, tests: I) -> Self
     where
         I: IntoIterator<Item = TestId>,
     {
@@ -101,19 +105,21 @@ impl SelectionSpec {
     }
 
     /// Controls whether doctest targets are included in the selection.
-    pub(crate) fn include_doctests(mut self, include: bool) -> Self {
+    #[must_use]
+    pub fn include_doctests(mut self, include: bool) -> Self {
         self.include_doctests = include;
         self
     }
 
     /// Controls whether catalog entries marked `#[ignore]` are included in the selection.
-    pub(crate) fn include_ignored(mut self, include: bool) -> Self {
+    #[must_use]
+    pub fn include_ignored(mut self, include: bool) -> Self {
         self.include_ignored = include;
         self
     }
 
     /// Applies this specification against `catalog`, producing a deterministic [`SelectedPlan`].
-    pub(crate) fn select(&self, catalog: &TestCatalog) -> Result<SelectedPlan, SelectionError> {
+    pub fn select(&self, catalog: &TestCatalog) -> Result<SelectedPlan, SelectionError> {
         let mut selected = Vec::new();
         let mut excluded = Vec::new();
 
@@ -158,11 +164,21 @@ impl SelectionSpec {
             return Err(SelectionError::EmptySelection);
         }
 
+        let target_metadata = selected
+            .iter()
+            .filter_map(|id| {
+                catalog
+                    .target_metadata(id.target())
+                    .map(|meta| (id.target().clone(), meta.clone()))
+            })
+            .collect();
+
         Ok(SelectedPlan {
             selected,
             excluded,
             missing_requested,
             catalog_duplicates: catalog.duplicates().to_vec(),
+            target_metadata,
         })
     }
 }
@@ -172,44 +188,57 @@ impl SelectionSpec {
 /// Each identifier in `expected_ids` matches `QualifiedCaseId`'s `"{suite}::{name}"` format,
 /// where `suite` is `target.suite_name()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShardExpectation {
-    pub(crate) shard_key: String,
-    pub(crate) target: TargetId,
-    pub(crate) runner: RunnerKind,
-    pub(crate) expected_ids: Vec<String>,
+pub struct ShardExpectation {
+    pub shard_key: String,
+    pub target: TargetId,
+    pub runner: RunnerKind,
+    pub expected_ids: Vec<String>,
 }
 
 /// Resolved test selection ready for runner routing, JUnit shard alignment, and reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SelectedPlan {
+pub struct SelectedPlan {
     selected: Vec<TestId>,
     excluded: Vec<TestId>,
     missing_requested: Vec<TestId>,
     catalog_duplicates: Vec<TestId>,
+    target_metadata: BTreeMap<TargetId, DiscoveredTarget>,
 }
 
 impl SelectedPlan {
-    pub(crate) fn selected(&self) -> &[TestId] {
+    #[must_use]
+    pub fn selected(&self) -> &[TestId] {
         &self.selected
     }
 
-    pub(crate) fn excluded(&self) -> &[TestId] {
+    #[must_use]
+    pub fn excluded(&self) -> &[TestId] {
         &self.excluded
     }
 
-    pub(crate) fn missing_requested(&self) -> &[TestId] {
+    #[must_use]
+    pub fn missing_requested(&self) -> &[TestId] {
         &self.missing_requested
     }
 
-    pub(crate) fn catalog_duplicates(&self) -> &[TestId] {
+    #[must_use]
+    pub fn catalog_duplicates(&self) -> &[TestId] {
         &self.catalog_duplicates
     }
 
-    pub(crate) fn selected_targets(&self) -> BTreeSet<TargetId> {
+    #[must_use]
+    pub fn selected_targets(&self) -> BTreeSet<TargetId> {
         self.selected.iter().map(|id| id.target().clone()).collect()
     }
 
-    pub(crate) fn doctests(&self) -> Vec<TestId> {
+    /// Discovered Cargo target metadata for `target`, when the plan came from real discovery.
+    #[must_use]
+    pub fn target_metadata(&self, target: &TargetId) -> Option<&DiscoveredTarget> {
+        self.target_metadata.get(target)
+    }
+
+    #[must_use]
+    pub fn doctests(&self) -> Vec<TestId> {
         self.selected
             .iter()
             .filter(|id| id.is_doctest())
@@ -217,7 +246,8 @@ impl SelectedPlan {
             .collect()
     }
 
-    pub(crate) fn non_doctests(&self) -> Vec<TestId> {
+    #[must_use]
+    pub fn non_doctests(&self) -> Vec<TestId> {
         self.selected
             .iter()
             .filter(|id| !id.is_doctest())
@@ -227,7 +257,8 @@ impl SelectedPlan {
 
     /// Returns expected qualified case identifiers in the `"{suite}::{name}"` format consumed
     /// by `test::junit::reconcile_shards(paths, expected)`.
-    pub(crate) fn expected_shard_ids(&self, include_doctests: bool) -> Vec<String> {
+    #[must_use]
+    pub fn expected_shard_ids(&self, include_doctests: bool) -> Vec<String> {
         self.selected
             .iter()
             .filter(|id| include_doctests || !id.is_doctest())
@@ -236,7 +267,8 @@ impl SelectedPlan {
     }
 
     /// Groups expected qualified case identifiers per routed target shard for JUnit consumers.
-    pub(crate) fn shard_expectations(&self, routing: &RoutingPlan) -> Vec<ShardExpectation> {
+    #[must_use]
+    pub fn shard_expectations(&self, routing: &RoutingPlan) -> Vec<ShardExpectation> {
         let mut runner_by_target: BTreeMap<&TargetId, RunnerKind> = BTreeMap::new();
         for phase in routing.phases() {
             match phase {

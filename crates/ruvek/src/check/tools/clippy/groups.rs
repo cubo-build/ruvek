@@ -3,6 +3,8 @@
 
 //! Clippy lint group membership and left-to-right CLI lint flag precedence resolution.
 
+use std::collections::BTreeSet;
+
 use super::{CliLintLevel, RuleLevel};
 
 /// Primary Clippy category groups. Every Clippy lint belongs to exactly one primary category,
@@ -83,7 +85,7 @@ pub(super) fn resolve_effective_rule_state(
     };
     let mut forbid_locked = false;
 
-    for (flag_level, raw_target) in iter_cli_lint_flags(extra_args) {
+    for (flag_level, raw_target) in cli_lint_flags(extra_args) {
         let target = normalize_lint_name(raw_target);
 
         if target == normalized_rule {
@@ -176,13 +178,14 @@ pub(super) fn resolve_effective_rule_state(
     state
 }
 
-pub(super) fn referenced_cli_lints(extra_args: &[String]) -> Vec<String> {
-    iter_cli_lint_flags(extra_args)
+pub(super) fn referenced_cli_lints(extra_args: &[String]) -> BTreeSet<String> {
+    cli_lint_flags(extra_args)
+        .into_iter()
         .map(|(_, target)| normalize_lint_name(target))
         .collect()
 }
 
-fn iter_cli_lint_flags(extra_args: &[String]) -> Vec<(CliLintLevel, &str)> {
+fn cli_lint_flags(extra_args: &[String]) -> Vec<(CliLintLevel, &str)> {
     let mut out = Vec::new();
     let mut index = 0;
     while index < extra_args.len() {
@@ -212,25 +215,7 @@ fn iter_cli_lint_flags(extra_args: &[String]) -> Vec<(CliLintLevel, &str)> {
                     .get(index)
                     .map(|val| (CliLintLevel::Forbid, val.as_str()))
             }
-            _ => arg
-                .strip_prefix("-A")
-                .or_else(|| arg.strip_prefix("--allow="))
-                .map(|val| (CliLintLevel::Allow, val))
-                .or_else(|| {
-                    arg.strip_prefix("-W")
-                        .or_else(|| arg.strip_prefix("--warn="))
-                        .map(|val| (CliLintLevel::Warn, val))
-                })
-                .or_else(|| {
-                    arg.strip_prefix("-D")
-                        .or_else(|| arg.strip_prefix("--deny="))
-                        .map(|val| (CliLintLevel::Deny, val))
-                })
-                .or_else(|| {
-                    arg.strip_prefix("-F")
-                        .or_else(|| arg.strip_prefix("--forbid="))
-                        .map(|val| (CliLintLevel::Forbid, val))
-                }),
+            _ => strip_attached_lint_flag(arg),
         };
         if let Some((level, target)) = parsed
             && !target.is_empty()
@@ -240,6 +225,23 @@ fn iter_cli_lint_flags(extra_args: &[String]) -> Vec<(CliLintLevel, &str)> {
         index += 1;
     }
     out
+}
+
+fn strip_attached_lint_flag(arg: &str) -> Option<(CliLintLevel, &str)> {
+    for (short, long, level) in [
+        ("-A", "--allow=", CliLintLevel::Allow),
+        ("-W", "--warn=", CliLintLevel::Warn),
+        ("-D", "--deny=", CliLintLevel::Deny),
+        ("-F", "--forbid=", CliLintLevel::Forbid),
+    ] {
+        if let Some(val) = arg.strip_prefix(long) {
+            return Some((level, val));
+        }
+        if let Some(val) = arg.strip_prefix(short) {
+            return Some((level, val.strip_prefix('=').unwrap_or(val)));
+        }
+    }
+    None
 }
 
 fn is_known_clippy_group(target: &str) -> bool {
@@ -423,12 +425,10 @@ fn classify_clippy_lint(lint: &str) -> Option<ClippyGroup> {
         | "excessive_precision"
         | "field_reassign_with_default"
         | "fn_to_numeric_cast"
-        | "for_cribe"
         | "from_str_radix_10"
         | "implicit_return"
         | "implicit_saturating_add"
         | "implicit_saturating_sub"
-        | "inconsistent_automated"
         | "init_numbered_fields"
         | "into_iter_on_ref"
         | "io_other_error"
@@ -619,7 +619,6 @@ fn classify_clippy_lint(lint: &str) -> Option<ClippyGroup> {
         | "needless_bool_assign"
         | "needless_lifetimes"
         | "needless_match"
-        | "needless_ohar"
         | "needless_splitn"
         | "no_effect"
         | "no_effect_replace"

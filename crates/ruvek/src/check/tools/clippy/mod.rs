@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use groups::{EffectiveRuleState, resolve_effective_rule_state};
+use groups::{EffectiveRuleState, normalize_lint_name, resolve_effective_rule_state};
 use invocations::build_invocations;
 use parse::{DedupKey, InvocationParseContext, parse_invocation};
 
@@ -339,16 +339,23 @@ fn verify_required_rules(
     };
 
     for required in &rules.required_rules {
-        let configured = rules.active_rules.get(&required.id).copied();
-        let state = resolve_effective_rule_state(&required.id, configured, &rules.extra_args);
-        let warning_obs = warning_observations.get(&required.id);
+        let canonical_id = normalize_lint_name(&required.id);
+        let configured = rules.active_rules.get(&required.id).copied().or_else(|| {
+            rules
+                .active_rules
+                .iter()
+                .find(|(key, _)| normalize_lint_name(key) == canonical_id)
+                .map(|(_, &level)| level)
+        });
+        let state = resolve_effective_rule_state(&canonical_id, configured, &rules.extra_args);
+        let warning_obs = warning_observations.get(&canonical_id);
 
         match required.level {
             RuleLevel::Deny => {
                 let unverified_slot = expected_slots.iter().find(|(inv_id, target)| {
                     !observed_by_slot
                         .get(&(inv_id.clone(), target.identity()))
-                        .and_then(|by_rule| by_rule.get(&required.id))
+                        .and_then(|by_rule| by_rule.get(&canonical_id))
                         .is_some_and(|levels| levels.contains(&DiagnosticLevel::Error))
                 });
                 let all_slots_observed_error =
@@ -457,7 +464,7 @@ fn verify_required_rules(
                 let unverified_slot = expected_slots.iter().find(|(inv_id, target)| {
                     !observed_by_slot
                         .get(&(inv_id.clone(), target.identity()))
-                        .and_then(|by_rule| by_rule.get(&required.id))
+                        .and_then(|by_rule| by_rule.get(&canonical_id))
                         .is_some_and(|levels| !levels.is_empty())
                 });
                 let all_slots_observed = !expected_slots.is_empty() && unverified_slot.is_none();

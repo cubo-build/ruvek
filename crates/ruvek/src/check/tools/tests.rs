@@ -1598,6 +1598,18 @@ fn unknown_lints_fails_closed_and_non_pertinent_group_allow_respects_precedence(
             0u8,
         ),
         (
+            "clippy::needless-return",
+            vec!["--deny=clippy::needless-return", "-A=clippy::cargo"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        (
+            "clippy::needless_return",
+            vec!["-A", "clippy::all", "-D", "clippy::needless_return"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        (
             "clippy::cargo_common_metadata",
             vec!["-Aclippy::cargo", "-Dclippy::cargo_common_metadata"],
             CheckOutcome::Passed,

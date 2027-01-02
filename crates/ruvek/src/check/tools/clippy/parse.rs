@@ -357,7 +357,7 @@ fn detect_unrecognized_lint_issue(
                 .active_rules
                 .keys()
                 .any(|key| normalize_lint_name(key) == lint)
-            || cli_lints.iter().any(|cli| cli == lint)
+            || cli_lints.contains(lint)
     };
 
     match code {

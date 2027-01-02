@@ -330,8 +330,10 @@ impl FormatScope {
                     package_dir_from_manifest(&norm_m)
                 })
                 .unwrap_or_default();
-            if is_isolated_target_source(&norm_src, &pkg_dir) {
-                excluded_target_dirs.push(norm_src.with_extension(""));
+            if let Some(dir) = isolated_target_module_dir(&norm_src, &pkg_dir)
+                && !included_sources.iter().any(|src| src.starts_with(&dir))
+            {
+                excluded_target_dirs.push(dir);
             }
             excluded_target_files.insert(norm_src);
         }
@@ -382,16 +384,26 @@ fn package_dir_from_manifest(manifest: &Path) -> PathBuf {
     }
 }
 
-fn is_isolated_target_source(norm_src: &Path, pkg_dir: &Path) -> bool {
+fn isolated_target_module_dir(norm_src: &Path, pkg_dir: &Path) -> Option<PathBuf> {
     let rel = if pkg_dir.as_os_str().is_empty() {
         norm_src
     } else {
         norm_src.strip_prefix(pkg_dir).unwrap_or(norm_src)
     };
-    rel.starts_with("examples")
-        || rel.starts_with("tests")
-        || rel.starts_with("benches")
-        || rel.starts_with(Path::new("src").join("bin"))
+    let sub = rel
+        .strip_prefix("examples")
+        .or_else(|_| rel.strip_prefix("tests"))
+        .or_else(|_| rel.strip_prefix("benches"))
+        .or_else(|_| rel.strip_prefix("src/bin"))
+        .ok()?;
+    let count = sub.components().count();
+    if count == 2 && sub.file_name() == Some(std::ffi::OsStr::new("main.rs")) {
+        norm_src.parent().map(Path::to_path_buf)
+    } else if count == 1 {
+        Some(norm_src.with_extension(""))
+    } else {
+        None
+    }
 }
 
 struct ParsedDiffOutput {

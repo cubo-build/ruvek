@@ -43,6 +43,7 @@ pub fn evaluate(source: &str, policy: &Policy) -> EvalReport {
         struct_ctx: StructContext::Outside,
         current_field_init: None,
         site: None,
+        suppressed_justification_lines: BTreeSet::new(),
         violations: Vec::new(),
         inconclusive: Vec::new(),
         visited_units: 0,
@@ -105,6 +106,7 @@ struct CandidateAnalyzer<'a> {
     struct_ctx: StructContext,
     current_field_init: Option<String>,
     site: Option<Site>,
+    suppressed_justification_lines: BTreeSet<usize>,
     violations: Vec<LocatedViolation>,
     inconclusive: Vec<InconclusiveSite>,
     visited_units: usize,
@@ -277,6 +279,9 @@ impl CandidateAnalyzer<'_> {
 
         let mut saw_glob = false;
         for frame in self.scopes.iter().rev() {
+            if saw_glob {
+                return ResolvedPath::GlobAmbiguous(first.clone());
+            }
             if segs.len() == 1
                 && (frame.local_types.contains(first) || frame.local_values.contains(first))
             {
@@ -348,11 +353,11 @@ impl CandidateAnalyzer<'_> {
     }
 
     fn is_justified_at(&self, line: usize) -> bool {
-        self.justified.contains(&line)
-            || self
-                .site
-                .as_ref()
-                .is_some_and(|site| self.justified.contains(&site.line))
+        self.site
+            .as_ref()
+            .is_some_and(|site| self.justified.contains(&site.line))
+            || (!self.suppressed_justification_lines.contains(&line)
+                && self.justified.contains(&line))
     }
 
     fn record_violation(&mut self, target: String, ident: &syn::Ident) {
@@ -513,6 +518,10 @@ impl<'ast> Visit<'ast> for CandidateAnalyzer<'_> {
             .collect();
         let mod_path = self.current_module_path();
         let prev_site = self.site.take();
+        let suppressed_site = prev_site
+            .as_ref()
+            .map(|site| site.line)
+            .filter(|line| self.suppressed_justification_lines.insert(*line));
         let prev_ctx = std::mem::replace(&mut self.struct_ctx, StructContext::Outside);
         let prev_field = self.current_field_init.take();
         self.push_scope(ScopeKind::Block, mod_path, items, |analyzer| {
@@ -520,26 +529,53 @@ impl<'ast> Visit<'ast> for CandidateAnalyzer<'_> {
         });
         self.current_field_init = prev_field;
         self.struct_ctx = prev_ctx;
+        if let Some(line) = suppressed_site {
+            self.suppressed_justification_lines.remove(&line);
+        }
         self.site = prev_site;
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         let prev_site = self.site.take();
+        let suppressed_site = prev_site
+            .as_ref()
+            .map(|site| site.line)
+            .filter(|line| self.suppressed_justification_lines.insert(*line));
+        let closure_line = node.inputs_begin.span.start().line;
+        let suppressed_closure = self.suppressed_justification_lines.insert(closure_line);
         let prev_ctx = std::mem::replace(&mut self.struct_ctx, StructContext::Outside);
         let prev_field = self.current_field_init.take();
         visit::visit_expr_closure(self, node);
         self.current_field_init = prev_field;
         self.struct_ctx = prev_ctx;
+        if suppressed_closure {
+            self.suppressed_justification_lines.remove(&closure_line);
+        }
+        if let Some(line) = suppressed_site {
+            self.suppressed_justification_lines.remove(&line);
+        }
         self.site = prev_site;
     }
 
     fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
         let prev_site = self.site.take();
+        let suppressed_site = prev_site
+            .as_ref()
+            .map(|site| site.line)
+            .filter(|line| self.suppressed_justification_lines.insert(*line));
+        let async_line = node.async_token.span.start().line;
+        let suppressed_async = self.suppressed_justification_lines.insert(async_line);
         let prev_ctx = std::mem::replace(&mut self.struct_ctx, StructContext::Outside);
         let prev_field = self.current_field_init.take();
         visit::visit_expr_async(self, node);
         self.current_field_init = prev_field;
         self.struct_ctx = prev_ctx;
+        if suppressed_async {
+            self.suppressed_justification_lines.remove(&async_line);
+        }
+        if let Some(line) = suppressed_site {
+            self.suppressed_justification_lines.remove(&line);
+        }
         self.site = prev_site;
     }
 

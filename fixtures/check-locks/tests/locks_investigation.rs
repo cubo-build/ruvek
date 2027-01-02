@@ -234,6 +234,8 @@ fn post_failure_control_repetition_is_stateless() {
         "22-regression-closure-distant-ctor-not-justified-by-outer-let",
         "23-regression-lex-parse-error-fail-closed",
         "24-regression-syntax-parse-error-fail-closed",
+        "25-regression-fn-glob-ambiguity-over-module-alias",
+        "26-regression-single-line-closure-outer-justification",
     ] {
         let scenario = all.iter().find(|s| s.id == id).unwrap();
         assert_ne!(
@@ -383,6 +385,118 @@ fn regression_parse_failures_never_return_clean() {
 }
 
 #[test]
+fn regression_fn_glob_preserves_ambiguity_over_module_alias() {
+    let policy = investigation_policy();
+    let all = scenarios();
+    let fn_glob = all
+        .iter()
+        .find(|s| s.id == "25-regression-fn-glob-ambiguity-over-module-alias")
+        .unwrap();
+
+    // Inner `use other::*;` inside `fn` must keep `Guard` Inconclusive instead of assuming module alias.
+    match candidate::evaluate(fn_glob.source, &policy).verdict {
+        Verdict::Inconclusive(sites) => {
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].symbol, "Guard");
+            assert_eq!(sites[0].reason, InconclusiveReason::GlobImportAmbiguity);
+        }
+        other => panic!("expected Inconclusive(GlobImportAmbiguity), got {other:?}"),
+    }
+
+    // Control 1: without inner `use other::*;`, module alias `Guard` resolves to a Violation.
+    let without_glob = r#"
+use external_locks::FairMutex as Guard;
+
+fn create() {
+    let _g = Guard::new(0);
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(without_glob, &policy)
+            .verdict
+            .violation_count(),
+        1
+    );
+
+    // Control 2: explicit import in the same block beats the glob in that block.
+    let explicit_in_same_block = r#"
+fn create() {
+    use other::*;
+    use external_locks::FairMutex as Guard;
+    let _g = Guard::new(0);
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(explicit_in_same_block, &policy)
+            .verdict
+            .violation_count(),
+        1
+    );
+}
+
+#[test]
+fn regression_single_line_closure_does_not_reuse_outer_justification() {
+    let policy = investigation_policy();
+    let all = scenarios();
+    let single_line = all
+        .iter()
+        .find(|s| s.id == "26-regression-single-line-closure-outer-justification")
+        .unwrap();
+
+    // Outer `// INVARIANT:` on `let make = || Mutex::new(0);` must NOT cover `Mutex::new(0)`.
+    let report = candidate::evaluate(single_line.source, &policy);
+    assert_eq!(report.verdict.violation_count(), 1);
+    assert_eq!(report.verdict.inconclusive_count(), 0);
+
+    // Also applies when a closure is passed directly to a call on a justified line.
+    let call_arg_closure = r#"
+use std::sync::Mutex;
+
+fn build() {
+    // INVARIANT: documents only the outer call.
+    register(|| Mutex::new(0));
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(call_arg_closure, &policy)
+            .verdict
+            .violation_count(),
+        1
+    );
+
+    // Control 1: direct justified `let` binding without a closure remains Clean.
+    let direct_justified = r#"
+use std::sync::Mutex;
+
+fn build() {
+    // INVARIANT: protects shared worker counter.
+    let _lock = Mutex::new(0);
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(direct_justified, &policy).verdict,
+        Verdict::Clean
+    );
+
+    // Control 2: immediate justification on the constructor line inside the closure remains Clean.
+    let inner_justified = r#"
+use std::sync::Mutex;
+
+fn build() {
+    let make = || {
+        // INVARIANT: protects shared closure state.
+        Mutex::new(0)
+    };
+    let _ = make;
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(inner_justified, &policy).verdict,
+        Verdict::Clean
+    );
+}
+
+#[test]
 fn separate_from_issue_12_suspension_checks() {
     let policy = investigation_policy();
     let all = scenarios();
@@ -402,7 +516,7 @@ fn separate_from_issue_12_suspension_checks() {
 fn observed_comparison_matrix_and_cost_summary() {
     let policy = investigation_policy();
     let all = scenarios();
-    assert_eq!(all.len(), 24);
+    assert_eq!(all.len(), 26);
 
     let mut id_pass1_us = 0u128;
     let mut id_pass2_us = 0u128;

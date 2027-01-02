@@ -294,5 +294,30 @@ fn broken(a: ) {
 }
 "#,
         },
+        Scenario {
+            id: "25-regression-fn-glob-ambiguity-over-module-alias",
+            factor_varied: "Function-scope glob: use other::* inside fn preserves ambiguity over module Guard alias",
+            source: r#"
+use external_locks::FairMutex as Guard;
+
+fn create() {
+    use other::*;
+    let _g = Guard::new(0);
+}
+"#,
+        },
+        Scenario {
+            id: "26-regression-single-line-closure-outer-justification",
+            factor_varied: "Justification locality: outer let justification on same line does not cover || Mutex::new(0)",
+            source: r#"
+use std::sync::Mutex;
+
+fn build() {
+    // INVARIANT: documents only the outer closure binding.
+    let make = || Mutex::new(0);
+    let _ = make;
+}
+"#,
+        },
     ]
 }

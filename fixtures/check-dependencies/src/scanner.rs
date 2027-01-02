@@ -84,8 +84,10 @@ pub struct ScanMetrics {
     pub cache_misses: usize,
     pub cache_bypasses: usize,
     pub files_parsed: usize,
+    pub lockfile_micros: u128,
     pub metadata_micros: u128,
-    pub scan_micros: u128,
+    pub traverse_micros: u128,
+    pub ast_scan_micros: u128,
     pub total_micros: u128,
 }
 
@@ -103,12 +105,17 @@ struct CachedPackageVerdict {
     evidence: Evidence,
 }
 
-/// Control scanner: keys its cache solely by `package.name`.
+#[derive(Clone, Debug)]
+struct CachedNameOnlyVerdict {
+    findings: Vec<FindingKind>,
+}
+
+/// Control scanner: keys its verdict cache solely by `package.name`.
 /// Demonstrates how a name-only scan reuses verdicts across incompatible versions,
-/// changed checksums, different sources, or changed features.
+/// changed checksums, different sources, changed features, or stricter policies.
 #[derive(Default)]
 pub struct NameOnlyScanner {
-    cache: BTreeMap<String, CachedPackageVerdict>,
+    cache: BTreeMap<String, CachedNameOnlyVerdict>,
 }
 
 impl NameOnlyScanner {
@@ -123,14 +130,16 @@ impl NameOnlyScanner {
         policy: &ScanPolicy,
     ) -> io::Result<ScanReport> {
         let total_start = Instant::now();
-        let meta_start = Instant::now();
         let graph = resolve_workspace(workspace_root, metadata_options)?;
-        let metadata_micros = meta_start.elapsed().as_micros();
 
-        let scan_start = Instant::now();
+        let traverse_start = Instant::now();
         let reachable = traverse_reachable(&graph, policy.traverse_dev_dependencies);
+        let traverse_micros = traverse_start.elapsed().as_micros();
+
         let mut metrics = ScanMetrics {
-            metadata_micros,
+            lockfile_micros: graph.lockfile_micros,
+            metadata_micros: graph.metadata_micros,
+            traverse_micros,
             ..ScanMetrics::default()
         };
         let mut findings = Vec::new();
@@ -146,45 +155,64 @@ impl NameOnlyScanner {
             let identity = package_identity(pkg);
             evaluated_identities.push(identity.clone());
 
-            if policy.forbidden_packages.contains(&pkg.name) {
-                findings.push(Finding {
-                    identity: identity.clone(),
-                    kind: FindingKind::ForbiddenPackage,
-                    dependency_path: dep_path.clone(),
-                });
+            if let Some(cached) = self.cache.get(&pkg.name) {
+                metrics.cache_hits += 1;
+                for kind in &cached.findings {
+                    findings.push(Finding {
+                        identity: identity.clone(),
+                        kind: kind.clone(),
+                        dependency_path: dep_path.clone(),
+                    });
+                }
+                continue;
             }
 
-            let evidence = if let Some(cached) = self.cache.get(&pkg.name) {
-                metrics.cache_hits += 1;
-                cached.evidence.clone()
-            } else {
-                metrics.cache_misses += 1;
-                match scan_package_sources(&pkg.root, &pkg.targets, &pkg.aliases) {
-                    Ok(res) => {
-                        metrics.files_parsed += res.files_parsed;
-                        self.cache.insert(
-                            pkg.name.clone(),
-                            CachedPackageVerdict {
-                                evidence: res.evidence.clone(),
-                            },
-                        );
-                        res.evidence
+            metrics.cache_misses += 1;
+            let mut pkg_finding_kinds = Vec::new();
+            if policy.forbidden_packages.contains(&pkg.name) {
+                pkg_finding_kinds.push(FindingKind::ForbiddenPackage);
+            }
+
+            let ast_start = Instant::now();
+            let scan_res = scan_package_sources(&pkg.root, &pkg.targets, &pkg.aliases);
+            metrics.ast_scan_micros += ast_start.elapsed().as_micros();
+
+            match scan_res {
+                Ok(res) => {
+                    metrics.files_parsed += res.files_parsed;
+                    for (&capability, location) in &res.evidence {
+                        if policy.is_capability_forbidden(&identity.name, capability) {
+                            pkg_finding_kinds.push(FindingKind::ForbiddenCapability {
+                                capability,
+                                file: location.path.display().to_string(),
+                                line: location.line,
+                            });
+                        }
                     }
-                    Err(error) => {
-                        coverage_gaps.push(CoverageGap::UnreadableSource {
-                            package_name: pkg.name.clone(),
-                            package_version: pkg.version.clone(),
-                            reason: error.to_string(),
+                    self.cache.insert(
+                        pkg.name.clone(),
+                        CachedNameOnlyVerdict {
+                            findings: pkg_finding_kinds.clone(),
+                        },
+                    );
+                    for kind in pkg_finding_kinds {
+                        findings.push(Finding {
+                            identity: identity.clone(),
+                            kind,
+                            dependency_path: dep_path.clone(),
                         });
-                        continue;
                     }
                 }
-            };
-
-            collect_capability_findings(&identity, &evidence, &dep_path, policy, &mut findings);
+                Err(error) => {
+                    coverage_gaps.push(CoverageGap::UnreadableSource {
+                        package_name: pkg.name.clone(),
+                        package_version: pkg.version.clone(),
+                        reason: error.to_string(),
+                    });
+                }
+            }
         }
 
-        metrics.scan_micros = scan_start.elapsed().as_micros();
         metrics.total_micros = total_start.elapsed().as_micros();
 
         let outcome = classify_outcome(&findings, &coverage_gaps);
@@ -221,14 +249,16 @@ impl IdentityScanner {
         policy: &ScanPolicy,
     ) -> io::Result<ScanReport> {
         let total_start = Instant::now();
-        let meta_start = Instant::now();
         let graph = resolve_workspace(workspace_root, metadata_options)?;
-        let metadata_micros = meta_start.elapsed().as_micros();
 
-        let scan_start = Instant::now();
+        let traverse_start = Instant::now();
         let reachable = traverse_reachable(&graph, policy.traverse_dev_dependencies);
+        let traverse_micros = traverse_start.elapsed().as_micros();
+
         let mut metrics = ScanMetrics {
-            metadata_micros,
+            lockfile_micros: graph.lockfile_micros,
+            metadata_micros: graph.metadata_micros,
+            traverse_micros,
             ..ScanMetrics::default()
         };
         let mut findings = Vec::new();
@@ -276,7 +306,10 @@ impl IdentityScanner {
                         cached.evidence.clone()
                     } else {
                         metrics.cache_misses += 1;
-                        match scan_package_sources(&pkg.root, &pkg.targets, &pkg.aliases) {
+                        let ast_start = Instant::now();
+                        let scan_res = scan_package_sources(&pkg.root, &pkg.targets, &pkg.aliases);
+                        metrics.ast_scan_micros += ast_start.elapsed().as_micros();
+                        match scan_res {
                             Ok(res) => {
                                 metrics.files_parsed += res.files_parsed;
                                 self.cache.insert(
@@ -306,7 +339,10 @@ impl IdentityScanner {
                             package_version: pkg.version.clone(),
                         });
                     }
-                    match scan_package_sources(&pkg.root, &pkg.targets, &pkg.aliases) {
+                    let ast_start = Instant::now();
+                    let scan_res = scan_package_sources(&pkg.root, &pkg.targets, &pkg.aliases);
+                    metrics.ast_scan_micros += ast_start.elapsed().as_micros();
+                    match scan_res {
                         Ok(res) => {
                             metrics.files_parsed += res.files_parsed;
                             res.evidence
@@ -326,7 +362,6 @@ impl IdentityScanner {
             collect_capability_findings(&identity, &evidence, &dep_path, policy, &mut findings);
         }
 
-        metrics.scan_micros = scan_start.elapsed().as_micros();
         metrics.total_micros = total_start.elapsed().as_micros();
 
         let outcome = classify_outcome(&findings, &coverage_gaps);

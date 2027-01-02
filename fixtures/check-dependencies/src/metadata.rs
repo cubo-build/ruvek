@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use crate::capabilities::TargetSource;
 use crate::json::Json;
@@ -83,6 +84,8 @@ pub struct ResolvedGraph {
     pub workspace_members: Vec<String>,
     pub packages: BTreeMap<String, ResolvedPackage>,
     pub lockfile_state: LockfileState,
+    pub lockfile_micros: u128,
+    pub metadata_micros: u128,
 }
 
 pub fn resolve_workspace(
@@ -90,15 +93,20 @@ pub fn resolve_workspace(
     options: &MetadataOptions,
 ) -> io::Result<ResolvedGraph> {
     let canonical_root = std::fs::canonicalize(workspace_root)?;
+    let lock_start = Instant::now();
     let lockfile_state = Lockfile::load(&canonical_root);
+    let lockfile_micros = lock_start.elapsed().as_micros();
     if matches!(lockfile_state, LockfileState::Malformed(_)) {
         return Ok(ResolvedGraph {
             workspace_root: canonical_root,
             workspace_members: Vec::new(),
             packages: BTreeMap::new(),
             lockfile_state,
+            lockfile_micros,
+            metadata_micros: 0,
         });
     }
+    let meta_start = Instant::now();
     let use_locked =
         options.locked_when_present && matches!(lockfile_state, LockfileState::Present(_));
 
@@ -235,11 +243,15 @@ pub fn resolve_workspace(
         );
     }
 
+    let metadata_micros = meta_start.elapsed().as_micros();
+
     Ok(ResolvedGraph {
         workspace_root: canonical_root,
         workspace_members,
         packages,
         lockfile_state,
+        lockfile_micros,
+        metadata_micros,
     })
 }
 

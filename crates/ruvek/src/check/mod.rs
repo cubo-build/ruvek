@@ -268,7 +268,7 @@ mod tests {
             {
                 root.to_str()
                     .and_then(|text| text.strip_prefix(r"\\?\"))
-                    .map_or_else(|| root.as_path(), Path::new)
+                    .map_or(root.as_path(), Path::new)
             }
             #[cfg(not(windows))]
             {

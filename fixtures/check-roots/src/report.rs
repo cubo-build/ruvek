@@ -3,10 +3,12 @@
 
 use std::fmt;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 pub const RULE_ID: &str = "test-conditional-assertion";
 pub const SCHEMA_VERSION: u32 = 1;
+const MAX_EXCERPT_WIDTH: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -46,11 +48,28 @@ impl ErrorKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourcePosition {
+    pub line: usize,
+    pub column: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceExcerpt {
+    pub text: String,
+    pub column: usize,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Diagnostic {
     pub path: PathBuf,
+    pub position: Option<SourcePosition>,
     pub error_kind: Option<ErrorKind>,
     pub message: String,
+    pub excerpt: Option<SourceExcerpt>,
 }
 
 impl Diagnostic {
@@ -80,6 +99,67 @@ impl Diagnostic {
             Some(ErrorKind::Empty) => "Choose a directory containing Rust source and retry.",
         }
     }
+}
+
+/// Capture 1-based line/column, UTF-8 byte range, and clipped line excerpt matching `ruvek`.
+#[must_use]
+pub fn capture_source_span(
+    text: &str,
+    bytes: Range<usize>,
+) -> Option<(SourcePosition, Option<SourceExcerpt>)> {
+    text.get(bytes.clone())?;
+    let mut starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    if starts.is_empty() {
+        starts.push(0);
+    }
+    let line = starts.partition_point(|start| *start <= bytes.start).max(1);
+    let line_start = starts.get(line - 1).copied().unwrap_or(text.len());
+    let line_end = starts.get(line).copied().unwrap_or(text.len());
+    let clamped = bytes.start.clamp(line_start, line_end);
+    let before = text.get(line_start..clamped).unwrap_or_default();
+    let column = before.chars().count() + 1;
+    let line_text = text
+        .get(line_start..line_end)
+        .unwrap_or_default()
+        .trim_end_matches(['\n', '\r']);
+    let excerpt = clip_excerpt(line_text, column);
+    Some((
+        SourcePosition {
+            line,
+            column,
+            byte_start: bytes.start,
+            byte_end: bytes.end,
+        },
+        excerpt,
+    ))
+}
+
+fn clip_excerpt(line: &str, column: usize) -> Option<SourceExcerpt> {
+    if line.is_empty() {
+        return None;
+    }
+    let skip = if column > MAX_EXCERPT_WIDTH {
+        (column - 1 - MAX_EXCERPT_WIDTH / 2)
+            .min(line.chars().count().saturating_sub(MAX_EXCERPT_WIDTH))
+    } else {
+        0
+    };
+    let start = line
+        .char_indices()
+        .nth(skip)
+        .map_or(line.len(), |(at, _)| at);
+    let rest = &line[start..];
+    let end = rest
+        .char_indices()
+        .nth(MAX_EXCERPT_WIDTH)
+        .map_or(rest.len(), |(at, _)| at);
+    Some(SourceExcerpt {
+        text: rest[..end].to_owned(),
+        column: skip + 1,
+        truncated: start > 0 || end < rest.len(),
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -115,16 +195,32 @@ impl FixtureReport {
         error_kind: Option<ErrorKind>,
         message: impl Into<String>,
     ) {
+        self.record_with_source(path, None, error_kind, message);
+    }
+
+    pub fn record_with_source(
+        &mut self,
+        path: &Path,
+        source: Option<(SourcePosition, Option<SourceExcerpt>)>,
+        error_kind: Option<ErrorKind>,
+        message: impl Into<String>,
+    ) {
         match error_kind {
             Some(ErrorKind::Discovery) => self.coverage.discovery_errors += 1,
             Some(ErrorKind::Read) => self.coverage.read_errors += 1,
             Some(ErrorKind::Parse) => self.coverage.parse_errors += 1,
             Some(ErrorKind::Empty) | None => {}
         }
+        let (position, excerpt) = match source {
+            Some((position, excerpt)) => (Some(position), excerpt),
+            None => (None, None),
+        };
         self.diagnostics.push(Diagnostic {
             path: path.to_owned(),
+            position,
             error_kind,
             message: message.into(),
+            excerpt,
         });
     }
 
@@ -183,15 +279,26 @@ impl FixtureReport {
                 "incomplete"
             };
             let path = wire_path(&item.path);
-            writeln!(
-                out,
-                "{status} [{RULE_ID}] {} — {}",
-                Quoted(&path),
-                Quoted(&item.message)
-            )?;
+            write!(out, "{status} [{RULE_ID}] {}", Quoted(&path))?;
+            if let Some(pos) = item.position {
+                write!(out, ":{}:{}", pos.line, pos.column)?;
+            }
+            writeln!(out, " — {}", Quoted(&item.message))?;
             writeln!(out, "  id: {}", item.id())?;
             if let Some(error) = item.error_kind {
                 writeln!(out, "  error: {}", error.as_str())?;
+            }
+            if let Some(pos) = item.position {
+                writeln!(out, "  bytes: {}..{}", pos.byte_start, pos.byte_end)?;
+            }
+            if let Some(excerpt) = &item.excerpt {
+                writeln!(
+                    out,
+                    "  source (column {}, truncated: {}): {}",
+                    excerpt.column,
+                    excerpt.truncated,
+                    Quoted(&excerpt.text),
+                )?;
             }
             writeln!(out, "  action: {}", item.action())?;
         }
@@ -247,9 +354,29 @@ impl FixtureReport {
             }
             write!(
                 out,
-                ",\"location\":{{\"path\":{},\"position\":null}},\"excerpt\":null}}",
-                Quoted(&path),
+                ",\"location\":{{\"path\":{},\"position\":",
+                Quoted(&path)
             )?;
+            match item.position {
+                Some(pos) => write!(
+                    out,
+                    "{{\"line\":{},\"column\":{},\"byte_start\":{},\"byte_end\":{}}}",
+                    pos.line, pos.column, pos.byte_start, pos.byte_end,
+                )?,
+                None => out.write_all(b"null")?,
+            }
+            out.write_all(b"},\"excerpt\":")?;
+            match &item.excerpt {
+                Some(excerpt) => write!(
+                    out,
+                    "{{\"text\":{},\"column\":{},\"truncated\":{}}}",
+                    Quoted(&excerpt.text),
+                    excerpt.column,
+                    excerpt.truncated,
+                )?,
+                None => out.write_all(b"null")?,
+            }
+            out.write_all(b"}")?;
         }
         writeln!(out, "]}}")
     }

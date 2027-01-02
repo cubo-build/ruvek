@@ -11,7 +11,7 @@ use std::time::Instant;
 use crate::accounting::{AccountingCounters, DirNode, Strategy, evaluate_empty_roots};
 use crate::alloc_tracker::{AllocMetrics, TrackingAllocator};
 use crate::ignore::Ignore;
-use crate::report::{ErrorKind, FixtureReport};
+use crate::report::{ErrorKind, FixtureReport, capture_source_span};
 
 const EXCLUDED: &[&str] = &[".git", "target", "fixtures", "testdata", "test-data"];
 
@@ -292,13 +292,21 @@ pub fn run_scan<P: AsRef<Path>, F: FsOps>(
             }
         };
         metrics.file_parses += 1;
+        let without_bom = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let bom_len = text.len() - without_bom.len();
         match syn::parse_file(&text) {
             Ok(_parsed) => {
                 report.examined_file();
             }
             Err(error) => {
-                report.record(
+                let source = failed_parse_prefix(without_bom).and_then(|shebang_len| {
+                    let bytes = error.span().byte_range();
+                    let prefix = bom_len + shebang_len;
+                    capture_source_span(&text, prefix + bytes.start..prefix + bytes.end)
+                });
+                report.record_with_source(
                     &file.display_path,
+                    source,
                     Some(ErrorKind::Parse),
                     error.to_string(),
                 );
@@ -621,4 +629,19 @@ fn relative_display(display_base: Option<&Path>, canonical: &Path) -> PathBuf {
 
 fn excluded(name: &OsStr) -> bool {
     EXCLUDED.iter().any(|part| name == OsStr::new(part))
+}
+
+fn failed_parse_prefix(source: &str) -> Option<usize> {
+    let Some(tail) = source.strip_prefix("#!") else {
+        return Some(0);
+    };
+    let tail = tail
+        .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{200e}' | '\u{200f}'));
+    if tail.starts_with('[') {
+        Some(0)
+    } else if tail.starts_with("//") || tail.starts_with("/*") {
+        None
+    } else {
+        Some(source.find('\n').unwrap_or(source.len()))
+    }
 }

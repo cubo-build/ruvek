@@ -23,6 +23,7 @@ dependencies = [
 name = "ruvek-roots-fixture"
 version = "0.1.0"
 dependencies = [
+ "proc-macro2",
  "ruvek",
  "syn",
 ]

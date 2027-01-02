@@ -44,10 +44,11 @@ pub(super) fn build_invocations(
     }
 
     let mut invocations = Vec::new();
-    for (index, target) in required_targets.iter().enumerate() {
+    for target in required_targets {
         let Some(selector) = target.selector_args() else {
             continue;
         };
+        let index = invocations.len();
         let mut args = vec![
             "clippy".to_owned(),
             "--message-format=json".to_owned(),

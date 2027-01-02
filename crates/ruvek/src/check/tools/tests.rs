@@ -2492,4 +2492,84 @@ fn custom_build_present_in_first_invocation_and_missing_in_second_points_to_seco
         missing_labels,
         vec!["demo:build-script-build (custom-build)"]
     );
+
+    // Also verify non-selectable companion targets placed both BEFORE (`a_build`) and BETWEEN
+    // (`e_mid_build`) selectable targets (`demo`, `feature_demo`, `z_helper`): invocation IDs
+    // must stay contiguous (`0`, `1`, `2`) and missing `e_mid_build` in the second invocation
+    // must point specifically to `clippy:1:...`.
+    let metadata_before_and_between = r#"{
+      "workspace_root": ".",
+      "workspace_members": ["demo 0.1.0"],
+      "packages": [
+        {
+          "id": "demo 0.1.0",
+          "name": "demo",
+          "manifest_path": "Cargo.toml",
+          "features": {"extra": []},
+          "targets": [
+            {"name": "a_build", "kind": ["custom-build"]},
+            {"name": "demo", "kind": ["lib"]},
+            {"name": "e_mid_build", "kind": ["custom-build"]},
+            {"name": "feature_demo", "kind": ["example"], "required-features": ["extra"]},
+            {"name": "z_helper", "kind": ["bin"]}
+          ]
+        }
+      ]
+    }"#;
+    let a_build_artifact = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["custom-build"],"name":"a_build"},"features":["extra"]}"#;
+    let e_mid_artifact = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["custom-build"],"name":"e_mid_build"},"features":["extra"]}"#;
+    let z_helper_artifact = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["bin"],"name":"z_helper"},"features":["extra"]}"#;
+
+    let runner_interleaved = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, metadata_before_and_between)
+        .respond(
+            "cargo clippy --message-format=json --package demo --lib --features extra",
+            0,
+            &format!("{a_build_artifact}\n{e_mid_artifact}\n{LIB_EXTRA_ARTIFACT}\n{BUILD_OK}\n"),
+        )
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &format!("{a_build_artifact}\n{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+        )
+        .respond(
+            "cargo clippy --message-format=json --package demo --bin z_helper --features extra",
+            0,
+            &format!("{a_build_artifact}\n{e_mid_artifact}\n{z_helper_artifact}\n{BUILD_OK}\n"),
+        );
+
+    let interleaved_res = check_tools_with_runner(Path::new("."), &config, &runner_interleaved);
+    assert_eq!(interleaved_res.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(interleaved_res.exit_code(), 2);
+    let inv2 = "clippy:2:pkg=demo:target=z_helper:kind=bin:features=extra";
+    let interleaved_clippy = interleaved_res
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+    assert_eq!(
+        interleaved_clippy.invocations,
+        vec![inv0.to_owned(), inv1.to_owned(), inv2.to_owned()]
+    );
+    assert_eq!(interleaved_clippy.checked_slots.len(), 8);
+    assert!(!interleaved_clippy.checked_slots.contains(&(
+        inv1.to_owned(),
+        TargetIdentity {
+            package_id: "demo 0.1.0".to_owned(),
+            name: "e_mid_build".to_owned(),
+            kinds: vec!["custom-build".to_owned()],
+        },
+    )));
+    assert_eq!(interleaved_res.report().diagnostics().len(), 1);
+    let interleaved_diag = &interleaved_res.report().diagnostics()[0];
+    assert_eq!(
+        interleaved_diag.error_kind(),
+        Some(CheckErrorKind::ToolCoverage)
+    );
+    assert_eq!(interleaved_diag.invocation(), Some(inv1));
+    assert_eq!(
+        interleaved_diag.target(),
+        Some("demo:e_mid_build (custom-build)")
+    );
 }

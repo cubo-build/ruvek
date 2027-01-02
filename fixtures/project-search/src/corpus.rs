@@ -359,7 +359,7 @@ pub struct TempDirGuard {
 impl TempDirGuard {
     pub fn new(prefix: &str) -> io::Result<Self> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
+        let base = fs::canonicalize(std::env::temp_dir())?;
         let pid = std::process::id();
         for attempt in 0..64u64 {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);

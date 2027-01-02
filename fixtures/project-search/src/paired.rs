@@ -161,47 +161,35 @@ pub fn verify_counter_sets(
     Ok(())
 }
 
-/// Verifies observed paired work counters collected during execution:
+/// Verifies observed paired work counters collected outside the timer:
 /// - Both sides must share the exact same non-empty counter key set.
-/// - Every counter in `positive_parity_keys` must be `> 0` and equal on both sides
-///   (rejecting incomplete samples or silent skips).
-/// - Every counter in `zero_error_keys` must be `0` on both sides
-///   (rejecting discarded `StaleIndex` or error outcomes).
+/// - Every `(key, expected_control, expected_candidate)` entry must match its exact
+///   expected count on both sides (rejecting incomplete runs, discarded `StaleIndex`,
+///   and even equal shortfalls such as `29/30` on both sides).
 pub fn verify_observed_pair_counters(
     control: &BTreeMap<String, u64>,
     candidate: &BTreeMap<String, u64>,
-    positive_parity_keys: &[&str],
-    zero_error_keys: &[&str],
+    expected_side_counts: &[(&str, u64, u64)],
 ) -> Result<(), String> {
     verify_counter_sets(control, candidate)?;
-    for &key in positive_parity_keys {
+    if expected_side_counts.is_empty() {
+        return Err("no expected counters specified".to_owned());
+    }
+    for &(key, expected_control, expected_candidate) in expected_side_counts {
         let Some(&c_val) = control.get(key) else {
             return Err(format!("missing required counter '{key}' in control"));
         };
         let Some(&k_val) = candidate.get(key) else {
             return Err(format!("missing required counter '{key}' in candidate"));
         };
-        if c_val == 0 || k_val == 0 {
+        if c_val != expected_control {
             return Err(format!(
-                "incomplete sample: counter '{key}' observed zero (control={c_val}, candidate={k_val})"
+                "control observed counter '{key}' mismatch: got {c_val}, expected {expected_control}"
             ));
         }
-        if c_val != k_val {
+        if k_val != expected_candidate {
             return Err(format!(
-                "observed parity mismatch for '{key}': control={c_val}, candidate={k_val}"
-            ));
-        }
-    }
-    for &key in zero_error_keys {
-        let Some(&c_val) = control.get(key) else {
-            return Err(format!("missing error counter '{key}' in control"));
-        };
-        let Some(&k_val) = candidate.get(key) else {
-            return Err(format!("missing error counter '{key}' in candidate"));
-        };
-        if c_val != 0 || k_val != 0 {
-            return Err(format!(
-                "non-zero error counter '{key}': control={c_val}, candidate={k_val}"
+                "candidate observed counter '{key}' mismatch: got {k_val}, expected {expected_candidate}"
             ));
         }
     }
@@ -272,52 +260,44 @@ mod tests {
     }
 
     #[test]
-    fn counter_set_mismatch_and_incomplete_samples_fail_closed() {
-        let base = BTreeMap::from([
+    fn counter_set_mismatch_and_equal_shortfall_fail_closed() {
+        let expected = [
+            ("queries_executed", 60, 60),
+            ("exact_hits_found", 30, 30),
+            ("intent_hits_found", 0, 30),
+            ("stale_rejections", 0, 0),
+        ];
+        let ctrl_ok = BTreeMap::from([
             ("queries_executed".to_owned(), 60),
             ("exact_hits_found".to_owned(), 30),
+            ("intent_hits_found".to_owned(), 0),
+            ("stale_rejections".to_owned(), 0),
+        ]);
+        let cand_ok = BTreeMap::from([
+            ("queries_executed".to_owned(), 60),
+            ("exact_hits_found".to_owned(), 30),
+            ("intent_hits_found".to_owned(), 30),
             ("stale_rejections".to_owned(), 0),
         ]);
         let mismatch_key = BTreeMap::from([("other".to_owned(), 60)]);
-        assert!(verify_counter_sets(&base, &mismatch_key).is_err());
-        assert!(
-            verify_observed_pair_counters(
-                &base,
-                &base,
-                &["queries_executed", "exact_hits_found"],
-                &["stale_rejections"],
-            )
-            .is_ok()
-        );
+        assert!(verify_counter_sets(&ctrl_ok, &mismatch_key).is_err());
+        assert!(verify_observed_pair_counters(&ctrl_ok, &cand_ok, &expected).is_ok());
 
-        let incomplete = BTreeMap::from([
-            ("queries_executed".to_owned(), 0),
-            ("exact_hits_found".to_owned(), 30),
-            ("stale_rejections".to_owned(), 0),
-        ]);
-        assert!(
-            verify_observed_pair_counters(
-                &base,
-                &incomplete,
-                &["queries_executed", "exact_hits_found"],
-                &["stale_rejections"],
-            )
-            .is_err()
-        );
+        // Equal shortfall (29/30 on both sides) must be rejected.
+        let mut ctrl_29 = ctrl_ok.clone();
+        let mut cand_29 = cand_ok.clone();
+        ctrl_29.insert("exact_hits_found".to_owned(), 29);
+        cand_29.insert("exact_hits_found".to_owned(), 29);
+        assert!(verify_observed_pair_counters(&ctrl_29, &cand_29, &expected).is_err());
 
-        let stale = BTreeMap::from([
-            ("queries_executed".to_owned(), 60),
-            ("exact_hits_found".to_owned(), 30),
-            ("stale_rejections".to_owned(), 1),
-        ]);
-        assert!(
-            verify_observed_pair_counters(
-                &base,
-                &stale,
-                &["queries_executed", "exact_hits_found"],
-                &["stale_rejections"],
-            )
-            .is_err()
-        );
+        // Unexpected control intent hit must be rejected.
+        let mut ctrl_bad_intent = ctrl_ok.clone();
+        ctrl_bad_intent.insert("intent_hits_found".to_owned(), 1);
+        assert!(verify_observed_pair_counters(&ctrl_bad_intent, &cand_ok, &expected).is_err());
+
+        // Non-zero stale rejection must be rejected.
+        let mut cand_stale = cand_ok.clone();
+        cand_stale.insert("stale_rejections".to_owned(), 1);
+        assert!(verify_observed_pair_counters(&ctrl_ok, &cand_stale, &expected).is_err());
     }
 }

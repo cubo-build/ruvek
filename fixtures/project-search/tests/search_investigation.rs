@@ -450,6 +450,7 @@ fn observed_paired_comparison_summary() {
         (res, start.elapsed().as_micros())
     });
     let (mut ranked, disk_bytes) = ranked_build.expect("build ranked index");
+    let build_full_docs = ranked.doc_count();
 
     let ((lossy_build, lossy_build_us), lossy_build_alloc) = ALLOC.measure(|| {
         let start = Instant::now();
@@ -461,6 +462,7 @@ fn observed_paired_comparison_summary() {
         (res, start.elapsed().as_micros())
     });
     let (lossy, lossy_disk_bytes) = lossy_build.expect("build lossy index");
+    let build_lossy_docs = lossy.doc_count();
 
     // 2. Cold-start reload cost from persisted disk file.
     let ((cold_open_res, cold_open_us), cold_open_alloc) = ALLOC.measure(|| {
@@ -506,164 +508,310 @@ fn observed_paired_comparison_summary() {
     let (lossy_summary, lossy_query_alloc) =
         ALLOC.measure(|| summarize_queries(FROZEN_QUERIES, |q| lossy.search_in_memory(q.query), 0));
 
-    // 4. Balanced alternating paired latency (R11 discipline) with observed result & counter checks:
+    // 4. Balanced alternating paired latency (R11 discipline):
+    //    Only query execution runs inside the timer; every query of every pair on both sides
+    //    is validated against the frozen expected answer strictly OUTSIDE the timer.
+    let expected_total_queries = u64::from(DEFAULT_PAIRS) * (FROZEN_QUERIES.len() as u64);
+    let expected_exact_total = u64::from(DEFAULT_PAIRS) * 6;
+    let expected_intent_total = u64::from(DEFAULT_PAIRS) * 6;
+
     //    (a) Exact disk-scan vs Ranked revision-checked across all 12 frozen queries.
+    let mut ctrl_checked_runs = Vec::with_capacity(usize::from(DEFAULT_PAIRS));
+    let mut cand_checked_runs = Vec::with_capacity(usize::from(DEFAULT_PAIRS));
+    let paired_checked = run_paired_us(
+        DEFAULT_PAIRS,
+        5,
+        || {
+            let mut batch = Vec::with_capacity(FROZEN_QUERIES.len());
+            for q in FROZEN_QUERIES {
+                batch.push(exact_search(ws.root(), q.query).expect("exact"));
+            }
+            ctrl_checked_runs.push(batch);
+        },
+        || {
+            let mut batch = Vec::with_capacity(FROZEN_QUERIES.len());
+            for q in FROZEN_QUERIES {
+                batch.push(
+                    cold_ranked
+                        .query(ws.root(), q.query, StalenessMode::RevisionChecked)
+                        .expect("checked"),
+                );
+            }
+            cand_checked_runs.push(batch);
+        },
+    );
+
+    // Validate every query of every pair outside the timer.
+    assert_eq!(ctrl_checked_runs.len(), usize::from(DEFAULT_PAIRS));
+    assert_eq!(cand_checked_runs.len(), usize::from(DEFAULT_PAIRS));
     let mut ctrl_checked_queries: u64 = 0;
     let mut ctrl_checked_exact_found: u64 = 0;
+    let mut ctrl_checked_intent_found: u64 = 0;
     let ctrl_checked_stale: u64 = 0;
     let mut cand_checked_queries: u64 = 0;
     let mut cand_checked_exact_found: u64 = 0;
     let mut cand_checked_intent_found: u64 = 0;
     let mut cand_checked_stale: u64 = 0;
 
-    let paired_checked = run_paired_us(
-        DEFAULT_PAIRS,
-        5,
-        || {
-            for q in FROZEN_QUERIES {
-                let hits = exact_search(ws.root(), q.query).expect("exact");
-                ctrl_checked_queries += 1;
-                if q.kind == QueryKind::ExactSymbol
-                    && first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1)
-                {
+    for (pair_idx, (ctrl_batch, cand_batch)) in ctrl_checked_runs
+        .iter()
+        .zip(cand_checked_runs.iter())
+        .enumerate()
+    {
+        assert_eq!(ctrl_batch.len(), FROZEN_QUERIES.len());
+        assert_eq!(cand_batch.len(), FROZEN_QUERIES.len());
+        for (q, (ctrl_hits, cand_lookup)) in FROZEN_QUERIES
+            .iter()
+            .zip(ctrl_batch.iter().zip(cand_batch.iter()))
+        {
+            ctrl_checked_queries += 1;
+            let ctrl_rank = first_relevant_rank(ctrl_hits, q.expected_path, q.expected_line);
+            match q.kind {
+                QueryKind::ExactSymbol => {
+                    assert_eq!(
+                        ctrl_rank,
+                        Some(1),
+                        "pair {pair_idx} control exact query {} failed",
+                        q.id
+                    );
                     ctrl_checked_exact_found += 1;
                 }
-            }
-        },
-        || {
-            for q in FROZEN_QUERIES {
-                cand_checked_queries += 1;
-                match cold_ranked
-                    .query(ws.root(), q.query, StalenessMode::RevisionChecked)
-                    .expect("checked")
-                {
-                    RankedLookup::Hits(hits) => {
-                        if first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1) {
-                            match q.kind {
-                                QueryKind::ExactSymbol => cand_checked_exact_found += 1,
-                                QueryKind::Intent => cand_checked_intent_found += 1,
-                            }
-                        }
-                    }
-                    RankedLookup::StaleIndex { .. } => {
-                        cand_checked_stale += 1;
+                QueryKind::Intent => {
+                    assert_eq!(
+                        ctrl_rank, None,
+                        "pair {pair_idx} control intent query {} unexpectedly matched",
+                        q.id
+                    );
+                    if ctrl_rank.is_some() {
+                        ctrl_checked_intent_found += 1;
                     }
                 }
             }
-        },
-    );
-    let expected_total_queries = u64::from(DEFAULT_PAIRS) * (FROZEN_QUERIES.len() as u64);
-    let expected_exact_total = u64::from(DEFAULT_PAIRS) * 6;
-    assert_eq!(ctrl_checked_queries, expected_total_queries);
-    assert_eq!(cand_checked_queries, expected_total_queries);
-    assert_eq!(ctrl_checked_exact_found, expected_exact_total);
-    assert_eq!(cand_checked_exact_found, expected_exact_total);
-    assert_eq!(cand_checked_intent_found, expected_exact_total);
-    assert_eq!(
-        cand_checked_stale, 0,
-        "fresh paired run must not return StaleIndex"
-    );
 
-    let control_checked_counters = BTreeMap::from([
-        ("queries_executed".to_owned(), ctrl_checked_queries),
-        ("exact_hits_found".to_owned(), ctrl_checked_exact_found),
-        ("stale_rejections".to_owned(), ctrl_checked_stale),
-    ]);
-    let candidate_checked_counters = BTreeMap::from([
-        ("queries_executed".to_owned(), cand_checked_queries),
-        ("exact_hits_found".to_owned(), cand_checked_exact_found),
-        ("stale_rejections".to_owned(), cand_checked_stale),
-    ]);
+            cand_checked_queries += 1;
+            match cand_lookup {
+                RankedLookup::Hits(hits) => {
+                    let cand_rank = first_relevant_rank(hits, q.expected_path, q.expected_line);
+                    assert_eq!(
+                        cand_rank,
+                        Some(1),
+                        "pair {pair_idx} candidate checked query {} failed",
+                        q.id
+                    );
+                    match q.kind {
+                        QueryKind::ExactSymbol => cand_checked_exact_found += 1,
+                        QueryKind::Intent => cand_checked_intent_found += 1,
+                    }
+                }
+                RankedLookup::StaleIndex { .. } => {
+                    cand_checked_stale += 1;
+                }
+            }
+        }
+    }
     verify_observed_pair_counters(
-        &control_checked_counters,
-        &candidate_checked_counters,
-        &["queries_executed", "exact_hits_found"],
-        &["stale_rejections"],
+        &BTreeMap::from([
+            ("queries_executed".to_owned(), ctrl_checked_queries),
+            ("exact_hits_found".to_owned(), ctrl_checked_exact_found),
+            ("intent_hits_found".to_owned(), ctrl_checked_intent_found),
+            ("stale_rejections".to_owned(), ctrl_checked_stale),
+        ]),
+        &BTreeMap::from([
+            ("queries_executed".to_owned(), cand_checked_queries),
+            ("exact_hits_found".to_owned(), cand_checked_exact_found),
+            ("intent_hits_found".to_owned(), cand_checked_intent_found),
+            ("stale_rejections".to_owned(), cand_checked_stale),
+        ]),
+        &[
+            (
+                "queries_executed",
+                expected_total_queries,
+                expected_total_queries,
+            ),
+            (
+                "exact_hits_found",
+                expected_exact_total,
+                expected_exact_total,
+            ),
+            ("intent_hits_found", 0, expected_intent_total),
+            ("stale_rejections", 0, 0),
+        ],
     )
     .expect("observed checked pair counter parity");
 
     //    (b) Exact in-memory scan vs Ranked warm in-memory across all 12 frozen queries.
-    let mut ctrl_warm_queries: u64 = 0;
-    let mut ctrl_warm_exact_found: u64 = 0;
-    let mut cand_warm_queries: u64 = 0;
-    let mut cand_warm_exact_found: u64 = 0;
-    let mut cand_warm_intent_found: u64 = 0;
+    let mut ctrl_warm_runs = Vec::with_capacity(usize::from(DEFAULT_PAIRS));
+    let mut cand_warm_runs = Vec::with_capacity(usize::from(DEFAULT_PAIRS));
     let paired_warm = run_paired_us(
         DEFAULT_PAIRS,
         5,
         || {
+            let mut batch = Vec::with_capacity(FROZEN_QUERIES.len());
             for q in FROZEN_QUERIES {
-                let hits = exact_search_in_sources(&preloaded_sources, q.query);
-                ctrl_warm_queries += 1;
-                if q.kind == QueryKind::ExactSymbol
-                    && first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1)
-                {
-                    ctrl_warm_exact_found += 1;
-                }
+                batch.push(exact_search_in_sources(&preloaded_sources, q.query));
             }
+            ctrl_warm_runs.push(batch);
         },
         || {
+            let mut batch = Vec::with_capacity(FROZEN_QUERIES.len());
             for q in FROZEN_QUERIES {
-                let hits = ranked.search_in_memory(q.query);
-                cand_warm_queries += 1;
-                if first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1) {
-                    match q.kind {
-                        QueryKind::ExactSymbol => cand_warm_exact_found += 1,
-                        QueryKind::Intent => cand_warm_intent_found += 1,
+                batch.push(ranked.search_in_memory(q.query));
+            }
+            cand_warm_runs.push(batch);
+        },
+    );
+    assert_eq!(ctrl_warm_runs.len(), usize::from(DEFAULT_PAIRS));
+    assert_eq!(cand_warm_runs.len(), usize::from(DEFAULT_PAIRS));
+    let mut ctrl_warm_queries: u64 = 0;
+    let mut ctrl_warm_exact_found: u64 = 0;
+    let mut ctrl_warm_intent_found: u64 = 0;
+    let mut cand_warm_queries: u64 = 0;
+    let mut cand_warm_exact_found: u64 = 0;
+    let mut cand_warm_intent_found: u64 = 0;
+    for (pair_idx, (ctrl_batch, cand_batch)) in
+        ctrl_warm_runs.iter().zip(cand_warm_runs.iter()).enumerate()
+    {
+        assert_eq!(ctrl_batch.len(), FROZEN_QUERIES.len());
+        assert_eq!(cand_batch.len(), FROZEN_QUERIES.len());
+        for (q, (ctrl_hits, cand_hits)) in FROZEN_QUERIES
+            .iter()
+            .zip(ctrl_batch.iter().zip(cand_batch.iter()))
+        {
+            ctrl_warm_queries += 1;
+            let ctrl_rank = first_relevant_rank(ctrl_hits, q.expected_path, q.expected_line);
+            match q.kind {
+                QueryKind::ExactSymbol => {
+                    assert_eq!(
+                        ctrl_rank,
+                        Some(1),
+                        "pair {pair_idx} control warm exact query {} failed",
+                        q.id
+                    );
+                    ctrl_warm_exact_found += 1;
+                }
+                QueryKind::Intent => {
+                    assert_eq!(
+                        ctrl_rank, None,
+                        "pair {pair_idx} control warm intent query {} unexpectedly matched",
+                        q.id
+                    );
+                    if ctrl_rank.is_some() {
+                        ctrl_warm_intent_found += 1;
                     }
                 }
             }
-        },
-    );
-    assert_eq!(cand_warm_intent_found, expected_exact_total);
+
+            cand_warm_queries += 1;
+            let cand_rank = first_relevant_rank(cand_hits, q.expected_path, q.expected_line);
+            assert_eq!(
+                cand_rank,
+                Some(1),
+                "pair {pair_idx} candidate warm query {} failed",
+                q.id
+            );
+            match q.kind {
+                QueryKind::ExactSymbol => cand_warm_exact_found += 1,
+                QueryKind::Intent => cand_warm_intent_found += 1,
+            }
+        }
+    }
     verify_observed_pair_counters(
         &BTreeMap::from([
             ("queries_executed".to_owned(), ctrl_warm_queries),
             ("exact_hits_found".to_owned(), ctrl_warm_exact_found),
+            ("intent_hits_found".to_owned(), ctrl_warm_intent_found),
         ]),
         &BTreeMap::from([
             ("queries_executed".to_owned(), cand_warm_queries),
             ("exact_hits_found".to_owned(), cand_warm_exact_found),
+            ("intent_hits_found".to_owned(), cand_warm_intent_found),
         ]),
-        &["queries_executed", "exact_hits_found"],
-        &[],
+        &[
+            (
+                "queries_executed",
+                expected_total_queries,
+                expected_total_queries,
+            ),
+            (
+                "exact_hits_found",
+                expected_exact_total,
+                expected_exact_total,
+            ),
+            ("intent_hits_found", 0, expected_intent_total),
+        ],
     )
     .expect("observed warm pair counter parity");
 
     //    (c) Exact in-memory scan vs LossyExactDrop across all 12 frozen queries.
-    let mut ctrl_lossy_queries: u64 = 0;
-    let mut ctrl_lossy_exact_found: u64 = 0;
-    let mut cand_lossy_queries: u64 = 0;
-    let mut cand_lossy_exact_found: u64 = 0;
+    let mut ctrl_lossy_runs = Vec::with_capacity(usize::from(DEFAULT_PAIRS));
+    let mut cand_lossy_runs = Vec::with_capacity(usize::from(DEFAULT_PAIRS));
     let paired_lossy = run_paired_us(
         DEFAULT_PAIRS,
         5,
         || {
+            let mut batch = Vec::with_capacity(FROZEN_QUERIES.len());
             for q in FROZEN_QUERIES {
-                let hits = exact_search_in_sources(&preloaded_sources, q.query);
-                ctrl_lossy_queries += 1;
-                if q.kind == QueryKind::ExactSymbol
-                    && first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1)
-                {
-                    ctrl_lossy_exact_found += 1;
-                }
+                batch.push(exact_search_in_sources(&preloaded_sources, q.query));
             }
+            ctrl_lossy_runs.push(batch);
         },
         || {
+            let mut batch = Vec::with_capacity(FROZEN_QUERIES.len());
             for q in FROZEN_QUERIES {
-                let hits = lossy.search_in_memory(q.query);
-                cand_lossy_queries += 1;
-                if q.kind == QueryKind::ExactSymbol
-                    && first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1)
-                {
-                    cand_lossy_exact_found += 1;
-                }
+                batch.push(lossy.search_in_memory(q.query));
             }
+            cand_lossy_runs.push(batch);
         },
     );
+    assert_eq!(ctrl_lossy_runs.len(), usize::from(DEFAULT_PAIRS));
+    assert_eq!(cand_lossy_runs.len(), usize::from(DEFAULT_PAIRS));
+    let mut ctrl_lossy_queries: u64 = 0;
+    let mut ctrl_lossy_exact_found: u64 = 0;
+    let mut ctrl_lossy_intent_found: u64 = 0;
+    let mut cand_lossy_queries: u64 = 0;
+    let mut cand_lossy_exact_found: u64 = 0;
+    for (pair_idx, (ctrl_batch, cand_batch)) in ctrl_lossy_runs
+        .iter()
+        .zip(cand_lossy_runs.iter())
+        .enumerate()
+    {
+        assert_eq!(ctrl_batch.len(), FROZEN_QUERIES.len());
+        assert_eq!(cand_batch.len(), FROZEN_QUERIES.len());
+        for (q, (ctrl_hits, cand_hits)) in FROZEN_QUERIES
+            .iter()
+            .zip(ctrl_batch.iter().zip(cand_batch.iter()))
+        {
+            ctrl_lossy_queries += 1;
+            let ctrl_rank = first_relevant_rank(ctrl_hits, q.expected_path, q.expected_line);
+            match q.kind {
+                QueryKind::ExactSymbol => {
+                    assert_eq!(
+                        ctrl_rank,
+                        Some(1),
+                        "pair {pair_idx} control lossy-baseline exact query {} failed",
+                        q.id
+                    );
+                    ctrl_lossy_exact_found += 1;
+                }
+                QueryKind::Intent => {
+                    assert_eq!(ctrl_rank, None);
+                    if ctrl_rank.is_some() {
+                        ctrl_lossy_intent_found += 1;
+                    }
+                }
+            }
+            cand_lossy_queries += 1;
+            if q.kind == QueryKind::ExactSymbol
+                && first_relevant_rank(cand_hits, q.expected_path, q.expected_line) == Some(1)
+            {
+                cand_lossy_exact_found += 1;
+            }
+        }
+    }
     assert_eq!(ctrl_lossy_queries, expected_total_queries);
     assert_eq!(cand_lossy_queries, expected_total_queries);
     assert_eq!(ctrl_lossy_exact_found, expected_exact_total);
+    assert_eq!(ctrl_lossy_intent_found, 0);
     assert!(
         cand_lossy_exact_found < ctrl_lossy_exact_found,
         "lossy variant must observe fewer exact hits across paired runs"
@@ -690,6 +838,8 @@ fn observed_paired_comparison_summary() {
         (res, start.elapsed().as_micros())
     });
     let edit_disk_bytes = edit_upd.expect("edit update");
+    let edit_upd_docs = ranked.doc_count();
+    assert_eq!(edit_upd_docs, build_full_docs);
     assert_eq!(
         first_relevant_rank(
             &ranked.search_in_memory("verify_revision_freshness"),
@@ -732,6 +882,8 @@ fn observed_paired_comparison_summary() {
         (res, start.elapsed().as_micros())
     });
     let rm_disk_bytes = rm_upd.expect("remove update");
+    let rm_upd_docs = ranked.doc_count();
+    assert_eq!(rm_upd_docs + 1, build_full_docs);
     assert_eq!(
         first_relevant_rank(
             &ranked.search_in_memory("verify_revision_freshness"),
@@ -746,7 +898,7 @@ fn observed_paired_comparison_summary() {
     println!("=== ISSUE #49 RAW OBSERVATIONS ===");
     println!(
         "BUILD_FULL: docs={} us={} disk_bytes={} peak_live_bytes={} alloc_bytes={} alloc_count={}",
-        ranked.doc_count(),
+        build_full_docs,
         build_us,
         disk_bytes,
         build_alloc.peak_live_bytes,
@@ -755,7 +907,7 @@ fn observed_paired_comparison_summary() {
     );
     println!(
         "BUILD_LOSSY: docs={} us={} disk_bytes={} peak_live_bytes={} alloc_bytes={} alloc_count={}",
-        lossy.doc_count(),
+        build_lossy_docs,
         lossy_build_us,
         lossy_disk_bytes,
         lossy_build_alloc.peak_live_bytes,
@@ -763,7 +915,8 @@ fn observed_paired_comparison_summary() {
         lossy_build_alloc.alloc_count
     );
     println!(
-        "COLD_OPEN_FULL: us={} disk_bytes={} peak_live_bytes={} alloc_bytes={} alloc_count={}",
+        "COLD_OPEN_FULL: docs={} us={} disk_bytes={} peak_live_bytes={} alloc_bytes={} alloc_count={}",
+        cold_ranked.doc_count(),
         cold_open_us,
         disk_bytes,
         cold_open_alloc.peak_live_bytes,
@@ -771,7 +924,8 @@ fn observed_paired_comparison_summary() {
         cold_open_alloc.alloc_count
     );
     println!(
-        "UPDATE_EDIT: us={} disk_bytes={} peak_live_bytes={} alloc_bytes={} alloc_count={}",
+        "UPDATE_EDIT: docs={} us={} disk_bytes={} peak_live_bytes={} alloc_bytes={} alloc_count={}",
+        edit_upd_docs,
         edit_upd_us,
         edit_disk_bytes,
         edit_upd_alloc.peak_live_bytes,
@@ -779,7 +933,8 @@ fn observed_paired_comparison_summary() {
         edit_upd_alloc.alloc_count
     );
     println!(
-        "UPDATE_REMOVE: us={} disk_bytes={} peak_live_bytes={} alloc_bytes={} alloc_count={} stale_before_update={}",
+        "UPDATE_REMOVE: docs={} us={} disk_bytes={} peak_live_bytes={} alloc_bytes={} alloc_count={} stale_before_update={}",
+        rm_upd_docs,
         rm_upd_us,
         rm_disk_bytes,
         rm_upd_alloc.peak_live_bytes,

@@ -30,6 +30,7 @@ use self::candidate::{
     UnsatisfiedReason, analyze_test_function,
 };
 use self::executed::{Callback, executed_callback};
+use self::traces::TraceOutcome;
 
 pub(crate) fn peel_expr(mut expr: &Expr) -> &Expr {
     loop {
@@ -207,6 +208,19 @@ fn subject() {
 }
 "#;
 
+const SPAWN_NESTED_UNCALLED_CLOSURE: &str = r#"
+#[test]
+fn subject() {
+    std::thread::spawn(|| {
+        let _unused = || {
+            assert_eq!(1 + 1, 2);
+        };
+    })
+    .join()
+    .unwrap();
+}
+"#;
+
 const UNJOINED_THREAD: &str = r#"
 #[test]
 fn subject() {
@@ -236,6 +250,18 @@ fn subject() {
             assert_eq!(1 + 1, 2);
         });
         let _ = handle.join();
+    });
+}
+"#;
+
+const THREAD_SCOPE_NAMED_IGNORED_JOIN: &str = r#"
+#[test]
+fn subject() {
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            assert_eq!(1 + 1, 2);
+        });
+        let _result = handle.join();
     });
 }
 "#;
@@ -317,352 +343,562 @@ fn subject() {
 }
 "#;
 
-#[test]
-fn control_joined_workers_with_propagated_failure_are_recognized() {
-    // 1. Inline `.join().unwrap()`
-    assert_eq!(
-        run_ruvek_control("inline-join-unwrap", INLINE_JOIN_UNWRAP),
-        (CheckOutcome::Passed, 0)
-    );
-    assert!(syntax_only_baseline_recognizes_assertion(
-        INLINE_JOIN_UNWRAP
-    ));
-    assert_eq!(
-        analyze_test_function(INLINE_JOIN_UNWRAP),
-        CallbackAssessment {
-            execution: ExecutionStatus::ProvenExecuted,
-            failure: FailureObservation::ProvenPropagated,
-            verdict: ReachabilityVerdict::Satisfied,
-        }
-    );
-    let pass_trace = traces::trace_inline_spawn_join_unwrap(true);
-    assert_eq!(pass_trace.callback_invocations, 1);
-    assert_eq!(pass_trace.assertion_evaluations, 1);
-    assert!(!pass_trace.assertion_panicked);
-    assert!(!pass_trace.failure_observed_by_test);
-
-    let fail_trace = traces::trace_inline_spawn_join_unwrap(false);
-    assert_eq!(fail_trace.callback_invocations, 1);
-    assert_eq!(fail_trace.assertion_evaluations, 1);
-    assert!(fail_trace.assertion_panicked);
-    assert!(fail_trace.failure_observed_by_test);
-
-    // 2. Split join in another statement with `.unwrap()`
-    assert_eq!(
-        run_ruvek_control("split-join-unwrap", SPLIT_JOIN_UNWRAP),
-        (CheckOutcome::Passed, 0)
-    );
-    // Legacy syntax-only baseline misses split joins completely.
-    assert!(!syntax_only_baseline_recognizes_assertion(
-        SPLIT_JOIN_UNWRAP
-    ));
-    assert_eq!(
-        analyze_test_function(SPLIT_JOIN_UNWRAP),
-        CallbackAssessment {
-            execution: ExecutionStatus::ProvenExecuted,
-            failure: FailureObservation::ProvenPropagated,
-            verdict: ReachabilityVerdict::Satisfied,
-        }
-    );
-    let split_fail = traces::trace_split_join_unwrap(false);
-    assert_eq!(split_fail.assertion_evaluations, 1);
-    assert!(split_fail.assertion_panicked);
-    assert!(split_fail.failure_observed_by_test);
-
-    // 3. `std::thread::scope` auto-join propagates worker panic.
-    assert_eq!(
-        run_ruvek_control("thread-scope-auto", THREAD_SCOPE_AUTO_JOIN),
-        (CheckOutcome::Passed, 0)
-    );
-    assert!(!syntax_only_baseline_recognizes_assertion(
-        THREAD_SCOPE_AUTO_JOIN
-    ));
-    assert_eq!(
-        analyze_test_function(THREAD_SCOPE_AUTO_JOIN),
-        CallbackAssessment {
-            execution: ExecutionStatus::ProvenExecuted,
-            failure: FailureObservation::ProvenPropagated,
-            verdict: ReachabilityVerdict::Satisfied,
-        }
-    );
-    let scope_fail = traces::trace_thread_scope_auto_join(false);
-    assert_eq!(scope_fail.assertion_evaluations, 1);
-    assert!(scope_fail.assertion_panicked);
-    assert!(scope_fail.failure_observed_by_test);
+#[derive(Clone, Copy)]
+enum TraceSpec {
+    Direct {
+        run: fn(bool) -> TraceOutcome,
+        passing: TraceOutcome,
+        failing: TraceOutcome,
+    },
+    Parameterized {
+        run: fn(bool, bool) -> TraceOutcome,
+        enabled_passing: TraceOutcome,
+        enabled_failing: TraceOutcome,
+        disabled_passing: TraceOutcome,
+        disabled_failing: TraceOutcome,
+    },
+    Untraced(&'static str),
 }
 
-#[test]
-fn negative_empty_iterator_lazy_adapter_and_uncalled_closure_cannot_satisfy_assertion() {
-    // 1. Empty array `.iter().for_each(...)`
-    assert_eq!(
-        run_ruvek_control("empty-for-each", EMPTY_FOR_EACH),
-        (CheckOutcome::Passed, 0)
-    );
-    // Legacy syntax-only baseline falsely accepts empty `for_each`.
-    assert!(syntax_only_baseline_recognizes_assertion(EMPTY_FOR_EACH));
-    assert_eq!(
-        analyze_test_function(EMPTY_FOR_EACH),
-        CallbackAssessment {
+struct Scenario {
+    id: &'static str,
+    source: &'static str,
+    expected_production: (CheckOutcome, usize),
+    expected_legacy_baseline: bool,
+    expected_candidate: CallbackAssessment,
+    trace: TraceSpec,
+}
+
+const TRACE_ZERO: TraceOutcome = TraceOutcome {
+    callback_invocations: 0,
+    assertion_evaluations: 0,
+    assertion_panicked: false,
+    failure_observed_by_test: false,
+};
+
+const TRACE_ONE_PASS: TraceOutcome = TraceOutcome {
+    callback_invocations: 1,
+    assertion_evaluations: 1,
+    assertion_panicked: false,
+    failure_observed_by_test: false,
+};
+
+const TRACE_ONE_PROPAGATED_FAIL: TraceOutcome = TraceOutcome {
+    callback_invocations: 1,
+    assertion_evaluations: 1,
+    assertion_panicked: true,
+    failure_observed_by_test: true,
+};
+
+const TRACE_ONE_SWALLOWED_FAIL: TraceOutcome = TraceOutcome {
+    callback_invocations: 1,
+    assertion_evaluations: 1,
+    assertion_panicked: true,
+    failure_observed_by_test: false,
+};
+
+const TRACE_TWO_PASS: TraceOutcome = TraceOutcome {
+    callback_invocations: 2,
+    assertion_evaluations: 2,
+    assertion_panicked: false,
+    failure_observed_by_test: false,
+};
+
+const TRACE_WORKER_ENTERED_NO_ASSERT: TraceOutcome = TraceOutcome {
+    callback_invocations: 1,
+    assertion_evaluations: 0,
+    assertion_panicked: false,
+    failure_observed_by_test: false,
+};
+
+const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        id: "01-inline-join-unwrap",
+        source: INLINE_JOIN_UNWRAP,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: true,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenPropagated,
+            verdict: ReachabilityVerdict::Satisfied,
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_inline_spawn_join_unwrap,
+            passing: TRACE_ONE_PASS,
+            failing: TRACE_ONE_PROPAGATED_FAIL,
+        },
+    },
+    Scenario {
+        id: "02-split-join-unwrap",
+        source: SPLIT_JOIN_UNWRAP,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenPropagated,
+            verdict: ReachabilityVerdict::Satisfied,
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_split_join_unwrap,
+            passing: TRACE_ONE_PASS,
+            failing: TRACE_ONE_PROPAGATED_FAIL,
+        },
+    },
+    Scenario {
+        id: "03-thread-scope-auto-join",
+        source: THREAD_SCOPE_AUTO_JOIN,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenPropagated,
+            verdict: ReachabilityVerdict::Satisfied,
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_thread_scope_auto_join,
+            passing: TRACE_ONE_PASS,
+            failing: TRACE_ONE_PROPAGATED_FAIL,
+        },
+    },
+    Scenario {
+        id: "04-inline-join-ignored",
+        source: INLINE_JOIN_IGNORED,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: true,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenSwallowed,
+            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::SwallowedJoinFailure),
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_inline_spawn_join_ignored,
+            passing: TRACE_ONE_PASS,
+            failing: TRACE_ONE_SWALLOWED_FAIL,
+        },
+    },
+    Scenario {
+        id: "05-split-join-ignored",
+        source: SPLIT_JOIN_IGNORED,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenSwallowed,
+            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::SwallowedJoinFailure),
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_split_join_ignored,
+            passing: TRACE_ONE_PASS,
+            failing: TRACE_ONE_SWALLOWED_FAIL,
+        },
+    },
+    Scenario {
+        id: "06-thread-scope-swallowed-join",
+        source: THREAD_SCOPE_SWALLOWED_JOIN,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenSwallowed,
+            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::SwallowedJoinFailure),
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_thread_scope_swallowed_join,
+            passing: TRACE_ONE_PASS,
+            failing: TRACE_ONE_SWALLOWED_FAIL,
+        },
+    },
+    Scenario {
+        id: "07-thread-scope-named-ignored-join",
+        source: THREAD_SCOPE_NAMED_IGNORED_JOIN,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenSwallowed,
+            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::SwallowedJoinFailure),
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_thread_scope_named_ignored_join,
+            passing: TRACE_ONE_PASS,
+            failing: TRACE_ONE_SWALLOWED_FAIL,
+        },
+    },
+    Scenario {
+        id: "08-spawn-nested-uncalled-closure",
+        source: SPAWN_NESTED_UNCALLED_CLOSURE,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: true,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenNotExecuted,
+            failure: FailureObservation::NotApplicable,
+            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::UncalledClosure),
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_spawn_nested_uncalled_closure,
+            passing: TRACE_WORKER_ENTERED_NO_ASSERT,
+            failing: TRACE_WORKER_ENTERED_NO_ASSERT,
+        },
+    },
+    Scenario {
+        id: "09-unjoined-thread",
+        source: UNJOINED_THREAD,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::Unresolved(UnresolvedReason::ComplexHandleFlow),
+            failure: FailureObservation::ProvenSwallowed,
+            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::UnjoinedThread),
+        },
+        trace: TraceSpec::Untraced("detached thread races with test exit; failure never joined"),
+    },
+    Scenario {
+        id: "10-non-empty-for-each",
+        source: NON_EMPTY_FOR_EACH,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: true,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenPropagated,
+            verdict: ReachabilityVerdict::Satisfied,
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_non_empty_for_each,
+            passing: TRACE_TWO_PASS,
+            failing: TRACE_ONE_PROPAGATED_FAIL,
+        },
+    },
+    Scenario {
+        id: "11-empty-for-each",
+        source: EMPTY_FOR_EACH,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: true,
+        expected_candidate: CallbackAssessment {
             execution: ExecutionStatus::ProvenNotExecuted,
             failure: FailureObservation::NotApplicable,
             verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::EmptyIterator),
-        }
-    );
-    let empty_fail = traces::trace_empty_for_each(false);
-    assert_eq!(empty_fail.callback_invocations, 0);
-    assert_eq!(empty_fail.assertion_evaluations, 0);
-    assert!(!empty_fail.assertion_panicked);
-    assert!(!empty_fail.failure_observed_by_test);
-
-    // 2. Unconsumed lazy `.map(...)`
-    assert_eq!(
-        run_ruvek_control("lazy-map", LAZY_MAP_UNCONSUMED),
-        (CheckOutcome::Passed, 0)
-    );
-    assert!(!syntax_only_baseline_recognizes_assertion(
-        LAZY_MAP_UNCONSUMED
-    ));
-    assert_eq!(
-        analyze_test_function(LAZY_MAP_UNCONSUMED),
-        CallbackAssessment {
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_empty_for_each,
+            passing: TRACE_ZERO,
+            failing: TRACE_ZERO,
+        },
+    },
+    Scenario {
+        id: "12-runtime-length-for-each",
+        source: RUNTIME_LENGTH_FOR_EACH,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: true,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::Unresolved(UnresolvedReason::RuntimeLengthIterator),
+            failure: FailureObservation::Unresolved(UnresolvedReason::RuntimeLengthIterator),
+            verdict: ReachabilityVerdict::Unresolved(UnresolvedReason::RuntimeLengthIterator),
+        },
+        trace: TraceSpec::Parameterized {
+            run: traces::trace_runtime_length_for_each,
+            enabled_passing: TRACE_TWO_PASS,
+            enabled_failing: TRACE_ONE_PROPAGATED_FAIL,
+            disabled_passing: TRACE_ZERO,
+            disabled_failing: TRACE_ZERO,
+        },
+    },
+    Scenario {
+        id: "13-lazy-map-unconsumed",
+        source: LAZY_MAP_UNCONSUMED,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
             execution: ExecutionStatus::ProvenNotExecuted,
             failure: FailureObservation::NotApplicable,
             verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::UnconsumedLazyIterator),
-        }
-    );
-    let lazy_fail = traces::trace_lazy_map_unconsumed(false);
-    assert_eq!(lazy_fail.callback_invocations, 0);
-    assert_eq!(lazy_fail.assertion_evaluations, 0);
-    assert!(!lazy_fail.failure_observed_by_test);
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_lazy_map_unconsumed,
+            passing: TRACE_ZERO,
+            failing: TRACE_ZERO,
+        },
+    },
+    Scenario {
+        id: "14-uncalled-closure",
+        source: UNCALLED_CLOSURE,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenNotExecuted,
+            failure: FailureObservation::NotApplicable,
+            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::UncalledClosure),
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_uncalled_closure,
+            passing: TRACE_ZERO,
+            failing: TRACE_ZERO,
+        },
+    },
+    Scenario {
+        id: "15-called-closure",
+        source: CALLED_CLOSURE,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::ProvenExecuted,
+            failure: FailureObservation::ProvenPropagated,
+            verdict: ReachabilityVerdict::Satisfied,
+        },
+        trace: TraceSpec::Direct {
+            run: traces::trace_called_closure,
+            passing: TRACE_ONE_PASS,
+            failing: TRACE_ONE_PROPAGATED_FAIL,
+        },
+    },
+    Scenario {
+        id: "16-dynamic-dispatch-ref",
+        source: DYNAMIC_DISPATCH_REF,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::Unresolved(UnresolvedReason::DynamicDispatch),
+            failure: FailureObservation::Unresolved(UnresolvedReason::DynamicDispatch),
+            verdict: ReachabilityVerdict::Unresolved(UnresolvedReason::DynamicDispatch),
+        },
+        trace: TraceSpec::Parameterized {
+            run: traces::trace_dynamic_dispatch_ref,
+            enabled_passing: TRACE_ONE_PASS,
+            enabled_failing: TRACE_ONE_PROPAGATED_FAIL,
+            disabled_passing: TRACE_ZERO,
+            disabled_failing: TRACE_ZERO,
+        },
+    },
+    Scenario {
+        id: "17-dynamic-dispatch-box",
+        source: DYNAMIC_DISPATCH_BOX,
+        expected_production: (CheckOutcome::Passed, 0),
+        expected_legacy_baseline: false,
+        expected_candidate: CallbackAssessment {
+            execution: ExecutionStatus::Unresolved(UnresolvedReason::DynamicDispatch),
+            failure: FailureObservation::Unresolved(UnresolvedReason::DynamicDispatch),
+            verdict: ReachabilityVerdict::Unresolved(UnresolvedReason::DynamicDispatch),
+        },
+        trace: TraceSpec::Parameterized {
+            run: traces::trace_dynamic_dispatch_box,
+            enabled_passing: TRACE_ONE_PASS,
+            enabled_failing: TRACE_ONE_PROPAGATED_FAIL,
+            disabled_passing: TRACE_ZERO,
+            disabled_failing: TRACE_ZERO,
+        },
+    },
+];
 
-    // 3. Uncalled closure
+fn verify_trace(id: &str, spec: TraceSpec) -> usize {
+    match spec {
+        TraceSpec::Direct {
+            run,
+            passing,
+            failing,
+        } => {
+            assert_eq!(run(true), passing, "{id} passing trace mismatch");
+            assert_eq!(run(false), failing, "{id} failing trace mismatch");
+            2
+        }
+        TraceSpec::Parameterized {
+            run,
+            enabled_passing,
+            enabled_failing,
+            disabled_passing,
+            disabled_failing,
+        } => {
+            assert_eq!(
+                run(true, true),
+                enabled_passing,
+                "{id} enabled passing trace mismatch"
+            );
+            assert_eq!(
+                run(false, true),
+                enabled_failing,
+                "{id} enabled failing trace mismatch"
+            );
+            assert_eq!(
+                run(true, false),
+                disabled_passing,
+                "{id} disabled passing trace mismatch"
+            );
+            assert_eq!(
+                run(false, false),
+                disabled_failing,
+                "{id} disabled failing trace mismatch"
+            );
+            4
+        }
+        TraceSpec::Untraced(reason) => {
+            assert!(
+                !reason.is_empty(),
+                "{id} untraced reason must be documented"
+            );
+            0
+        }
+    }
+}
+
+#[test]
+fn unified_matrix_evaluates_all_inputs_across_all_evaluators() {
+    let mut traced_runs = 0usize;
+    let mut untraced_count = 0usize;
+
+    for scenario in SCENARIOS {
+        assert_eq!(
+            run_ruvek_control(scenario.id, scenario.source),
+            scenario.expected_production,
+            "{} production ruvek::check mismatch",
+            scenario.id
+        );
+        assert_eq!(
+            syntax_only_baseline_recognizes_assertion(scenario.source),
+            scenario.expected_legacy_baseline,
+            "{} legacy syntax-only baseline mismatch",
+            scenario.id
+        );
+        assert_eq!(
+            analyze_test_function(scenario.source),
+            scenario.expected_candidate,
+            "{} candidate assessment mismatch",
+            scenario.id
+        );
+        let runs = verify_trace(scenario.id, scenario.trace);
+        if runs == 0 {
+            untraced_count += 1;
+        } else {
+            traced_runs += runs;
+        }
+    }
+
+    assert_eq!(SCENARIOS.len(), 17);
+    assert_eq!(untraced_count, 1);
+    assert_eq!(traced_runs, 38);
+}
+
+#[test]
+fn regression_nested_uncalled_closure_in_spawn_and_named_ignored_join_in_scope() {
+    // 1. Spawned worker defines an uncalled inner closure with an assertion.
+    // Legacy baseline falsely accepts it; candidate must reject it.
+    assert!(syntax_only_baseline_recognizes_assertion(
+        SPAWN_NESTED_UNCALLED_CLOSURE
+    ));
     assert_eq!(
-        run_ruvek_control("uncalled-closure", UNCALLED_CLOSURE),
-        (CheckOutcome::Passed, 0)
-    );
-    assert!(!syntax_only_baseline_recognizes_assertion(UNCALLED_CLOSURE));
-    assert_eq!(
-        analyze_test_function(UNCALLED_CLOSURE),
+        analyze_test_function(SPAWN_NESTED_UNCALLED_CLOSURE),
         CallbackAssessment {
             execution: ExecutionStatus::ProvenNotExecuted,
             failure: FailureObservation::NotApplicable,
             verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::UncalledClosure),
         }
     );
-    let uncalled_fail = traces::trace_uncalled_closure(false);
-    assert_eq!(uncalled_fail.callback_invocations, 0);
-    assert_eq!(uncalled_fail.assertion_evaluations, 0);
-    assert!(!uncalled_fail.failure_observed_by_test);
+    let nested_trace = traces::trace_spawn_nested_uncalled_closure(false);
+    assert_eq!(nested_trace, TRACE_WORKER_ENTERED_NO_ASSERT);
 
-    // Post-failure control repetition: non-empty literal iterator and called closure still pass.
+    // 2. Scoped worker explicitly joined into a named ignored binding (`let _result = handle.join();`).
+    // Candidate must detect swallowed failure instead of assuming scope auto-join.
     assert_eq!(
-        analyze_test_function(NON_EMPTY_FOR_EACH).verdict,
-        ReachabilityVerdict::Satisfied
-    );
-    let non_empty_fail = traces::trace_non_empty_for_each(false);
-    assert_eq!(non_empty_fail.assertion_evaluations, 1);
-    assert!(non_empty_fail.assertion_panicked);
-    assert!(non_empty_fail.failure_observed_by_test);
-
-    assert_eq!(
-        analyze_test_function(CALLED_CLOSURE).verdict,
-        ReachabilityVerdict::Satisfied
-    );
-    let called_fail = traces::trace_called_closure(false);
-    assert_eq!(called_fail.assertion_evaluations, 1);
-    assert!(called_fail.assertion_panicked);
-    assert!(called_fail.failure_observed_by_test);
-}
-
-#[test]
-fn regression_split_and_inline_joins_with_ignored_result_separate_execution_from_observation() {
-    // 1. Split join with ignored result: `let _ = handle.join();`
-    assert_eq!(
-        run_ruvek_control("split-join-ignored", SPLIT_JOIN_IGNORED),
-        (CheckOutcome::Passed, 0)
-    );
-    assert!(!syntax_only_baseline_recognizes_assertion(
-        SPLIT_JOIN_IGNORED
-    ));
-    assert_eq!(
-        analyze_test_function(SPLIT_JOIN_IGNORED),
+        analyze_test_function(THREAD_SCOPE_NAMED_IGNORED_JOIN),
         CallbackAssessment {
             execution: ExecutionStatus::ProvenExecuted,
             failure: FailureObservation::ProvenSwallowed,
             verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::SwallowedJoinFailure),
         }
     );
-    let split_ignored_fail = traces::trace_split_join_ignored(false);
-    assert_eq!(split_ignored_fail.callback_invocations, 1);
-    assert_eq!(split_ignored_fail.assertion_evaluations, 1);
-    assert!(
-        split_ignored_fail.assertion_panicked,
-        "assertion executed and panicked inside worker"
-    );
-    assert!(
-        !split_ignored_fail.failure_observed_by_test,
-        "ignored join result swallowed the worker panic"
-    );
+    let named_join_trace = traces::trace_thread_scope_named_ignored_join(false);
+    assert_eq!(named_join_trace, TRACE_ONE_SWALLOWED_FAIL);
 
-    // 2. Inline join with ignored result: `let _ = spawn(...).join();`
-    // Legacy syntax-only baseline FALSELY recognizes this as executed without checking propagation.
-    assert!(syntax_only_baseline_recognizes_assertion(
-        INLINE_JOIN_IGNORED
-    ));
-    assert_eq!(
-        analyze_test_function(INLINE_JOIN_IGNORED),
-        CallbackAssessment {
-            execution: ExecutionStatus::ProvenExecuted,
-            failure: FailureObservation::ProvenSwallowed,
-            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::SwallowedJoinFailure),
-        }
-    );
-    let inline_ignored_fail = traces::trace_inline_spawn_join_ignored(false);
-    assert_eq!(inline_ignored_fail.assertion_evaluations, 1);
-    assert!(inline_ignored_fail.assertion_panicked);
-    assert!(!inline_ignored_fail.failure_observed_by_test);
-
-    // 3. `std::thread::scope` where handle is explicitly joined and ignored swallows the panic.
-    assert_eq!(
-        analyze_test_function(THREAD_SCOPE_SWALLOWED_JOIN),
-        CallbackAssessment {
-            execution: ExecutionStatus::ProvenExecuted,
-            failure: FailureObservation::ProvenSwallowed,
-            verdict: ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::SwallowedJoinFailure),
-        }
-    );
-    let scope_swallowed_fail = traces::trace_thread_scope_swallowed_join(false);
-    assert_eq!(scope_swallowed_fail.assertion_evaluations, 1);
-    assert!(scope_swallowed_fail.assertion_panicked);
-    assert!(!scope_swallowed_fail.failure_observed_by_test);
-
-    // 4. Unjoined thread handle never propagates failure.
-    assert_eq!(
-        analyze_test_function(UNJOINED_THREAD).verdict,
-        ReachabilityVerdict::Unsatisfied(UnsatisfiedReason::UnjoinedThread)
-    );
-
-    // Post-failure control repetition: split join with `.unwrap()` still propagates and passes.
-    assert_eq!(
-        analyze_test_function(SPLIT_JOIN_UNWRAP).verdict,
-        ReachabilityVerdict::Satisfied
-    );
-    let control_after = traces::trace_split_join_unwrap(false);
-    assert_eq!(control_after.assertion_evaluations, 1);
-    assert!(control_after.assertion_panicked);
-    assert!(control_after.failure_observed_by_test);
+    // Post-failure control repetition: inline join, split join, and auto-joined scope remain Satisfied.
+    for (id, src, trace_fn) in [
+        (
+            "control-inline",
+            INLINE_JOIN_UNWRAP,
+            traces::trace_inline_spawn_join_unwrap as fn(bool) -> TraceOutcome,
+        ),
+        (
+            "control-split",
+            SPLIT_JOIN_UNWRAP,
+            traces::trace_split_join_unwrap as fn(bool) -> TraceOutcome,
+        ),
+        (
+            "control-scope",
+            THREAD_SCOPE_AUTO_JOIN,
+            traces::trace_thread_scope_auto_join as fn(bool) -> TraceOutcome,
+        ),
+    ] {
+        assert_eq!(
+            analyze_test_function(src).verdict,
+            ReachabilityVerdict::Satisfied,
+            "{id}"
+        );
+        assert_eq!(trace_fn(false), TRACE_ONE_PROPAGATED_FAIL, "{id}");
+    }
 }
 
 #[test]
-fn unsupported_dynamic_dispatch_and_runtime_length_iterators_remain_unresolved() {
-    // 1. Dynamic dispatch `&dyn Fn()`
-    assert_eq!(
-        analyze_test_function(DYNAMIC_DISPATCH_REF),
-        CallbackAssessment {
-            execution: ExecutionStatus::Unresolved(UnresolvedReason::DynamicDispatch),
-            failure: FailureObservation::Unresolved(UnresolvedReason::DynamicDispatch),
-            verdict: ReachabilityVerdict::Unresolved(UnresolvedReason::DynamicDispatch),
-        }
-    );
-    // Runtime traces vary whether the dynamic dispatcher actually calls the callback.
-    let called_dyn = traces::trace_dynamic_dispatch(false, true);
-    assert_eq!(called_dyn.assertion_evaluations, 1);
-    assert!(called_dyn.failure_observed_by_test);
-    let skipped_dyn = traces::trace_dynamic_dispatch(false, false);
-    assert_eq!(skipped_dyn.assertion_evaluations, 0);
-    assert!(!skipped_dyn.failure_observed_by_test);
-
-    // 2. Dynamic dispatch `Box<dyn FnOnce()>`
-    assert_eq!(
-        analyze_test_function(DYNAMIC_DISPATCH_BOX),
-        CallbackAssessment {
-            execution: ExecutionStatus::Unresolved(UnresolvedReason::DynamicDispatch),
-            failure: FailureObservation::Unresolved(UnresolvedReason::DynamicDispatch),
-            verdict: ReachabilityVerdict::Unresolved(UnresolvedReason::DynamicDispatch),
-        }
-    );
-
-    // 3. Runtime-length iterator `values.iter().for_each(...)`
-    // Legacy syntax-only baseline falsely assumes execution without proving non-emptiness.
-    assert!(syntax_only_baseline_recognizes_assertion(
-        RUNTIME_LENGTH_FOR_EACH
-    ));
-    assert_eq!(
-        analyze_test_function(RUNTIME_LENGTH_FOR_EACH),
-        CallbackAssessment {
-            execution: ExecutionStatus::Unresolved(UnresolvedReason::RuntimeLengthIterator),
-            failure: FailureObservation::Unresolved(UnresolvedReason::RuntimeLengthIterator),
-            verdict: ReachabilityVerdict::Unresolved(UnresolvedReason::RuntimeLengthIterator),
-        }
-    );
-
-    // Post-failure control repetition: inline joined worker remains Satisfied.
-    assert_eq!(
-        analyze_test_function(INLINE_JOIN_UNWRAP).verdict,
-        ReachabilityVerdict::Satisfied
-    );
-}
-
-#[test]
-fn static_analysis_cost_stays_bounded_and_deterministic() {
-    let inputs = [
-        INLINE_JOIN_UNWRAP,
-        INLINE_JOIN_IGNORED,
-        SPLIT_JOIN_UNWRAP,
-        SPLIT_JOIN_IGNORED,
-        THREAD_SCOPE_AUTO_JOIN,
-        THREAD_SCOPE_SWALLOWED_JOIN,
-        NON_EMPTY_FOR_EACH,
-        EMPTY_FOR_EACH,
-        RUNTIME_LENGTH_FOR_EACH,
-        LAZY_MAP_UNCONSUMED,
-        UNCALLED_CLOSURE,
-        CALLED_CLOSURE,
-        DYNAMIC_DISPATCH_REF,
-        DYNAMIC_DISPATCH_BOX,
-    ];
-
-    let start = Instant::now();
-    let first_pass: Vec<CallbackAssessment> = inputs
+fn all_evaluators_are_deterministic_and_cost_bounded_across_full_matrix() {
+    let prod_start = Instant::now();
+    let prod_pass1: Vec<(CheckOutcome, usize)> = SCENARIOS
         .iter()
-        .map(|src| analyze_test_function(src))
+        .map(|s| run_ruvek_control(s.id, s.source))
         .collect();
-    let first_elapsed = start.elapsed();
-
-    let second_pass: Vec<CallbackAssessment> = inputs
+    let prod_elapsed = prod_start.elapsed();
+    let prod_pass2: Vec<(CheckOutcome, usize)> = SCENARIOS
         .iter()
-        .map(|src| analyze_test_function(src))
+        .map(|s| run_ruvek_control(s.id, s.source))
         .collect();
+    assert_eq!(prod_pass1, prod_pass2);
+
     let baseline_start = Instant::now();
-    let baseline_count = inputs
+    let baseline_pass1: Vec<bool> = SCENARIOS
         .iter()
-        .filter(|src| syntax_only_baseline_recognizes_assertion(src))
-        .count();
+        .map(|s| syntax_only_baseline_recognizes_assertion(s.source))
+        .collect();
     let baseline_elapsed = baseline_start.elapsed();
+    let baseline_pass2: Vec<bool> = SCENARIOS
+        .iter()
+        .map(|s| syntax_only_baseline_recognizes_assertion(s.source))
+        .collect();
+    assert_eq!(baseline_pass1, baseline_pass2);
+
+    let candidate_start = Instant::now();
+    let candidate_pass1: Vec<CallbackAssessment> = SCENARIOS
+        .iter()
+        .map(|s| analyze_test_function(s.source))
+        .collect();
+    let candidate_elapsed = candidate_start.elapsed();
+    let candidate_pass2: Vec<CallbackAssessment> = SCENARIOS
+        .iter()
+        .map(|s| analyze_test_function(s.source))
+        .collect();
+    assert_eq!(candidate_pass1, candidate_pass2);
 
     let trace_start = Instant::now();
-    let _ = traces::trace_inline_spawn_join_unwrap(true);
-    let _ = traces::trace_split_join_unwrap(true);
-    let _ = traces::trace_thread_scope_auto_join(true);
-    let _ = traces::trace_non_empty_for_each(true);
-    let _ = traces::trace_empty_for_each(true);
-    let _ = traces::trace_lazy_map_unconsumed(true);
-    let _ = traces::trace_uncalled_closure(true);
-    let _ = traces::trace_called_closure(true);
+    let mut trace_runs = 0usize;
+    for scenario in SCENARIOS {
+        trace_runs += verify_trace(scenario.id, scenario.trace);
+    }
     let trace_elapsed = trace_start.elapsed();
 
+    let baseline_recognized = baseline_pass1.iter().filter(|flag| **flag).count();
+    let candidate_satisfied = candidate_pass1
+        .iter()
+        .filter(|a| a.verdict == ReachabilityVerdict::Satisfied)
+        .count();
+
     println!(
-        "COST_SUMMARY inputs={} baseline_recognized={} baseline_us={} candidate_us={} trace_8_passing_us={}",
-        inputs.len(),
-        baseline_count,
+        "COST_SUMMARY inputs={} prod_us={} baseline_recognized={} baseline_us={} candidate_satisfied={} candidate_us={} trace_runs={} trace_us={}",
+        SCENARIOS.len(),
+        prod_elapsed.as_micros(),
+        baseline_recognized,
         baseline_elapsed.as_micros(),
-        first_elapsed.as_micros(),
+        candidate_satisfied,
+        candidate_elapsed.as_micros(),
+        trace_runs,
         trace_elapsed.as_micros()
     );
 
-    assert_eq!(first_pass, second_pass);
     assert!(
-        first_elapsed.as_secs() < 5,
-        "static analysis of 14 fixtures took {first_elapsed:?}"
+        candidate_elapsed.as_secs() < 5,
+        "candidate analysis of {} fixtures took {candidate_elapsed:?}",
+        SCENARIOS.len()
     );
 }

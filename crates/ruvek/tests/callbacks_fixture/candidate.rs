@@ -109,25 +109,87 @@ pub(super) fn analyze_test_function(source: &str) -> CallbackAssessment {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalKind {
-    Closure,
-    SpawnedHandle,
+    Closure(CallbackAssessment),
+    SpawnedHandle(CallbackAssessment),
     DynamicClosure,
+    JoinResult(CallbackAssessment),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JoinOutcome {
     Propagated,
     Swallowed,
+    Unresolved,
 }
 
 fn analyze_fn(func: &ItemFn) -> CallbackAssessment {
     analyze_block(&func.block)
 }
 
+/// Evaluates a callback body recursively without assuming that a nested
+/// uncalled closure or conditional branch executes an assertion.
+fn analyze_callback_body(body: &Expr) -> CallbackAssessment {
+    match peel_expr(body) {
+        Expr::Block(block_expr) => analyze_block(&block_expr.block),
+        Expr::Macro(mac) if is_assert_macro(&mac.mac) => CallbackAssessment::satisfied(),
+        other => {
+            let locals = BTreeMap::new();
+            let mut called = BTreeSet::new();
+            let mut joined = BTreeMap::new();
+            let mut propagated_results = BTreeSet::new();
+            if let Some(assessment) = eval_expr_stmt(
+                other,
+                &locals,
+                &mut called,
+                &mut joined,
+                &mut propagated_results,
+            ) {
+                return assessment;
+            }
+            if expr_contains_any_assert_macro(other) {
+                CallbackAssessment::unresolved(UnresolvedReason::ConditionalExecution)
+            } else {
+                CallbackAssessment::unsatisfied(
+                    ExecutionStatus::ProvenNotExecuted,
+                    FailureObservation::NotApplicable,
+                    UnsatisfiedReason::NoAssertionFound,
+                )
+            }
+        }
+    }
+}
+
+fn combine_executed_callback(propagates: bool, inner: CallbackAssessment) -> CallbackAssessment {
+    match inner.verdict {
+        ReachabilityVerdict::Satisfied => {
+            if propagates {
+                CallbackAssessment::satisfied()
+            } else {
+                CallbackAssessment::unsatisfied(
+                    ExecutionStatus::ProvenExecuted,
+                    FailureObservation::ProvenSwallowed,
+                    UnsatisfiedReason::SwallowedJoinFailure,
+                )
+            }
+        }
+        ReachabilityVerdict::Unsatisfied(_) | ReachabilityVerdict::Unresolved(_) => inner,
+    }
+}
+
+fn is_ignored_pat(pat: &Pat) -> bool {
+    match pat {
+        Pat::Wild(_) => true,
+        Pat::Ident(ident) => ident.ident.to_string().starts_with('_'),
+        Pat::Type(pat_type) => is_ignored_pat(&pat_type.pat),
+        _ => false,
+    }
+}
+
 fn analyze_block(block: &Block) -> CallbackAssessment {
     let mut locals: BTreeMap<String, LocalKind> = BTreeMap::new();
     let mut called_closures: BTreeSet<String> = BTreeSet::new();
     let mut joined_handles: BTreeMap<String, JoinOutcome> = BTreeMap::new();
+    let mut propagated_results: BTreeSet<String> = BTreeSet::new();
     let mut assessments: Vec<CallbackAssessment> = Vec::new();
     let mut saw_dynamic_dispatch = false;
 
@@ -137,18 +199,25 @@ fn analyze_block(block: &Block) -> CallbackAssessment {
                 if let Some(init) = &local.init {
                     let rhs = peel_expr(&init.expr);
                     let binding_name = simple_ident_pat(&local.pat);
-                    let is_discard = matches!(local.pat, Pat::Wild(_));
+                    let ignored = is_ignored_pat(&local.pat);
 
-                    if is_discard
-                        && let Some(assessment) =
-                            eval_discarded_expr(rhs, &locals, &mut joined_handles)
+                    if let Some(join_inner) =
+                        extract_join_call(rhs, &locals, &mut joined_handles, ignored)
                     {
-                        assessments.push(assessment);
+                        if ignored {
+                            assessments.push(combine_executed_callback(false, join_inner));
+                        } else if let Some(name) = binding_name {
+                            locals.insert(name, LocalKind::JoinResult(join_inner));
+                        } else {
+                            assessments.push(CallbackAssessment::unresolved(
+                                UnresolvedReason::ComplexHandleFlow,
+                            ));
+                        }
                         continue;
                     }
 
                     if (is_dyn_fn_pat(&local.pat) || is_box_dyn_closure(rhs))
-                        && expr_contains_assertion(rhs)
+                        && expr_contains_any_assert_macro(rhs)
                     {
                         saw_dynamic_dispatch = true;
                         if let Some(name) = binding_name {
@@ -162,25 +231,27 @@ fn analyze_block(block: &Block) -> CallbackAssessment {
 
                     if let Some(name) = binding_name {
                         if let Expr::Closure(closure) = rhs
-                            && expr_contains_assertion(&closure.body)
+                            && expr_contains_any_assert_macro(&closure.body)
                         {
-                            locals.insert(name, LocalKind::Closure);
+                            let inner = analyze_callback_body(&closure.body);
+                            locals.insert(name, LocalKind::Closure(inner));
                             continue;
                         }
                         if let Some(closure) = spawn_closure(rhs)
-                            && expr_contains_assertion(&closure.body)
+                            && expr_contains_any_assert_macro(&closure.body)
                         {
-                            locals.insert(name, LocalKind::SpawnedHandle);
+                            let inner = analyze_callback_body(&closure.body);
+                            locals.insert(name, LocalKind::SpawnedHandle(inner));
                             continue;
                         }
                     }
 
                     if let Some(assessment) = eval_expr_stmt(
                         rhs,
-                        false,
                         &locals,
                         &mut called_closures,
                         &mut joined_handles,
+                        &mut propagated_results,
                     ) {
                         assessments.push(assessment);
                     }
@@ -190,10 +261,10 @@ fn analyze_block(block: &Block) -> CallbackAssessment {
                 let expr = peel_expr(expr);
                 if let Some(assessment) = eval_expr_stmt(
                     expr,
-                    false,
                     &locals,
                     &mut called_closures,
                     &mut joined_handles,
+                    &mut propagated_results,
                 ) {
                     assessments.push(assessment);
                 }
@@ -208,10 +279,10 @@ fn analyze_block(block: &Block) -> CallbackAssessment {
     }
 
     for (name, kind) in &locals {
-        match kind {
-            LocalKind::Closure => {
+        match *kind {
+            LocalKind::Closure(inner) => {
                 if called_closures.contains(name) {
-                    assessments.push(CallbackAssessment::satisfied());
+                    assessments.push(combine_executed_callback(true, inner));
                 } else {
                     assessments.push(CallbackAssessment::unsatisfied(
                         ExecutionStatus::ProvenNotExecuted,
@@ -220,15 +291,16 @@ fn analyze_block(block: &Block) -> CallbackAssessment {
                     ));
                 }
             }
-            LocalKind::SpawnedHandle => match joined_handles.get(name) {
+            LocalKind::SpawnedHandle(inner) => match joined_handles.get(name) {
                 Some(JoinOutcome::Propagated) => {
-                    assessments.push(CallbackAssessment::satisfied());
+                    assessments.push(combine_executed_callback(true, inner));
                 }
                 Some(JoinOutcome::Swallowed) => {
-                    assessments.push(CallbackAssessment::unsatisfied(
-                        ExecutionStatus::ProvenExecuted,
-                        FailureObservation::ProvenSwallowed,
-                        UnsatisfiedReason::SwallowedJoinFailure,
+                    assessments.push(combine_executed_callback(false, inner));
+                }
+                Some(JoinOutcome::Unresolved) => {
+                    assessments.push(CallbackAssessment::unresolved(
+                        UnresolvedReason::ComplexHandleFlow,
                     ));
                 }
                 None => {
@@ -239,6 +311,13 @@ fn analyze_block(block: &Block) -> CallbackAssessment {
                     ));
                 }
             },
+            LocalKind::JoinResult(inner) => {
+                if propagated_results.contains(name) {
+                    assessments.push(combine_executed_callback(true, inner));
+                } else {
+                    assessments.push(combine_executed_callback(false, inner));
+                }
+            }
             LocalKind::DynamicClosure => {
                 if !saw_dynamic_dispatch {
                     assessments.push(CallbackAssessment::unresolved(
@@ -278,41 +357,46 @@ fn analyze_block(block: &Block) -> CallbackAssessment {
     )
 }
 
-fn eval_discarded_expr(
+/// Extracts a raw `.join()` call on a tracked handle or inline `spawn(...)`.
+/// When the target is a tracked local handle, records its outcome (swallowed if
+/// immediately ignored, or deferred to the `JoinResult` binding otherwise).
+fn extract_join_call(
     expr: &Expr,
     locals: &BTreeMap<String, LocalKind>,
     joined_handles: &mut BTreeMap<String, JoinOutcome>,
+    ignored: bool,
 ) -> Option<CallbackAssessment> {
-    let expr = peel_expr(expr);
-    if let Expr::MethodCall(call) = expr
-        && call.method == "join"
-        && call.args.is_empty()
+    let Expr::MethodCall(call) = peel_expr(expr) else {
+        return None;
+    };
+    if call.method != "join" || !call.args.is_empty() {
+        return None;
+    }
+    if let Some(name) = ident_name(&call.receiver)
+        && let Some(LocalKind::SpawnedHandle(inner)) = locals.get(&name)
     {
-        if let Some(name) = ident_name(&call.receiver)
-            && locals.get(&name) == Some(&LocalKind::SpawnedHandle)
-        {
+        if ignored {
             joined_handles.insert(name, JoinOutcome::Swallowed);
-            return None;
+        } else {
+            // Tracked via the returned `JoinResult` binding; avoid double-reporting.
+            joined_handles.insert(name, JoinOutcome::Swallowed);
         }
-        if let Some(closure) = spawn_closure(&call.receiver)
-            && expr_contains_assertion(&closure.body)
-        {
-            return Some(CallbackAssessment::unsatisfied(
-                ExecutionStatus::ProvenExecuted,
-                FailureObservation::ProvenSwallowed,
-                UnsatisfiedReason::SwallowedJoinFailure,
-            ));
-        }
+        return Some(*inner);
+    }
+    if let Some(closure) = spawn_closure(&call.receiver)
+        && expr_contains_any_assert_macro(&closure.body)
+    {
+        return Some(analyze_callback_body(&closure.body));
     }
     None
 }
 
 fn eval_expr_stmt(
     expr: &Expr,
-    discarded: bool,
     locals: &BTreeMap<String, LocalKind>,
     called_closures: &mut BTreeSet<String>,
     joined_handles: &mut BTreeMap<String, JoinOutcome>,
+    propagated_results: &mut BTreeSet<String>,
 ) -> Option<CallbackAssessment> {
     let expr = peel_expr(expr);
 
@@ -323,19 +407,31 @@ fn eval_expr_stmt(
         return Some(CallbackAssessment::satisfied());
     }
 
-    // 2. Propagated try operator `handle.join()?` or `spawn(...).join()?`.
-    if let Expr::Try(try_expr) = expr
-        && let Some(assessment) = eval_join_expr(&try_expr.expr, true, locals, joined_handles)
-    {
-        return Some(assessment);
+    // 2. Propagated try operator `handle.join()?`, `spawn(...).join()?`, or `res?`.
+    if let Expr::Try(try_expr) = expr {
+        if let Some(name) = ident_name(&try_expr.expr)
+            && matches!(locals.get(&name), Some(LocalKind::JoinResult(_)))
+        {
+            propagated_results.insert(name);
+            return None;
+        }
+        if let Some(assessment) = eval_join_expr(&try_expr.expr, true, locals, joined_handles) {
+            return Some(assessment);
+        }
     }
 
     // 3. Method calls: `.unwrap()`, `.expect(...)`, `.ok()`, `.join()`, `.for_each(...)`, lazy adapters.
     if let Expr::MethodCall(call) = expr {
-        if matches!(call.method.to_string().as_str(), "unwrap" | "expect")
-            && let Some(assessment) = eval_join_expr(&call.receiver, true, locals, joined_handles)
-        {
-            return Some(assessment);
+        if matches!(call.method.to_string().as_str(), "unwrap" | "expect") {
+            if let Some(name) = ident_name(&call.receiver)
+                && matches!(locals.get(&name), Some(LocalKind::JoinResult(_)))
+            {
+                propagated_results.insert(name);
+                return None;
+            }
+            if let Some(assessment) = eval_join_expr(&call.receiver, true, locals, joined_handles) {
+                return Some(assessment);
+            }
         }
         if matches!(call.method.to_string().as_str(), "ok" | "is_ok" | "is_err")
             && let Some(assessment) = eval_join_expr(&call.receiver, false, locals, joined_handles)
@@ -348,14 +444,19 @@ fn eval_expr_stmt(
         if call.method == "for_each"
             && call.args.len() == 1
             && let Expr::Closure(closure) = peel_expr(&call.args[0])
-            && expr_contains_assertion(&closure.body)
+            && expr_contains_any_assert_macro(&closure.body)
         {
-            return Some(eval_iterator_chain(&call.receiver));
+            let iter_verdict = eval_iterator_chain(&call.receiver);
+            if iter_verdict.verdict == ReachabilityVerdict::Satisfied {
+                let inner = analyze_callback_body(&closure.body);
+                return Some(combine_executed_callback(true, inner));
+            }
+            return Some(iter_verdict);
         }
         if is_lazy_iterator_adapter(&call.method.to_string())
             && call.args.len() == 1
             && let Expr::Closure(closure) = peel_expr(&call.args[0])
-            && expr_contains_assertion(&closure.body)
+            && expr_contains_any_assert_macro(&closure.body)
         {
             return Some(CallbackAssessment::unsatisfied(
                 ExecutionStatus::ProvenNotExecuted,
@@ -368,12 +469,13 @@ fn eval_expr_stmt(
     // 4. Function calls: immediate closure `(|| ...)()`, local closure `f()`, `thread::scope(...)`, `drop(h.join())`, dynamic/unknown higher-order calls.
     if let Expr::Call(call) = expr {
         if let Expr::Closure(closure) = peel_expr(&call.func)
-            && expr_contains_assertion(&closure.body)
+            && expr_contains_any_assert_macro(&closure.body)
         {
-            return Some(CallbackAssessment::satisfied());
+            let inner = analyze_callback_body(&closure.body);
+            return Some(combine_executed_callback(true, inner));
         }
         if let Some(name) = ident_name(&call.func)
-            && locals.get(&name) == Some(&LocalKind::Closure)
+            && matches!(locals.get(&name), Some(LocalKind::Closure(_)))
         {
             called_closures.insert(name);
             return None;
@@ -398,20 +500,19 @@ fn eval_expr_stmt(
                 UnresolvedReason::DynamicDispatch,
             ));
         }
-        if call.args.iter().any(
-            |arg| matches!(peel_expr(arg), Expr::Closure(c) if expr_contains_assertion(&c.body)),
-        ) {
+        if call.args.iter().any(|arg| {
+            matches!(peel_expr(arg), Expr::Closure(c) if expr_contains_any_assert_macro(&c.body))
+        }) {
             return Some(CallbackAssessment::unresolved(
                 UnresolvedReason::UnknownHigherOrderCall,
             ));
         }
     }
 
-    // 5. Conditional branch containing a callback/join: leave unresolved.
-    if let Expr::If(branch) = expr
-        && expr_contains_assertion(expr)
+    // 5. Conditional branch containing an assertion: leave unresolved.
+    if let Expr::If(_) = expr
+        && expr_contains_any_assert_macro(expr)
     {
-        let _ = (branch, discarded);
         return Some(CallbackAssessment::unresolved(
             UnresolvedReason::ConditionalExecution,
         ));
@@ -433,7 +534,7 @@ fn eval_join_expr(
         return None;
     }
     if let Some(name) = ident_name(&call.receiver)
-        && locals.get(&name) == Some(&LocalKind::SpawnedHandle)
+        && matches!(locals.get(&name), Some(LocalKind::SpawnedHandle(_)))
     {
         let outcome = if propagates {
             JoinOutcome::Propagated
@@ -444,17 +545,10 @@ fn eval_join_expr(
         return None;
     }
     if let Some(closure) = spawn_closure(&call.receiver)
-        && expr_contains_assertion(&closure.body)
+        && expr_contains_any_assert_macro(&closure.body)
     {
-        return Some(if propagates {
-            CallbackAssessment::satisfied()
-        } else {
-            CallbackAssessment::unsatisfied(
-                ExecutionStatus::ProvenExecuted,
-                FailureObservation::ProvenSwallowed,
-                UnsatisfiedReason::SwallowedJoinFailure,
-            )
-        });
+        let inner = analyze_callback_body(&closure.body);
+        return Some(combine_executed_callback(propagates, inner));
     }
     None
 }
@@ -463,61 +557,80 @@ fn eval_thread_scope(scope_closure: &ExprClosure) -> Option<CallbackAssessment> 
     let scope_param = scope_closure.inputs.first().and_then(simple_ident_pat)?;
     let Expr::Block(block_expr) = peel_expr(&scope_closure.body) else {
         if let Some(closure) = scoped_spawn_closure(&scope_closure.body, &scope_param)
-            && expr_contains_assertion(&closure.body)
+            && expr_contains_any_assert_macro(&closure.body)
         {
-            return Some(CallbackAssessment::satisfied());
+            let inner = analyze_callback_body(&closure.body);
+            return Some(combine_executed_callback(true, inner));
         }
         return None;
     };
 
-    let mut handles: BTreeMap<String, bool> = BTreeMap::new();
+    let mut handles: BTreeMap<String, CallbackAssessment> = BTreeMap::new();
     let mut joined: BTreeMap<String, JoinOutcome> = BTreeMap::new();
-    let mut saw_unassigned_spawn = false;
+    let mut join_results: BTreeMap<String, String> = BTreeMap::new();
+    let mut propagated_results: BTreeSet<String> = BTreeSet::new();
+    let mut direct_assessments: Vec<CallbackAssessment> = Vec::new();
 
     for stmt in &block_expr.block.stmts {
         match stmt {
             Stmt::Local(local) => {
                 if let Some(init) = &local.init {
                     let rhs = peel_expr(&init.expr);
-                    if matches!(local.pat, Pat::Wild(_)) {
-                        if let Expr::MethodCall(call) = rhs
-                            && call.method == "join"
-                            && call.args.is_empty()
-                        {
-                            if let Some(name) = ident_name(&call.receiver)
-                                && handles.contains_key(&name)
-                            {
-                                joined.insert(name, JoinOutcome::Swallowed);
-                                continue;
-                            }
-                            if let Some(closure) =
-                                scoped_spawn_closure(&call.receiver, &scope_param)
-                                && expr_contains_assertion(&closure.body)
-                            {
-                                return Some(CallbackAssessment::unsatisfied(
-                                    ExecutionStatus::ProvenExecuted,
-                                    FailureObservation::ProvenSwallowed,
-                                    UnsatisfiedReason::SwallowedJoinFailure,
-                                ));
-                            }
-                        }
-                    } else if let Some(name) = simple_ident_pat(&local.pat)
-                        && let Some(closure) = scoped_spawn_closure(rhs, &scope_param)
-                        && expr_contains_assertion(&closure.body)
+                    let ignored = is_ignored_pat(&local.pat);
+                    let binding_name = simple_ident_pat(&local.pat);
+
+                    if let Expr::MethodCall(call) = rhs
+                        && call.method == "join"
+                        && call.args.is_empty()
                     {
-                        handles.insert(name, true);
+                        if let Some(name) = ident_name(&call.receiver)
+                            && handles.contains_key(&name)
+                        {
+                            if ignored {
+                                joined.insert(name, JoinOutcome::Swallowed);
+                            } else if let Some(res_name) = binding_name {
+                                joined.insert(name.clone(), JoinOutcome::Swallowed);
+                                join_results.insert(res_name, name);
+                            } else {
+                                joined.insert(name, JoinOutcome::Unresolved);
+                            }
+                            continue;
+                        }
+                        if let Some(closure) = scoped_spawn_closure(&call.receiver, &scope_param)
+                            && expr_contains_any_assert_macro(&closure.body)
+                        {
+                            let inner = analyze_callback_body(&closure.body);
+                            direct_assessments.push(combine_executed_callback(false, inner));
+                            continue;
+                        }
                     }
+
+                    if let Some(name) = binding_name
+                        && let Some(closure) = scoped_spawn_closure(rhs, &scope_param)
+                        && expr_contains_any_assert_macro(&closure.body)
+                    {
+                        let inner = analyze_callback_body(&closure.body);
+                        handles.insert(name, inner);
+                        continue;
+                    }
+
+                    // Any other reference to a tracked scoped handle fails closed.
+                    mark_unrecognized_handle_refs(rhs, &handles, &mut joined);
                 }
             }
             Stmt::Expr(expr, _) => {
                 let expr = peel_expr(expr);
                 if let Some(closure) = scoped_spawn_closure(expr, &scope_param) {
-                    if expr_contains_assertion(&closure.body) {
-                        saw_unassigned_spawn = true;
+                    if expr_contains_any_assert_macro(&closure.body) {
+                        let inner = analyze_callback_body(&closure.body);
+                        direct_assessments.push(combine_executed_callback(true, inner));
                     }
-                } else if let Expr::MethodCall(call) = expr {
-                    if matches!(call.method.to_string().as_str(), "unwrap" | "expect")
-                        && let Expr::MethodCall(join_call) = peel_expr(&call.receiver)
+                } else if let Expr::Try(try_expr) = expr {
+                    if let Some(res_name) = ident_name(&try_expr.expr)
+                        && join_results.contains_key(&res_name)
+                    {
+                        propagated_results.insert(res_name);
+                    } else if let Expr::MethodCall(join_call) = peel_expr(&try_expr.expr)
                         && join_call.method == "join"
                         && join_call.args.is_empty()
                     {
@@ -527,9 +640,37 @@ fn eval_thread_scope(scope_closure: &ExprClosure) -> Option<CallbackAssessment> 
                             joined.insert(name, JoinOutcome::Propagated);
                         } else if let Some(closure) =
                             scoped_spawn_closure(&join_call.receiver, &scope_param)
-                            && expr_contains_assertion(&closure.body)
+                            && expr_contains_any_assert_macro(&closure.body)
                         {
-                            saw_unassigned_spawn = true;
+                            let inner = analyze_callback_body(&closure.body);
+                            direct_assessments.push(combine_executed_callback(true, inner));
+                        }
+                    } else {
+                        mark_unrecognized_handle_refs(expr, &handles, &mut joined);
+                    }
+                } else if let Expr::MethodCall(call) = expr {
+                    if matches!(call.method.to_string().as_str(), "unwrap" | "expect") {
+                        if let Some(res_name) = ident_name(&call.receiver)
+                            && join_results.contains_key(&res_name)
+                        {
+                            propagated_results.insert(res_name);
+                        } else if let Expr::MethodCall(join_call) = peel_expr(&call.receiver)
+                            && join_call.method == "join"
+                            && join_call.args.is_empty()
+                        {
+                            if let Some(name) = ident_name(&join_call.receiver)
+                                && handles.contains_key(&name)
+                            {
+                                joined.insert(name, JoinOutcome::Propagated);
+                            } else if let Some(closure) =
+                                scoped_spawn_closure(&join_call.receiver, &scope_param)
+                                && expr_contains_any_assert_macro(&closure.body)
+                            {
+                                let inner = analyze_callback_body(&closure.body);
+                                direct_assessments.push(combine_executed_callback(true, inner));
+                            }
+                        } else {
+                            mark_unrecognized_handle_refs(expr, &handles, &mut joined);
                         }
                     } else if call.method == "join"
                         && call.args.is_empty()
@@ -537,37 +678,89 @@ fn eval_thread_scope(scope_closure: &ExprClosure) -> Option<CallbackAssessment> 
                         && handles.contains_key(&name)
                     {
                         joined.insert(name, JoinOutcome::Swallowed);
+                    } else {
+                        mark_unrecognized_handle_refs(expr, &handles, &mut joined);
                     }
+                } else {
+                    mark_unrecognized_handle_refs(expr, &handles, &mut joined);
                 }
             }
             _ => {}
         }
     }
 
-    if saw_unassigned_spawn {
-        return Some(CallbackAssessment::satisfied());
+    for (res_name, handle_name) in &join_results {
+        if propagated_results.contains(res_name) {
+            joined.insert(handle_name.clone(), JoinOutcome::Propagated);
+        }
     }
-    let mut saw_swallowed = false;
-    for name in handles.keys() {
+
+    for (name, inner) in &handles {
         match joined.get(name) {
             Some(JoinOutcome::Propagated) | None => {
-                // Unjoined scoped threads are joined by `std::thread::scope`, which
-                // automatically resumes worker panics on scope exit.
-                return Some(CallbackAssessment::satisfied());
+                // Unreferenced scoped handles are joined by `std::thread::scope`,
+                // which automatically resumes worker panics on scope exit.
+                direct_assessments.push(combine_executed_callback(true, *inner));
             }
             Some(JoinOutcome::Swallowed) => {
-                saw_swallowed = true;
+                direct_assessments.push(combine_executed_callback(false, *inner));
+            }
+            Some(JoinOutcome::Unresolved) => {
+                direct_assessments.push(CallbackAssessment::unresolved(
+                    UnresolvedReason::ComplexHandleFlow,
+                ));
             }
         }
     }
-    if saw_swallowed {
-        return Some(CallbackAssessment::unsatisfied(
-            ExecutionStatus::ProvenExecuted,
-            FailureObservation::ProvenSwallowed,
-            UnsatisfiedReason::SwallowedJoinFailure,
-        ));
+
+    if let Some(satisfied) = direct_assessments
+        .iter()
+        .copied()
+        .find(|item| item.verdict == ReachabilityVerdict::Satisfied)
+    {
+        return Some(satisfied);
     }
-    None
+    if let Some(unsatisfied) = direct_assessments
+        .iter()
+        .copied()
+        .find(|item| matches!(item.verdict, ReachabilityVerdict::Unsatisfied(_)))
+    {
+        return Some(unsatisfied);
+    }
+    direct_assessments
+        .iter()
+        .copied()
+        .find(|item| matches!(item.verdict, ReachabilityVerdict::Unresolved(_)))
+}
+
+fn mark_unrecognized_handle_refs(
+    expr: &Expr,
+    handles: &BTreeMap<String, CallbackAssessment>,
+    joined: &mut BTreeMap<String, JoinOutcome>,
+) {
+    struct RefFinder<'a> {
+        handles: &'a BTreeMap<String, CallbackAssessment>,
+        found: BTreeSet<String>,
+    }
+    impl<'ast> Visit<'ast> for RefFinder<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if let Some(ident) = node.path.get_ident() {
+                let name = ident.to_string();
+                if self.handles.contains_key(&name) {
+                    self.found.insert(name);
+                }
+            }
+            visit::visit_expr_path(self, node);
+        }
+    }
+    let mut finder = RefFinder {
+        handles,
+        found: BTreeSet::new(),
+    };
+    finder.visit_expr(expr);
+    for name in finder.found {
+        joined.entry(name).or_insert(JoinOutcome::Unresolved);
+    }
 }
 
 fn eval_iterator_chain(receiver: &Expr) -> CallbackAssessment {
@@ -784,7 +977,7 @@ fn is_assert_macro(mac: &Macro) -> bool {
     })
 }
 
-fn expr_contains_assertion(expr: &Expr) -> bool {
+fn expr_contains_any_assert_macro(expr: &Expr) -> bool {
     struct Finder {
         found: bool,
     }

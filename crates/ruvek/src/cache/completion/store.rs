@@ -198,11 +198,12 @@ fn encode_receipt(receipt: &CompletionReceipt) -> String {
             target_receipt.receipt().cached,
         ));
         out.push_str(&format!(
-            "target_req\t{}\t{}\t{}\t{}\n",
+            "target_req\t{}\t{}\t{}\t{}\t{}\n",
             u8::from(target_receipt.requires_artifact()),
             target_receipt.completed_tests().len(),
             target_receipt.ignored_tests().len(),
             target_receipt.expected_tests().len(),
+            target_receipt.batch_targets().len(),
         ));
         if let Some(artifact) = target_receipt.artifact() {
             let exe = artifact
@@ -214,6 +215,11 @@ fn encode_receipt(receipt: &CompletionReceipt) -> String {
                 u8::from(artifact.is_fresh()),
                 u8::from(artifact.has_doctests()),
             ));
+        }
+        for label in target_receipt.batch_targets() {
+            out.push_str("batch_target\t");
+            out.push_str(&encode_hex(label.as_bytes()));
+            out.push('\n');
         }
         for name in target_receipt.expected_tests() {
             out.push_str("expected\t");
@@ -383,6 +389,7 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                     artifact: None,
                     requirements: None,
                     expected_tests: BTreeSet::new(),
+                    batch_targets: BTreeSet::new(),
                     receipt,
                     exit_code,
                     completed_tests: BTreeSet::new(),
@@ -396,6 +403,7 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                 named_passed,
                 named_ignored,
                 expected_count,
+                batch_target_count,
             ] => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
                     path: path.to_path_buf(),
@@ -429,12 +437,35 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                             path: path.to_path_buf(),
                             detail: format!("invalid expected_count '{expected_count}'"),
                         })?;
+                let batch_target_count = batch_target_count.parse::<usize>().map_err(|_| {
+                    StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!("invalid batch_target_count '{batch_target_count}'"),
+                    }
+                })?;
                 builder.requirements = Some(TargetRequirements {
                     require_artifact,
                     named_passed,
                     named_ignored,
                     expected_count,
+                    batch_target_count,
                 });
+            }
+            ["batch_target", hex] => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "batch_target appeared outside a target block".to_owned(),
+                })?;
+                let label = decode_hex_string(path, hex)?;
+                if !builder.batch_targets.insert(label.clone()) {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "duplicate batch_target '{label}' in target '{}'",
+                            builder.target
+                        ),
+                    });
+                }
             }
             ["expected", hex] => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
@@ -605,6 +636,7 @@ struct TargetRequirements {
     named_passed: usize,
     named_ignored: usize,
     expected_count: usize,
+    batch_target_count: usize,
 }
 
 struct TargetBuilder {
@@ -613,6 +645,7 @@ struct TargetBuilder {
     artifact: Option<ArtifactRecord>,
     requirements: Option<TargetRequirements>,
     expected_tests: BTreeSet<String>,
+    batch_targets: BTreeSet<String>,
     receipt: Receipt,
     exit_code: i32,
     completed_tests: BTreeSet<String>,
@@ -628,6 +661,38 @@ impl TargetBuilder {
                 path: path.to_path_buf(),
                 detail: format!("committed target '{}' missing target_req line", self.target),
             })?;
+        if self.batch_targets.len() != requirements.batch_target_count {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' missing batch_target lines: expected {}, decoded {}",
+                    self.target,
+                    requirements.batch_target_count,
+                    self.batch_targets.len()
+                ),
+            });
+        }
+        if (self.receipt.executed > 0 || self.receipt.picked > 0) && self.batch_targets.is_empty() {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' missing originating batch_target identity",
+                    self.target
+                ),
+            });
+        }
+        let expected_label = self.target.to_string();
+        for label in &self.batch_targets {
+            if label != &expected_label {
+                return Err(StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "committed target '{}' has mismatched batch_target '{label}'",
+                        self.target
+                    ),
+                });
+            }
+        }
         if requirements.require_artifact && self.artifact.is_none() {
             return Err(StoreError::CorruptReceipt {
                 path: path.to_path_buf(),
@@ -781,6 +846,7 @@ impl TargetBuilder {
             artifact: self.artifact,
             require_artifact: requirements.require_artifact,
             expected_tests: self.expected_tests,
+            batch_targets: self.batch_targets,
             receipt: self.receipt,
             completed_tests: self.completed_tests,
             ignored_tests: self.ignored_tests,

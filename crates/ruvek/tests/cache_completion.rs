@@ -11,14 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ruvek::build::process::{
-    CancellationToken, DescendantState, IncompleteReason, ProcessPhase, ProcessPolicy,
-    TerminationProof, TerminationReason,
-};
+use ruvek::build::process::{CancellationToken, DescendantState, ProcessPolicy, TerminationProof};
 use ruvek::cache::completion::{
-    ArtifactRecord, CommitError, CompletionTracker, ExpectedTarget, HarnessSignal, InvocationId,
-    Libtest, LibtestCompletion, LibtestTarget, Receipt, ReceiptStore, RejectionReason, StoreError,
-    SupervisorTerminal, TargetEventKind, TargetId, TargetKind, TargetPhase, TestCaseId,
+    ArtifactRecord, BoundProcessOutcome, CommitError, CompletionTracker, ExpectedTarget,
+    HarnessSignal, InvocationId, Libtest, LibtestCompletion, LibtestTarget, ReceiptStore,
+    RejectionReason, StoreError, TargetEventKind, TargetId, TargetKind, TargetPhase, TestCaseId,
     Verification, run_bound_target,
 };
 
@@ -75,13 +72,29 @@ fn target_it(pkg: &str, name: &str) -> TargetId {
 fn artifact_for(target: &TargetId) -> ArtifactRecord {
     ArtifactRecord::new(
         target.clone(),
-        Some(PathBuf::from(format!(
-            "/target/debug/deps/{}",
-            target.name()
-        ))),
+        Some(env::current_exe().expect("current test binary path")),
         false,
         false,
     )
+}
+
+fn run_clean_bound(invocation: &InvocationId, target: &TargetId) -> BoundProcessOutcome {
+    let exe = env::current_exe().expect("current test binary path");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", "synthetic_fixture_alpha", "--test-threads=1"])
+        .env_remove(OBSERVER_LOG_ENV)
+        .env_remove(SENTINEL_FILE_ENV)
+        .env_remove(EARLY_EXIT_TEST_ENV);
+    let bound = run_bound_target(
+        invocation.clone(),
+        target.clone(),
+        cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect("supervised child executes");
+    assert!(bound.outcome().is_success());
+    bound
 }
 
 fn passing_libtest_signal(
@@ -127,12 +140,10 @@ fn complete_target(
     tracker
         .record_harness_signal(passing_libtest_signal(invocation, target, tests, true))
         .expect("harness signal succeeds");
+    let bound = run_clean_bound(invocation, target);
     tracker
-        .record_supervisor_terminal(
-            target,
-            SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0),
-        )
-        .expect("supervisor terminal succeeds");
+        .record_supervisor_outcome(target, &bound)
+        .expect("supervisor outcome succeeds");
     assert_eq!(tracker.phase(target), Some(TargetPhase::Completed));
 }
 
@@ -208,89 +219,9 @@ fn control_all_expected_targets_complete_and_fresh_reader_sees_receipt() {
         loaded.targets()[&lib].descendant_state(),
         DescendantState::AccountedFor
     );
-}
-
-#[test]
-fn premature_exit_sentinel_blocks_publication_in_both_orders_and_control_recovers() {
-    let dir = TempDir::new("premature-two-orders");
-    let store = ReceiptStore::new(dir.path());
-    let alpha = target_it("demo", "alpha");
-    let beta = target_it("demo", "beta");
-
-    let orders: [(&str, [&TargetId; 2]); 2] = [
-        ("inv-order-ab", [&alpha, &beta]),
-        ("inv-order-ba", [&beta, &alpha]),
-    ];
-
-    for (inv_name, [first, second]) in orders {
-        let invocation = inv(inv_name);
-        let mut tracker = CompletionTracker::new(
-            invocation.clone(),
-            [
-                ExpectedTarget::test(first.clone()),
-                ExpectedTarget::test(second.clone()),
-            ],
-        )
-        .expect("tracker initializes");
-
-        tracker
-            .record_artifact(&invocation, artifact_for(first))
-            .expect("first artifact binds");
-        tracker
-            .record_supervisor_start(&invocation, first)
-            .expect("first target starts");
-        let premature_signal =
-            passing_libtest_signal(&invocation, first, &["sentinel::first"], false);
-        let err = tracker
-            .record_harness_signal(premature_signal)
-            .expect_err("missing final sentinel must be rejected");
-        assert!(matches!(err, RejectionReason::PrematureExit { .. }));
-        assert_eq!(tracker.phase(first), Some(TargetPhase::Rejected));
-
-        tracker
-            .record_supervisor_terminal(
-                first,
-                SupervisorTerminal::clean_exit(invocation.clone(), first.clone(), 0),
-            )
-            .expect("terminal recorded after rejection does not clear rejection");
-        complete_target(&mut tracker, &invocation, second, &["sentinel::second"]);
-
-        let commit_err = tracker
-            .commit(&store)
-            .expect_err("premature exit must prevent atomic publication");
-        let CommitError::Rejected(rejection) = commit_err else {
-            panic!("expected completion rejection, got store error");
-        };
-        assert!(matches!(
-            rejection.primary(),
-            RejectionReason::PrematureExit { target, .. } if target == first
-        ));
-
-        let fresh_reader = ReceiptStore::new(dir.path());
-        assert_eq!(
-            fresh_reader.read(&invocation).expect("read succeeds"),
-            None,
-            "failed invocation must not publish any receipt"
-        );
-    }
-
-    let retry = inv("inv-retry-clean");
-    let mut tracker = CompletionTracker::new(
-        retry.clone(),
-        [
-            ExpectedTarget::test(alpha.clone()),
-            ExpectedTarget::test(beta.clone()),
-        ],
-    )
-    .expect("retry tracker initializes");
-    complete_target(&mut tracker, &retry, &alpha, &["sentinel::first"]);
-    complete_target(&mut tracker, &retry, &beta, &["sentinel::second"]);
-    let receipt = tracker.commit(&store).expect("clean retry publishes");
     assert_eq!(
-        ReceiptStore::new(dir.path())
-            .read(&retry)
-            .expect("read succeeds"),
-        Some(receipt)
+        loaded.targets()[&lib].batch_targets(),
+        &BTreeSet::from([lib.to_string()])
     );
 }
 
@@ -335,12 +266,11 @@ fn forged_success_line_without_individual_results_is_rejected() {
 }
 
 #[test]
-fn rejects_reused_test_or_supervisor_results_with_wrong_target_label() {
+fn rejects_reused_libtest_results_with_wrong_target_label() {
     let invocation = inv("inv-label-mismatch");
     let alpha = target_it("demo", "alpha");
     let beta = target_it("demo", "beta");
 
-    // 1. Libtest tally parsed under `alpha` cannot be submitted as `beta`.
     let mut parser = Libtest::new(Verification::Corroborate);
     parser.enter_target(LibtestTarget::Test(alpha.to_string()));
     parser.line("running 1 test");
@@ -384,42 +314,6 @@ fn rejects_reused_test_or_supervisor_results_with_wrong_target_label() {
             ..
         } if target == &beta && observed_label == &alpha.to_string()
     ));
-
-    // 2. SupervisorTerminal bound to `alpha` cannot be submitted for `beta`.
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(beta.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_artifact(&invocation, artifact_for(&beta))
-        .expect("artifact binds");
-    tracker
-        .record_supervisor_start(&invocation, &beta)
-        .expect("start");
-    let alpha_terminal = SupervisorTerminal::clean_exit(invocation.clone(), alpha, 0);
-    let err = tracker
-        .record_supervisor_terminal(&beta, alpha_terminal)
-        .expect_err("supervisor terminal bound to another target must be rejected");
-    assert!(matches!(err, RejectionReason::TargetLabelMismatch { .. }));
-
-    // 3. SupervisorTerminal bound to a stale invocation cannot be reused.
-    let stale = inv("inv-old");
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(beta.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_artifact(&invocation, artifact_for(&beta))
-        .expect("artifact binds");
-    tracker
-        .record_supervisor_start(&invocation, &beta)
-        .expect("start");
-    let stale_terminal = SupervisorTerminal::clean_exit(stale.clone(), beta.clone(), 0);
-    let err = tracker
-        .record_supervisor_terminal(&beta, stale_terminal)
-        .expect_err("supervisor terminal from stale invocation must be rejected");
-    assert!(matches!(
-        err,
-        RejectionReason::StaleInvocation { observed, .. } if observed == stale
-    ));
 }
 
 #[test]
@@ -438,11 +332,9 @@ fn validates_artifact_presence_uniqueness_and_identity() {
     tracker
         .record_harness_signal(passing_libtest_signal(&invocation, &target, &["a"], true))
         .expect("signal");
+    let bound = run_clean_bound(&invocation, &target);
     tracker
-        .record_supervisor_terminal(
-            &target,
-            SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0),
-        )
+        .record_supervisor_outcome(&target, &bound)
         .expect("terminal");
     let rejection = tracker
         .finalize()
@@ -486,11 +378,10 @@ fn validates_artifact_presence_uniqueness_and_identity() {
 }
 
 #[test]
-fn expected_tests_always_require_harness_signal_and_coherent_counts() {
-    let invocation = inv("inv-counts-and-signal");
+fn expected_tests_always_require_harness_signal() {
+    let invocation = inv("inv-expected-tests-signal");
     let target = target_it("demo", "strict");
 
-    // Even if created via `supervisor_only`, binding `expected_tests` requires a harness signal.
     let expected = ExpectedTarget::supervisor_only(target.clone()).with_expected_tests(["t1"]);
     assert!(expected.requires_harness_signal());
     let mut tracker =
@@ -498,12 +389,10 @@ fn expected_tests_always_require_harness_signal_and_coherent_counts() {
     tracker
         .record_supervisor_start(&invocation, &target)
         .expect("start");
+    let bound = run_clean_bound(&invocation, &target);
     tracker
-        .record_supervisor_terminal(
-            &target,
-            SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0),
-        )
-        .expect("terminal accepted pending harness signal");
+        .record_supervisor_outcome(&target, &bound)
+        .expect("outcome accepted pending harness signal");
     assert_eq!(
         tracker.phase(&target),
         Some(TargetPhase::SupervisorFinished)
@@ -515,33 +404,6 @@ fn expected_tests_always_require_harness_signal_and_coherent_counts() {
         rejection.primary(),
         RejectionReason::DeceptiveZeroExit { .. }
     ));
-
-    // Incoherent counts (e.g., executed != passed + failed) must be rejected.
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(target.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_artifact(&invocation, artifact_for(&target))
-        .expect("artifact");
-    tracker
-        .record_supervisor_start(&invocation, &target)
-        .expect("start");
-    let bad_receipt = Receipt {
-        listed: 2,
-        picked: 2,
-        executed: 2,
-        passed: 1,
-        failed: 0,
-        skipped: 0,
-        cached: 0,
-    };
-    let bad_signal = HarnessSignal::new(invocation.clone(), target.clone(), bad_receipt)
-        .with_completed_tests(["t1"])
-        .with_final_sentinel(true);
-    let err = tracker
-        .record_harness_signal(bad_signal)
-        .expect_err("incoherent receipt counts must be rejected");
-    assert!(matches!(err, RejectionReason::InconsistentCounts { .. }));
 }
 
 #[test]
@@ -580,18 +442,13 @@ fn rejects_duplicate_events_and_duplicate_expected_targets() {
     tracker
         .record_supervisor_start(&invocation, &target)
         .expect("start");
+    let bound = run_clean_bound(&invocation, &target);
     tracker
-        .record_supervisor_terminal(
-            &target,
-            SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0),
-        )
-        .expect("first terminal");
+        .record_supervisor_outcome(&target, &bound)
+        .expect("first outcome");
     let dup_term = tracker
-        .record_supervisor_terminal(
-            &target,
-            SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0),
-        )
-        .expect_err("duplicate terminal must fail");
+        .record_supervisor_outcome(&target, &bound)
+        .expect_err("duplicate outcome must fail");
     assert!(matches!(
         dup_term,
         RejectionReason::DuplicateCompletion { .. }
@@ -671,12 +528,10 @@ fn rejects_missing_start_and_missing_supervisor_outcome() {
     let mut tracker =
         CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(target.clone())])
             .expect("tracker initializes");
+    let bound = run_clean_bound(&invocation, &target);
     let err = tracker
-        .record_supervisor_terminal(
-            &target,
-            SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0),
-        )
-        .expect_err("terminal before start must fail");
+        .record_supervisor_outcome(&target, &bound)
+        .expect_err("outcome before start must fail");
     assert!(matches!(
         err,
         RejectionReason::MissingStart {
@@ -707,90 +562,6 @@ fn rejects_missing_start_and_missing_supervisor_outcome() {
 }
 
 #[test]
-fn rejects_truncation_deceptive_zero_and_incomplete_termination() {
-    let invocation = inv("inv-soundness");
-    let target = target_it("demo", "sound");
-
-    // 1. Truncated stream with exit 0.
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(target.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_supervisor_start(&invocation, &target)
-        .expect("start");
-    let truncated_terminal = SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0)
-        .with_reason(TerminationReason::OutputLimitExceeded)
-        .with_truncated(true, false);
-    let err = tracker
-        .record_supervisor_terminal(&target, truncated_terminal)
-        .expect_err("truncated stream must be rejected");
-    assert!(matches!(err, RejectionReason::TruncatedOutput { .. }));
-
-    // 2. Deceptive zero exit: process exited 0 without an independent harness signal.
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(target.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_artifact(&invocation, artifact_for(&target))
-        .expect("artifact");
-    tracker
-        .record_supervisor_start(&invocation, &target)
-        .expect("start");
-    tracker
-        .record_supervisor_terminal(
-            &target,
-            SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0),
-        )
-        .expect("terminal accepted pending harness signal");
-    let rejection = tracker
-        .finalize()
-        .expect_err("exit 0 without harness signal is a deceptive zero");
-    assert!(matches!(
-        rejection.primary(),
-        RejectionReason::DeceptiveZeroExit { .. }
-    ));
-
-    // 3. Deceptive zero executed tests when non-zero execution is required.
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(target.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_supervisor_start(&invocation, &target)
-        .expect("start");
-    let zero_signal = HarnessSignal::new(invocation.clone(), target.clone(), Receipt::default())
-        .with_final_sentinel(true);
-    let err = tracker
-        .record_harness_signal(zero_signal)
-        .expect_err("zero executed tests must be rejected");
-    assert!(matches!(err, RejectionReason::DeceptiveZeroExit { .. }));
-
-    // 4. Surviving descendants or incomplete termination proof with exit 0.
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(target.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_supervisor_start(&invocation, &target)
-        .expect("start");
-    let surviving = SupervisorTerminal::clean_exit(invocation.clone(), target.clone(), 0)
-        .with_descendant_state(DescendantState::Surviving { count: 1 })
-        .with_proof(TerminationProof::Incomplete {
-            reason: IncompleteReason::DescendantsRemaining,
-        })
-        .with_final_phase(ProcessPhase::Incomplete);
-    let err = tracker
-        .record_supervisor_terminal(&target, surviving)
-        .expect_err("surviving descendants must be rejected");
-    assert!(matches!(
-        err,
-        RejectionReason::IncompleteTermination {
-            reason: Some(IncompleteReason::DescendantsRemaining),
-            descendants: DescendantState::Surviving { count: 1 },
-            ..
-        }
-    ));
-}
-
-#[test]
 fn valid_event_reordering_and_catalog_contract_work_together() {
     let invocation = inv("inv-reordered-catalog");
     let lib = target_lib("demo", "demo");
@@ -812,11 +583,9 @@ fn valid_event_reordering_and_catalog_contract_work_together() {
     tracker
         .record_supervisor_start(&invocation, &it)
         .expect("it starts");
+    let bound_it = run_clean_bound(&invocation, &it);
     tracker
-        .record_supervisor_terminal(
-            &it,
-            SupervisorTerminal::clean_exit(invocation.clone(), it.clone(), 0),
-        )
+        .record_supervisor_outcome(&it, &bound_it)
         .expect("it supervisor ends first");
     assert_eq!(tracker.phase(&it), Some(TargetPhase::SupervisorFinished));
     tracker
@@ -845,11 +614,9 @@ fn valid_event_reordering_and_catalog_contract_work_together() {
         ))
         .expect("lib harness ends first");
     assert_eq!(tracker.phase(&lib), Some(TargetPhase::HarnessFinished));
+    let bound_lib = run_clean_bound(&invocation, &lib);
     tracker
-        .record_supervisor_terminal(
-            &lib,
-            SupervisorTerminal::clean_exit(invocation.clone(), lib.clone(), 0),
-        )
+        .record_supervisor_outcome(&lib, &bound_lib)
         .expect("lib supervisor completes target");
     assert_eq!(tracker.phase(&lib), Some(TargetPhase::Completed));
 
@@ -1015,29 +782,12 @@ fn consumes_live_supervisor_process_outcome_and_rejects_truncation() {
 
 #[test]
 fn bound_outcome_from_target_a_cannot_prove_target_b_or_another_invocation() {
-    let exe = env::current_exe().expect("current test binary path");
     let inv1 = inv("inv-bound-1");
     let inv2 = inv("inv-bound-2");
     let alpha = target_it("ruvek", "synthetic_fixture_alpha");
     let beta = target_it("ruvek", "synthetic_fixture_beta");
 
-    let mut cmd = Command::new(&exe);
-    cmd.args([
-        "--exact",
-        "synthetic_fixture_alpha",
-        "--nocapture",
-        "--test-threads=1",
-    ])
-    .env_remove(EARLY_EXIT_TEST_ENV);
-    let bound_alpha = run_bound_target(
-        inv1.clone(),
-        alpha.clone(),
-        cmd,
-        &ProcessPolicy::new(),
-        &CancellationToken::new(),
-    )
-    .expect("supervised alpha executes");
-    assert!(bound_alpha.outcome().is_success());
+    let bound_alpha = run_clean_bound(&inv1, &alpha);
 
     // 1. Same bound outcome for `alpha` cannot prove `beta` in the same invocation.
     let mut tracker = CompletionTracker::new(
@@ -1084,7 +834,7 @@ fn bound_outcome_from_target_a_cannot_prove_target_b_or_another_invocation() {
             if expected == inv2 && observed == inv1
     ));
 
-    // 3. Positive control: `bound_alpha` succeeds for its original `(inv1, alpha)`.
+    // 3. Inverse control: `bound_alpha` succeeds for its original `(inv1, alpha)`.
     let mut control = CompletionTracker::new(inv1.clone(), [ExpectedTarget::test(alpha.clone())])
         .expect("control initializes");
     control
@@ -1099,7 +849,7 @@ fn bound_outcome_from_target_a_cannot_prove_target_b_or_another_invocation() {
 }
 
 #[test]
-fn terse_batch_preserves_target_identity_without_names_or_catalog() {
+fn terse_batch_preserves_immutable_target_identity_without_names_or_catalog() {
     let invocation = inv("inv-terse-identity");
     let alpha = target_it("demo", "alpha");
     let beta = target_it("demo", "beta");
@@ -1111,8 +861,8 @@ fn terse_batch_preserves_target_identity_without_names_or_catalog() {
     parser.line("test result: ok. 2 passed; 0 failed; 0 ignored");
     let (alpha_terse_tally, completion) = parser.finish();
     assert_eq!(completion, LibtestCompletion::Complete);
-    assert!(alpha_terse_tally.passed_tests.is_empty());
-    assert_eq!(alpha_terse_tally.batch_targets, [alpha.to_string()]);
+    assert!(alpha_terse_tally.passed_tests().is_empty());
+    assert_eq!(alpha_terse_tally.batch_targets(), [alpha.to_string()]);
 
     // 1. Terse batch from `alpha` cannot certify `beta` even without names or catalog.
     let mut tracker =
@@ -1178,7 +928,9 @@ fn terse_batch_preserves_target_identity_without_names_or_catalog() {
         } if observed_label.is_empty()
     ));
 
-    // 3. Control: terse batch from `alpha` succeeds for `alpha`.
+    // 3. Inverse control: terse batch from `alpha` succeeds for `alpha` and persists batch_target.
+    let dir = TempDir::new("terse-control");
+    let store = ReceiptStore::new(dir.path());
     let mut control =
         CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(alpha.clone())])
             .expect("control initializes");
@@ -1199,18 +951,25 @@ fn terse_batch_preserves_target_identity_without_names_or_catalog() {
     control
         .record_harness_signal(valid)
         .expect("terse batch for matching target succeeds");
+    let bound = run_clean_bound(&invocation, &alpha);
     control
-        .record_supervisor_terminal(
-            &alpha,
-            SupervisorTerminal::clean_exit(invocation.clone(), alpha.clone(), 0),
-        )
-        .expect("terminal succeeds");
-    let receipt = control.finalize().expect("terse control finalizes");
-    assert_eq!(receipt.summary().passed, 2);
+        .record_supervisor_outcome(&alpha, &bound)
+        .expect("bound outcome succeeds");
+    let published = control.commit(&store).expect("terse control commits");
+    assert_eq!(published.summary().passed, 2);
+    assert_eq!(
+        published.targets()[&alpha].batch_targets(),
+        &BTreeSet::from([alpha.to_string()])
+    );
+    let reloaded = ReceiptStore::new(dir.path())
+        .read(&invocation)
+        .expect("reload succeeds")
+        .expect("receipt visible");
+    assert_eq!(reloaded, published);
 }
 
 #[test]
-fn store_rejects_missing_required_artifact_or_passed_lines_with_intact_end() {
+fn store_rejects_missing_required_artifact_passed_or_batch_target_lines_with_intact_end() {
     let dir = TempDir::new("store-required-lines");
     let store = ReceiptStore::new(dir.path());
     let invocation = inv("inv-required-lines");
@@ -1263,7 +1022,19 @@ fn store_rejects_missing_required_artifact_or_passed_lines_with_intact_end() {
         Err(StoreError::CorruptReceipt { detail, .. }) if detail.contains("missing expected test")
     ));
 
-    // 4. Removing the `target_req` line while leaving END and totals intact must fail.
+    // 4. Removing the `batch_target` line while leaving END and totals intact must fail.
+    let without_batch: String = valid
+        .lines()
+        .filter(|line| !line.starts_with("batch_target\t"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(&path, &without_batch).expect("write without batch_target");
+    assert!(matches!(
+        store.read(&invocation),
+        Err(StoreError::CorruptReceipt { detail, .. }) if detail.contains("missing batch_target")
+    ));
+
+    // 5. Removing the `target_req` line while leaving END and totals intact must fail.
     let without_req: String = valid
         .lines()
         .filter(|line| !line.starts_with("target_req\t"))
@@ -1275,7 +1046,7 @@ fn store_rejects_missing_required_artifact_or_passed_lines_with_intact_end() {
         Err(StoreError::CorruptReceipt { detail, .. }) if detail.contains("missing target_req")
     ));
 
-    // 5. Restoring the intact file succeeds.
+    // 6. Inverse control: restoring the intact file succeeds.
     fs::write(&path, &valid).expect("restore valid file");
     assert!(store.read(&invocation).expect("valid read").is_some());
 }
@@ -1311,17 +1082,11 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
             &CancellationToken::new(),
         )
         .expect("supervised real Rust test executes");
-        let stdout = String::from_utf8_lossy(bound.outcome().stdout().bytes());
-        let mut parser = Libtest::new(Verification::Corroborate);
-        parser.enter_target(LibtestTarget::Test(target.to_string()));
-        for line in stdout.lines() {
-            parser.line(line);
-        }
-        let (tally, completion) = parser.finish();
         let sentinel_seen = fs::read_to_string(sentinel_path)
             .map(|text| text.trim() == format!("DONE:{test_name}"))
             .unwrap_or(false);
-        (bound, tally, completion, sentinel_seen)
+        let signal = HarnessSignal::from_bound_libtest(&bound, sentinel_seen);
+        (bound, signal, sentinel_seen)
     };
 
     // 1. Individual uninterrupted controls BEFORE any failure.
@@ -1353,10 +1118,10 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         tracker
             .record_supervisor_start(&invocation, target)
             .expect("start");
-        let (bound, tally, completion, sentinel_seen) =
+        let (bound, signal, sentinel_seen) =
             run_real_rust_test(&invocation, target, test_name, false, &observer, &sentinel);
         assert!(bound.outcome().is_success());
-        assert_eq!(completion, LibtestCompletion::Complete);
+        assert_eq!(signal.libtest_completion(), &LibtestCompletion::Complete);
         assert!(sentinel_seen);
         let observed = fs::read_to_string(&observer).expect("read observer log");
         let events: Vec<&str> = observed.lines().collect();
@@ -1366,14 +1131,7 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         );
 
         tracker
-            .record_harness_signal(HarnessSignal::from_libtest(
-                invocation.clone(),
-                target.clone(),
-                &tally,
-                completion,
-                sentinel_seen,
-                bound.outcome().stdout().truncated(),
-            ))
+            .record_harness_signal(signal)
             .expect("control harness signal succeeds");
         tracker
             .record_supervisor_outcome(target, &bound)
@@ -1423,7 +1181,7 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         tracker
             .record_supervisor_start(&invocation, first.0)
             .expect("first starts");
-        let (bound_first, tally_first, comp_first, seen_first) = run_real_rust_test(
+        let (bound_first, signal_first, seen_first) = run_real_rust_test(
             &invocation,
             first.0,
             first.1,
@@ -1434,14 +1192,7 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         assert!(bound_first.outcome().is_success());
         assert!(!seen_first);
         let err = tracker
-            .record_harness_signal(HarnessSignal::from_libtest(
-                invocation.clone(),
-                first.0.clone(),
-                &tally_first,
-                comp_first,
-                seen_first,
-                bound_first.outcome().stdout().truncated(),
-            ))
+            .record_harness_signal(signal_first)
             .expect_err("early exit without sentinel must be rejected");
         assert!(matches!(err, RejectionReason::PrematureExit { .. }));
         tracker
@@ -1459,7 +1210,7 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         tracker
             .record_supervisor_start(&invocation, second.0)
             .expect("second starts");
-        let (bound_second, tally_second, comp_second, seen_second) = run_real_rust_test(
+        let (bound_second, signal_second, seen_second) = run_real_rust_test(
             &invocation,
             second.0,
             second.1,
@@ -1468,17 +1219,13 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
             &sentinel_second,
         );
         assert!(bound_second.outcome().is_success());
-        assert_eq!(comp_second, LibtestCompletion::Complete);
+        assert_eq!(
+            signal_second.libtest_completion(),
+            &LibtestCompletion::Complete
+        );
         assert!(seen_second);
         tracker
-            .record_harness_signal(HarnessSignal::from_libtest(
-                invocation.clone(),
-                second.0.clone(),
-                &tally_second,
-                comp_second,
-                seen_second,
-                bound_second.outcome().stdout().truncated(),
-            ))
+            .record_harness_signal(signal_second)
             .expect("second harness succeeds");
         tracker
             .record_supervisor_outcome(second.0, &bound_second)
@@ -1536,20 +1283,13 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         tracker
             .record_supervisor_start(&retry, target)
             .expect("retry start");
-        let (bound, tally, completion, seen) =
+        let (bound, signal, seen) =
             run_real_rust_test(&retry, target, test_name, false, &observer, &sentinel);
         assert!(bound.outcome().is_success());
-        assert_eq!(completion, LibtestCompletion::Complete);
+        assert_eq!(signal.libtest_completion(), &LibtestCompletion::Complete);
         assert!(seen);
         tracker
-            .record_harness_signal(HarnessSignal::from_libtest(
-                retry.clone(),
-                target.clone(),
-                &tally,
-                completion,
-                seen,
-                bound.outcome().stdout().truncated(),
-            ))
+            .record_harness_signal(signal)
             .expect("retry harness succeeds");
         tracker
             .record_supervisor_outcome(target, &bound)

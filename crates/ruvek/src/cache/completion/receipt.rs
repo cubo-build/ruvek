@@ -103,12 +103,12 @@ pub struct Tally {
     pub(super) filtered: u64,
     /// Result lines that named the test they report.
     pub(super) named: u64,
-    pub failed_tests: Vec<TestCaseId>,
-    pub passed_tests: Vec<TestCaseId>,
-    pub ignored_tests: Vec<TestCaseId>,
+    pub(super) failed_tests: Vec<TestCaseId>,
+    pub(super) passed_tests: Vec<TestCaseId>,
+    pub(super) ignored_tests: Vec<TestCaseId>,
     /// Target labels observed on completed libtest batches, including terse batches
     /// that emit dots instead of individual test names.
-    pub batch_targets: Vec<String>,
+    pub(super) batch_targets: Vec<String>,
 }
 
 impl Tally {
@@ -218,6 +218,30 @@ impl Tally {
             }
         }
         names
+    }
+
+    /// Passed test cases observed in this tally (immutable view).
+    #[must_use]
+    pub fn passed_tests(&self) -> &[TestCaseId] {
+        &self.passed_tests
+    }
+
+    /// Failed test cases observed in this tally (immutable view).
+    #[must_use]
+    pub fn failed_tests(&self) -> &[TestCaseId] {
+        &self.failed_tests
+    }
+
+    /// Ignored test cases observed in this tally (immutable view).
+    #[must_use]
+    pub fn ignored_tests(&self) -> &[TestCaseId] {
+        &self.ignored_tests
+    }
+
+    /// Originating target labels observed on completed batches (immutable view).
+    #[must_use]
+    pub fn batch_targets(&self) -> &[String] {
+        &self.batch_targets
     }
 
     /// The receipt of this executed run.

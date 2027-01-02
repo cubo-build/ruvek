@@ -539,7 +539,8 @@ fn collect_prefix_identities(
             }
         }
     }
-    Ok((ids, !ids.is_empty()))
+    let complete = !ids.is_empty();
+    Ok((ids, complete))
 }
 
 /// Opens or atomically creates a single-link regular lockfile inside `dir`

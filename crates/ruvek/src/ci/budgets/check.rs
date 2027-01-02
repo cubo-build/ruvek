@@ -305,7 +305,7 @@ impl BudgetChecker {
             );
         }
         if self.policy.require_approval() {
-            self.validate_approval(
+            Self::validate_approval(
                 stage,
                 previous_limit,
                 proposed_limit,
@@ -410,7 +410,6 @@ impl BudgetChecker {
     }
 
     fn validate_approval(
-        &self,
         stage: &BudgetStage,
         previous_limit: Duration,
         proposed_limit: Duration,

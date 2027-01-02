@@ -337,13 +337,11 @@ pub(crate) fn load_lint_catalog(
     runner: &dyn CommandRunner,
 ) -> Result<LintCatalog, String> {
     let exe = driver_executable_name();
-    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|val| {
-            std::env::split_paths(&val)
-                .filter(|dir| dir.join(exe).is_file())
-                .collect()
-        })
-        .unwrap_or_default();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH").map_or_else(Vec::new, |val| {
+        std::env::split_paths(&val)
+            .filter(|dir| dir.join(exe).is_file())
+            .collect()
+    });
     load_lint_catalog_with_paths(root, expected_cargo_clippy_version, &path_dirs, runner)
 }
 

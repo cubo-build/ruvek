@@ -541,7 +541,7 @@ fn external_records_cannot_override_source_or_leak_across_revisions_and_features
     let reasons: Vec<ExternalRejectionReason> = with_records
         .rejected_external()
         .iter()
-        .map(|r| r.reason())
+        .map(ruvek::project::symbols::RejectedExternalRecord::reason)
         .collect();
     assert!(reasons.contains(&ExternalRejectionReason::RevisionMismatch));
     assert!(reasons.contains(&ExternalRejectionReason::FeatureConfigMismatch));
@@ -714,7 +714,7 @@ pub trait Service {
         .gaps()
         .iter()
         .filter(|g| g.kind() == CoverageGapKind::GeneratedDeclarations)
-        .map(|g| g.message())
+        .map(ruvek::project::symbols::CoverageGap::message)
         .collect();
     assert!(gen_gaps.iter().any(|m| m.contains("impl macro invocation")));
     assert!(

@@ -154,6 +154,10 @@ pub(super) fn trace_thread_scope_named_ignored_join(predicate: bool) -> TraceOut
     })
 }
 
+#[expect(
+    clippy::needless_for_each,
+    reason = "fixture intentionally exercises Iterator::for_each callback semantics"
+)]
 pub(super) fn trace_non_empty_for_each(predicate: bool) -> TraceOutcome {
     trace_scenario(predicate, |probe| {
         [1, 2].iter().for_each(|_| {
@@ -162,6 +166,10 @@ pub(super) fn trace_non_empty_for_each(predicate: bool) -> TraceOutcome {
     })
 }
 
+#[expect(
+    clippy::needless_for_each,
+    reason = "fixture intentionally exercises Iterator::for_each callback semantics"
+)]
 pub(super) fn trace_empty_for_each(predicate: bool) -> TraceOutcome {
     trace_scenario(predicate, |probe| {
         let empty: [i32; 0] = [];
@@ -171,6 +179,10 @@ pub(super) fn trace_empty_for_each(predicate: bool) -> TraceOutcome {
     })
 }
 
+#[expect(
+    clippy::needless_for_each,
+    reason = "fixture intentionally exercises Iterator::for_each callback semantics"
+)]
 pub(super) fn trace_runtime_length_for_each(predicate: bool, non_empty: bool) -> TraceOutcome {
     trace_scenario(predicate, |probe| {
         let values: &[i32] = if non_empty { &[1, 2] } else { &[] };

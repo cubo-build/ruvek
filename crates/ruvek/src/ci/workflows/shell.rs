@@ -151,7 +151,7 @@ fn collect_commands(
     let mut stream = tokenize(script).into_iter();
     while let Some(command) = stream.next() {
         match command {
-            ShellCommand::EnterSubshell | ShellCommand::ExitSubshell => continue,
+            ShellCommand::EnterSubshell | ShellCommand::ExitSubshell => {}
             ShellCommand::Heredoc { line_offset, body } => {
                 collect_commands(&body, base_line_offset + line_offset, inline_depth + 1, out)?;
             }
@@ -164,7 +164,6 @@ fn collect_commands(
                 match shell_invocation(&words) {
                     Some(ShellInvocation::NoExec(_)) => {
                         // `bash -n ...` / `sh -n ...` only syntax-checks; do not treat as executed.
-                        continue;
                     }
                     Some(ShellInvocation::Inline(inline_script)) => {
                         out.push(ActiveCommand {

@@ -1055,11 +1055,11 @@ where
     }
 
     Ok(PreparedSwap {
-        locked_target,
         initial_fp,
         tmp_path,
         proposed_fp,
         guard,
+        locked_target,
     })
 }
 

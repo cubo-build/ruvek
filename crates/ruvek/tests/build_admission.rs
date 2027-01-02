@@ -466,9 +466,7 @@ fn negative_over_capacity_and_saturated_queue_reject_excess_work() {
 
     assert!(
         wait_until(Duration::from_secs(5), || {
-            gate.snapshot()
-                .map(|s| s.queued_waiters() == 1)
-                .unwrap_or(false)
+            gate.snapshot().is_ok_and(|s| s.queued_waiters() == 1)
         }),
         "waiter B should enter the bounded queue"
     );
@@ -563,9 +561,7 @@ fn regression_cancel_waiter_and_crash_holder_reclaim_after_ownership_resolved() 
 
     assert!(
         wait_until(Duration::from_secs(5), || {
-            gate.snapshot()
-                .map(|s| s.queued_waiters() == 1)
-                .unwrap_or(false)
+            gate.snapshot().is_ok_and(|s| s.queued_waiters() == 1)
         }),
         "waiting client should be observable in queue before cancellation"
     );
@@ -710,13 +706,11 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
                 .flatten()
                 .filter(|e| e.file_name().to_string_lossy().ends_with(".meta"))
                 .any(|e| {
-                    fs::read_to_string(e.path())
-                        .map(|text| {
-                            text.contains("launch_state=running\n")
-                                && text.contains(&expected_child_pid_line)
-                                && text.contains(&expected_child_pgid_line)
-                        })
-                        .unwrap_or(false)
+                    fs::read_to_string(e.path()).is_ok_and(|text| {
+                        text.contains("launch_state=running\n")
+                            && text.contains(&expected_child_pid_line)
+                            && text.contains(&expected_child_pgid_line)
+                    })
                 })
         }),
         "holder metadata must persist launch_state=running with linked child_pid and child_pgid before crash"
@@ -763,8 +757,7 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
     assert!(
         wait_until(Duration::from_secs(5), || {
             gate.reclaim_stale()
-                .map(|r| r.reclaimed_holders() == 1 || r.unresolved_holders() == 0)
-                .unwrap_or(false)
+                .is_ok_and(|r| r.reclaimed_holders() == 1 || r.unresolved_holders() == 0)
         }),
         "reservation should reclaim once the surviving grandchild exits"
     );

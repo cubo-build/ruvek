@@ -59,8 +59,9 @@ pub(super) fn extract_workspace_context(
     let package_defaults = workspace.get_table("package").cloned();
     let dependency_names = workspace
         .get_table("dependencies")
-        .map(|deps| deps.iter().map(|(name, _)| name.to_owned()).collect())
-        .unwrap_or_default();
+        .map_or_else(BTreeSet::new, |deps| {
+            deps.iter().map(|(name, _)| name.to_owned()).collect()
+        });
 
     Some(WorkspaceContext {
         metadata: WorkspaceMetadata {

@@ -2968,7 +2968,10 @@ fn unprovable_required_rule_fails_explicitly_when_catalog_missing_or_rule_unknow
 fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_formats() {
     // Built-in registry exposes both admitted framework rules in canonical order.
     let registry = RuleRegistry::builtin();
-    let rule_ids: Vec<&str> = registry.rules().map(|desc| desc.id()).collect();
+    let rule_ids: Vec<&str> = registry
+        .rules()
+        .map(crate::check::profiles::RuleDescriptor::id)
+        .collect();
     assert_eq!(
         rule_ids,
         vec![ARCH_LAYER_DIRECTION_ID, TEST_CONDITIONAL_ASSERTION_ID]

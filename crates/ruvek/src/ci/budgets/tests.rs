@@ -151,7 +151,10 @@ jobs:
     assert_eq!(report.outcome(), BudgetOutcome::Violation);
     assert_eq!(report.findings().len(), 1);
     let finding = &report.findings()[0];
-    assert_eq!(finding.stage().map(|s| s.job()), Some("unit"));
+    assert_eq!(
+        finding.stage().map(super::model::BudgetStage::job),
+        Some("unit")
+    );
     assert_eq!(finding.previous_limit(), Some(mins(10)));
     assert_eq!(finding.proposed_limit(), Some(mins(25)));
     assert_eq!(
@@ -457,7 +460,9 @@ jobs:
     assert_eq!(failed.findings()[0].previous_limit(), Some(mins(15)));
     assert_eq!(failed.findings()[0].proposed_limit(), Some(mins(360)));
     assert_eq!(
-        failed.findings()[0].stage().map(|s| s.source()),
+        failed.findings()[0]
+            .stage()
+            .map(super::model::BudgetStage::source),
         Some(&DeadlineSource::PolicyDefault)
     );
 
@@ -644,8 +649,9 @@ jobs:
         report.findings()
     );
     assert!(report.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/reusable.yml"))
-            && f.stage().map(|s| s.job()) == Some("suite")
+        f.stage().map(super::model::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/reusable.yml"))
+            && f.stage().map(super::model::BudgetStage::job) == Some("suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -800,8 +806,9 @@ jobs:
         add_inc.findings()
     );
     assert!(add_inc.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/push.yml"))
-            && f.stage().map(|s| s.job()) == Some("verify/suite")
+        f.stage().map(super::model::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/push.yml"))
+            && f.stage().map(super::model::BudgetStage::job) == Some("verify/suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -826,8 +833,9 @@ jobs:
         rm_inc.findings()
     );
     assert!(rm_inc.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/reusable.yml"))
-            && f.stage().map(|s| s.job()) == Some("suite")
+        f.stage().map(super::model::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/reusable.yml"))
+            && f.stage().map(super::model::BudgetStage::job) == Some("suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -1011,8 +1019,9 @@ jobs:
         swap_b_to_a.findings()
     );
     assert!(swap_b_to_a.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/push.yml"))
-            && f.stage().map(|s| s.job()) == Some("verify/suite")
+        f.stage().map(super::model::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/push.yml"))
+            && f.stage().map(super::model::BudgetStage::job) == Some("verify/suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -1033,8 +1042,9 @@ jobs:
         swap_a_to_b.findings()
     );
     assert!(swap_a_to_b.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/a.yml"))
-            && f.stage().map(|s| s.job()) == Some("suite")
+        f.stage().map(super::model::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/a.yml"))
+            && f.stage().map(super::model::BudgetStage::job) == Some("suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -1306,8 +1316,9 @@ jobs:
         violation.findings()
     );
     assert!(violation.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/push.yml"))
-            && f.stage().map(|s| s.job()) == Some("verify/suite")
+        f.stage().map(super::model::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/push.yml"))
+            && f.stage().map(super::model::BudgetStage::job) == Some("verify/suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)

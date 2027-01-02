@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
 
+#[cfg(feature = "bench")]
+use super::cli_parse::{BenchParseError, ParsedBenchCommand};
 #[cfg(feature = "build")]
 use super::cli_parse::{CargoParseError, ParsedCargoCommand};
 #[cfg(feature = "check")]
@@ -502,6 +504,20 @@ impl CommandInventory {
                 safety: OperationSafety::RequiresOptIn,
                 is_help: false,
             }),
+            #[cfg(feature = "bench")]
+            Ok(ParsedCliCommand::Bench(ParsedBenchCommand::Help)) => Ok(ParsedInvocation {
+                command: CliSubcommand::Bench.as_str().to_owned(),
+                args,
+                safety: OperationSafety::SafeReadOnly,
+                is_help: true,
+            }),
+            #[cfg(feature = "bench")]
+            Ok(ParsedCliCommand::Bench(ParsedBenchCommand::Run(_))) => Ok(ParsedInvocation {
+                command: CliSubcommand::Bench.as_str().to_owned(),
+                args,
+                safety: OperationSafety::RequiresOptIn,
+                is_help: false,
+            }),
             Err(error) => Err(map_cli_parse_error(error, &example)),
         }
     }
@@ -659,6 +675,29 @@ fn map_cli_parse_error(error: CliParseError, example: &str) -> ContractError {
             CargoParseError::UnknownOperation(flag) => ContractError::StaleFlag {
                 command: CliSubcommand::Cargo.as_str().to_owned(),
                 flag,
+                example: example.to_owned(),
+            },
+        },
+        #[cfg(feature = "bench")]
+        CliParseError::Bench(bench_err) => match bench_err {
+            BenchParseError::UnknownFlag(flag) => ContractError::StaleFlag {
+                command: CliSubcommand::Bench.as_str().to_owned(),
+                flag,
+                example: example.to_owned(),
+            },
+            BenchParseError::MissingFlagValue(flag) => ContractError::MissingFlagValue {
+                command: CliSubcommand::Bench.as_str().to_owned(),
+                flag,
+                example: example.to_owned(),
+            },
+            BenchParseError::InvalidFormat(value) => ContractError::InvalidUsage {
+                message: format!(
+                    "unsupported value `{value}` for `--format` (expected `text` or `json`)"
+                ),
+                example: example.to_owned(),
+            },
+            BenchParseError::Usage(message) => ContractError::InvalidUsage {
+                message,
                 example: example.to_owned(),
             },
         },

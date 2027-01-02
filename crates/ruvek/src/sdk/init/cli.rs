@@ -8,6 +8,28 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::{ApplyOutcome, Confirmation, InitError, InitRequest, Module, Preset, plan_init};
+use crate::sdk::contract::FlagSpec;
+
+const FLAG_HELP: &str = "--help";
+const FLAG_CONFIRM: &str = "--confirm";
+const FLAG_PRESET: &str = "--preset";
+const FLAG_MODULE: &str = "--module";
+const FLAG_DISABLE_MODULE: &str = "--disable-module";
+const FLAG_OVERRIDE_PRESET: &str = "--override-preset";
+const FLAG_OVERRIDE_ENABLE: &str = "--override-enable";
+const FLAG_OVERRIDE_DISABLE: &str = "--override-disable";
+
+/// Canonical flag specifications owned directly by the `ruvek init` parser.
+pub(crate) const FLAGS: &[FlagSpec] = &[
+    FlagSpec::value(FLAG_PRESET),
+    FlagSpec::value(FLAG_MODULE),
+    FlagSpec::value(FLAG_DISABLE_MODULE),
+    FlagSpec::value(FLAG_OVERRIDE_PRESET),
+    FlagSpec::value(FLAG_OVERRIDE_ENABLE),
+    FlagSpec::value(FLAG_OVERRIDE_DISABLE),
+    FlagSpec::opt_in_switch(FLAG_CONFIRM),
+    FlagSpec::switch(FLAG_HELP),
+];
 
 /// Usage line for `ruvek init`.
 pub const USAGE: &str = "Usage: ruvek init [DIRECTORY] [--preset recommended|strict|pedantic] [--module <name>] [--disable-module <name>] [--override-preset <preset>] [--override-enable <name>] [--override-disable <name>] [--confirm]";
@@ -143,19 +165,19 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--help") => {
+            Some(FLAG_HELP) => {
                 if any_flag || directory.is_some() || args.next().is_some() {
                     return Err(USAGE.to_owned());
                 }
                 return Ok(Parsed::Help);
             }
-            Some("--confirm") => {
+            Some(FLAG_CONFIRM) => {
                 any_flag = true;
                 confirm = true;
             }
-            Some("--preset") => {
+            Some(FLAG_PRESET) => {
                 any_flag = true;
-                let value = next_str(&mut args, "--preset")?;
+                let value = next_str(&mut args, FLAG_PRESET)?;
                 let preset = value
                     .parse::<Preset>()
                     .map_err(|error| InitError::UnknownPreset(error).to_string())?;
@@ -163,23 +185,23 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String
                     .set_preset(preset)
                     .map_err(|error| error.to_string())?;
             }
-            Some("--module") => {
+            Some(FLAG_MODULE) => {
                 any_flag = true;
-                let module = parse_module_arg(&mut args, "--module")?;
+                let module = parse_module_arg(&mut args, FLAG_MODULE)?;
                 request
                     .set_module(module, true)
                     .map_err(|error| error.to_string())?;
             }
-            Some("--disable-module") => {
+            Some(FLAG_DISABLE_MODULE) => {
                 any_flag = true;
-                let module = parse_module_arg(&mut args, "--disable-module")?;
+                let module = parse_module_arg(&mut args, FLAG_DISABLE_MODULE)?;
                 request
                     .set_module(module, false)
                     .map_err(|error| error.to_string())?;
             }
-            Some("--override-preset") => {
+            Some(FLAG_OVERRIDE_PRESET) => {
                 any_flag = true;
-                let value = next_str(&mut args, "--override-preset")?;
+                let value = next_str(&mut args, FLAG_OVERRIDE_PRESET)?;
                 let preset = value
                     .parse::<Preset>()
                     .map_err(|error| InitError::UnknownPreset(error).to_string())?;
@@ -188,17 +210,17 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Parsed, String
                     .set_preset(preset)
                     .map_err(|error| error.to_string())?;
             }
-            Some("--override-enable") => {
+            Some(FLAG_OVERRIDE_ENABLE) => {
                 any_flag = true;
-                let module = parse_module_arg(&mut args, "--override-enable")?;
+                let module = parse_module_arg(&mut args, FLAG_OVERRIDE_ENABLE)?;
                 request
                     .overrides_mut()
                     .set_module(module, true)
                     .map_err(|error| error.to_string())?;
             }
-            Some("--override-disable") => {
+            Some(FLAG_OVERRIDE_DISABLE) => {
                 any_flag = true;
-                let module = parse_module_arg(&mut args, "--override-disable")?;
+                let module = parse_module_arg(&mut args, FLAG_OVERRIDE_DISABLE)?;
                 request
                     .overrides_mut()
                     .set_module(module, false)

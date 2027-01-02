@@ -7,11 +7,15 @@ use std::ffi::OsString;
 use std::fmt;
 
 #[cfg(feature = "build")]
-use super::cli_parse::{CargoParseError, ParsedCargoCommand, parse_cargo_args};
+use super::cli_parse::{
+    CARGO_FLAGS, CARGO_SUBOPERATIONS, CargoParseError, ParsedCargoCommand, parse_cargo_args,
+};
 #[cfg(feature = "check")]
-use super::cli_parse::{CheckParseError, ParsedCheckCommand, parse_check_args};
+use super::cli_parse::{CHECK_FLAGS, CheckParseError, ParsedCheckCommand, parse_check_args};
 use super::corpus;
-use crate::sdk::init::cli::{ParsedInitAction, parse_invocation_args as parse_init_args};
+use crate::sdk::init::cli::{
+    FLAGS as INIT_FLAGS, ParsedInitAction, parse_invocation_args as parse_init_args,
+};
 
 /// Whether a command invocation is safe to replay automatically or requires explicit opt-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +76,7 @@ pub struct FlagSpec {
 }
 
 impl FlagSpec {
-    const fn switch(name: &'static str) -> Self {
+    pub(crate) const fn switch(name: &'static str) -> Self {
         Self {
             name,
             takes_value: false,
@@ -80,7 +84,7 @@ impl FlagSpec {
         }
     }
 
-    const fn opt_in_switch(name: &'static str) -> Self {
+    pub(crate) const fn opt_in_switch(name: &'static str) -> Self {
         Self {
             name,
             takes_value: false,
@@ -88,7 +92,7 @@ impl FlagSpec {
         }
     }
 
-    const fn value(name: &'static str) -> Self {
+    pub(crate) const fn value(name: &'static str) -> Self {
         Self {
             name,
             takes_value: true,
@@ -332,32 +336,6 @@ impl fmt::Display for ContractError {
 
 impl std::error::Error for ContractError {}
 
-#[cfg(feature = "check")]
-const CHECK_FLAGS: &[FlagSpec] = &[
-    FlagSpec::switch("--json"),
-    FlagSpec::value("--format"),
-    FlagSpec::value("--preset"),
-    FlagSpec::value("--rule"),
-    FlagSpec::switch("--help"),
-];
-
-const INIT_FLAGS: &[FlagSpec] = &[
-    FlagSpec::value("--preset"),
-    FlagSpec::value("--module"),
-    FlagSpec::value("--disable-module"),
-    FlagSpec::value("--override-preset"),
-    FlagSpec::value("--override-enable"),
-    FlagSpec::value("--override-disable"),
-    FlagSpec::opt_in_switch("--confirm"),
-    FlagSpec::switch("--help"),
-];
-
-#[cfg(feature = "build")]
-const CARGO_FLAGS: &[FlagSpec] = &[FlagSpec::switch("--help")];
-
-#[cfg(feature = "build")]
-const CARGO_SUBOPERATIONS: &[&str] = &["check", "c", "test", "t", "build", "b"];
-
 const RETIRED_COMMANDS: &[RetiredCommand] = &[
     RetiredCommand {
         name: "scan",
@@ -560,15 +538,49 @@ impl CommandInventory {
         Ok(parsed)
     }
 
-    /// Verifies that top-level CLI `--help` output mentions every installed command.
+    /// Verifies that CLI `--help` usage lines declare every installed command, its parser-defined
+    /// flags, and its primary sub-operations using structured usage-line parsing.
     ///
     /// # Errors
-    /// Returns [`ContractError::HelpDrift`] when an installed command is absent from help output.
+    /// Returns [`ContractError::HelpDrift`] when an installed command, flag, or sub-operation is
+    /// absent from the parsed `Usage:` declarations.
     pub fn verify_help_text(&self, help_output: &str) -> Result<(), ContractError> {
+        let usage_lines = parse_usage_lines(help_output);
         for spec in &self.commands {
-            let needle = format!("ruvek {}", spec.name());
-            if !help_output.contains(&needle) {
-                return Err(ContractError::HelpDrift { missing: needle });
+            let Some((_, tokens)) = usage_lines.iter().find(|(cmd, _)| cmd == spec.name()) else {
+                return Err(ContractError::HelpDrift {
+                    missing: format!("ruvek {}", spec.name()),
+                });
+            };
+            for flag in spec.flags() {
+                if flag.name() == "--help" {
+                    continue;
+                }
+                let documented = tokens.iter().any(|tok| {
+                    let clean = tok
+                        .trim_start_matches(['[', '('])
+                        .trim_end_matches([']', ')', '|']);
+                    clean == flag.name()
+                });
+                if !documented {
+                    return Err(ContractError::HelpDrift {
+                        missing: format!("ruvek {} {}", spec.name(), flag.name()),
+                    });
+                }
+            }
+            for subop in spec.suboperations() {
+                if subop.len() == 1 {
+                    continue;
+                }
+                let documented = tokens.iter().any(|tok| {
+                    let clean = tok.trim_matches(|ch| matches!(ch, '<' | '>' | '[' | ']'));
+                    clean.split('|').any(|part| part == *subop)
+                });
+                if !documented {
+                    return Err(ContractError::HelpDrift {
+                        missing: format!("ruvek {} {subop}", spec.name()),
+                    });
+                }
             }
         }
         Ok(())
@@ -698,4 +710,28 @@ fn classify_init_parse_error(message: &str, example: &str) -> ContractError {
         message: message.to_owned(),
         example: example.to_owned(),
     }
+}
+
+fn parse_usage_lines(help_output: &str) -> Vec<(String, Vec<String>)> {
+    let mut entries = Vec::new();
+    let mut in_usage_block = false;
+    for raw_line in help_output.lines() {
+        let candidate = if let Some(rest) = raw_line.strip_prefix("Usage:") {
+            in_usage_block = true;
+            rest.trim()
+        } else if in_usage_block && raw_line.starts_with(char::is_whitespace) {
+            raw_line.trim()
+        } else {
+            in_usage_block = false;
+            continue;
+        };
+        let mut words = candidate.split_whitespace();
+        if words.next() == Some("ruvek")
+            && let Some(command) = words.next()
+        {
+            let rest: Vec<String> = words.map(ToOwned::to_owned).collect();
+            entries.push((command.to_owned(), rest));
+        }
+    }
+    entries
 }

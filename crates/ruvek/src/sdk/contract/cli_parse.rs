@@ -8,12 +8,65 @@ use std::ffi::OsStr;
 #[cfg(any(feature = "check", feature = "build"))]
 use std::ffi::OsString;
 
+#[cfg(any(feature = "check", feature = "build"))]
+use super::inventory::FlagSpec;
 #[cfg(feature = "build")]
 use crate::build::cargo::Mode as CargoMode;
 #[cfg(feature = "check")]
 use crate::check::profiles::{InvocationOverrides as RuleInvocationOverrides, RuleState};
 #[cfg(feature = "check")]
 use crate::sdk::init::{InvocationOverrides as ConfigInvocationOverrides, Preset};
+
+#[cfg(feature = "check")]
+const CHECK_FLAG_JSON: &str = "--json";
+#[cfg(feature = "check")]
+const CHECK_FLAG_FORMAT: &str = "--format";
+#[cfg(feature = "check")]
+const CHECK_FLAG_PRESET: &str = "--preset";
+#[cfg(feature = "check")]
+const CHECK_FLAG_RULE: &str = "--rule";
+#[cfg(feature = "check")]
+const CHECK_FLAG_HELP: &str = "--help";
+
+/// Canonical flag specifications owned directly by the `ruvek check` parser.
+#[cfg(feature = "check")]
+pub(super) const CHECK_FLAGS: &[FlagSpec] = &[
+    FlagSpec::switch(CHECK_FLAG_JSON),
+    FlagSpec::value(CHECK_FLAG_FORMAT),
+    FlagSpec::value(CHECK_FLAG_PRESET),
+    FlagSpec::value(CHECK_FLAG_RULE),
+    FlagSpec::switch(CHECK_FLAG_HELP),
+];
+
+#[cfg(feature = "build")]
+const CARGO_FLAG_HELP: &str = "--help";
+#[cfg(feature = "build")]
+const CARGO_OP_CHECK: &str = "check";
+#[cfg(feature = "build")]
+const CARGO_OP_CHECK_SHORT: &str = "c";
+#[cfg(feature = "build")]
+const CARGO_OP_TEST: &str = "test";
+#[cfg(feature = "build")]
+const CARGO_OP_TEST_SHORT: &str = "t";
+#[cfg(feature = "build")]
+const CARGO_OP_BUILD: &str = "build";
+#[cfg(feature = "build")]
+const CARGO_OP_BUILD_SHORT: &str = "b";
+
+/// Canonical flag specifications owned directly by the `ruvek cargo` parser.
+#[cfg(feature = "build")]
+pub(super) const CARGO_FLAGS: &[FlagSpec] = &[FlagSpec::switch(CARGO_FLAG_HELP)];
+
+/// Canonical sub-operations owned directly by the `ruvek cargo` parser.
+#[cfg(feature = "build")]
+pub(super) const CARGO_SUBOPERATIONS: &[&str] = &[
+    CARGO_OP_CHECK,
+    CARGO_OP_CHECK_SHORT,
+    CARGO_OP_TEST,
+    CARGO_OP_TEST_SHORT,
+    CARGO_OP_BUILD,
+    CARGO_OP_BUILD_SHORT,
+];
 
 /// Output format selected for `ruvek check`.
 #[cfg(feature = "check")]
@@ -103,7 +156,7 @@ where
     I: IntoIterator<Item = OsString>,
 {
     let mut args = args.into_iter().peekable();
-    if args.peek().is_some_and(|arg| arg == "--help") {
+    if args.peek().is_some_and(|arg| arg == CHECK_FLAG_HELP) {
         args.next();
         return if args.next().is_none() {
             Ok(ParsedCheckCommand::Help)
@@ -119,11 +172,11 @@ where
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--json") if format.is_none() => format = Some(CheckFormat::Json),
-            Some("--format") if format.is_none() => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| CheckParseError::MissingFlagValue("--format".to_owned()))?;
+            Some(CHECK_FLAG_JSON) if format.is_none() => format = Some(CheckFormat::Json),
+            Some(CHECK_FLAG_FORMAT) if format.is_none() => {
+                let raw = args.next().ok_or_else(|| {
+                    CheckParseError::MissingFlagValue(CHECK_FLAG_FORMAT.to_owned())
+                })?;
                 let value = raw.to_str().ok_or(CheckParseError::Usage)?;
                 format = Some(match value {
                     "text" => CheckFormat::Text,
@@ -131,10 +184,10 @@ where
                     other => return Err(CheckParseError::InvalidFormat(other.to_owned())),
                 });
             }
-            Some("--preset") => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| CheckParseError::MissingFlagValue("--preset".to_owned()))?;
+            Some(CHECK_FLAG_PRESET) => {
+                let raw = args.next().ok_or_else(|| {
+                    CheckParseError::MissingFlagValue(CHECK_FLAG_PRESET.to_owned())
+                })?;
                 let text = raw.to_str().ok_or(CheckParseError::Usage)?;
                 let preset = text
                     .parse::<Preset>()
@@ -143,10 +196,10 @@ where
                     .set_preset(preset)
                     .map_err(|error| CheckParseError::Message(error.to_string()))?;
             }
-            Some("--rule") => {
+            Some(CHECK_FLAG_RULE) => {
                 let raw = args
                     .next()
-                    .ok_or_else(|| CheckParseError::MissingFlagValue("--rule".to_owned()))?;
+                    .ok_or_else(|| CheckParseError::MissingFlagValue(CHECK_FLAG_RULE.to_owned()))?;
                 let text = raw.to_str().ok_or(CheckParseError::Usage)?;
                 let (id, raw_state) = text.split_once('=').ok_or_else(|| {
                     CheckParseError::Message(format!(
@@ -170,7 +223,9 @@ where
                 }
                 break;
             }
-            Some("--json" | "--format" | "--help" | "--") => return Err(CheckParseError::Usage),
+            Some(CHECK_FLAG_JSON | CHECK_FLAG_FORMAT | CHECK_FLAG_HELP | "--") => {
+                return Err(CheckParseError::Usage);
+            }
             Some(flag) if flag.starts_with('-') && flag != "-" => {
                 return Err(CheckParseError::UnknownFlag(flag.to_owned()));
             }
@@ -232,23 +287,25 @@ where
         return Err(CargoParseError::MissingOperation);
     };
     match operation.to_str() {
-        Some("check" | "c") => Ok(ParsedCargoCommand::Run {
+        Some(CARGO_OP_CHECK | CARGO_OP_CHECK_SHORT) => Ok(ParsedCargoCommand::Run {
             mode: CargoMode::Check,
             passthrough_args: args.collect(),
         }),
-        Some("test" | "t") => Ok(ParsedCargoCommand::Run {
+        Some(CARGO_OP_TEST | CARGO_OP_TEST_SHORT) => Ok(ParsedCargoCommand::Run {
             mode: CargoMode::Test,
             passthrough_args: args.collect(),
         }),
-        Some("build" | "b") => Ok(ParsedCargoCommand::Run {
+        Some(CARGO_OP_BUILD | CARGO_OP_BUILD_SHORT) => Ok(ParsedCargoCommand::Run {
             mode: CargoMode::Build,
             passthrough_args: args.collect(),
         }),
-        Some("--help") => {
+        Some(CARGO_FLAG_HELP) => {
             if args.next().is_none() {
                 Ok(ParsedCargoCommand::Help)
             } else {
-                Err(CargoParseError::UnknownOperation("--help".to_owned()))
+                Err(CargoParseError::UnknownOperation(
+                    CARGO_FLAG_HELP.to_owned(),
+                ))
             }
         }
         Some(other) => Err(CargoParseError::UnknownOperation(other.to_owned())),

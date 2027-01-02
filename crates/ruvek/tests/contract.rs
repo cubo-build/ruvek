@@ -264,42 +264,110 @@ fn negative_cases_reject_stale_flags_and_incompatible_report_versions() {
 #[test]
 fn migrated_reports_must_preserve_scope_findings_and_completion() {
     let previous_v0 = concat!(
-        r#"{"schema_version":0,"scope":".","revision":"unavailable","#,
-        r#""tool":{"name":"ruvek","version":"0.1.0"},"outcome":"violation","complete":true,"#,
-        r#""coverage":{"selected":1,"examined":1,"read_errors":0,"parse_errors":0,"discovery_errors":0},"#,
-        r#""diagnostics":[{"id":"test-conditional-assertion","rule":"test-conditional-assertion","#,
-        r#""status":"violation","message":"test can pass without running an assertion","#,
-        r#""action":"Verify an outcome on every successful path.","error_category":null,"#,
-        r#""location":{"path":"src/lib.rs","position":{"line":3,"column":4,"byte_start":12,"byte_end":30}},"#,
-        r#""excerpt":{"text":"fn conditional_bypass() {","column":1,"truncated":false}}]}"#
+        "{",
+        "\"format_version\":0,",
+        "\"root\":\"crates/sample\",",
+        "\"commit\":null,",
+        "\"runner\":{\"name\":\"ruvek\",\"version\":\"0.0.9\"},",
+        "\"status\":\"failed\",",
+        "\"completed\":true,",
+        "\"files\":{\"total\":2,\"checked\":2,\"read_failures\":0,\"parse_failures\":0,\"walk_failures\":0},",
+        "\"findings\":[{",
+        "\"code\":\"test-conditional-assertion\",",
+        "\"rule_id\":\"test-conditional-assertion\",",
+        "\"kind\":\"violation\",",
+        "\"summary\":\"test can pass without running an assertion\",",
+        "\"hint\":\"Verify an outcome on every successful path.\",",
+        "\"error_kind\":null,",
+        "\"file\":\"src/lib.rs\",",
+        "\"span\":{\"line\":3,\"column\":4,\"start\":12,\"end\":30},",
+        "\"snippet\":{\"line_text\":\"fn conditional_bypass() {\",\"start_col\":1,\"clipped\":false}",
+        "}],",
+        "\"profile\":{\"name\":\"strict\",\"enabled\":true,\"active_rules\":[\"test-conditional-assertion\"],\"disabled_rules\":[]}",
+        "}",
     );
-    let migrated_v1 = previous_v0.replace("\"schema_version\":0", "\"schema_version\":1");
 
-    let comparison = verify_migrated_report(previous_v0, &migrated_v1, "v0->v1 fixture").unwrap();
+    let migrated = migrate_report_str(previous_v0).unwrap();
+    assert_eq!(migrated.source_version(), ReportSchemaVersion::V0);
+    assert_eq!(migrated.target_version(), ReportSchemaVersion::V1);
+    assert!(migrated.changed());
+    let migrated_v1 = migrated.rendered_json();
+
+    // Real v0 (`format_version: 0`) and migrated v1 (`schema_version: 1`) pass `verify_migrated_report`.
+    let comparison = verify_migrated_report(previous_v0, migrated_v1, "v0->v1 fixture").unwrap();
     assert_eq!(comparison.previous_version(), 0);
     assert_eq!(comparison.migrated_version(), 1);
-    assert_eq!(comparison.scope(), ".");
+    assert_eq!(comparison.scope(), "crates/sample");
     assert!(comparison.is_complete());
     assert_eq!(comparison.finding_count(), 1);
 
-    // Negative: dropping a finding during migration fails closed.
-    let dropped_finding = concat!(
-        r#"{"schema_version":1,"scope":".","revision":"unavailable","#,
-        r#""tool":{"name":"ruvek","version":"0.1.0"},"outcome":"violation","complete":true,"#,
-        r#""coverage":{"selected":1,"examined":1,"read_errors":0,"parse_errors":0,"discovery_errors":0},"#,
-        r#""diagnostics":[]}"#
-    );
-    let err = verify_migrated_report(previous_v0, dropped_finding, "lossy migration").unwrap_err();
-    assert!(matches!(err, ContractError::MigrationDrift { .. }), "{err}");
-
-    // Negative: flipping completion during migration fails closed.
-    let flipped_complete = migrated_v1.replace("\"complete\":true", "\"complete\":false");
+    // Negative: unknown schema version with v1 format fails closed with UnsupportedReportVersion.
+    let unknown_v1_format = migrated_v1.replace("\"schema_version\":1", "\"schema_version\":99");
     let err =
-        verify_migrated_report(previous_v0, &flipped_complete, "completion drift").unwrap_err();
-    assert!(matches!(err, ContractError::MigrationDrift { .. }), "{err}");
+        verify_migrated_report(&unknown_v1_format, migrated_v1, "unknown v1 format").unwrap_err();
+    assert_eq!(
+        err,
+        ContractError::UnsupportedReportVersion {
+            found: 99,
+            expected: CURRENT_CHECK_SCHEMA_VERSION,
+            example: "unknown v1 format".to_owned(),
+        }
+    );
 
-    // Negative: losing or altering position, message, action, error_category, or excerpt fails closed.
+    // Negative: losing or altering scope, revision, tool, coverage, policy, completion, or findings fails closed.
     for (label, mutated) in [
+        (
+            "scope drift",
+            migrated_v1.replace("\"scope\":\"crates/sample\"", "\"scope\":\".\""),
+        ),
+        (
+            "revision drift",
+            migrated_v1.replace("\"revision\":\"unavailable\"", "\"revision\":\"deadbeef\""),
+        ),
+        (
+            "tool name drift",
+            migrated_v1.replace("\"name\":\"ruvek\"", "\"name\":\"other\""),
+        ),
+        (
+            "tool version drift",
+            migrated_v1.replace("\"version\":\"0.0.9\"", "\"version\":\"9.9.9\""),
+        ),
+        (
+            "coverage drift",
+            migrated_v1.replace("\"selected\":2,\"examined\":2", "\"selected\":3,\"examined\":3"),
+        ),
+        (
+            "policy loss",
+            migrated_v1.replace(
+                ",\"policy\":{\"preset\":\"strict\",\"check_module\":true,\"blocking\":[\"test-conditional-assertion\"],\"off\":[]}",
+                "",
+            ),
+        ),
+        (
+            "policy preset drift",
+            migrated_v1.replace("\"preset\":\"strict\"", "\"preset\":\"recommended\""),
+        ),
+        (
+            "completion and outcome drift",
+            migrated_v1
+                .replace(
+                    "\"outcome\":\"violation\",\"complete\":true,\"coverage\":{\"selected\":2,\"examined\":2,\"read_errors\":0,\"parse_errors\":0,\"discovery_errors\":0}",
+                    "\"outcome\":\"incomplete\",\"complete\":false,\"coverage\":{\"selected\":2,\"examined\":1,\"read_errors\":0,\"parse_errors\":1,\"discovery_errors\":0}",
+                )
+                .replace(
+                    "\"status\":\"violation\",\"message\":\"test can pass without running an assertion\",\"action\":\"Verify an outcome on every successful path.\",\"error_category\":null",
+                    "\"status\":\"incomplete\",\"message\":\"test can pass without running an assertion\",\"action\":\"Verify an outcome on every successful path.\",\"error_category\":\"parse\"",
+                ),
+        ),
+        (
+            "dropped finding",
+            migrated_v1
+                .replace("\"outcome\":\"violation\"", "\"outcome\":\"passed\"")
+                .replace(
+                    r#""diagnostics":[{"id":"test-conditional-assertion","rule":"test-conditional-assertion","status":"violation","message":"test can pass without running an assertion","action":"Verify an outcome on every successful path.","error_category":null,"location":{"path":"src/lib.rs","position":{"line":3,"column":4,"byte_start":12,"byte_end":30}},"excerpt":{"text":"fn conditional_bypass() {","column":1,"truncated":false}}]"#,
+                    r#""diagnostics":[]"#,
+                ),
+        ),
         (
             "position drift",
             migrated_v1.replace("\"line\":3", "\"line\":9"),
@@ -317,10 +385,6 @@ fn migrated_reports_must_preserve_scope_findings_and_completion() {
                 "Verify an outcome on every successful path.",
                 "altered action",
             ),
-        ),
-        (
-            "category drift",
-            migrated_v1.replace("\"error_category\":null", "\"error_category\":\"parse\""),
         ),
         (
             "excerpt loss",
@@ -366,6 +430,15 @@ fn previous_report_migrates_through_sdk_upgrade_and_preserves_contract() {
     assert_eq!(migrated.source_version(), ReportSchemaVersion::V0);
     assert_eq!(migrated.target_version(), ReportSchemaVersion::V1);
     assert!(migrated.changed());
+
+    let comparison =
+        verify_migrated_report(v0_violation, migrated.rendered_json(), "v0 violation -> v1")
+            .unwrap();
+    assert_eq!(comparison.previous_version(), 0);
+    assert_eq!(comparison.migrated_version(), 1);
+    assert_eq!(comparison.scope(), "crates/sample");
+    assert!(comparison.is_complete());
+    assert_eq!(comparison.finding_count(), 1);
 
     let parsed = parse_check_report_json(migrated.rendered_json(), "v0 violation -> v1").unwrap();
     assert_eq!(
@@ -422,6 +495,17 @@ fn previous_report_migrates_through_sdk_upgrade_and_preserves_contract() {
     );
 
     let migrated_inc = migrate_report_str(v0_incomplete).unwrap();
+    let inc_cmp = verify_migrated_report(
+        v0_incomplete,
+        migrated_inc.rendered_json(),
+        "v0 incomplete -> v1",
+    )
+    .unwrap();
+    assert_eq!(inc_cmp.previous_version(), 0);
+    assert_eq!(inc_cmp.migrated_version(), 1);
+    assert!(!inc_cmp.is_complete());
+    assert_eq!(inc_cmp.finding_count(), 1);
+
     let parsed_inc =
         parse_check_report_json(migrated_inc.rendered_json(), "v0 incomplete -> v1").unwrap();
     assert_eq!(parsed_inc.scope(), ".");
@@ -549,6 +633,17 @@ fn control_clean_and_violating_examples_agree_across_cli_and_sdk() {
     assert_eq!(help.status.code(), Some(0));
     let help_text = String::from_utf8(help.stdout).unwrap();
     inventory.verify_help_text(&help_text).unwrap();
+
+    // Negative: help text mentioning commands only in prose or missing a parser flag fails closed.
+    assert!(matches!(
+        inventory.verify_help_text("Run ruvek check and ruvek init for help.\n"),
+        Err(ContractError::HelpDrift { .. })
+    ));
+    let missing_flag_help = help_text.replace("--confirm", "");
+    assert!(matches!(
+        inventory.verify_help_text(&missing_flag_help),
+        Err(ContractError::HelpDrift { .. })
+    ));
 
     // 1. Clean example agrees across CLI and SDK.
     let clean = TempFixture::new("clean");

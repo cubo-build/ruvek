@@ -4,6 +4,7 @@
 //! Versioned JSON report contract parsing and migration preservation checks.
 
 use super::inventory::ContractError;
+use crate::sdk::upgrade::{ReportSchemaVersion, UpgradeError, migrate_report_str};
 
 /// Current check report JSON schema version expected by the installed interface.
 pub const CURRENT_CHECK_SCHEMA_VERSION: u32 = 1;
@@ -303,70 +304,140 @@ pub fn parse_check_report_json(json: &str, example: &str) -> Result<ReportSummar
     Ok(summary)
 }
 
-/// Verifies that a migrated report (current schema version) preserves `scope`, findings
-/// (including positions, messages, actions, error categories, and excerpts), and `complete`
-/// from a previous-version report fixture.
+/// Verifies that a migrated report (current schema version) preserves `scope`, `revision`,
+/// `tool`, `outcome`, `complete`, `coverage`, findings (including positions, messages, actions,
+/// error categories, and excerpts), and `policy` from a previous-version report fixture.
 ///
-/// Pair this check with [`crate::sdk::upgrade::migrate_report_str`] when upgrading legacy
-/// synthetic v0 report fixtures to documented schema v1 JSON.
+/// Both inputs are normalized through [`crate::sdk::upgrade::migrate_report_str`], so real
+/// legacy `format_version: 0` fixtures and current `schema_version: 1` reports are validated
+/// against the same versioned contract while unknown versions fail closed.
 ///
 /// # Errors
 /// Returns [`ContractError::InvalidReportJson`], [`ContractError::UnsupportedReportVersion`], or
-/// [`ContractError::MigrationDrift`] if either report is invalid or any invariant was not
-/// preserved.
+/// [`ContractError::MigrationDrift`] if either report is invalid, uses an unsupported version,
+/// or loses any preserved evidence across migration.
 pub fn verify_migrated_report(
     previous_json: &str,
     migrated_json: &str,
     example: &str,
 ) -> Result<MigrationComparison, ContractError> {
-    let previous = parse_report_summary_any_version(previous_json, example)?;
-    let migrated = parse_check_report_json(migrated_json, example)?;
+    let previous =
+        migrate_report_str(previous_json).map_err(|error| map_upgrade_error(error, example))?;
 
-    if previous.scope != migrated.scope {
+    // Enforce strict RFC 8259 JSON and `schema_version == 1` on the migrated target report.
+    let _ = parse_check_report_json(migrated_json, example)?;
+    let migrated =
+        migrate_report_str(migrated_json).map_err(|error| map_upgrade_error(error, example))?;
+    if migrated.source_version() != ReportSchemaVersion::V1 {
+        return Err(ContractError::UnsupportedReportVersion {
+            found: u64::from(migrated.source_version().as_u32()),
+            expected: CURRENT_CHECK_SCHEMA_VERSION,
+            example: example.to_owned(),
+        });
+    }
+
+    let prev = previous.summary();
+    let curr = migrated.summary();
+
+    if prev.scope() != curr.scope() {
         return Err(ContractError::MigrationDrift {
             reason: format!(
                 "scope changed from `{}` to `{}`",
-                previous.scope, migrated.scope
+                prev.scope(),
+                curr.scope()
             ),
             example: example.to_owned(),
         });
     }
-    if previous.complete != migrated.complete {
+    if prev.revision() != curr.revision() {
         return Err(ContractError::MigrationDrift {
             reason: format!(
-                "completion changed from `{}` to `{}`",
-                previous.complete, migrated.complete
+                "revision changed from `{}` to `{}`",
+                prev.revision(),
+                curr.revision()
             ),
             example: example.to_owned(),
         });
     }
-    if previous.outcome != migrated.outcome {
+    if prev.tool_name() != curr.tool_name() || prev.tool_version() != curr.tool_version() {
+        return Err(ContractError::MigrationDrift {
+            reason: format!(
+                "tool metadata changed from `{} {}` to `{} {}`",
+                prev.tool_name(),
+                prev.tool_version(),
+                curr.tool_name(),
+                curr.tool_version()
+            ),
+            example: example.to_owned(),
+        });
+    }
+    if prev.outcome() != curr.outcome() {
         return Err(ContractError::MigrationDrift {
             reason: format!(
                 "outcome changed from `{}` to `{}`",
-                previous.outcome, migrated.outcome
+                prev.outcome(),
+                curr.outcome()
             ),
             example: example.to_owned(),
         });
     }
-    if previous.diagnostics != migrated.diagnostics {
+    if prev.is_complete() != curr.is_complete() {
+        return Err(ContractError::MigrationDrift {
+            reason: format!(
+                "completion changed from `{}` to `{}`",
+                prev.is_complete(),
+                curr.is_complete()
+            ),
+            example: example.to_owned(),
+        });
+    }
+    if prev.coverage() != curr.coverage() {
+        return Err(ContractError::MigrationDrift {
+            reason: "coverage counts differed after migration".to_owned(),
+            example: example.to_owned(),
+        });
+    }
+    if prev.findings() != curr.findings() {
         return Err(ContractError::MigrationDrift {
             reason: format!(
                 "diagnostic evidence differed after migration ({} before vs {} after)",
-                previous.diagnostics.len(),
-                migrated.diagnostics.len()
+                prev.findings().len(),
+                curr.findings().len()
             ),
+            example: example.to_owned(),
+        });
+    }
+    if prev.policy() != curr.policy() {
+        return Err(ContractError::MigrationDrift {
+            reason: "policy metadata differed or was lost after migration".to_owned(),
             example: example.to_owned(),
         });
     }
 
     Ok(MigrationComparison {
-        previous_version: previous.schema_version,
-        migrated_version: migrated.schema_version,
-        scope: migrated.scope,
-        complete: migrated.complete,
-        finding_count: migrated.diagnostics.len(),
+        previous_version: u64::from(previous.source_version().as_u32()),
+        migrated_version: u64::from(migrated.target_version().as_u32()),
+        scope: curr.scope().to_owned(),
+        complete: curr.is_complete(),
+        finding_count: curr.findings().len(),
     })
+}
+
+fn map_upgrade_error(error: UpgradeError, example: &str) -> ContractError {
+    match error {
+        UpgradeError::UnknownVersion {
+            found: Some(version),
+            ..
+        } => ContractError::UnsupportedReportVersion {
+            found: version,
+            expected: CURRENT_CHECK_SCHEMA_VERSION,
+            example: example.to_owned(),
+        },
+        other => ContractError::InvalidReportJson {
+            reason: other.to_string(),
+            example: example.to_owned(),
+        },
+    }
 }
 
 fn parse_report_summary_any_version(

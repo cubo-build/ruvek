@@ -201,23 +201,38 @@ jobs:
     input
         .scripts
         .insert(PathBuf::from("scripts/build-wrapper.sh"), script.to_owned());
-    input.invocations.push(if drifted {
-        record(
+    // Keep captured invocation fixed across both variants so only the wrapper body varies.
+    input.invocations.push(record(
+        "verify",
+        None,
+        "wrapped-build",
+        &["ruvek", "build", "--workspace", "--locked"],
+        true,
+    ));
+    input
+}
+
+fn scenario_opaque_wrapper(with_evidence: bool) -> AuditInput {
+    let mut input = input_with_workflow(
+        r#"name: Opaque Wrapper
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - id: call-opaque
+        run: ./tools/custom-wrapper --check
+"#,
+    );
+    if with_evidence {
+        input.invocations.push(record(
             "verify",
             None,
-            "wrapped-build",
-            &["cargo", "test", "--workspace", "--locked"],
-            false,
-        )
-    } else {
-        record(
-            "verify",
-            None,
-            "wrapped-build",
-            &["ruvek", "build", "--workspace", "--locked"],
+            "call-opaque",
+            &["ruvek", "build", "--workspace"],
             true,
-        )
-    });
+        ));
+    }
     input
 }
 
@@ -468,33 +483,29 @@ fn factor_project_wrapper_clean_and_drift() {
         StepVerdict::Deviation { source, .. } if source.contains("scripts/build-wrapper.sh")
     ));
 
-    // Opaque wrapper without evidence fails closed as Unknown; with routed evidence reconciles.
-    let mut opaque = input_with_workflow(
-        r#"name: Opaque Wrapper
-on: [push]
-jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - id: call-opaque
-        run: ./tools/custom-wrapper --check
-"#,
-    );
-    let opaque_no_ev = run_audit(&opaque, Strategy::CandidateReconciled, &limits);
-    assert_eq!(opaque_no_ev.unknowns, 1);
-    assert!(!opaque_no_ev.full_coverage);
+    // Opaque wrapper compared against control: Control reports false green without evidence,
+    // while Candidate fails closed as Unknown until conclusive routed evidence is supplied.
+    let opaque_no_ev_input = scenario_opaque_wrapper(false);
+    let opaque_ctrl_no_ev = run_audit(&opaque_no_ev_input, Strategy::ControlSurface, &limits);
+    let opaque_cand_no_ev = run_audit(&opaque_no_ev_input, Strategy::CandidateReconciled, &limits);
+    assert_eq!(opaque_ctrl_no_ev.unknowns, 0);
+    assert_eq!(opaque_ctrl_no_ev.deviations, 0);
+    assert!(opaque_ctrl_no_ev.full_coverage);
+    assert_eq!(opaque_cand_no_ev.unknowns, 1);
+    assert!(!opaque_cand_no_ev.full_coverage);
 
-    opaque.invocations.push(record(
-        "verify",
-        None,
-        "call-opaque",
-        &["ruvek", "build", "--workspace"],
-        true,
-    ));
-    let opaque_with_ev = run_audit(&opaque, Strategy::CandidateReconciled, &limits);
-    assert_eq!(opaque_with_ev.unknowns, 0);
-    assert_eq!(opaque_with_ev.routed, 1);
-    assert!(opaque_with_ev.full_coverage);
+    let opaque_with_ev_input = scenario_opaque_wrapper(true);
+    let opaque_ctrl_with_ev = run_audit(&opaque_with_ev_input, Strategy::ControlSurface, &limits);
+    let opaque_cand_with_ev = run_audit(
+        &opaque_with_ev_input,
+        Strategy::CandidateReconciled,
+        &limits,
+    );
+    assert_eq!(opaque_ctrl_with_ev.routed, 0);
+    assert_eq!(opaque_ctrl_with_ev.unrelated, 1);
+    assert_eq!(opaque_cand_with_ev.unknowns, 0);
+    assert_eq!(opaque_cand_with_ev.routed, 1);
+    assert!(opaque_cand_with_ev.full_coverage);
 }
 
 #[test]
@@ -563,6 +574,40 @@ fn factor_dynamic_matrix_requires_evidence() {
     let cand_dev = run_audit(&unrouted_ev, Strategy::CandidateReconciled, &limits);
     assert_eq!(cand_dev.deviations, 1);
     assert!(!cand_dev.full_coverage);
+
+    // Per-cell isolation: routed evidence in `crate=core` cannot mask an opaque `cargo xtask`
+    // invocation in `crate=cli`, and an invocation missing `matrix_cell` stays Unknown.
+    let mut mixed = scenario_dynamic_matrix(Some(true));
+    mixed.invocations.push(record(
+        "dynamic-build",
+        Some("crate=cli"),
+        "compile",
+        &["cargo", "xtask", "package"],
+        false,
+    ));
+    mixed.invocations.push(record(
+        "dynamic-build",
+        None,
+        "compile",
+        &["ruvek", "build", "--package", "orphan"],
+        true,
+    ));
+    let cand_mixed = run_audit(&mixed, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cand_mixed.routed, 1);
+    assert_eq!(cand_mixed.unknowns, 2);
+    assert!(!cand_mixed.full_coverage);
+    assert_eq!(
+        cand_mixed
+            .find_cell_step("dynamic-build", Some("crate=core"), "compile")
+            .map(|s| &s.verdict),
+        Some(&StepVerdict::Routed)
+    );
+    assert!(matches!(
+        cand_mixed
+            .find_cell_step("dynamic-build", Some("crate=cli"), "compile")
+            .map(|s| &s.verdict),
+        Some(StepVerdict::Unknown { .. })
+    ));
 }
 
 #[test]
@@ -588,6 +633,59 @@ fn factor_unknown_commands_require_evidence() {
     assert_eq!(cand_partial.routed, 1);
     assert_eq!(cand_partial.unknowns, 2);
     assert!(!cand_partial.full_coverage);
+
+    // Capturing the opaque `cargo xtask package` call itself (via_route: false) is NOT
+    // conclusive routing evidence and must preserve Unknown rather than becoming Unrelated/Routed.
+    let mut self_xtask = scenario_unknown_commands(false);
+    self_xtask.invocations.push(record(
+        "opaque",
+        None,
+        "xtask-step",
+        &["cargo", "xtask", "package"],
+        false,
+    ));
+    let cand_self = run_audit(&self_xtask, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cand_self.routed, 0);
+    assert_eq!(cand_self.unknowns, 3);
+    assert!(!cand_self.full_coverage);
+
+    // Two unknown commands in one step require conclusive evidence per unknown command;
+    // a single routed record cannot clear both.
+    let mut multi_unknown = input_with_workflow(
+        r#"name: Multi Unknown
+on: [push]
+jobs:
+  opaque:
+    runs-on: ubuntu-latest
+    steps:
+      - id: two-unknowns
+        run: |
+          cargo xtask package
+          $CUSTOM_BUILD test --locked
+"#,
+    );
+    multi_unknown.invocations.push(record(
+        "opaque",
+        None,
+        "two-unknowns",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let cand_multi_one = run_audit(&multi_unknown, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cand_multi_one.unknowns, 1);
+    assert!(!cand_multi_one.full_coverage);
+
+    multi_unknown.invocations.push(record(
+        "opaque",
+        None,
+        "two-unknowns",
+        &["ruvek", "build", "test", "--locked"],
+        true,
+    ));
+    let cand_multi_two = run_audit(&multi_unknown, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cand_multi_two.unknowns, 0);
+    assert_eq!(cand_multi_two.routed, 1);
+    assert!(cand_multi_two.full_coverage);
 }
 
 #[test]
@@ -742,6 +840,8 @@ fn observed_comparison_summary() {
         ("matrix-override-dev", scenario_matrix_override_deviation()),
         ("wrapper-routed", scenario_project_wrapper(false)),
         ("wrapper-drift", scenario_project_wrapper(true)),
+        ("opaque-wrapper-no-ev", scenario_opaque_wrapper(false)),
+        ("opaque-wrapper-routed", scenario_opaque_wrapper(true)),
         ("nested-script+noexec", scenario_nested_script_and_noexec()),
         ("dynamic-matrix-no-ev", scenario_dynamic_matrix(None)),
         ("dynamic-matrix-routed", scenario_dynamic_matrix(Some(true))),

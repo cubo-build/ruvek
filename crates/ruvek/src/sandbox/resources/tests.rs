@@ -1115,6 +1115,10 @@ fn distinguishes_missing_path_and_non_executable_pre_spawn_from_post_spawn() {
         },
     );
     assert_eq!(unlinked_post.status(), RunStatus::CleanupIncomplete);
+    assert_eq!(
+        unlinked_post.descendant_state(),
+        Some(DescendantState::Unknown)
+    );
     let unlinked_recovery = unlinked_post.recovery().expect("unlinked recovery");
     assert_eq!(unlinked_recovery.observed_pid(), None);
     assert_eq!(

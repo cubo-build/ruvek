@@ -47,6 +47,7 @@ struct QueryWorkload<'a> {
     teardowns: Vec<Variant>,
     interrupt_on_call: Option<(usize, InterruptHandle)>,
     interrupt_on_validate: Option<(usize, InterruptHandle)>,
+    interrupt_on_teardown: Option<InterruptHandle>,
     run_calls: usize,
     validate_calls: Cell<usize>,
     fail_setup: Option<Variant>,
@@ -65,6 +66,7 @@ impl<'a> QueryWorkload<'a> {
             teardowns: Vec::new(),
             interrupt_on_call: None,
             interrupt_on_validate: None,
+            interrupt_on_teardown: None,
             run_calls: 0,
             validate_calls: Cell::new(0),
             fail_setup: None,
@@ -126,6 +128,9 @@ impl Workload for QueryWorkload<'_> {
     fn teardown(&mut self, variant: Variant, _state: Self::State) -> Result<(), BenchError> {
         self.teardowns.push(variant);
         self.trace.push((Phase::Teardown, variant));
+        if let Some(handle) = &self.interrupt_on_teardown {
+            handle.interrupt();
+        }
         Ok(())
     }
 }
@@ -335,4 +340,57 @@ fn candidate_setup_failure_still_tears_down_control() {
     assert!(report.teardown().control_succeeded());
     assert!(!report.teardown().candidate_attempted());
     assert!(report.teardown().all_succeeded());
+}
+
+#[test]
+fn interrupt_during_succeeding_teardown_prevents_valid_status_and_summary() {
+    let clock = StepClock::new(10);
+    let rows = vec!["row-1".to_owned(), "row-2".to_owned()];
+    let mut workload = QueryWorkload::new(&clock, rows.clone(), rows);
+    let interrupt = InterruptHandle::new();
+    workload.interrupt_on_teardown = Some(interrupt.clone());
+
+    let config = BenchConfig::new(2).unwrap().with_warmup_rounds(0);
+    let report = run_with_clock(&config, &mut workload, &interrupt, &clock);
+
+    assert_eq!(report.status(), BenchStatus::Incomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(
+        report.timing_summary().is_none(),
+        "interruption during teardown must prevent Valid status and timing summary"
+    );
+    assert_eq!(
+        report.incomplete_reason(),
+        Some(&IncompleteReason::Interrupted {
+            phase: Phase::Teardown,
+            completed_rounds: 2,
+        })
+    );
+    assert!(report.teardown().all_succeeded());
+}
+
+#[test]
+fn pipe_read_failure_returns_error_instead_of_partial_output() {
+    use std::io::{self, Read};
+
+    struct PartialThenErrorReader {
+        emitted: bool,
+    }
+
+    impl Read for PartialThenErrorReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.emitted {
+                self.emitted = true;
+                let data = b"row-1\n";
+                buf[..data.len()].copy_from_slice(data);
+                Ok(data.len())
+            } else {
+                Err(io::Error::other("simulated pipe read failure"))
+            }
+        }
+    }
+
+    let err = super::command::read_pipe_checked(PartialThenErrorReader { emitted: false })
+        .expect_err("pipe read failure must not accept partial output");
+    assert!(err.to_string().contains("simulated pipe read failure"));
 }

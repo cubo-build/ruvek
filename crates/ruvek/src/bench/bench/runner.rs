@@ -275,11 +275,19 @@ pub fn run_with_clock<W: Workload, C: Clock>(
         &mut teardown,
     );
 
-    if status == BenchStatus::Valid && !teardown.all_succeeded() {
-        status = BenchStatus::Incomplete;
-        incomplete_reason = Some(IncompleteReason::TeardownFailed {
-            message: teardown.errors().join("; "),
-        });
+    if status == BenchStatus::Valid {
+        if !teardown.all_succeeded() {
+            status = BenchStatus::Incomplete;
+            incomplete_reason = Some(IncompleteReason::TeardownFailed {
+                message: teardown.errors().join("; "),
+            });
+        } else if interrupt.is_interrupted() {
+            status = BenchStatus::Incomplete;
+            incomplete_reason = Some(IncompleteReason::Interrupted {
+                phase: Phase::Teardown,
+                completed_rounds: raw_samples.len(),
+            });
+        }
     }
 
     BenchReport::new(

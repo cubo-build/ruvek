@@ -104,7 +104,6 @@ impl RoundOrder {
 #[derive(Clone, Debug, Default)]
 pub struct InterruptHandle {
     interrupted: Arc<AtomicBool>,
-    external: Option<&'static AtomicBool>,
 }
 
 impl InterruptHandle {
@@ -112,14 +111,6 @@ impl InterruptHandle {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    #[cfg(unix)]
-    pub(super) fn with_static_flag(flag: &'static AtomicBool) -> Self {
-        Self {
-            interrupted: Arc::new(AtomicBool::new(false)),
-            external: Some(flag),
-        }
     }
 
     /// Signals that the benchmark run should stop at the next safe checkpoint and run teardown.
@@ -131,9 +122,6 @@ impl InterruptHandle {
     #[must_use]
     pub fn is_interrupted(&self) -> bool {
         self.interrupted.load(Ordering::SeqCst)
-            || self
-                .external
-                .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 }
 

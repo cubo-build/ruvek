@@ -488,7 +488,6 @@ fn real_cli_sigint_interrupts_round_and_runs_teardown() {
         "exit /b 0",
     );
 
-    let started = std::time::Instant::now();
     let child = Command::new(env!("CARGO_BIN_EXE_ruvek"))
         .args(["bench", "--control"])
         .arg(&slow_workload)
@@ -505,7 +504,7 @@ fn real_cli_sigint_interrupts_round_and_runs_teardown() {
         .unwrap();
 
     // Wait deterministically for the first workload process to start.
-    for _ in 0..200 {
+    for _ in 0..1000 {
         if ready_marker.exists() {
             break;
         }
@@ -513,6 +512,7 @@ fn real_cli_sigint_interrupts_round_and_runs_teardown() {
     }
     assert!(ready_marker.exists(), "workload did not start in time");
 
+    let started = std::time::Instant::now();
     let pid = child.id().to_string();
     let kill_status = Command::new("kill").args(["-INT", &pid]).status().unwrap();
     assert!(kill_status.success(), "kill -INT failed");
@@ -611,7 +611,7 @@ fn blocked_command_child_is_cancelled_reaped_within_deadline_and_control_repeats
     let trigger = interrupt.clone();
     let marker_for_thread = ready_marker.clone();
     let watcher = thread::spawn(move || {
-        for _ in 0..300 {
+        for _ in 0..1000 {
             if marker_for_thread.exists() {
                 trigger.interrupt();
                 return true;
@@ -693,8 +693,132 @@ fn cli_parser_rejects_oversized_rounds_and_warmup_without_panic() {
 
 #[cfg(unix)]
 #[test]
-fn run_parsed_with_signals_preserves_caller_sigint_handler_for_help_and_run() {
+fn leader_exits_while_descendant_holds_pipes_respects_timeout_and_cancellation() {
+    use std::thread;
+    use std::time::Instant;
+
+    let fixture = TempFixture::new("descendant-pipes");
+    let descendant_pid_file = fixture.path().join("descendant.pid");
+    let teardown_log = fixture.path().join("teardown.log");
+
+    let setup = fixture.write_script("setup", "true", "exit /b 0");
+    let teardown = fixture.write_script(
+        "teardown",
+        &format!(
+            "echo \"teardown:$RUVEK_BENCH_VARIANT\" >> \"{}\"",
+            teardown_log.display()
+        ),
+        "exit /b 0",
+    );
+    // Leader prints a row, spawns a background descendant holding stdout/stderr open for 30s,
+    // records its PID, and exits 0 immediately.
+    let leader_exits = fixture.write_script(
+        "leader_exits",
+        &format!(
+            "printf 'row-1\\n'\nsleep 30 &\necho $! > \"{}\"\nexit 0",
+            descendant_pid_file.display()
+        ),
+        "exit /b 0",
+    );
+    let fast_control = fixture.write_script("fast", "printf 'row-1\\n'", "echo row-1");
+
+    let config = BenchConfig::new(2).unwrap().with_warmup_rounds(0);
+
+    // 1. Timeout must fire even after leader exited while descendant holds pipes open.
+    let mut timeout_workload = CommandWorkload::new(
+        CommandSpec::new(&leader_exits),
+        CommandSpec::new(&leader_exits),
+    )
+    .with_setup(CommandSpec::new(&setup))
+    .with_teardown(CommandSpec::new(&teardown))
+    .with_command_timeout(Duration::from_millis(250));
+
+    let started = Instant::now();
+    let timeout_report = run(&config, &mut timeout_workload, &InterruptHandle::new());
+    let timeout_elapsed = started.elapsed();
+    assert!(
+        timeout_elapsed < Duration::from_secs(5),
+        "descendant holding pipes after leader exit must time out and be reaped promptly, took {timeout_elapsed:?}"
+    );
+    assert_eq!(timeout_report.status(), BenchStatus::Incomplete);
+    assert_eq!(timeout_report.exit_code(), 2);
+    assert!(timeout_report.timing_summary().is_none());
+    assert!(timeout_report.teardown().all_succeeded());
+
+    // 2. Cooperative cancellation must also terminate the lingering descendant holding pipes.
+    let _ = fs::remove_file(&descendant_pid_file);
+    let interrupt = InterruptHandle::new();
+    let trigger = interrupt.clone();
+    let pid_file_for_thread = descendant_pid_file.clone();
+    let watcher = thread::spawn(move || {
+        for _ in 0..1000 {
+            if pid_file_for_thread.exists() {
+                thread::sleep(Duration::from_millis(30));
+                trigger.interrupt();
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+
+    let mut cancel_workload = CommandWorkload::new(
+        CommandSpec::new(&leader_exits),
+        CommandSpec::new(&leader_exits),
+    )
+    .with_setup(CommandSpec::new(&setup))
+    .with_teardown(CommandSpec::new(&teardown))
+    .with_interrupt(interrupt.clone());
+
+    let started = Instant::now();
+    let cancel_report = run(&config, &mut cancel_workload, &interrupt);
+    let cancel_elapsed = started.elapsed();
+    assert!(watcher.join().unwrap(), "descendant never started");
+    assert!(
+        cancel_elapsed < Duration::from_secs(5),
+        "descendant holding pipes after leader exit must be cancelled and reaped promptly, took {cancel_elapsed:?}"
+    );
+    assert_eq!(cancel_report.status(), BenchStatus::Incomplete);
+    assert_eq!(cancel_report.exit_code(), 2);
+    assert!(cancel_report.timing_summary().is_none());
+    assert_eq!(
+        cancel_report.incomplete_reason(),
+        Some(&IncompleteReason::Interrupted {
+            phase: Phase::Measure,
+            completed_rounds: 0,
+        })
+    );
+    assert!(cancel_report.teardown().all_succeeded());
+
+    // Confirm the descendant PID is no longer alive (kill -0 fails).
+    let pid_text = fs::read_to_string(&descendant_pid_file).unwrap();
+    let pid_trimmed = pid_text.trim();
+    assert!(!pid_trimmed.is_empty());
+    let alive = Command::new("kill")
+        .args(["-0", pid_trimmed])
+        .status()
+        .unwrap();
+    assert!(
+        !alive.success(),
+        "descendant PID {pid_trimmed} should have been killed and reaped"
+    );
+
+    // 3. Post-failure control repeat confirms zero leaked state.
+    let mut repeat_workload = CommandWorkload::new(
+        CommandSpec::new(&fast_control),
+        CommandSpec::new(&fast_control),
+    );
+    let repeat_report = run(&config, &mut repeat_workload, &InterruptHandle::new());
+    assert_eq!(repeat_report.status(), BenchStatus::Valid);
+    assert_eq!(repeat_report.exit_code(), 0);
+    assert!(repeat_report.timing_summary().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_cli_run_parsed_calls_never_mutate_process_sigint_handler() {
     use std::ffi::c_int;
+    use std::thread;
 
     const SIGINT: c_int = 2;
 
@@ -717,40 +841,37 @@ fn run_parsed_with_signals_preserves_caller_sigint_handler_for_help_and_run() {
     let original = unsafe { signal(SIGINT, sentinel_addr) };
     let _restore = RestoreGuard(original);
 
-    // 1. Help must not touch SIGINT disposition.
-    let help_cmd = parse_bench_args([OsString::from("--help")]).unwrap();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let code = cli::run_parsed_with_signals(help_cmd, &mut stdout, &mut stderr);
-    assert_eq!(code, 0);
-    let after_help = unsafe { signal(SIGINT, sentinel_addr) };
-    assert_eq!(
-        after_help, sentinel_addr,
-        "Help invocation must not replace caller SIGINT handler"
-    );
-
-    // 2. Run must restore caller SIGINT disposition on return.
-    let fixture = TempFixture::new("sigint-restore");
+    let fixture = TempFixture::new("sigint-isolated");
     let ok = fixture.write_script("ok", "printf 'row-1\\n'", "echo row-1");
-    let run_cmd = parse_bench_args([
-        OsString::from("--control"),
-        ok.as_os_str().to_os_string(),
-        OsString::from("--candidate"),
-        ok.as_os_str().to_os_string(),
-        OsString::from("--warmup"),
-        OsString::from("0"),
-        OsString::from("--rounds"),
-        OsString::from("1"),
-        OsString::from("--json"),
-    ])
-    .unwrap();
-    stdout.clear();
-    stderr.clear();
-    let code = cli::run_parsed_with_signals(run_cmd, &mut stdout, &mut stderr);
-    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
-    let after_run = unsafe { signal(SIGINT, sentinel_addr) };
+
+    let run_one = |path: PathBuf| {
+        thread::spawn(move || {
+            let cmd = parse_bench_args([
+                OsString::from("--control"),
+                path.as_os_str().to_os_string(),
+                OsString::from("--candidate"),
+                path.as_os_str().to_os_string(),
+                OsString::from("--warmup"),
+                OsString::from("0"),
+                OsString::from("--rounds"),
+                OsString::from("1"),
+                OsString::from("--json"),
+            ])
+            .unwrap();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            cli::run_parsed(cmd, &InterruptHandle::new(), &mut stdout, &mut stderr)
+        })
+    };
+
+    let t1 = run_one(ok.clone());
+    let t2 = run_one(ok);
+    assert_eq!(t1.join().unwrap(), 0);
+    assert_eq!(t2.join().unwrap(), 0);
+
+    let after = unsafe { signal(SIGINT, sentinel_addr) };
     assert_eq!(
-        after_run, sentinel_addr,
-        "Run invocation must restore caller SIGINT handler before returning"
+        after, sentinel_addr,
+        "library cli::run_parsed must never mutate process-wide SIGINT disposition"
     );
 }

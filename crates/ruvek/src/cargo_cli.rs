@@ -3,31 +3,29 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use ruvek::build::cargo::{Mode, Request};
+use ruvek::build::cargo::Request;
+use ruvek::sdk::contract::{ParsedCargoCommand, parse_cargo_args};
 
 const USAGE: &str = "Usage: ruvek cargo [--] <check|test|build> [CARGO_ARGS...]";
 
-pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
-    let mut operation = args.next();
-    if operation.as_ref().is_some_and(|arg| arg == "--") {
-        operation = args.next();
-    }
-    let mode = match operation.as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("check" | "c") => Mode::Check,
-        Some("test" | "t") => Mode::Test,
-        Some("build" | "b") => Mode::Build,
-        Some("--help") => {
+pub(super) fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let (mode, passthrough_args) = match parse_cargo_args(args) {
+        Ok(ParsedCargoCommand::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
-        _ => {
+        Ok(ParsedCargoCommand::Run {
+            mode,
+            passthrough_args,
+        }) => (mode, passthrough_args),
+        Err(_) => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
     let result = (|| {
         let result = Request::new(env::current_dir()?, mode)
-            .args(args)
+            .args(passthrough_args)
             .plan()?
             .execute()?;
         io::stdout().lock().write_all(&result.stdout)?;

@@ -1,15 +1,15 @@
 #[cfg(feature = "build")]
 mod cargo_cli;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ruvek::check::profiles::{
-    InvocationOverrides as RuleInvocationOverrides, ProjectProfile, RuleState, check_project,
+use ruvek::check::profiles::{ProjectProfile, check_project};
+use ruvek::sdk::contract::{
+    CheckFormat, CheckParseError, ParsedCheckArgs, ParsedCheckCommand, parse_check_args,
 };
-use ruvek::sdk::init::{InvocationOverrides as ConfigInvocationOverrides, Preset};
 
 #[cfg(not(feature = "build"))]
 const USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|json | --json] [--preset recommended|strict|pedantic] [--rule <id>=blocking|off]";
@@ -31,45 +31,20 @@ Exit codes:
   1  Scan completed with a violation.
   2  Scan incomplete (input missing, unreadable, invalid, or empty), or invalid usage.";
 
-enum Format {
-    Summary,
-    Text,
-    Json,
-}
-
-struct CheckArgs {
-    directory: OsString,
-    format: Format,
-    config_overrides: ConfigInvocationOverrides,
-    rule_overrides: RuleInvocationOverrides,
-}
-
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1).peekable();
+    let mut args = std::env::args_os().skip(1);
     match args.next().as_deref() {
         #[cfg(feature = "build")]
         Some(command) if command == OsStr::new("cargo") => cargo_cli::run(args),
-        Some(command) if command == OsStr::new("check") => {
-            if args.peek().is_some_and(|arg| arg == "--help") {
-                args.next();
-                return if args.next().is_none() {
-                    help()
-                } else {
-                    usage_error()
-                };
+        Some(command) if command == OsStr::new("check") => match parse_check_args(args) {
+            Ok(ParsedCheckCommand::Help) => help(),
+            Ok(ParsedCheckCommand::Run(parsed)) => run(&parsed),
+            Err(CheckParseError::Message(message)) => {
+                eprintln!("{message}");
+                ExitCode::from(2)
             }
-            match check_args(args) {
-                Ok(parsed) => run(&parsed),
-                Err(message) => {
-                    if let Some(message) = message {
-                        eprintln!("{message}");
-                    } else {
-                        eprintln!("{USAGE}");
-                    }
-                    ExitCode::from(2)
-                }
-            }
-        }
+            Err(_) => usage_error(),
+        },
         Some(command) if command == OsStr::new("init") => {
             let code = ruvek::sdk::init::cli::run_args(
                 args,
@@ -83,77 +58,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn check_args(mut args: impl Iterator<Item = OsString>) -> Result<CheckArgs, Option<String>> {
-    let mut directory = None;
-    let mut format = None;
-    let mut config_overrides = ConfigInvocationOverrides::new();
-    let mut rule_overrides = RuleInvocationOverrides::new();
-
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--json") if format.is_none() => format = Some(Format::Json),
-            Some("--format") if format.is_none() => {
-                let raw = args.next().ok_or(None)?;
-                format = Some(match raw.to_str().ok_or(None)? {
-                    "text" => Format::Text,
-                    "json" => Format::Json,
-                    _ => return Err(None),
-                });
-            }
-            Some("--preset") => {
-                let raw = args.next().ok_or(None)?;
-                let text = raw.to_str().ok_or(None)?;
-                let preset = text
-                    .parse::<Preset>()
-                    .map_err(|error| Some(error.to_string()))?;
-                config_overrides
-                    .set_preset(preset)
-                    .map_err(|error| Some(error.to_string()))?;
-            }
-            Some("--rule") => {
-                let raw = args.next().ok_or(None)?;
-                let text = raw.to_str().ok_or(None)?;
-                let (id, raw_state) = text.split_once('=').ok_or_else(|| {
-                    Some(format!("expected `--rule <id>=blocking|off`, got `{text}`"))
-                })?;
-                if id.is_empty() {
-                    return Err(Some(format!(
-                        "expected non-empty rule id in `--rule {text}`"
-                    )));
-                }
-                let state = raw_state
-                    .parse::<RuleState>()
-                    .map_err(|error| Some(error.to_string()))?;
-                rule_overrides = rule_overrides.with_rule(id, state);
-            }
-            Some("--") if directory.is_none() => {
-                directory = Some(args.next().ok_or(None)?);
-                if args.next().is_some() {
-                    return Err(None);
-                }
-                break;
-            }
-            Some("--json" | "--format" | "--help" | "--") => return Err(None),
-            _ if directory.is_none() => directory = Some(arg),
-            _ => return Err(None),
-        }
-    }
-
-    Ok(CheckArgs {
-        directory: directory.unwrap_or_else(|| ".".into()),
-        format: format.unwrap_or(Format::Summary),
-        config_overrides,
-        rule_overrides,
-    })
-}
-
-fn run(args: &CheckArgs) -> ExitCode {
-    let root = Path::new(&args.directory);
+fn run(args: &ParsedCheckArgs) -> ExitCode {
+    let root = Path::new(args.directory());
     let outcome = match check_project(
         root,
-        &args.config_overrides,
+        args.config_overrides(),
         &ProjectProfile::new(),
-        &args.rule_overrides,
+        args.rule_overrides(),
     ) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -170,12 +81,13 @@ fn run(args: &CheckArgs) -> ExitCode {
     }
 
     let report = outcome.report();
-    let result = match args.format {
-        Format::Summary => {
+    let result = match args.format() {
+        CheckFormat::Summary => {
             report.write_summary(root, &mut io::stdout().lock(), &mut io::stderr().lock())
         }
-        Format::Text => report.write_text(&mut io::stdout().lock()),
-        Format::Json => report.write_json(&mut io::stdout().lock()),
+        CheckFormat::Text => report.write_text(&mut io::stdout().lock()),
+        CheckFormat::Json => report.write_json(&mut io::stdout().lock()),
+        _ => return usage_error(),
     };
 
     if let Err(error) = result {

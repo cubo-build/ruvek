@@ -11,13 +11,81 @@ pub const CURRENT_CHECK_SCHEMA_VERSION: u32 = 1;
 /// Maximum nesting depth accepted while parsing untrusted JSON reports.
 const MAX_DEPTH: usize = 64;
 
+/// Source position captured for a diagnostic in a JSON check report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportPosition {
+    line: u64,
+    column: u64,
+    byte_start: u64,
+    byte_end: u64,
+}
+
+impl ReportPosition {
+    /// One-based line number.
+    #[must_use]
+    pub const fn line(&self) -> u64 {
+        self.line
+    }
+
+    /// One-based Unicode scalar column.
+    #[must_use]
+    pub const fn column(&self) -> u64 {
+        self.column
+    }
+
+    /// Zero-based UTF-8 byte start offset.
+    #[must_use]
+    pub const fn byte_start(&self) -> u64 {
+        self.byte_start
+    }
+
+    /// Zero-based exclusive UTF-8 byte end offset.
+    #[must_use]
+    pub const fn byte_end(&self) -> u64 {
+        self.byte_end
+    }
+}
+
+/// Source excerpt captured for a diagnostic in a JSON check report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportExcerpt {
+    text: String,
+    column: u64,
+    truncated: bool,
+}
+
+impl ReportExcerpt {
+    /// Excerpt source text without the line terminator.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// One-based starting Unicode scalar column.
+    #[must_use]
+    pub const fn column(&self) -> u64 {
+        self.column
+    }
+
+    /// Whether the original line was truncated.
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
 /// Summary of one diagnostic entry extracted from a JSON check report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportDiagnosticSummary {
     id: String,
     rule: String,
     status: String,
+    message: String,
+    action: String,
+    error_category: Option<String>,
     path: String,
+    position: Option<ReportPosition>,
+    excerpt: Option<ReportExcerpt>,
 }
 
 impl ReportDiagnosticSummary {
@@ -39,10 +107,40 @@ impl ReportDiagnosticSummary {
         &self.status
     }
 
+    /// Human-readable diagnostic message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Suggested remediation action.
+    #[must_use]
+    pub fn action(&self) -> &str {
+        &self.action
+    }
+
+    /// Error category (`discovery`, `read`, `parse`, `empty`) or `None` for violations.
+    #[must_use]
+    pub fn error_category(&self) -> Option<&str> {
+        self.error_category.as_deref()
+    }
+
     /// Root-relative diagnostic path.
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Source line/column/byte position, when available.
+    #[must_use]
+    pub const fn position(&self) -> Option<ReportPosition> {
+        self.position
+    }
+
+    /// Captured source excerpt, when available.
+    #[must_use]
+    pub const fn excerpt(&self) -> Option<&ReportExcerpt> {
+        self.excerpt.as_ref()
     }
 }
 
@@ -51,6 +149,9 @@ impl ReportDiagnosticSummary {
 pub struct ReportSummary {
     schema_version: u64,
     scope: String,
+    revision: String,
+    tool_name: String,
+    tool_version: String,
     outcome: String,
     complete: bool,
     selected: u64,
@@ -72,6 +173,24 @@ impl ReportSummary {
     #[must_use]
     pub fn scope(&self) -> &str {
         &self.scope
+    }
+
+    /// Parsed `revision` provenance string.
+    #[must_use]
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Parsed `tool.name` string.
+    #[must_use]
+    pub fn tool_name(&self) -> &str {
+        &self.tool_name
+    }
+
+    /// Parsed `tool.version` string.
+    #[must_use]
+    pub fn tool_version(&self) -> &str {
+        &self.tool_version
     }
 
     /// Parsed `outcome` label (`passed`, `violation`, or `incomplete`).
@@ -168,7 +287,8 @@ impl MigrationComparison {
 /// Parses a JSON check report and enforces [`CURRENT_CHECK_SCHEMA_VERSION`].
 ///
 /// # Errors
-/// Returns [`ContractError::InvalidReportJson`] for malformed JSON or missing fields, and
+/// Returns [`ContractError::InvalidReportJson`] for malformed JSON, duplicate object keys,
+/// leading-zero numbers, or missing/invalid fields, and
 /// [`ContractError::UnsupportedReportVersion`] when `schema_version` does not equal
 /// [`CURRENT_CHECK_SCHEMA_VERSION`].
 pub fn parse_check_report_json(json: &str, example: &str) -> Result<ReportSummary, ContractError> {
@@ -183,8 +303,9 @@ pub fn parse_check_report_json(json: &str, example: &str) -> Result<ReportSummar
     Ok(summary)
 }
 
-/// Verifies that a migrated report (current schema version) preserves `scope`, findings, and
-/// `complete` from a previous-version report fixture.
+/// Verifies that a migrated report (current schema version) preserves `scope`, findings
+/// (including positions, messages, actions, error categories, and excerpts), and `complete`
+/// from a previous-version report fixture.
 ///
 /// Note: live conversion from prior schema versions is owned by the separate upgrade converter
 /// contract (`sdk::upgrade`). This helper validates the post-migration preservation invariant
@@ -232,7 +353,7 @@ pub fn verify_migrated_report(
     if previous.diagnostics != migrated.diagnostics {
         return Err(ContractError::MigrationDrift {
             reason: format!(
-                "diagnostics differed after migration ({} before vs {} after)",
+                "diagnostic evidence differed after migration ({} before vs {} after)",
                 previous.diagnostics.len(),
                 migrated.diagnostics.len()
             ),
@@ -254,39 +375,22 @@ fn parse_report_summary_any_version(
     example: &str,
 ) -> Result<ReportSummary, ContractError> {
     let root = parse_json(json).ok_or_else(|| ContractError::InvalidReportJson {
-        reason: "document is not valid JSON".to_owned(),
+        reason: "document is not valid strict RFC 8259 JSON (malformed syntax, leading zero, or duplicate object key)".to_owned(),
         example: example.to_owned(),
     })?;
-    let schema_version = root
-        .field("schema_version")
-        .and_then(JsonValue::as_u64)
+    let schema_version = req_u64(&root, "schema_version", example)?;
+    let scope = req_str(&root, "scope", example)?;
+    let revision = req_str(&root, "revision", example)?;
+    let tool = root
+        .field("tool")
         .ok_or_else(|| ContractError::InvalidReportJson {
-            reason: "missing integer field `schema_version`".to_owned(),
+            reason: "missing object field `tool`".to_owned(),
             example: example.to_owned(),
         })?;
-    let scope = root
-        .field("scope")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| ContractError::InvalidReportJson {
-            reason: "missing string field `scope`".to_owned(),
-            example: example.to_owned(),
-        })?
-        .to_owned();
-    let outcome = root
-        .field("outcome")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| ContractError::InvalidReportJson {
-            reason: "missing string field `outcome`".to_owned(),
-            example: example.to_owned(),
-        })?
-        .to_owned();
-    let complete = root
-        .field("complete")
-        .and_then(JsonValue::as_bool)
-        .ok_or_else(|| ContractError::InvalidReportJson {
-            reason: "missing boolean field `complete`".to_owned(),
-            example: example.to_owned(),
-        })?;
+    let tool_name = req_str(tool, "name", example)?;
+    let tool_version = req_str(tool, "version", example)?;
+    let outcome = req_str(&root, "outcome", example)?;
+    let complete = req_bool(&root, "complete", example)?;
     let coverage = root
         .field("coverage")
         .ok_or_else(|| ContractError::InvalidReportJson {
@@ -309,27 +413,15 @@ fn parse_report_summary_any_version(
 
     let mut diagnostics = Vec::with_capacity(raw_diagnostics.len());
     for entry in raw_diagnostics {
-        let id = req_str(entry, "id", example)?;
-        let rule = req_str(entry, "rule", example)?;
-        let status = req_str(entry, "status", example)?;
-        let location = entry
-            .field("location")
-            .ok_or_else(|| ContractError::InvalidReportJson {
-                reason: "diagnostic missing `location`".to_owned(),
-                example: example.to_owned(),
-            })?;
-        let path = req_str(location, "path", example)?;
-        diagnostics.push(ReportDiagnosticSummary {
-            id,
-            rule,
-            status,
-            path,
-        });
+        diagnostics.push(parse_diagnostic(entry, example)?);
     }
 
     Ok(ReportSummary {
         schema_version,
         scope,
+        revision,
+        tool_name,
+        tool_version,
         outcome,
         complete,
         selected,
@@ -338,6 +430,87 @@ fn parse_report_summary_any_version(
         parse_errors,
         discovery_errors,
         diagnostics,
+    })
+}
+
+fn parse_diagnostic(
+    entry: &JsonValue,
+    example: &str,
+) -> Result<ReportDiagnosticSummary, ContractError> {
+    let id = req_str(entry, "id", example)?;
+    let rule = req_str(entry, "rule", example)?;
+    let status = req_str(entry, "status", example)?;
+    let message = req_str(entry, "message", example)?;
+    let action = req_str(entry, "action", example)?;
+    let error_category = match entry.field("error_category") {
+        Some(JsonValue::Null) => None,
+        Some(JsonValue::String(cat))
+            if matches!(cat.as_str(), "discovery" | "read" | "parse" | "empty") =>
+        {
+            Some(cat.clone())
+        }
+        Some(JsonValue::String(other)) => {
+            return Err(ContractError::InvalidReportJson {
+                reason: format!("unknown `error_category` value `{other}`"),
+                example: example.to_owned(),
+            });
+        }
+        _ => {
+            return Err(ContractError::InvalidReportJson {
+                reason: "diagnostic missing nullable string field `error_category`".to_owned(),
+                example: example.to_owned(),
+            });
+        }
+    };
+
+    let location = entry
+        .field("location")
+        .ok_or_else(|| ContractError::InvalidReportJson {
+            reason: "diagnostic missing `location`".to_owned(),
+            example: example.to_owned(),
+        })?;
+    let path = req_str(location, "path", example)?;
+    let position = match location.field("position") {
+        Some(JsonValue::Null) => None,
+        Some(pos @ JsonValue::Object(_)) => Some(ReportPosition {
+            line: req_u64(pos, "line", example)?,
+            column: req_u64(pos, "column", example)?,
+            byte_start: req_u64(pos, "byte_start", example)?,
+            byte_end: req_u64(pos, "byte_end", example)?,
+        }),
+        _ => {
+            return Err(ContractError::InvalidReportJson {
+                reason: "diagnostic location missing nullable object `position`".to_owned(),
+                example: example.to_owned(),
+            });
+        }
+    };
+
+    let excerpt = match entry.field("excerpt") {
+        Some(JsonValue::Null) => None,
+        Some(ex @ JsonValue::Object(_)) => Some(ReportExcerpt {
+            text: req_str(ex, "text", example)?,
+            column: req_u64(ex, "column", example)?,
+            truncated: req_bool(ex, "truncated", example)?,
+        }),
+        _ => {
+            return Err(ContractError::InvalidReportJson {
+                reason: "diagnostic missing nullable object `excerpt`".to_owned(),
+                example: example.to_owned(),
+            });
+        }
+    };
+
+    Ok(ReportDiagnosticSummary {
+        id,
+        rule,
+        status,
+        message,
+        action,
+        error_category,
+        path,
+        position,
+        excerpt,
     })
 }
 
@@ -360,6 +533,15 @@ fn req_str(obj: &JsonValue, key: &str, example: &str) -> Result<String, Contract
         })
 }
 
+fn req_bool(obj: &JsonValue, key: &str, example: &str) -> Result<bool, ContractError> {
+    obj.field(key)
+        .and_then(JsonValue::as_bool)
+        .ok_or_else(|| ContractError::InvalidReportJson {
+            reason: format!("missing boolean field `{key}`"),
+            example: example.to_owned(),
+        })
+}
+
 #[derive(Debug)]
 enum JsonValue {
     Null,
@@ -378,7 +560,6 @@ impl JsonValue {
         };
         entries
             .iter()
-            .rev()
             .find(|(name, _)| name == key)
             .map(|(_, value)| value)
     }
@@ -497,7 +678,7 @@ impl Parser<'_> {
     fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
         self.bump()?;
         self.skip_ws();
-        let mut entries = Vec::new();
+        let mut entries: Vec<(String, JsonValue)> = Vec::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
             return Some(JsonValue::Object(entries));
@@ -505,6 +686,9 @@ impl Parser<'_> {
         loop {
             self.skip_ws();
             let key = self.parse_string()?;
+            if entries.iter().any(|(existing, _)| existing == &key) {
+                return None;
+            }
             self.skip_ws();
             if self.bump()? != b':' {
                 return None;
@@ -593,7 +777,18 @@ impl Parser<'_> {
         if negative {
             self.pos += 1;
         }
-        self.consume_digits()?;
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                self.consume_digits()?;
+            }
+            _ => return None,
+        }
         let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;

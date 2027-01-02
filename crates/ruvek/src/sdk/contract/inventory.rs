@@ -3,9 +3,15 @@
 
 //! Command inventory, flag validation, retired-command diagnostics, and safety gating.
 
+use std::ffi::OsString;
 use std::fmt;
 
+#[cfg(feature = "build")]
+use super::cli_parse::{CargoParseError, ParsedCargoCommand, parse_cargo_args};
+#[cfg(feature = "check")]
+use super::cli_parse::{CheckParseError, ParsedCheckCommand, parse_check_args};
 use super::corpus;
+use crate::sdk::init::cli::{ParsedInitAction, parse_invocation_args as parse_init_args};
 
 /// Whether a command invocation is safe to replay automatically or requires explicit opt-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,11 +361,17 @@ const CARGO_SUBOPERATIONS: &[&str] = &["check", "c", "test", "t", "build", "b"];
 const RETIRED_COMMANDS: &[RetiredCommand] = &[
     RetiredCommand {
         name: "scan",
+        #[cfg(feature = "check")]
         status: RetiredStatus::ReplacedBy("check"),
+        #[cfg(not(feature = "check"))]
+        status: RetiredStatus::Unsupported("the `check` subcommand is not enabled in this build"),
     },
     RetiredCommand {
         name: "lint",
+        #[cfg(feature = "check")]
         status: RetiredStatus::ReplacedBy("check"),
+        #[cfg(not(feature = "check"))]
+        status: RetiredStatus::Unsupported("the `check` subcommand is not enabled in this build"),
     },
     RetiredCommand {
         name: "configure",
@@ -568,99 +580,122 @@ fn validate_subcommand_args(
     tail: &[&str],
     example: &str,
 ) -> Result<ParsedInvocation, ContractError> {
-    if spec.passthrough {
-        let mut iter = tail.iter().copied();
-        let mut first = iter.next();
-        if first == Some("--") {
-            first = iter.next();
-        }
-        if first == Some("--help") && iter.next().is_none() {
-            return Ok(ParsedInvocation {
-                command: spec.name.to_owned(),
-                args: tail.iter().map(|s| (*s).to_owned()).collect(),
+    let args: Vec<String> = tail.iter().map(|s| (*s).to_owned()).collect();
+    let os_args = tail.iter().map(OsString::from);
+
+    match spec.name {
+        "init" => match parse_init_args(os_args) {
+            Ok(ParsedInitAction::Help) => Ok(ParsedInvocation {
+                command: "init".to_owned(),
+                args,
                 safety: OperationSafety::SafeReadOnly,
                 is_help: true,
-            });
-        }
-        let Some(op) = first else {
-            return Err(ContractError::InvalidUsage {
-                message: format!("missing operation for `ruvek {}`", spec.name),
-                example: example.to_owned(),
-            });
-        };
-        if !spec.suboperations.contains(&op) {
-            return Err(ContractError::StaleFlag {
-                command: spec.name.to_owned(),
-                flag: op.to_owned(),
-                example: example.to_owned(),
-            });
-        }
-        return Ok(ParsedInvocation {
-            command: spec.name.to_owned(),
-            args: tail.iter().map(|s| (*s).to_owned()).collect(),
-            safety: spec.default_safety,
-            is_help: false,
-        });
-    }
-
-    let mut safety = spec.default_safety;
-    let mut is_help = false;
-    let mut index = 0;
-    while index < tail.len() {
-        let token = tail[index];
-        if token == "--" {
-            break;
-        }
-        if let Some(flag_name) = normalize_flag_token(token) {
-            let Some(flag) = spec
-                .flags
-                .iter()
-                .find(|candidate| candidate.name == flag_name)
-            else {
-                return Err(ContractError::StaleFlag {
-                    command: spec.name.to_owned(),
-                    flag: flag_name.to_owned(),
-                    example: example.to_owned(),
-                });
-            };
-            if flag.name == "--help" {
-                is_help = true;
-            }
-            if flag.requires_opt_in {
-                safety = OperationSafety::RequiresOptIn;
-            }
-            if flag.takes_value && !token.contains('=') {
-                if tail.get(index + 1).is_none() {
-                    return Err(ContractError::MissingFlagValue {
-                        command: spec.name.to_owned(),
-                        flag: flag.name.to_owned(),
-                        example: example.to_owned(),
-                    });
-                }
-                index += 1;
-            }
-        }
-        index += 1;
-    }
-
-    Ok(ParsedInvocation {
-        command: spec.name.to_owned(),
-        args: tail.iter().map(|s| (*s).to_owned()).collect(),
-        safety: if is_help {
-            OperationSafety::SafeReadOnly
-        } else {
-            safety
+            }),
+            Ok(ParsedInitAction::Preview) => Ok(ParsedInvocation {
+                command: "init".to_owned(),
+                args,
+                safety: OperationSafety::SafeReadOnly,
+                is_help: false,
+            }),
+            Ok(ParsedInitAction::Confirm) => Ok(ParsedInvocation {
+                command: "init".to_owned(),
+                args,
+                safety: OperationSafety::RequiresOptIn,
+                is_help: false,
+            }),
+            Err(message) => Err(classify_init_parse_error(&message, example)),
         },
-        is_help,
-    })
+        #[cfg(feature = "check")]
+        "check" => match parse_check_args(os_args) {
+            Ok(ParsedCheckCommand::Help) => Ok(ParsedInvocation {
+                command: "check".to_owned(),
+                args,
+                safety: OperationSafety::SafeReadOnly,
+                is_help: true,
+            }),
+            Ok(ParsedCheckCommand::Run(_)) => Ok(ParsedInvocation {
+                command: "check".to_owned(),
+                args,
+                safety: OperationSafety::SafeReadOnly,
+                is_help: false,
+            }),
+            Err(CheckParseError::UnknownFlag(flag)) => Err(ContractError::StaleFlag {
+                command: "check".to_owned(),
+                flag,
+                example: example.to_owned(),
+            }),
+            Err(CheckParseError::MissingFlagValue(flag)) => Err(ContractError::MissingFlagValue {
+                command: "check".to_owned(),
+                flag,
+                example: example.to_owned(),
+            }),
+            Err(CheckParseError::InvalidFormat(value)) => Err(ContractError::InvalidUsage {
+                message: format!(
+                    "unsupported value `{value}` for `--format` (expected `text` or `json`)"
+                ),
+                example: example.to_owned(),
+            }),
+            Err(CheckParseError::Message(message)) => Err(ContractError::InvalidUsage {
+                message,
+                example: example.to_owned(),
+            }),
+            Err(CheckParseError::Usage) => Err(ContractError::InvalidUsage {
+                message: "invalid arguments for `ruvek check`".to_owned(),
+                example: example.to_owned(),
+            }),
+        },
+        #[cfg(feature = "build")]
+        "cargo" => match parse_cargo_args(os_args) {
+            Ok(ParsedCargoCommand::Help) => Ok(ParsedInvocation {
+                command: "cargo".to_owned(),
+                args,
+                safety: OperationSafety::SafeReadOnly,
+                is_help: true,
+            }),
+            Ok(ParsedCargoCommand::Run { .. }) => Ok(ParsedInvocation {
+                command: "cargo".to_owned(),
+                args,
+                safety: OperationSafety::RequiresOptIn,
+                is_help: false,
+            }),
+            Err(CargoParseError::MissingOperation) => Err(ContractError::InvalidUsage {
+                message: "missing operation for `ruvek cargo`".to_owned(),
+                example: example.to_owned(),
+            }),
+            Err(CargoParseError::UnknownOperation(flag)) => Err(ContractError::StaleFlag {
+                command: "cargo".to_owned(),
+                flag,
+                example: example.to_owned(),
+            }),
+        },
+        other => Err(ContractError::UnknownCommand {
+            command: other.to_owned(),
+            example: example.to_owned(),
+        }),
+    }
 }
 
-fn normalize_flag_token(token: &str) -> Option<&str> {
-    let trimmed = token
-        .trim_start_matches(['[', '('])
-        .trim_end_matches([']', ')', ',', ';']);
-    if !trimmed.starts_with('-') || trimmed == "-" || trimmed == "--" {
-        return None;
+fn classify_init_parse_error(message: &str, example: &str) -> ContractError {
+    if let Some(rest) = message.strip_prefix("unknown option `")
+        && let Some((flag, _)) = rest.split_once('`')
+    {
+        return ContractError::StaleFlag {
+            command: "init".to_owned(),
+            flag: flag.to_owned(),
+            example: example.to_owned(),
+        };
     }
-    Some(trimmed.split('=').next().unwrap_or(trimmed))
+    if let Some(rest) = message.strip_prefix("missing value for `")
+        && let Some((flag, _)) = rest.split_once('`')
+    {
+        return ContractError::MissingFlagValue {
+            command: "init".to_owned(),
+            flag: flag.to_owned(),
+            example: example.to_owned(),
+        };
+    }
+    ContractError::InvalidUsage {
+        message: message.to_owned(),
+        example: example.to_owned(),
+    }
 }

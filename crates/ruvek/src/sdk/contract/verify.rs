@@ -10,7 +10,7 @@ use super::inventory::ContractError;
 use super::report::{ReportSummary, parse_check_report_json};
 
 #[cfg(feature = "check")]
-use crate::check::{CheckOutcome, CheckReport};
+use crate::check::{CheckErrorKind, CheckOutcome, CheckReport};
 
 /// Verified agreement between CLI exit code + JSON report and SDK [`CheckReport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,8 +127,8 @@ impl WalkthroughStep {
 ///
 /// # Errors
 /// Returns [`ContractError::InvalidReportJson`], [`ContractError::UnsupportedReportVersion`], or
-/// [`ContractError::SurfaceMismatch`] if exit codes, schema version, outcome, coverage, or
-/// diagnostics disagree.
+/// [`ContractError::SurfaceMismatch`] if exit codes, schema version, provenance, outcome,
+/// coverage, or diagnostic evidence (positions, messages, actions, categories, excerpts) disagree.
 #[cfg(feature = "check")]
 pub fn compare_check_surfaces(
     sdk_report: &CheckReport,
@@ -176,6 +176,29 @@ fn compare_parsed_report(
                 "scope disagreed: CLI `{}`, SDK `{}`",
                 parsed.scope(),
                 sdk_report.scope()
+            ),
+            example: example.to_owned(),
+        });
+    }
+    let sdk_revision = sdk_report.revision().unwrap_or("unavailable");
+    if parsed.revision() != sdk_revision {
+        return Err(ContractError::SurfaceMismatch {
+            reason: format!(
+                "revision disagreed: CLI `{}`, SDK `{sdk_revision}`",
+                parsed.revision()
+            ),
+            example: example.to_owned(),
+        });
+    }
+    if parsed.tool_name() != sdk_report.tool() || parsed.tool_version() != sdk_report.tool_version()
+    {
+        return Err(ContractError::SurfaceMismatch {
+            reason: format!(
+                "tool metadata disagreed: CLI `{} {}`, SDK `{} {}`",
+                parsed.tool_name(),
+                parsed.tool_version(),
+                sdk_report.tool(),
+                sdk_report.tool_version()
             ),
             example: example.to_owned(),
         });
@@ -250,22 +273,43 @@ fn compare_parsed_report(
         } else {
             "incomplete"
         };
+        let sdk_category = sdk_diag.error_kind().map(CheckErrorKind::as_str);
+        let sdk_pos = match (
+            sdk_diag.location().position(),
+            sdk_diag.location().byte_range(),
+        ) {
+            (Some((line, column)), Some(bytes)) => Some((
+                line as u64,
+                column as u64,
+                bytes.start as u64,
+                bytes.end as u64,
+            )),
+            _ => None,
+        };
+        let cli_pos = cli_diag
+            .position()
+            .map(|pos| (pos.line(), pos.column(), pos.byte_start(), pos.byte_end()));
+        let sdk_excerpt = sdk_diag
+            .excerpt()
+            .map(|ex| (ex.text(), ex.column() as u64, ex.is_truncated()));
+        let cli_excerpt = cli_diag
+            .excerpt()
+            .map(|ex| (ex.text(), ex.column(), ex.is_truncated()));
+
         if cli_diag.id() != sdk_diag.id()
             || cli_diag.rule() != sdk_diag.rule()
             || cli_diag.status() != sdk_status
+            || cli_diag.message() != sdk_diag.message()
+            || cli_diag.action() != sdk_diag.action()
+            || cli_diag.error_category() != sdk_category
             || cli_diag.path() != sdk_path
+            || cli_pos != sdk_pos
+            || cli_excerpt != sdk_excerpt
         {
             return Err(ContractError::SurfaceMismatch {
                 reason: format!(
-                    "diagnostic entry disagreed: CLI ({}, {}, {}, {}) vs SDK ({}, {}, {}, {})",
-                    cli_diag.id(),
-                    cli_diag.rule(),
-                    cli_diag.status(),
-                    cli_diag.path(),
-                    sdk_diag.id(),
-                    sdk_diag.rule(),
-                    sdk_status,
-                    sdk_path,
+                    "diagnostic evidence disagreed at `{sdk_path}` for `{}`",
+                    sdk_diag.id()
                 ),
                 example: example.to_owned(),
             });

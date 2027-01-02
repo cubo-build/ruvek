@@ -102,19 +102,48 @@ fn extracts_documented_commands_and_validates_markdown_spans() {
 fn retired_commands_report_replacement_or_explicit_unsupported_state() {
     let inventory = CommandInventory::installed();
 
-    for (cmd, expected_replacement) in [("scan", "check"), ("lint", "check"), ("configure", "init")]
-    {
+    // `configure` always suggests `init` (available in every feature set).
+    let err = inventory
+        .parse_invocation(&["ruvek", "configure"])
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ContractError::RetiredCommand {
+            command: "configure".to_owned(),
+            status: RetiredStatus::ReplacedBy("init"),
+            example: "ruvek configure".to_owned(),
+        }
+    );
+
+    // `scan` and `lint` suggest `check` only when the `check` feature is enabled.
+    for cmd in ["scan", "lint"] {
         let err = inventory.parse_invocation(&["ruvek", cmd]).unwrap_err();
-        assert_eq!(
-            err,
-            ContractError::RetiredCommand {
-                command: cmd.to_owned(),
-                status: RetiredStatus::ReplacedBy(expected_replacement),
-                example: format!("ruvek {cmd}"),
-            }
-        );
-        let rendered = err.to_string();
-        assert!(rendered.contains(expected_replacement), "{rendered}");
+        #[cfg(feature = "check")]
+        {
+            assert_eq!(
+                err,
+                ContractError::RetiredCommand {
+                    command: cmd.to_owned(),
+                    status: RetiredStatus::ReplacedBy("check"),
+                    example: format!("ruvek {cmd}"),
+                }
+            );
+            assert!(err.to_string().contains("check"), "{err}");
+        }
+        #[cfg(not(feature = "check"))]
+        {
+            assert!(
+                matches!(
+                    err,
+                    ContractError::RetiredCommand {
+                        status: RetiredStatus::Unsupported(_),
+                        ..
+                    }
+                ),
+                "{err}"
+            );
+            assert!(err.to_string().contains("unsupported"), "{err}");
+        }
     }
 
     for cmd in ["upgrade", "format"] {
@@ -127,6 +156,22 @@ fn retired_commands_report_replacement_or_explicit_unsupported_state() {
             }
         ));
         assert!(err.to_string().contains("unsupported"), "{err}");
+    }
+
+    // Exercise a retired command against the real binary and confirm zero fixture mutation.
+    #[cfg(feature = "check")]
+    {
+        let fixture = TempFixture::new("retired-cli");
+        fixture.write("src/lib.rs", CLEAN_SOURCE);
+        let before = DirectorySnapshot::capture(&fixture.0).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ruvek"))
+            .args(["scan"])
+            .arg(&fixture.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let after = DirectorySnapshot::capture(&fixture.0).unwrap();
+        assert!(before.diff(&after).is_empty());
     }
 }
 
@@ -146,8 +191,30 @@ fn negative_cases_reject_stale_flags_and_incompatible_report_versions() {
         }
     );
 
+    // Unsupported format value (`--format yaml`) fails closed on both inventory and real CLI.
+    #[cfg(feature = "check")]
+    {
+        let bad_format = ["ruvek", "check", "--format", "yaml"];
+        let err = inventory.validate_safe_replay(&bad_format).unwrap_err();
+        assert!(
+            matches!(err, ContractError::InvalidUsage { .. }),
+            "expected InvalidUsage for `--format yaml`, got {err:?}"
+        );
+
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ruvek"))
+            .args(["check", "--format", "yaml"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+
     // Incompatible report schema versions fail closed with the affected example.
-    let v0_report = r#"{"schema_version":0,"scope":".","outcome":"passed","complete":true,"coverage":{"selected":1,"examined":1,"read_errors":0,"parse_errors":0,"discovery_errors":0},"diagnostics":[]}"#;
+    let v0_report = concat!(
+        r#"{"schema_version":0,"scope":".","revision":"unavailable","#,
+        r#""tool":{"name":"ruvek","version":"0.1.0"},"outcome":"passed","complete":true,"#,
+        r#""coverage":{"selected":1,"examined":1,"read_errors":0,"parse_errors":0,"discovery_errors":0},"#,
+        r#""diagnostics":[]}"#
+    );
     let err = parse_check_report_json(v0_report, "ruvek check . --json").unwrap_err();
     assert_eq!(
         err,
@@ -158,8 +225,8 @@ fn negative_cases_reject_stale_flags_and_incompatible_report_versions() {
         }
     );
 
-    let v99_report = r#"{"schema_version":99,"scope":".","outcome":"passed","complete":true,"coverage":{"selected":1,"examined":1,"read_errors":0,"parse_errors":0,"discovery_errors":0},"diagnostics":[]}"#;
-    let err = parse_check_report_json(v99_report, "future-report").unwrap_err();
+    let v99_report = v0_report.replace("\"schema_version\":0", "\"schema_version\":99");
+    let err = parse_check_report_json(&v99_report, "future-report").unwrap_err();
     assert_eq!(
         err,
         ContractError::UnsupportedReportVersion {
@@ -167,6 +234,25 @@ fn negative_cases_reject_stale_flags_and_incompatible_report_versions() {
             expected: CURRENT_CHECK_SCHEMA_VERSION,
             example: "future-report".to_owned(),
         }
+    );
+
+    // Leading-zero JSON integer (`01`) fails closed per RFC 8259.
+    let leading_zero = v0_report.replace("\"schema_version\":0", "\"schema_version\":01");
+    let err = parse_check_report_json(&leading_zero, "leading-zero-version").unwrap_err();
+    assert!(
+        matches!(err, ContractError::InvalidReportJson { .. }),
+        "{err}"
+    );
+
+    // Duplicate object keys fail closed so a trailing key cannot shadow an earlier one.
+    let duplicate_key = v0_report.replace(
+        "\"schema_version\":0",
+        "\"schema_version\":99,\"schema_version\":1",
+    );
+    let err = parse_check_report_json(&duplicate_key, "duplicate-key-version").unwrap_err();
+    assert!(
+        matches!(err, ContractError::InvalidReportJson { .. }),
+        "{err}"
     );
 
     // Malformed JSON fails closed.
@@ -177,19 +263,18 @@ fn negative_cases_reject_stale_flags_and_incompatible_report_versions() {
 #[test]
 fn migrated_reports_must_preserve_scope_findings_and_completion() {
     let previous_v0 = concat!(
-        r#"{"schema_version":0,"scope":".","outcome":"violation","complete":true,"#,
+        r#"{"schema_version":0,"scope":".","revision":"unavailable","#,
+        r#""tool":{"name":"ruvek","version":"0.1.0"},"outcome":"violation","complete":true,"#,
         r#""coverage":{"selected":1,"examined":1,"read_errors":0,"parse_errors":0,"discovery_errors":0},"#,
         r#""diagnostics":[{"id":"test-conditional-assertion","rule":"test-conditional-assertion","#,
-        r#""status":"violation","location":{"path":"src/lib.rs"}}]}"#
+        r#""status":"violation","message":"test can pass without running an assertion","#,
+        r#""action":"Verify an outcome on every successful path.","error_category":null,"#,
+        r#""location":{"path":"src/lib.rs","position":{"line":3,"column":4,"byte_start":12,"byte_end":30}},"#,
+        r#""excerpt":{"text":"fn conditional_bypass() {","column":1,"truncated":false}}]}"#
     );
-    let migrated_v1 = concat!(
-        r#"{"schema_version":1,"scope":".","outcome":"violation","complete":true,"#,
-        r#""coverage":{"selected":1,"examined":1,"read_errors":0,"parse_errors":0,"discovery_errors":0},"#,
-        r#""diagnostics":[{"id":"test-conditional-assertion","rule":"test-conditional-assertion","#,
-        r#""status":"violation","location":{"path":"src/lib.rs"}}]}"#
-    );
+    let migrated_v1 = previous_v0.replace("\"schema_version\":0", "\"schema_version\":1");
 
-    let comparison = verify_migrated_report(previous_v0, migrated_v1, "v0->v1 fixture").unwrap();
+    let comparison = verify_migrated_report(previous_v0, &migrated_v1, "v0->v1 fixture").unwrap();
     assert_eq!(comparison.previous_version(), 0);
     assert_eq!(comparison.migrated_version(), 1);
     assert_eq!(comparison.scope(), ".");
@@ -198,7 +283,8 @@ fn migrated_reports_must_preserve_scope_findings_and_completion() {
 
     // Negative: dropping a finding during migration fails closed.
     let dropped_finding = concat!(
-        r#"{"schema_version":1,"scope":".","outcome":"violation","complete":true,"#,
+        r#"{"schema_version":1,"scope":".","revision":"unavailable","#,
+        r#""tool":{"name":"ruvek","version":"0.1.0"},"outcome":"violation","complete":true,"#,
         r#""coverage":{"selected":1,"examined":1,"read_errors":0,"parse_errors":0,"discovery_errors":0},"#,
         r#""diagnostics":[]}"#
     );
@@ -210,6 +296,45 @@ fn migrated_reports_must_preserve_scope_findings_and_completion() {
     let err =
         verify_migrated_report(previous_v0, &flipped_complete, "completion drift").unwrap_err();
     assert!(matches!(err, ContractError::MigrationDrift { .. }), "{err}");
+
+    // Negative: losing or altering position, message, action, error_category, or excerpt fails closed.
+    for (label, mutated) in [
+        (
+            "position drift",
+            migrated_v1.replace("\"line\":3", "\"line\":9"),
+        ),
+        (
+            "message drift",
+            migrated_v1.replace(
+                "test can pass without running an assertion",
+                "altered message",
+            ),
+        ),
+        (
+            "action drift",
+            migrated_v1.replace(
+                "Verify an outcome on every successful path.",
+                "altered action",
+            ),
+        ),
+        (
+            "category drift",
+            migrated_v1.replace("\"error_category\":null", "\"error_category\":\"parse\""),
+        ),
+        (
+            "excerpt loss",
+            migrated_v1.replace(
+                r#"{"text":"fn conditional_bypass() {","column":1,"truncated":false}"#,
+                "null",
+            ),
+        ),
+    ] {
+        let err = verify_migrated_report(previous_v0, &mutated, label).unwrap_err();
+        assert!(
+            matches!(err, ContractError::MigrationDrift { .. }),
+            "{label}: expected MigrationDrift, got {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -236,6 +361,27 @@ fn opt_in_and_unknown_operations_are_blocked_and_leave_fixture_unchanged() {
         inventory.validate_safe_replay(&confirm),
         Err(ContractError::DestructiveOptInRequired { .. })
     ));
+
+    // Literal `[--help]` directory with `--confirm` must never be mistaken for `--help`.
+    let bracketed_dir = ["ruvek", "init", "[--help]", "--confirm"];
+    let parsed = inventory.parse_invocation(&bracketed_dir).unwrap();
+    assert!(!parsed.is_help());
+    assert_eq!(parsed.safety(), OperationSafety::RequiresOptIn);
+    assert!(matches!(
+        inventory.validate_safe_replay(&bracketed_dir),
+        Err(ContractError::DestructiveOptInRequired { .. })
+    ));
+
+    // Mixing `--help` with `--confirm` fails closed as invalid usage, never as safe help.
+    for mixed in [
+        ["ruvek", "init", "--confirm", "--help"],
+        ["ruvek", "init", "--help", "--confirm"],
+    ] {
+        assert!(matches!(
+            inventory.validate_safe_replay(&mixed),
+            Err(ContractError::InvalidUsage { .. })
+        ));
+    }
 
     #[cfg(feature = "build")]
     {
@@ -316,7 +462,7 @@ fn control_clean_and_violating_examples_agree_across_cli_and_sdk() {
             .is_empty()
     );
 
-    // 2. Violating example agrees across CLI and SDK.
+    // 2. Violating example agrees across CLI and SDK (including position, message, action, excerpt).
     let violating = TempFixture::new("violating");
     violating.write("src/lib.rs", VIOLATING_SOURCE);
     let cli_viol = Command::new(env!("CARGO_BIN_EXE_ruvek"))
@@ -334,6 +480,54 @@ fn control_clean_and_violating_examples_agree_across_cli_and_sdk() {
     assert_eq!(agreement.outcome(), "violation");
     assert!(agreement.is_complete());
     assert_eq!(agreement.diagnostic_count(), 1);
+
+    // Negative: evidence loss in CLI JSON fails closed with SurfaceMismatch.
+    for (label, tampered) in [
+        (
+            "message mismatch",
+            viol_json.replace("test can pass without running an assertion", "wrong"),
+        ),
+        (
+            "action mismatch",
+            viol_json.replace("Verify an outcome on every successful path.", "wrong"),
+        ),
+        (
+            "position mismatch",
+            viol_json.replace("\"line\":3", "\"line\":99"),
+        ),
+        (
+            "excerpt mismatch",
+            viol_json.replace("\"truncated\":false", "\"truncated\":true"),
+        ),
+        (
+            "category mismatch",
+            viol_json.replace("\"error_category\":null", "\"error_category\":\"parse\""),
+        ),
+    ] {
+        let err = compare_check_surfaces(&sdk_viol, viol_code, &tampered, label).unwrap_err();
+        assert!(
+            matches!(err, ContractError::SurfaceMismatch { .. }),
+            "{label}: expected SurfaceMismatch, got {err:?}"
+        );
+    }
+
+    // 3. Incomplete report agrees across CLI and SDK with exit code 2.
+    let incomplete = TempFixture::new("incomplete");
+    incomplete.write("src/broken.rs", "fn broken(\n");
+    let cli_inc = Command::new(env!("CARGO_BIN_EXE_ruvek"))
+        .args(["check", "--json"])
+        .arg(&incomplete.0)
+        .output()
+        .unwrap();
+    let inc_code = u8::try_from(cli_inc.status.code().unwrap()).unwrap();
+    let inc_json = String::from_utf8(cli_inc.stdout).unwrap();
+    let sdk_inc = ruvek::check::check(&incomplete.0);
+    let inc_agreement =
+        compare_check_surfaces(&sdk_inc, inc_code, &inc_json, "incomplete fixture").unwrap();
+    assert_eq!(inc_agreement.exit_code(), 2);
+    assert_eq!(inc_agreement.outcome(), "incomplete");
+    assert!(!inc_agreement.is_complete());
+    assert_eq!(inc_agreement.diagnostic_count(), 1);
 }
 
 #[cfg(feature = "check")]
@@ -438,6 +632,10 @@ fn predict_run_correct_walkthrough_and_post_failure_control_repeat() {
 #[cfg(all(feature = "check", feature = "build"))]
 #[test]
 fn documented_readme_commands_validate_against_installed_inventory() {
+    use std::process::Command;
+
+    use ruvek::sdk::contract::compare_check_surfaces;
+
     let readme_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
     let readme = fs::read_to_string(readme_path).unwrap();
     let extracted = CommandInventory::extract_documented_commands(&readme);
@@ -446,15 +644,21 @@ fn documented_readme_commands_validate_against_installed_inventory() {
         "expected documented `ruvek` commands in README.md"
     );
 
+    let fixture = TempFixture::new("readme-replay");
+    fixture.write("src/lib.rs", CLEAN_SOURCE);
+    let fixture_str = fixture.0.to_str().unwrap().to_owned();
+    let before = DirectorySnapshot::capture(&fixture.0).unwrap();
+    let sdk_clean = ruvek::check::check(&fixture.0);
+
     let inventory = CommandInventory::installed();
+    let mut replayed_safe = 0usize;
     for cmd in &extracted {
-        // Normalize placeholder tokens like `[DIRECTORY]` to a concrete path for parser check.
         let normalized: Vec<String> = cmd
             .tokens()
             .iter()
             .map(|tok| {
                 if tok == "[DIRECTORY]" {
-                    ".".to_owned()
+                    fixture_str.clone()
                 } else {
                     tok.clone()
                 }
@@ -470,8 +674,44 @@ fn documented_readme_commands_validate_against_installed_inventory() {
             });
         if parsed.command() == "cargo" {
             assert_eq!(parsed.safety(), OperationSafety::RequiresOptIn);
+            assert!(matches!(
+                inventory.validate_safe_replay(&normalized),
+                Err(ContractError::DestructiveOptInRequired { .. })
+            ));
         } else {
             assert_eq!(parsed.safety(), OperationSafety::SafeReadOnly);
+            let safe = inventory.validate_safe_replay(&normalized).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_ruvek"))
+                .arg(safe.command())
+                .args(safe.args())
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "README.md line {} (`{}`) failed replay: {}",
+                cmd.line(),
+                cmd.raw(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if safe
+                .args()
+                .iter()
+                .any(|arg| arg == "--json" || arg == "json")
+            {
+                let json = String::from_utf8(output.stdout).unwrap();
+                compare_check_surfaces(&sdk_clean, 0, &json, cmd.raw()).unwrap();
+            }
+            replayed_safe += 1;
         }
     }
+    assert!(
+        replayed_safe > 0,
+        "expected at least one safe README command replay"
+    );
+    assert!(
+        before
+            .diff(&DirectorySnapshot::capture(&fixture.0).unwrap())
+            .is_empty()
+    );
 }

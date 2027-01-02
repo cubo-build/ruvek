@@ -39,6 +39,24 @@ enum Parsed {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedInitAction {
+    Help,
+    Preview,
+    Confirm,
+}
+
+pub(crate) fn parse_invocation_args<I>(args: I) -> Result<ParsedInitAction, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    match parse_args(args.into_iter())? {
+        Parsed::Help => Ok(ParsedInitAction::Help),
+        Parsed::Run { confirm: true, .. } => Ok(ParsedInitAction::Confirm),
+        Parsed::Run { confirm: false, .. } => Ok(ParsedInitAction::Preview),
+    }
+}
+
 /// Runs `ruvek init` with the arguments following the `init` subcommand.
 ///
 /// Returns `0` on success and `2` on usage, validation, conflict, or I/O errors.

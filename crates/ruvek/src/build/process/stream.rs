@@ -277,9 +277,7 @@ impl Drop for StreamDrainer {
         let guard = cancel_worker(&shared, &mut self.canceller, self.handle.as_ref(), guard);
         let finished = guard.finished;
         drop(guard);
-        if finished
-            && let Some(handle) = self.handle.take()
-        {
+        if finished && let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }

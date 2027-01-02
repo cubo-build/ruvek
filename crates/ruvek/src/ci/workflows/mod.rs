@@ -8,11 +8,11 @@
 //! reachable jobs and steps. Any unresolved mandatory evaluation produces
 //! [`Outcome::Incomplete`].
 
-mod loader;
-mod reach;
+pub(crate) mod loader;
+pub(crate) mod reach;
 mod rules;
 mod shell;
-mod yaml;
+pub(crate) mod yaml;
 
 #[cfg(test)]
 mod tests;

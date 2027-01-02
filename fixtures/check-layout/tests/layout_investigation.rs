@@ -3,14 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ruvek_layout_fixture::{
-    ClassificationConfig, ClassifiedEvaluator, CoverageGap, ExcludedCategory, RawCountEvaluator,
-    ScanOutcome, WalkErrorKind,
+    ClassificationConfig, ClassifiedEvaluator, ExcludedCategory, RawCountEvaluator, ScanOutcome,
 };
+#[cfg(unix)]
+use ruvek_layout_fixture::{CoverageGap, WalkErrorKind};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempFixture {
     root: PathBuf,
+    #[cfg(unix)]
     restored_dirs: Vec<PathBuf>,
 }
 
@@ -23,6 +25,7 @@ impl TempFixture {
         fs::create_dir_all(&root).expect("create temp fixture root");
         Self {
             root,
+            #[cfg(unix)]
             restored_dirs: Vec::new(),
         }
     }

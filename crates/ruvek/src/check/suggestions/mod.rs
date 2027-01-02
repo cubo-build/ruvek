@@ -274,7 +274,7 @@ pub struct SuggestionCandidate {
     origin: SuggestionOrigin,
     rule: String,
     target: Option<SuggestionTarget>,
-    capture_cargo_args: Vec<String>,
+    capture_cargo_args: Option<Vec<String>>,
     diagnostic_message: String,
     suggestion_message: String,
     source: SourceIdentity,
@@ -751,7 +751,7 @@ pub fn parse_suggestions(
     snapshot: &SourceSnapshot,
     json_stream: &str,
 ) -> Result<SuggestionCatalog, SuggestionError> {
-    parse::parse_suggestion_stream(root, json_stream, snapshot, false, None, &[])
+    parse::parse_suggestion_stream(root, json_stream, snapshot, false, None, None)
 }
 
 /// Run Cargo with `--message-format=json` in `root` using [`ScopedCargoRunner`] and capture
@@ -779,7 +779,12 @@ pub fn capture_with_runner(
 ) -> Result<SuggestionCatalog, SuggestionError> {
     let pre_cargo_snapshot = SourceSnapshot::capture(root)?;
     let origin = policy.origin.unwrap_or(SuggestionOrigin::Rustc);
-    let args = build_cargo_args(origin, policy, policy.target_dir.as_deref(), None, &[])?;
+    let args = build_cargo_args(
+        origin,
+        policy,
+        policy.target_dir.as_deref(),
+        CargoArgsSource::Capture,
+    )?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = runner.run(root, "cargo", &arg_refs).map_err(|error| {
         SuggestionError::ValidationInterrupted {
@@ -800,7 +805,7 @@ pub fn capture_with_runner(
         &pre_cargo_snapshot,
         true,
         Some(origin),
-        &policy.extra_cargo_args,
+        Some(&policy.extra_cargo_args),
     )
 }
 
@@ -929,12 +934,20 @@ pub fn apply_selected_with_runner(
         .target_dir
         .clone()
         .unwrap_or_else(|| staging.default_target_dir());
+    let args_source = match candidate.capture_cargo_args.as_deref() {
+        Some(captured_extra_args) => CargoArgsSource::CapturedRun {
+            captured_extra_args,
+            target: candidate.target.as_ref(),
+        },
+        None => CargoArgsSource::ExternalStream {
+            target: candidate.target.as_ref(),
+        },
+    };
     let args = build_cargo_args(
         candidate.origin,
         policy,
         Some(stage_target.as_path()),
-        candidate.target.as_ref(),
-        &candidate.capture_cargo_args,
+        args_source,
     )?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let invocation_display = format!("cargo {}", arg_refs.join(" "));
@@ -969,70 +982,158 @@ pub fn apply_selected_with_runner(
     })
 }
 
-fn is_scope_flag(arg: &str) -> bool {
+enum CargoArgsSource<'a> {
+    /// Initial `capture` run: `policy.extra_cargo_args` defines the invocation verbatim.
+    Capture,
+    /// Staged validation for an externally parsed JSON stream (`parse_suggestions`),
+    /// where the original Cargo CLI arguments were not observed by Ruvek.
+    ExternalStream {
+        target: Option<&'a SuggestionTarget>,
+    },
+    /// Staged validation for a candidate captured via `capture` / `capture_with_runner`
+    /// with known original Cargo CLI arguments (even when empty, representing the
+    /// default `dev` profile and default crate scope).
+    CapturedRun {
+        captured_extra_args: &'a [String],
+        target: Option<&'a SuggestionTarget>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PartitionedCargoArgs {
+    pre_passthrough: Vec<String>,
+    scope_units: Vec<Vec<String>>,
+    operational_units: Vec<Vec<String>>,
+    passthrough: Vec<String>,
+}
+
+fn scope_flag_takes_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--profile"
+            | "--features"
+            | "-F"
+            | "-p"
+            | "--package"
+            | "--exclude"
+            | "--bin"
+            | "--test"
+            | "--example"
+            | "--bench"
+            | "--target"
+            | "--manifest-path"
+            | "--config"
+    )
+}
+
+fn is_standalone_scope_flag(arg: &str) -> bool {
     matches!(
         arg,
         "--release"
-            | "--profile"
-            | "--features"
+            | "-r"
             | "--no-default-features"
             | "--all-features"
+            | "--workspace"
+            | "--all"
             | "--lib"
-            | "--bin"
             | "--bins"
-            | "--test"
             | "--tests"
-            | "--example"
             | "--examples"
-            | "--bench"
             | "--benches"
             | "--all-targets"
-            | "-p"
-            | "--package"
     ) || arg.starts_with("--profile=")
         || arg.starts_with("--features=")
         || arg.starts_with("--package=")
+        || arg.starts_with("--exclude=")
         || arg.starts_with("--bin=")
         || arg.starts_with("--test=")
         || arg.starts_with("--example=")
         || arg.starts_with("--bench=")
+        || arg.starts_with("--target=")
+        || arg.starts_with("--manifest-path=")
+        || arg.starts_with("--config=")
+        || ((arg.starts_with("-F") || arg.starts_with("-p")) && arg.len() > 2)
 }
 
-fn scope_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut take_next = false;
-    for arg in args {
-        if take_next {
-            out.push(arg.clone());
-            take_next = false;
-            continue;
+fn operational_flag_takes_value(arg: &str) -> bool {
+    matches!(arg, "--color" | "--lockfile-path")
+}
+
+fn take_flag_unit(args: &[String], idx: usize, takes_value: bool) -> Vec<String> {
+    if takes_value && idx + 1 < args.len() && args[idx + 1] != "--" {
+        args[idx..=idx + 1].to_vec()
+    } else {
+        vec![args[idx].clone()]
+    }
+}
+
+fn partition_cargo_args(args: &[String]) -> PartitionedCargoArgs {
+    let mut pre_passthrough = Vec::new();
+    let mut scope_units = Vec::new();
+    let mut operational_units = Vec::new();
+    let mut passthrough = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--" {
+            passthrough.extend_from_slice(&args[idx..]);
+            break;
         }
-        if is_scope_flag(arg) {
-            out.push(arg.clone());
-            if matches!(
-                arg.as_str(),
-                "--profile"
-                    | "--features"
-                    | "--bin"
-                    | "--test"
-                    | "--example"
-                    | "--bench"
-                    | "-p"
-                    | "--package"
-            ) {
-                take_next = true;
-            }
+        if scope_flag_takes_value(arg) {
+            let unit = take_flag_unit(args, idx, true);
+            idx += unit.len();
+            pre_passthrough.extend(unit.iter().cloned());
+            scope_units.push(unit);
+        } else if is_standalone_scope_flag(arg) {
+            let unit = vec![arg.clone()];
+            idx += 1;
+            pre_passthrough.extend(unit.iter().cloned());
+            scope_units.push(unit);
+        } else {
+            let unit = take_flag_unit(args, idx, operational_flag_takes_value(arg));
+            idx += unit.len();
+            pre_passthrough.extend(unit.iter().cloned());
+            operational_units.push(unit);
         }
     }
-    out
+
+    PartitionedCargoArgs {
+        pre_passthrough,
+        scope_units,
+        operational_units,
+        passthrough,
+    }
+}
+
+fn has_explicit_target_selector(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--lib"
+                    | "--bin"
+                    | "--bins"
+                    | "--test"
+                    | "--tests"
+                    | "--example"
+                    | "--examples"
+                    | "--bench"
+                    | "--benches"
+                    | "--all-targets"
+            ) || arg.starts_with("--bin=")
+                || arg.starts_with("--test=")
+                || arg.starts_with("--example=")
+                || arg.starts_with("--bench=")
+        })
 }
 
 fn build_cargo_args(
     origin: SuggestionOrigin,
     policy: &ValidationPolicy,
     target_dir: Option<&Path>,
-    target: Option<&SuggestionTarget>,
-    captured_extra_args: &[String],
+    source: CargoArgsSource<'_>,
 ) -> Result<Vec<String>, SuggestionError> {
     let mut args = vec![
         origin.cargo_subcommand().to_owned(),
@@ -1050,50 +1151,52 @@ fn build_cargo_args(
         args.push("--offline".to_owned());
     }
 
-    let captured_scope = scope_args(captured_extra_args);
-    let policy_scope = scope_args(&policy.extra_cargo_args);
-    if !policy_scope.is_empty() && !captured_scope.is_empty() && policy_scope != captured_scope {
-        return Err(SuggestionError::ValidationFailed {
-            reason: format!(
-                "validation policy compilation scope ({policy_scope:?}) conflicts with captured scope ({captured_scope:?})"
-            ),
-        });
-    }
+    let (target, effective_extra) = match source {
+        CargoArgsSource::Capture => (None, policy.extra_cargo_args.clone()),
+        CargoArgsSource::ExternalStream { target } => (target, policy.extra_cargo_args.clone()),
+        CargoArgsSource::CapturedRun {
+            captured_extra_args,
+            target,
+        } => {
+            let captured = partition_cargo_args(captured_extra_args);
+            let requested = partition_cargo_args(&policy.extra_cargo_args);
 
-    let effective_extra: Vec<String> = if policy.extra_cargo_args.is_empty() {
-        captured_extra_args.to_vec()
-    } else if policy.extra_cargo_args == captured_extra_args {
-        captured_extra_args.to_vec()
-    } else {
-        // Preserve captured scope flags while appending non-conflicting policy flags (e.g., `--quiet`).
-        let mut merged = captured_extra_args.to_vec();
-        for arg in &policy.extra_cargo_args {
-            if !merged.contains(arg) {
-                merged.push(arg.clone());
+            let policy_sets_scope =
+                !requested.scope_units.is_empty() || !requested.passthrough.is_empty();
+            if policy_sets_scope
+                && (requested.scope_units != captured.scope_units
+                    || requested.passthrough != captured.passthrough)
+            {
+                return Err(SuggestionError::ValidationFailed {
+                    reason: format!(
+                        "validation policy compilation scope ({:?}, passthrough {:?}) conflicts with captured scope ({:?}, passthrough {:?})",
+                        requested.scope_units,
+                        requested.passthrough,
+                        captured.scope_units,
+                        captured.passthrough
+                    ),
+                });
             }
+
+            // Preserve captured profile, target/feature scope, and repeated flag pairs verbatim,
+            // appending only distinct non-scope operational flags before any `--` passthrough.
+            let mut merged = captured.pre_passthrough;
+            let mut seen_ops = captured.operational_units;
+            for unit in requested.operational_units {
+                if !seen_ops.contains(&unit) {
+                    merged.extend(unit.iter().cloned());
+                    seen_ops.push(unit);
+                }
+            }
+            merged.extend(captured.passthrough);
+            (target, merged)
         }
-        merged
     };
 
-    if let Some(target) = target {
-        let has_explicit_target_flag = effective_extra.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "--lib"
-                    | "--bin"
-                    | "--bins"
-                    | "--test"
-                    | "--tests"
-                    | "--example"
-                    | "--examples"
-                    | "--bench"
-                    | "--benches"
-                    | "--all-targets"
-            )
-        });
-        if !has_explicit_target_flag {
-            args.extend(target.cargo_selector_args());
-        }
+    if let Some(target) = target
+        && !has_explicit_target_selector(&effective_extra)
+    {
+        args.extend(target.cargo_selector_args());
     }
     args.extend(effective_extra);
     Ok(args)

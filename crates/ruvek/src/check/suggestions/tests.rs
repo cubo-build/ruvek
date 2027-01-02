@@ -639,51 +639,80 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
     let rel_path = Path::new("src/lib.rs");
     let expected_hash = sha256::digest(original.as_bytes());
     let proposed_hash = sha256::digest(proposed.as_bytes());
+    let swap_target = apply::SwapTarget {
+        target_abs: &abs_path,
+        rel_path,
+        expected_sha256: &expected_hash,
+        proposed_sha256: &proposed_hash,
+    };
+
+    // Direct helper check on all platforms: unsupported refusal is a fail-closed I/O error.
+    let refusal = apply::refuse_unsupported_atomic_exchange(rel_path, None);
+    assert!(matches!(refusal, SuggestionError::Io { .. }));
+    assert!(
+        refusal
+            .to_string()
+            .contains("without verified atomic exchange support")
+    );
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let count_suggest_temps = || -> Vec<fs::DirEntry> {
+            fs::read_dir(project.path().join("src"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".ruvek-suggest-")
+                })
+                .collect()
+        };
+
         let concurrent_a = "pub fn demo() -> i32 {\n    let mut x = 777;\n    x\n}\n";
         let concurrent_b = "pub fn demo() -> i32 {\n    let mut x = 888;\n    x\n}\n";
         let concurrent_c = "pub fn demo() -> i32 {\n    let mut x = 999;\n    x\n}\n";
+        let concurrent_d = "pub fn demo() -> i32 {\n    let mut x = 555;\n    x\n}\n";
 
         // Negative 1: concurrent atomic rename arrives after temp write+sync, before pre-commit check.
         let other_tmp_a = project.path().join("src/.concurrent-a.tmp");
         let err_a = apply::atomic_replace_if_unchanged_with_hooks(
-            &abs_path,
-            rel_path,
-            &expected_hash,
-            &proposed_hash,
+            &swap_target,
             proposed.as_bytes(),
-            || {
-                fs::write(&other_tmp_a, concurrent_a).unwrap();
-                fs::rename(&other_tmp_a, &abs_path).unwrap();
+            apply::SwapHooks {
+                after_temp_sync: || {
+                    fs::write(&other_tmp_a, concurrent_a).unwrap();
+                    fs::rename(&other_tmp_a, &abs_path).unwrap();
+                },
+                before_commit: || {},
+                before_rollback: || {},
             },
-            || {},
-            || {},
         )
         .unwrap_err();
         assert!(matches!(err_a, SuggestionError::SourceChanged { .. }));
         assert_eq!(project.read_lib(), concurrent_a);
+        assert!(count_suggest_temps().is_empty());
 
         // Negative 2: concurrent atomic rename arrives right before commit exchange -> rolled back.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b = project.path().join("src/.concurrent-b.tmp");
         let err_b = apply::atomic_replace_if_unchanged_with_hooks(
-            &abs_path,
-            rel_path,
-            &expected_hash,
-            &proposed_hash,
+            &swap_target,
             proposed.as_bytes(),
-            || {},
-            || {
-                fs::write(&other_tmp_b, concurrent_b).unwrap();
-                fs::rename(&other_tmp_b, &abs_path).unwrap();
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {
+                    fs::write(&other_tmp_b, concurrent_b).unwrap();
+                    fs::rename(&other_tmp_b, &abs_path).unwrap();
+                },
+                before_rollback: || {},
             },
-            || {},
         )
         .unwrap_err();
         assert!(matches!(err_b, SuggestionError::SourceChanged { .. }));
         assert_eq!(project.read_lib(), concurrent_b);
+        assert!(count_suggest_temps().is_empty());
 
         // Negative 3: SECOND concurrent edit (`concurrent_c`) arrives BETWEEN swap and rollback!
         // `target_abs` must keep `concurrent_c` AND `Drop` must NOT delete `concurrent_b`.
@@ -691,19 +720,18 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let other_tmp_b2 = project.path().join("src/.concurrent-b2.tmp");
         let other_tmp_c = project.path().join("src/.concurrent-c.tmp");
         let err_c = apply::atomic_replace_if_unchanged_with_hooks(
-            &abs_path,
-            rel_path,
-            &expected_hash,
-            &proposed_hash,
+            &swap_target,
             proposed.as_bytes(),
-            || {},
-            || {
-                fs::write(&other_tmp_b2, concurrent_b).unwrap();
-                fs::rename(&other_tmp_b2, &abs_path).unwrap();
-            },
-            || {
-                fs::write(&other_tmp_c, concurrent_c).unwrap();
-                fs::rename(&other_tmp_c, &abs_path).unwrap();
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {
+                    fs::write(&other_tmp_b2, concurrent_b).unwrap();
+                    fs::rename(&other_tmp_b2, &abs_path).unwrap();
+                },
+                before_rollback: || {
+                    fs::write(&other_tmp_c, concurrent_c).unwrap();
+                    fs::rename(&other_tmp_c, &abs_path).unwrap();
+                },
             },
         )
         .unwrap_err();
@@ -713,16 +741,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             concurrent_c,
             "second concurrent edit between swap and rollback must be preserved"
         );
-        let preserved_b: Vec<_> = fs::read_dir(project.path().join("src"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(".ruvek-suggest-")
-            })
-            .collect();
+        let preserved_b = count_suggest_temps();
         assert_eq!(
             preserved_b.len(),
             1,
@@ -734,20 +753,140 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         );
         fs::remove_file(preserved_b[0].path()).unwrap();
 
+        // Negative 4: SECOND concurrent edit (`concurrent_d`) races in AFTER `target_still_ours`
+        // check, immediately before the rollback exchange. Post-rollback check swaps `concurrent_d`
+        // back to `target_abs` and preserves `concurrent_b` at `tmp_path`.
+        fs::write(&abs_path, original).unwrap();
+        let other_tmp_b3 = project.path().join("src/.concurrent-b3.tmp");
+        let other_tmp_d = project.path().join("src/.concurrent-d.tmp");
+        let err_d = apply::atomic_replace_with_exchange(
+            &swap_target,
+            proposed.as_bytes(),
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {
+                    fs::write(&other_tmp_b3, concurrent_b).unwrap();
+                    fs::rename(&other_tmp_b3, &abs_path).unwrap();
+                },
+                before_rollback: || {},
+            },
+            || {
+                fs::write(&other_tmp_d, concurrent_d).unwrap();
+                fs::rename(&other_tmp_d, &abs_path).unwrap();
+            },
+            apply::atomic_exchange_paths,
+        )
+        .unwrap_err();
+        assert!(matches!(err_d, SuggestionError::SourceChanged { .. }));
+        assert_eq!(
+            project.read_lib(),
+            concurrent_d,
+            "second concurrent edit racing right before rollback swap must stay live"
+        );
+        let preserved_after_race = count_suggest_temps();
+        assert_eq!(preserved_after_race.len(), 1);
+        assert_eq!(
+            fs::read_to_string(preserved_after_race[0].path()).unwrap(),
+            concurrent_b
+        );
+        fs::remove_file(preserved_after_race[0].path()).unwrap();
+
+        // Negative 5: rollback exchange fails after displacing `concurrent_b` -> disarms guard
+        // so `concurrent_b` is never deleted on Drop.
+        fs::write(&abs_path, original).unwrap();
+        let other_tmp_b4 = project.path().join("src/.concurrent-b4.tmp");
+        let mut exchange_calls = 0usize;
+        let rollback_fail_err = apply::atomic_replace_with_exchange(
+            &swap_target,
+            proposed.as_bytes(),
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {
+                    fs::write(&other_tmp_b4, concurrent_b).unwrap();
+                    fs::rename(&other_tmp_b4, &abs_path).unwrap();
+                },
+                before_rollback: || {},
+            },
+            || {},
+            |from, to| {
+                exchange_calls += 1;
+                if exchange_calls == 1 {
+                    apply::atomic_exchange_paths(from, to)
+                } else {
+                    Err(io::Error::other("simulated rollback failure"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(rollback_fail_err, SuggestionError::Io { .. }));
+        let preserved_on_fail = count_suggest_temps();
+        assert_eq!(preserved_on_fail.len(), 1);
+        assert_eq!(
+            fs::read_to_string(preserved_on_fail[0].path()).unwrap(),
+            concurrent_b
+        );
+        fs::remove_file(preserved_on_fail[0].path()).unwrap();
+
+        // Negative 6: filesystem/OS without atomic exchange support (`ErrorKind::Unsupported`)
+        // fails closed, preserves original source bytes, and cleans up owned temp file on Drop.
+        fs::write(&abs_path, original).unwrap();
+        let unsupported_err = apply::atomic_replace_with_exchange(
+            &swap_target,
+            proposed.as_bytes(),
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {},
+                before_rollback: || {},
+            },
+            || {},
+            |_from, _to| Err(io::Error::from(io::ErrorKind::Unsupported)),
+        )
+        .unwrap_err();
+        assert!(matches!(unsupported_err, SuggestionError::Io { .. }));
+        assert!(
+            unsupported_err
+                .to_string()
+                .contains("without verified atomic exchange support")
+        );
+        assert_eq!(project.read_lib(), original);
+        assert!(count_suggest_temps().is_empty());
+
         // Inverse control: no concurrent edit -> swap succeeds cleanly with zero leftover temp files.
         fs::write(&abs_path, original).unwrap();
         apply::atomic_replace_if_unchanged_with_hooks(
-            &abs_path,
-            rel_path,
-            &expected_hash,
-            &proposed_hash,
+            &swap_target,
             proposed.as_bytes(),
-            || {},
-            || {},
-            || {},
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {},
+                before_rollback: || {},
+            },
         )
         .unwrap();
         assert_eq!(project.read_lib(), proposed);
+        assert!(count_suggest_temps().is_empty());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        // Platforms without verified atomic exchange (including Windows) must refuse rather than
+        // dropping the lock and blindly overwriting, and must clean up the temporary swap file.
+        let err = apply::atomic_replace_if_unchanged_with_hooks(
+            &swap_target,
+            proposed.as_bytes(),
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {},
+                before_rollback: || {},
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, SuggestionError::Io { .. }));
+        assert!(
+            err.to_string()
+                .contains("without verified atomic exchange support")
+        );
+        assert_eq!(project.read_lib(), original);
         let leftover: Vec<_> = fs::read_dir(project.path().join("src"))
             .unwrap()
             .filter_map(Result::ok)
@@ -759,25 +898,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             })
             .collect();
         assert!(leftover.is_empty());
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        // Platforms without verified atomic exchange (including Windows) must refuse rather than
-        // dropping the lock and blindly overwriting.
-        let err = apply::atomic_replace_if_unchanged_with_hooks(
-            &abs_path,
-            rel_path,
-            &expected_hash,
-            &proposed_hash,
-            proposed.as_bytes(),
-            || {},
-            || {},
-            || {},
-        )
-        .unwrap_err();
-        assert!(matches!(err, SuggestionError::Io { .. }));
-        assert_eq!(project.read_lib(), original);
     }
 }
 
@@ -1123,4 +1243,274 @@ fn refuses_staging_directory_inside_workspace_root() {
         "staging rejection must not create subdirectories inside workspace root"
     );
     assert_eq!(project.read_lib(), source);
+}
+
+#[test]
+fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_order() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let (ls, cs) = line_col(source, start);
+    let (le, ce) = line_col(source, end);
+
+    let dev_capture_stdout = format!(
+        concat!(
+            r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+            "\n",
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"0","debug_assertions":true,"test":false}},"features":[]}}"#,
+            "\n",
+            r#"{{"reason":"build-finished","success":true}}"#,
+            "\n"
+        ),
+        start = start,
+        end = end,
+        ls = ls,
+        le = le,
+        cs = cs,
+        ce = ce
+    );
+
+    // 1. Default `dev` capture (`extra_cargo_args = []`) must reject validation attempts that
+    // alter profile, features, or rustc passthrough (`--release`, `-r`, `--no-default-features`,
+    // `-- --cfg alt`) BEFORE invoking Cargo.
+    let dev_catalog = capture_with_runner(
+        project.path(),
+        &ValidationPolicy::new(),
+        &runner(|_, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: dev_capture_stdout.clone(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap();
+    let dev_id = dev_catalog.candidates()[0].id().clone();
+
+    for conflicting_policy in [
+        ValidationPolicy::new().with_extra_cargo_arg("--release"),
+        ValidationPolicy::new().with_extra_cargo_arg("-r"),
+        ValidationPolicy::new().with_extra_cargo_arg("--no-default-features"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--")
+            .with_extra_cargo_arg("--cfg")
+            .with_extra_cargo_arg("alt"),
+    ] {
+        let invoked = RefCell::new(false);
+        let err = apply_selected_with_runner(
+            project.path(),
+            &dev_catalog,
+            &Selection::exact(dev_id.clone()),
+            &conflicting_policy,
+            &runner(|_, _, _| {
+                *invoked.borrow_mut() = true;
+                Ok(build_finished_ok())
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SuggestionError::ValidationFailed { .. }));
+        assert!(
+            !*invoked.borrow(),
+            "Cargo must not run when validation alters default captured profile/scope"
+        );
+    }
+
+    // 2. Repeated scope flags (`--features a --features b`) and `--` passthrough must be
+    // preserved verbatim during `capture`, when reusing the same policy, and when adding
+    // operational flags (`--color never --quiet`) before `--`.
+    let release_multi_stdout = format!(
+        concat!(
+            r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+            "\n",
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"3","debug_assertions":false,"test":false}},"features":["a","b"]}}"#,
+            "\n",
+            r#"{{"reason":"build-finished","success":true}}"#,
+            "\n"
+        ),
+        start = start,
+        end = end,
+        ls = ls,
+        le = le,
+        cs = cs,
+        ce = ce
+    );
+
+    let capture_policy = ValidationPolicy::new()
+        .with_extra_cargo_arg("--release")
+        .with_extra_cargo_arg("--features")
+        .with_extra_cargo_arg("a")
+        .with_extra_cargo_arg("--features")
+        .with_extra_cargo_arg("b")
+        .with_extra_cargo_arg("--")
+        .with_extra_cargo_arg("-D")
+        .with_extra_cargo_arg("unused_mut");
+    let seen_capture_args = RefCell::new(Vec::<String>::new());
+    let multi_catalog = capture_with_runner(
+        project.path(),
+        &capture_policy,
+        &runner(|_, _, args| {
+            *seen_capture_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: release_multi_stdout.clone(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap();
+    let cap_args = seen_capture_args.borrow();
+    assert_eq!(
+        &cap_args[cap_args.len() - 8..],
+        &[
+            "--release",
+            "--features",
+            "a",
+            "--features",
+            "b",
+            "--",
+            "-D",
+            "unused_mut"
+        ]
+    );
+    let multi_id = multi_catalog.candidates()[0].id().clone();
+
+    let valid_artifact_stdout = "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"3\",\"debug_assertions\":false,\"test\":false},\"features\":[\"a\",\"b\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n";
+
+    // Reusing the exact same `capture_policy` plus operational flags must not duplicate scope
+    // flags and must place operational flags BEFORE `--`.
+    let seen_val_args = RefCell::new(Vec::<String>::new());
+    let val_policy = ValidationPolicy::new()
+        .with_extra_cargo_arg("--color")
+        .with_extra_cargo_arg("never")
+        .with_extra_cargo_arg("--quiet");
+    let val_result = apply_selected_with_runner(
+        project.path(),
+        &multi_catalog,
+        &Selection::exact(multi_id.clone()),
+        &val_policy,
+        &runner(|_, _, args| {
+            *seen_val_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: valid_artifact_stdout.to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    );
+    let v_args = seen_val_args.borrow();
+    assert_eq!(
+        &v_args[v_args.len() - 12..],
+        &[
+            "--lib",
+            "--release",
+            "--features",
+            "a",
+            "--features",
+            "b",
+            "--color",
+            "never",
+            "--quiet",
+            "--",
+            "-D",
+            "unused_mut"
+        ]
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        val_result.unwrap();
+        fs::write(project.path().join("src/lib.rs"), source).unwrap();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(matches!(
+        val_result.unwrap_err(),
+        SuggestionError::Io { .. }
+    ));
+
+    // Reusing `capture_policy` verbatim on `apply_selected_with_runner` produces identical scope
+    // without duplication.
+    let seen_same_policy_args = RefCell::new(Vec::<String>::new());
+    let same_result = apply_selected_with_runner(
+        project.path(),
+        &multi_catalog,
+        &Selection::exact(multi_id),
+        &capture_policy,
+        &runner(|_, _, args| {
+            *seen_same_policy_args.borrow_mut() =
+                args.iter().map(|arg| (*arg).to_owned()).collect();
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: valid_artifact_stdout.to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    );
+    let sp_args = seen_same_policy_args.borrow();
+    assert_eq!(
+        &sp_args[sp_args.len() - 9..],
+        &[
+            "--lib",
+            "--release",
+            "--features",
+            "a",
+            "--features",
+            "b",
+            "--",
+            "-D",
+            "unused_mut"
+        ]
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        same_result.unwrap();
+        fs::write(project.path().join("src/lib.rs"), source).unwrap();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(matches!(
+        same_result.unwrap_err(),
+        SuggestionError::Io { .. }
+    ));
+
+    // 3. External JSON stream (`parse_suggestions`) accepts caller-supplied repeated scope flags
+    // verbatim without dropping the second `--features`.
+    let snap = project.snapshot();
+    let ext_catalog = parse_suggestions(project.path(), &snap, &release_multi_stdout).unwrap();
+    let ext_id = ext_catalog.candidates()[0].id().clone();
+    let seen_ext_args = RefCell::new(Vec::<String>::new());
+    let ext_result = apply_selected_with_runner(
+        project.path(),
+        &ext_catalog,
+        &Selection::exact(ext_id),
+        &capture_policy,
+        &runner(|_, _, args| {
+            *seen_ext_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: valid_artifact_stdout.to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    );
+    let e_args = seen_ext_args.borrow();
+    assert_eq!(
+        &e_args[e_args.len() - 9..],
+        &[
+            "--lib",
+            "--release",
+            "--features",
+            "a",
+            "--features",
+            "b",
+            "--",
+            "-D",
+            "unused_mut"
+        ]
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(ext_result.is_ok());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(matches!(
+        ext_result.unwrap_err(),
+        SuggestionError::Io { .. }
+    ));
 }

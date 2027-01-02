@@ -146,7 +146,7 @@ pub(super) fn parse_suggestion_stream(
     pre_cargo_snapshot: &SourceSnapshot,
     require_build_finished: bool,
     captured_origin: Option<SuggestionOrigin>,
-    capture_cargo_args: &[String],
+    capture_cargo_args: Option<&[String]>,
 ) -> Result<SuggestionCatalog, SuggestionError> {
     let mut records = Vec::new();
     for record_result in json_lines(json_stream.lines()) {
@@ -532,7 +532,7 @@ fn build_candidate(
     group: RawSuggestionGroup,
     pre_cargo_snapshot: &SourceSnapshot,
     captured_origin: Option<SuggestionOrigin>,
-    capture_cargo_args: &[String],
+    capture_cargo_args: Option<&[String]>,
 ) -> Result<SuggestionCandidate, SuggestionError> {
     for span in &group.spans {
         if span.applicability != "MachineApplicable" {
@@ -621,7 +621,7 @@ fn build_candidate(
         origin,
         rule: rule.to_owned(),
         target,
-        capture_cargo_args: capture_cargo_args.to_vec(),
+        capture_cargo_args: capture_cargo_args.map(<[String]>::to_vec),
         diagnostic_message: diagnostic_message.to_owned(),
         suggestion_message: group.message,
         source,

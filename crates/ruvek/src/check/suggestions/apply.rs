@@ -307,6 +307,7 @@ fn push_diff_line(buf: &mut String, marker: char, line: &str) {
 struct TempFileGuard {
     path: PathBuf,
     owned_fp: Option<FileFingerprint>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     armed: bool,
 }
 
@@ -315,6 +316,7 @@ impl TempFileGuard {
         Self {
             path,
             owned_fp: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             armed: true,
         }
     }
@@ -323,6 +325,7 @@ impl TempFileGuard {
         self.owned_fp = Some(fp);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -330,6 +333,7 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !self.armed {
             return;
         }
@@ -467,7 +471,7 @@ fn read_and_verify_digest(
 /// Atomically exchange two paths in the same directory so the displaced target inode
 /// can be verified post-commit and rolled back if a concurrent rename occurred.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn atomic_exchange_paths(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn atomic_exchange_paths(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::{CString, c_char, c_int};
     use std::os::unix::ffi::OsStrExt;
 
@@ -518,6 +522,51 @@ fn atomic_exchange_paths(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+pub(super) struct SwapTarget<'a> {
+    pub(super) target_abs: &'a Path,
+    pub(super) rel_path: &'a Path,
+    pub(super) expected_sha256: &'a [u8; 32],
+    pub(super) proposed_sha256: &'a [u8; 32],
+}
+
+pub(super) struct SwapHooks<AfterSync, BeforeCommit, BeforeRollback> {
+    pub(super) after_temp_sync: AfterSync,
+    pub(super) before_commit: BeforeCommit,
+    pub(super) before_rollback: BeforeRollback,
+}
+
+struct PreparedSwap {
+    _locked_target: File,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    initial_fp: FileFingerprint,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    tmp_path: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    proposed_fp: FileFingerprint,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    guard: TempFileGuard,
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    _guard: TempFileGuard,
+}
+
+pub(super) fn refuse_unsupported_atomic_exchange(
+    rel_path: &Path,
+    cause: Option<&io::Error>,
+) -> SuggestionError {
+    let message = match cause {
+        Some(error) => format!(
+            "refusing atomic swap on filesystem or platform without verified atomic exchange support: {error}"
+        ),
+        None => {
+            "refusing atomic swap on platform without verified atomic exchange support".to_owned()
+        }
+    };
+    SuggestionError::Io {
+        path: Some(rel_path.to_path_buf()),
+        message,
+    }
+}
+
 /// Atomically replace `target_abs` with `new_bytes` only if the authorized file remains
 /// locked, regular, and byte-identical to `expected_sha256` through commit, preserving
 /// concurrent edits and atomic renames (failing closed on platforms without verified
@@ -529,42 +578,94 @@ pub(super) fn atomic_replace_if_unchanged(
     proposed_sha256: &[u8; 32],
     new_bytes: &[u8],
 ) -> Result<(), SuggestionError> {
-    atomic_replace_if_unchanged_with_hooks(
+    let target = SwapTarget {
         target_abs,
         rel_path,
         expected_sha256,
         proposed_sha256,
-        new_bytes,
-        || {},
-        || {},
-        || {},
-    )
+    };
+    let hooks = SwapHooks {
+        after_temp_sync: || {},
+        before_commit: || {},
+        before_rollback: || {},
+    };
+    atomic_replace_if_unchanged_with_hooks(&target, new_bytes, hooks)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn atomic_replace_if_unchanged_with_hooks(
-    target_abs: &Path,
-    rel_path: &Path,
-    expected_sha256: &[u8; 32],
-    proposed_sha256: &[u8; 32],
+pub(super) fn atomic_replace_if_unchanged_with_hooks<A, B, C>(
+    target: &SwapTarget<'_>,
+    new_bytes: &[u8],
+    hooks: SwapHooks<A, B, C>,
+) -> Result<(), SuggestionError>
+where
+    A: FnOnce(),
+    B: FnOnce(),
+    C: FnOnce(),
+{
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        atomic_replace_with_exchange(target, new_bytes, hooks, || {}, atomic_exchange_paths)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let SwapHooks {
+            after_temp_sync,
+            before_commit,
+            before_rollback,
+        } = hooks;
+        let prepared = prepare_locked_swap(target, new_bytes, after_temp_sync, before_commit)?;
+        let _ = (prepared, before_rollback);
+        Err(refuse_unsupported_atomic_exchange(target.rel_path, None))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn atomic_replace_with_exchange<A, B, C, D, E>(
+    target: &SwapTarget<'_>,
+    new_bytes: &[u8],
+    hooks: SwapHooks<A, B, C>,
+    before_rollback_swap: D,
+    exchange: E,
+) -> Result<(), SuggestionError>
+where
+    A: FnOnce(),
+    B: FnOnce(),
+    C: FnOnce(),
+    D: FnOnce(),
+    E: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let SwapHooks {
+        after_temp_sync,
+        before_commit,
+        before_rollback,
+    } = hooks;
+    let prepared = prepare_locked_swap(target, new_bytes, after_temp_sync, before_commit)?;
+    prepared.commit_with_exchange(target, before_rollback, before_rollback_swap, exchange)
+}
+
+fn prepare_locked_swap(
+    target: &SwapTarget<'_>,
     new_bytes: &[u8],
     after_temp_sync_hook: impl FnOnce(),
     before_commit_hook: impl FnOnce(),
-    before_rollback_hook: impl FnOnce(),
-) -> Result<(), SuggestionError> {
+) -> Result<PreparedSwap, SuggestionError> {
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
-    let parent = target_abs.parent().ok_or_else(|| SuggestionError::Io {
-        path: Some(rel_path.to_path_buf()),
-        message: "target file has no parent directory".to_owned(),
-    })?;
+    let parent = target
+        .target_abs
+        .parent()
+        .ok_or_else(|| SuggestionError::Io {
+            path: Some(target.rel_path.to_path_buf()),
+            message: "target file has no parent directory".to_owned(),
+        })?;
 
     // Open and acquire a non-blocking exclusive lock on the live target file;
     // refuse immediately if another writer holds the lock.
-    let mut locked_target = open_regular_no_follow(target_abs, rel_path)?;
+    let mut locked_target = open_regular_no_follow(target.target_abs, target.rel_path)?;
     if let Err(error) = locked_target.try_lock() {
         return Err(SuggestionError::Io {
-            path: Some(rel_path.to_path_buf()),
+            path: Some(target.rel_path.to_path_buf()),
             message: format!("refusing swap because target file is busy or lock failed: {error}"),
         });
     }
@@ -572,16 +673,16 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
     let initial_meta = locked_target
         .metadata()
         .map_err(|error| SuggestionError::Io {
-            path: Some(rel_path.to_path_buf()),
+            path: Some(target.rel_path.to_path_buf()),
             message: format!("could not read locked target metadata: {error}"),
         })?;
-    let initial_fp = fingerprint_from_metadata(&initial_meta, rel_path)?;
+    let initial_fp = fingerprint_from_metadata(&initial_meta, target.rel_path)?;
     let permissions = initial_meta.permissions();
     read_and_verify_digest(
         &mut locked_target,
-        rel_path,
-        expected_sha256,
-        proposed_sha256,
+        target.rel_path,
+        target.expected_sha256,
+        target.proposed_sha256,
     )?;
 
     let (mut tmp_file, tmp_path) = loop {
@@ -626,58 +727,93 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
     after_temp_sync_hook();
 
     // Re-verify the live path's metadata AND locked handle bytes without opening a second handle.
-    let live_lstat = fs::symlink_metadata(target_abs).map_err(|error| SuggestionError::Io {
-        path: Some(rel_path.to_path_buf()),
-        message: format!("could not re-inspect target before commit: {error}"),
-    })?;
+    let live_lstat =
+        fs::symlink_metadata(target.target_abs).map_err(|error| SuggestionError::Io {
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!("could not re-inspect target before commit: {error}"),
+        })?;
     if live_lstat.file_type().is_symlink() || !live_lstat.file_type().is_file() {
         return Err(SuggestionError::UnauthorizedSource {
-            path: rel_path.to_path_buf(),
+            path: target.rel_path.to_path_buf(),
             reason: "target is no longer an authorized regular file".to_owned(),
         });
     }
-    let live_fp = fingerprint_from_metadata(&live_lstat, rel_path)?;
+    let live_fp = fingerprint_from_metadata(&live_lstat, target.rel_path)?;
     if live_fp != initial_fp {
         return Err(SuggestionError::SourceChanged {
-            path: rel_path.to_path_buf(),
-            expected_sha256: sha256::to_hex(expected_sha256),
+            path: target.rel_path.to_path_buf(),
+            expected_sha256: sha256::to_hex(target.expected_sha256),
             actual_sha256: "replaced-or-modified-before-commit".to_owned(),
         });
     }
     read_and_verify_digest(
         &mut locked_target,
-        rel_path,
-        expected_sha256,
-        proposed_sha256,
+        target.rel_path,
+        target.expected_sha256,
+        target.proposed_sha256,
     )?;
 
     before_commit_hook();
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        Ok(PreparedSwap {
+            _locked_target: locked_target,
+            initial_fp,
+            tmp_path,
+            proposed_fp,
+            guard,
+        })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = tmp_path;
+        Ok(PreparedSwap {
+            _locked_target: locked_target,
+            _guard: guard,
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl PreparedSwap {
+    fn commit_with_exchange(
+        mut self,
+        target: &SwapTarget<'_>,
+        before_rollback_hook: impl FnOnce(),
+        before_rollback_swap_hook: impl FnOnce(),
+        mut exchange: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), SuggestionError> {
         // Atomically exchange `tmp_path` and `target_abs`. After exchange, `tmp_path`
         // points to the exact file displaced from `target_abs` at the commit instant.
-        atomic_exchange_paths(&tmp_path, target_abs).map_err(|error| SuggestionError::Io {
-            path: Some(rel_path.to_path_buf()),
-            message: format!(
-                "refusing swap because atomic exchange is unavailable or failed: {error}"
-            ),
+        exchange(&self.tmp_path, target.target_abs).map_err(|error| {
+            if error.kind() == io::ErrorKind::Unsupported {
+                refuse_unsupported_atomic_exchange(target.rel_path, Some(&error))
+            } else {
+                SuggestionError::Io {
+                    path: Some(target.rel_path.to_path_buf()),
+                    message: format!(
+                        "refusing swap because atomic exchange is unavailable or failed: {error}"
+                    ),
+                }
+            }
         })?;
 
         // Verify the displaced inode at `tmp_path` still matches `initial_fp` and
         // `expected_sha256`.
         let displaced_ok = verify_displaced_matches(
-            &tmp_path,
-            rel_path,
-            initial_fp,
-            expected_sha256,
-            proposed_sha256,
+            &self.tmp_path,
+            target.rel_path,
+            self.initial_fp,
+            target.expected_sha256,
+            target.proposed_sha256,
         );
         match displaced_ok {
             Ok(()) => {
                 // Confirmed unchanged up to the exact commit instant; delete displaced old file.
-                let _ = fs::remove_file(&tmp_path);
-                guard.disarm();
+                let _ = fs::remove_file(&self.tmp_path);
+                self.guard.disarm();
                 Ok(())
             }
             Err(conflict_err) => {
@@ -688,24 +824,26 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
                 // concurrent edit (`concurrent_2`) already replaced `target_abs`, keep
                 // `concurrent_2` live at `target_abs` and preserve `concurrent_1` at `tmp_path`.
                 let target_still_ours = path_matches_fingerprint_and_digest(
-                    target_abs,
-                    rel_path,
-                    proposed_fp,
-                    proposed_sha256,
+                    target.target_abs,
+                    target.rel_path,
+                    self.proposed_fp,
+                    target.proposed_sha256,
                 );
                 if !target_still_ours {
-                    guard.disarm();
+                    self.guard.disarm();
                     return Err(conflict_err);
                 }
 
+                before_rollback_swap_hook();
+
                 // Attempt to swap `concurrent_1` back onto `target_abs`.
-                if let Err(rollback_err) = atomic_exchange_paths(&tmp_path, target_abs) {
-                    guard.disarm();
+                if let Err(rollback_err) = exchange(&self.tmp_path, target.target_abs) {
+                    self.guard.disarm();
                     return Err(SuggestionError::Io {
-                        path: Some(rel_path.to_path_buf()),
+                        path: Some(target.rel_path.to_path_buf()),
                         message: format!(
                             "concurrent edit detected at commit and rollback failed ({rollback_err}); preserved at {}",
-                            tmp_path.display()
+                            self.tmp_path.display()
                         ),
                     });
                 }
@@ -716,27 +854,17 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
                 //   before rollback, `tmp_path` now holds `concurrent_2`; swap it back to
                 //   `target_abs` and disarm `guard` so neither concurrent edit is deleted.
                 if !path_matches_fingerprint_and_digest(
-                    &tmp_path,
-                    rel_path,
-                    proposed_fp,
-                    proposed_sha256,
+                    &self.tmp_path,
+                    target.rel_path,
+                    self.proposed_fp,
+                    target.proposed_sha256,
                 ) {
-                    let _ = atomic_exchange_paths(&tmp_path, target_abs);
-                    guard.disarm();
+                    let _ = exchange(&self.tmp_path, target.target_abs);
+                    self.guard.disarm();
                 }
                 Err(conflict_err)
             }
         }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = before_rollback_hook;
-        Err(SuggestionError::Io {
-            path: Some(rel_path.to_path_buf()),
-            message: "refusing atomic swap on platform without verified atomic exchange support"
-                .to_owned(),
-        })
     }
 }
 

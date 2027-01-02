@@ -268,11 +268,50 @@ impl OwnershipMarker {
     }
 }
 
+/// Persistent lifecycle stage of a private trash container recorded in
+/// `<trash_name>.origin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrashStage {
+    /// Receipt written before `fs::rename` moves the live directory into
+    /// `<trash>/payload`. An empty container in this stage means the rename
+    /// never executed and the live lease record must be preserved.
+    Prepared,
+    /// Live directory was moved into `<trash>/payload` and verified post-move.
+    Stashed,
+    /// All non-marker payload entries were purged under lock; only unlinking
+    /// `.ruvek-lease-marker` and removing the empty `payload` and container
+    /// directories remain.
+    PurgeFinalizing,
+}
+
+impl TrashStage {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::Stashed => "stashed",
+            Self::PurgeFinalizing => "purge_finalizing",
+        }
+    }
+
+    fn parse(path: &Path, raw: &str) -> Result<Self, LeaseError> {
+        match raw {
+            "prepared" => Ok(Self::Prepared),
+            "stashed" => Ok(Self::Stashed),
+            "purge_finalizing" => Ok(Self::PurgeFinalizing),
+            other => Err(LeaseError::CorruptRecord {
+                path: path.to_path_buf(),
+                detail: format!("unknown trash origin stage '{other}'"),
+            }),
+        }
+    }
+}
+
 /// Persistent provenance receipt written alongside a stashed trash directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrashOrigin {
     pub(crate) store_id: String,
     pub(crate) trash_name: String,
+    pub(crate) stage: TrashStage,
     pub(crate) entry: EntryPath,
     pub(crate) owner: OwnerId,
     pub(crate) generation: u64,
@@ -1203,9 +1242,10 @@ fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
 
 fn encode_trash_origin(origin: &TrashOrigin) -> String {
     let mut out = format!(
-        "{TRASH_ORIGIN_HEADER}\nstore_id={}\ntrash_name={}\nentry={}\nowner={}\ngeneration={}\nsize_bytes={}\n",
+        "{TRASH_ORIGIN_HEADER}\nstore_id={}\ntrash_name={}\nstage={}\nentry={}\nowner={}\ngeneration={}\nsize_bytes={}\n",
         origin.store_id,
         origin.trash_name,
+        origin.stage.as_str(),
         origin.entry.canonical_key(),
         origin.owner.as_str(),
         origin.generation,
@@ -1237,6 +1277,7 @@ fn decode_trash_origin(path: &Path, raw: &str) -> Result<TrashOrigin, LeaseError
 
     let mut store_id: Option<String> = None;
     let mut trash_name: Option<String> = None;
+    let mut stage: Option<TrashStage> = None;
     let mut entry: Option<EntryPath> = None;
     let mut owner: Option<OwnerId> = None;
     let mut generation: Option<u64> = None;
@@ -1261,6 +1302,15 @@ fn decode_trash_origin(path: &Path, raw: &str) -> Result<TrashOrigin, LeaseError
         match key {
             "store_id" => store_id = Some(value.to_owned()),
             "trash_name" => trash_name = Some(value.to_owned()),
+            "stage" => {
+                if stage.is_some() {
+                    return Err(LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: "duplicate stage field in trash origin receipt".to_owned(),
+                    });
+                }
+                stage = Some(TrashStage::parse(path, value)?);
+            }
             "entry" => {
                 entry = Some(
                     EntryPath::new(value).map_err(|err| LeaseError::CorruptRecord {
@@ -1367,6 +1417,7 @@ fn decode_trash_origin(path: &Path, raw: &str) -> Result<TrashOrigin, LeaseError
     Ok(TrashOrigin {
         store_id,
         trash_name,
+        stage: stage.unwrap_or(TrashStage::Stashed),
         entry,
         owner,
         generation,

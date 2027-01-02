@@ -1561,6 +1561,13 @@ fn regression_partial_purge_preserves_proof_and_resumes_cleanly_and_renew_recove
         .unwrap();
     assert!(r2.stopped_on_uncertainty());
     assert_eq!(r2.reclaimed_bytes(), 0);
+    assert_eq!(
+        r2.stranded_bytes(),
+        0,
+        "valid zero-byte remaining payload measurement must not fall back to 500 B"
+    );
+    assert_eq!(r2.failures().len(), 1);
+    assert_eq!(r2.failures()[0].size_bytes(), 0);
     assert!(!payload_path.join("b-sub").exists());
     assert!(
         payload_path.join(".ruvek-lease-marker").is_file(),
@@ -1664,6 +1671,312 @@ fn regression_partial_purge_preserves_proof_and_resumes_cleanly_and_renew_recove
         sandbox.path(),
         "partial-renew-ok",
         now + Duration::from_secs(210),
+        0,
+        0,
+    );
+}
+
+#[test]
+fn regression_interruption_between_receipt_and_rename_preserves_live_record_and_post_marker_unlink_finalizes_only_proven_empty_residue()
+ {
+    let sandbox = SyntheticSandbox::new("stage-windows");
+    let store = LeaseStore::open(sandbox.path()).unwrap();
+    let now = base_time();
+
+    // 1) Window 1: interruption AFTER writing the `Prepared` `.origin` receipt
+    // and BEFORE `fs::rename` moves the live directory into trash.
+    // On the next sweep, the empty prepared container and receipt must be
+    // rolled back WITHOUT deleting the still-live directory's `.lease` record
+    // (even when the record still has the exact same generation!).
+    let older_dir = write_payload(sandbox.path(), "wt-older-budget", 600);
+    let live_dir = write_payload(sandbox.path(), "wt-still-live", 800);
+    let older_entry = EntryPath::new("wt-older-budget").unwrap();
+    let live_entry = EntryPath::new("wt-still-live").unwrap();
+
+    // Initially only `wt-still-live` is expired at `t_first` while
+    // `wt-older-budget` expires slightly later at `t_second`, so Sweep 1
+    // attempts `wt-still-live` first and aborts right before `fs::rename`.
+    let live_rec = store
+        .acquire_at(
+            &LeaseRequest::new(
+                live_entry.clone(),
+                OwnerId::new("owner-still-live").unwrap(),
+                Duration::from_secs(10),
+                800,
+            ),
+            now - Duration::from_secs(60),
+        )
+        .unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                older_entry.clone(),
+                OwnerId::new("owner-older-budget").unwrap(),
+                Duration::from_secs(120),
+                600,
+            ),
+            now - Duration::from_secs(150),
+        )
+        .unwrap();
+
+    struct AbortBeforeRenameToTrash {
+        target: EntryPath,
+    }
+    impl ReclaimHooks for AbortBeforeRenameToTrash {
+        fn before_rename_to_trash(&mut self, entry: &EntryPath) -> io::Result<()> {
+            if entry == &self.target {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated crash between prepared origin receipt and fs::rename",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    // At `now - 40s`, `wt-still-live` is expired while `wt-older-budget` is
+    // still active (expires at `now - 30s`).
+    let t_first = now - Duration::from_secs(40);
+    let w1_abort = store
+        .reclaim_with_hooks_at(
+            t_first,
+            ReclaimBudget::unbounded(),
+            None,
+            &mut AbortBeforeRenameToTrash {
+                target: live_entry.clone(),
+            },
+        )
+        .unwrap();
+    assert!(w1_abort.stopped_on_uncertainty());
+    assert_eq!(w1_abort.reclaimed_bytes(), 0);
+    assert_eq!(w1_abort.stranded_bytes(), 0);
+    assert_eq!(w1_abort.failed_bytes(), 800);
+    assert!(
+        live_dir.join("artifact.bin").is_file(),
+        "live directory was never moved to trash"
+    );
+
+    let trash_root = sandbox.path().join(".ruvek-leases/trash");
+    let prepared_containers: Vec<PathBuf> = fs::read_dir(&trash_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(
+        prepared_containers.len(),
+        1,
+        "empty prepared trash container remains on disk after interruption"
+    );
+    assert!(!prepared_containers[0].join("payload").exists());
+
+    // Now at `now`, BOTH `wt-older-budget` (expired at `now - 30s`, wait:
+    // `wt-still-live` expired at `now - 50s`, so let's acquire a child lease or
+    // run at `t_active`? Even better: acquire an active child
+    // `wt-still-live/active-sub` at `now` so `wt-still-live` stays at the EXACT
+    // SAME `live_rec.generation()` AND is protected in Phase 2!).
+    let active_sub_dir = write_payload(sandbox.path(), "wt-still-live/active-sub", 200);
+    let active_sub_entry = EntryPath::new("wt-still-live/active-sub").unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                active_sub_entry.clone(),
+                OwnerId::new("owner-active-sub").unwrap(),
+                Duration::from_secs(300),
+                200,
+            ),
+            now,
+        )
+        .unwrap();
+
+    // Sweep 2 at `now`: Phase 1 MUST roll back the empty `Prepared` container +
+    // `.origin` receipt WITHOUT deleting `wt-still-live`'s live `.lease` record
+    // (which still has `generation == live_rec.generation()`!), and Phase 2
+    // reclaims `wt-older-budget` (600 B) while keeping `wt-still-live` tracked.
+    let w1_recover = store
+        .reclaim_at(now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(!w1_recover.stopped_on_uncertainty());
+    assert!(w1_recover.failures().is_empty());
+    assert_eq!(
+        w1_recover.reclaimed_trash_entries(),
+        0,
+        "rolling back an aborted pre-rename container must not count as a reclaimed trash entry"
+    );
+    assert_eq!(
+        w1_recover.reclaimed_entries(),
+        std::slice::from_ref(&older_entry)
+    );
+    assert_eq!(w1_recover.reclaimed_bytes(), 600);
+    assert!(
+        w1_recover.unrecognized_entries().is_empty(),
+        "still-live entry must keep its lease record and never become unrecognized"
+    );
+    assert!(!prepared_containers[0].exists());
+    assert!(!older_dir.exists());
+    assert!(live_dir.join("artifact.bin").is_file());
+    assert!(active_sub_dir.join("artifact.bin").is_file());
+    let preserved_rec = store
+        .get(&live_entry)
+        .unwrap()
+        .expect("live lease record must be preserved when rename never executed");
+    assert_eq!(preserved_rec.generation(), live_rec.generation());
+
+    // Once `wt-still-live/active-sub` also expires, both child and parent
+    // reclaim cleanly in descendant-first order.
+    let after_sub_expiry = now + Duration::from_secs(400);
+    let clean_live = store
+        .reclaim_at(after_sub_expiry, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert_eq!(clean_live.reclaimed_bytes(), 200 + 800);
+    assert!(!active_sub_dir.exists());
+    assert!(!live_dir.exists());
+
+    // 2) Window 2: interruption AFTER `PurgeFinalizing` is persisted and
+    // `.ruvek-lease-marker` is unlinked, and BEFORE `fs::remove_dir(payload)`.
+    // Only a proven empty `payload` residue matching `origin.object_identity`
+    // may be finalized; a non-empty markerless `payload` must still fail closed.
+    let w2_first_dir = write_payload(sandbox.path(), "wt-markerless-residue", 750);
+    let w2_second_dir = write_payload(sandbox.path(), "wt-next-after-residue", 450);
+    let w2_first_entry = EntryPath::new("wt-markerless-residue").unwrap();
+    let w2_second_entry = EntryPath::new("wt-next-after-residue").unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                w2_first_entry,
+                OwnerId::new("owner-w2-1").unwrap(),
+                Duration::from_secs(10),
+                750,
+            ),
+            after_sub_expiry - Duration::from_secs(120),
+        )
+        .unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                w2_second_entry.clone(),
+                OwnerId::new("owner-w2-2").unwrap(),
+                Duration::from_secs(10),
+                450,
+            ),
+            after_sub_expiry - Duration::from_secs(60),
+        )
+        .unwrap();
+
+    struct AbortBeforeRemoveEmptyPayload;
+    impl ReclaimHooks for AbortBeforeRemoveEmptyPayload {
+        fn before_remove_payload_dir(&mut self, _payload_path: &Path) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated interruption between marker unlink and rmdir(payload)",
+            ))
+        }
+    }
+
+    let w2_abort = store
+        .reclaim_with_hooks_at(
+            after_sub_expiry,
+            ReclaimBudget::unbounded(),
+            None,
+            &mut AbortBeforeRemoveEmptyPayload,
+        )
+        .unwrap();
+    assert!(w2_abort.stopped_on_uncertainty());
+    assert_eq!(w2_abort.reclaimed_bytes(), 0);
+    assert_eq!(
+        w2_abort.stranded_bytes(),
+        0,
+        "empty payload directory after marker unlink holds 0 remaining bytes"
+    );
+    assert!(!w2_first_dir.exists());
+    assert!(w2_second_dir.join("artifact.bin").is_file());
+
+    let residue_container = fs::read_dir(&trash_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("trash container with empty payload residue must exist");
+    let residue_payload = residue_container.join("payload");
+    assert!(residue_payload.is_dir());
+    assert!(
+        !residue_payload.join(".ruvek-lease-marker").exists(),
+        "marker was already unlinked before interruption"
+    );
+    assert_eq!(fs::read_dir(&residue_payload).unwrap().count(), 0);
+
+    // Negative guard: if any unexpected file appears inside the markerless
+    // `PurgeFinalizing` `payload` directory, finalization MUST refuse to delete
+    // it and halt with `FailureKind::UntrustedTrash`.
+    let injected = residue_payload.join("unexpected.bin");
+    fs::write(&injected, vec![b'!'; 64]).unwrap();
+    let w2_untrusted = store
+        .reclaim_at(after_sub_expiry, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(w2_untrusted.stopped_on_uncertainty());
+    assert_eq!(w2_untrusted.reclaimed_bytes(), 0);
+    assert_eq!(w2_untrusted.stranded_bytes(), 64);
+    assert!(
+        w2_untrusted
+            .failures()
+            .iter()
+            .any(|f| f.kind() == FailureKind::UntrustedTrash)
+    );
+    assert!(injected.is_file());
+    assert!(w2_second_dir.join("artifact.bin").is_file());
+    fs::remove_file(&injected).unwrap();
+
+    // Negative guard on unknown `stage=` value in `.origin`: decoder must fail
+    // closed as `UntrustedTrash` without deleting anything.
+    let origin_file = fs::read_dir(&trash_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "origin"))
+        .expect("origin receipt for residue container");
+    let valid_origin_raw = fs::read_to_string(&origin_file).unwrap();
+    assert!(valid_origin_raw.contains("stage=purge_finalizing\n"));
+    fs::write(
+        &origin_file,
+        valid_origin_raw.replace("stage=purge_finalizing\n", "stage=unknown_stage\n"),
+    )
+    .unwrap();
+    let bad_stage_report = store
+        .reclaim_at(after_sub_expiry, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(bad_stage_report.stopped_on_uncertainty());
+    assert!(
+        bad_stage_report
+            .failures()
+            .iter()
+            .any(|f| f.kind() == FailureKind::UntrustedTrash)
+    );
+    assert!(residue_payload.is_dir());
+    fs::write(&origin_file, &valid_origin_raw).unwrap();
+
+    // Positive recovery: with the genuine empty `payload` residue restored,
+    // the next sweep finalizes the empty residue without blocking and reclaims
+    // `wt-next-after-residue` (450 B).
+    let w2_recover = store
+        .reclaim_at(after_sub_expiry, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(!w2_recover.stopped_on_uncertainty());
+    assert!(w2_recover.failures().is_empty());
+    assert_eq!(w2_recover.reclaimed_trash_entries(), 1);
+    assert_eq!(
+        w2_recover.reclaimed_entries(),
+        std::slice::from_ref(&w2_second_entry)
+    );
+    assert_eq!(w2_recover.reclaimed_bytes(), 450);
+    assert_eq!(w2_recover.stranded_bytes(), 0);
+    assert!(!residue_container.exists());
+    assert!(!w2_second_dir.exists());
+
+    assert_control_expired_reclaimed_while_active_protected(
+        &store,
+        sandbox.path(),
+        "stage-windows-ok",
+        after_sub_expiry + Duration::from_secs(10),
         0,
         0,
     );

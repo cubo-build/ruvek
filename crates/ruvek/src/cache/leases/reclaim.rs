@@ -14,13 +14,13 @@ use crate::build::process::CancellationToken;
 
 use super::error::{LeaseError, is_no_space};
 use super::fs_safe::{
-    DirIdentity, LEASE_MARKER_NAME, ObjectIdentity, create_new_file_nofollow,
-    entry_same_target_alias, entry_strictly_encloses, has_nested_ownership_marker,
-    inspect_object_identity, measure_tree_bytes, measure_tree_bytes_excluding,
-    paths_overlap_or_alias, relative_subpath_for_exclusion, resolve_contained_path,
+    DirIdentity, LEASE_MARKER_NAME, ObjectIdentity, entry_same_target_alias,
+    entry_strictly_encloses, has_nested_ownership_marker, inspect_object_identity,
+    measure_tree_bytes, measure_tree_bytes_excluding, paths_overlap_or_alias,
+    relative_subpath_for_exclusion, resolve_contained_path,
 };
 use super::store::{
-    EntryPath, LeaseRecord, OwnerId, PRIVATE_STORE_DIR, PrivateStoreLayout, TrashOrigin,
+    EntryPath, LeaseRecord, OwnerId, PRIVATE_STORE_DIR, PrivateStoreLayout, TrashOrigin, TrashStage,
 };
 
 static TRASH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -468,8 +468,18 @@ pub trait ReclaimHooks {
     fn before_revalidate(&mut self, _candidate: &ReclaimCandidate) {}
 
     /// Invoked under the store lock immediately before renaming `entry` into
-    /// private trash. Returning an error aborts stashing that entry.
+    /// private trash (before creating the trash container or origin receipt).
+    /// Returning an error aborts stashing that entry.
     fn before_stash(&mut self, _entry: &EntryPath) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Invoked under the store lock after persisting the `Prepared` trash
+    /// origin receipt and immediately before `fs::rename` moves `entry` into
+    /// `<trash>/payload`. Returning an error leaves the prepared receipt and
+    /// empty container on disk without moving the live directory so next-sweep
+    /// preparation rollback can be exercised deterministically.
+    fn before_rename_to_trash(&mut self, _entry: &EntryPath) -> io::Result<()> {
         Ok(())
     }
 
@@ -499,6 +509,15 @@ pub trait ReclaimHooks {
     fn before_purge_entry(&mut self, _relative_payload_path: &Path) -> io::Result<()> {
         Ok(())
     }
+
+    /// Invoked under the store lock after `PurgeFinalizing` has been persisted
+    /// and `.ruvek-lease-marker` has been unlinked, immediately before
+    /// `fs::remove_dir` removes the empty `payload` directory. Returning an
+    /// error leaves the empty `payload` residue in `PurgeFinalizing` state for
+    /// next-sweep recovery testing.
+    fn before_remove_payload_dir(&mut self, _payload_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -526,6 +545,7 @@ struct StashedEntry {
 }
 
 enum PurgeOutcome {
+    AbortedPrepared,
     Complete,
     PreservedUnknownSiblings { siblings: Vec<(PathBuf, u64)> },
     Untrusted(String),
@@ -766,6 +786,20 @@ pub(crate) fn execute_plan(
         }
 
         match purge_proven_payload_under_lock(layout, &stashed.trash_path, &stashed.origin, hooks) {
+            Ok(PurgeOutcome::AbortedPrepared) => {
+                if let Err(err) = layout.remove_trash_origin(&stashed.trash_name) {
+                    report.failures.push(classify_lease_failure(
+                        &layout.trash_origin_path(&stashed.trash_name),
+                        0,
+                        &err,
+                    ));
+                    report.stopped_on_uncertainty = true;
+                    if idx + 1 < plan.candidates.len() {
+                        record_stopped_remaining(&plan.candidates[idx + 1..], &mut report);
+                    }
+                    break;
+                }
+            }
             Ok(PurgeOutcome::Complete) => {
                 if let Err(err) = layout.remove_trash_origin(&stashed.trash_name) {
                     report.failures.push(classify_lease_failure(
@@ -1085,9 +1119,10 @@ fn revalidate_and_stash(
         }
     };
 
-    let origin = TrashOrigin {
+    let mut origin = TrashOrigin {
         store_id: layout.store_id.clone(),
         trash_name: trash_name.clone(),
+        stage: TrashStage::Prepared,
         entry: candidate.entry.clone(),
         owner: current.owner().clone(),
         generation: current.generation(),
@@ -1104,6 +1139,15 @@ fn revalidate_and_stash(
         return Ok(None);
     }
 
+    if let Err(error) = hooks.before_rename_to_trash(&candidate.entry) {
+        report.failed_bytes = report.failed_bytes.saturating_add(actual_bytes);
+        report
+            .failures
+            .push(classify_io_failure(&live_path, actual_bytes, &error));
+        report.stopped_on_uncertainty = true;
+        return Ok(None);
+    }
+
     let dest = trash_path.join("payload");
     if let Err(error) = fs::rename(&live_path, &dest) {
         let _ = layout.remove_trash_origin(&trash_name);
@@ -1115,10 +1159,11 @@ fn revalidate_and_stash(
         return Ok(None);
     }
 
-    // Revalidate the moved object AFTER rename under lock before removing the
-    // live record or allowing purge. Without complete post-move proof (or on
-    // any verification error), conservatively account stranded bytes, preserve
-    // the moved payload, and stop without continuing.
+    // Revalidate the moved object AFTER rename under lock before marking the
+    // origin receipt `Stashed`, removing the live record, or allowing purge.
+    // Without complete post-move proof (or on any verification error),
+    // conservatively account stranded bytes, preserve the moved payload, and
+    // stop without continuing.
     let post_move_check = match inspect_object_identity(&dest) {
         Ok(Some(moved_id)) if moved_id == live_id => layout.verify_ownership_marker(
             &dest,
@@ -1150,6 +1195,16 @@ fn revalidate_and_stash(
             report.stopped_on_uncertainty = true;
             return Ok(None);
         }
+    }
+
+    origin.stage = TrashStage::Stashed;
+    if let Err(err) = layout.write_trash_origin(&origin) {
+        report.stranded_bytes = report.stranded_bytes.saturating_add(actual_bytes);
+        report
+            .failures
+            .push(classify_lease_failure(&trash_path, actual_bytes, &err));
+        report.stopped_on_uncertainty = true;
+        return Ok(None);
     }
 
     // Post-rename failure handling: the live entry is now in trash with its
@@ -1297,6 +1352,24 @@ fn recover_leftover_trash(
         }
 
         match purge_proven_payload_under_lock(layout, &item.trash_path, &current_origin, hooks) {
+            Ok(PurgeOutcome::AbortedPrepared) => {
+                // Preparation was interrupted before `fs::rename` moved the
+                // live directory into trash: remove ONLY the `.origin` receipt,
+                // preserve any live `.lease` record, and do not count a
+                // reclaimed trash entry.
+                if let Err(err) = layout.remove_trash_origin(&item.trash_name) {
+                    report
+                        .failures
+                        .push(classify_lease_failure(&origin_path, 0, &err));
+                    report.stopped_on_uncertainty = true;
+                    for remaining in &scan.verified[idx + 1..] {
+                        report.stranded_bytes = report
+                            .stranded_bytes
+                            .saturating_add(remaining.measured_bytes);
+                    }
+                    break;
+                }
+            }
             Ok(PurgeOutcome::Complete) => {
                 // Propagate live-record cleanup failure (e.g. recovering from a
                 // post-rename failure); never ignore cleanup errors.
@@ -1446,43 +1519,74 @@ fn purge_proven_payload_under_lock(
     }
 
     if !saw_payload {
-        if unknown_siblings.is_empty() {
-            fs::remove_dir(trash_path)?;
-            return Ok(PurgeOutcome::Complete);
-        }
-        return Ok(PurgeOutcome::Untrusted(
-            "trash container is missing proven payload directory".to_owned(),
-        ));
+        return match origin.stage {
+            TrashStage::Prepared if unknown_siblings.is_empty() => {
+                fs::remove_dir(trash_path)?;
+                Ok(PurgeOutcome::AbortedPrepared)
+            }
+            TrashStage::Prepared => Ok(PurgeOutcome::Untrusted(
+                "prepared trash container contains unknown entries without payload".to_owned(),
+            )),
+            TrashStage::PurgeFinalizing if unknown_siblings.is_empty() => {
+                fs::remove_dir(trash_path)?;
+                Ok(PurgeOutcome::Complete)
+            }
+            TrashStage::PurgeFinalizing => Ok(PurgeOutcome::Untrusted(
+                "finalizing trash container is missing payload alongside unknown entries"
+                    .to_owned(),
+            )),
+            TrashStage::Stashed => Ok(PurgeOutcome::Untrusted(
+                "trash container is missing proven payload directory".to_owned(),
+            )),
+        };
     }
 
     let payload_path = trash_path.join("payload");
-    let payload_ok = match inspect_object_identity(&payload_path) {
-        Ok(Some(actual_id)) if actual_id == expected_id => layout
-            .verify_ownership_marker(
-                &payload_path,
-                &origin.entry,
-                origin.generation,
-                expected_token,
-            )
-            .map_err(|err| io::Error::other(err.to_string()))?,
-        Ok(_) => false,
-        Err(err) => return Err(io::Error::other(err.to_string())),
+    let actual_id = match inspect_object_identity(&payload_path) {
+        Ok(id) => id,
+        Err(LeaseError::PathEscape { reason, .. }) => {
+            return Ok(PurgeOutcome::Untrusted(reason));
+        }
+        Err(err) => return Err(lease_error_to_io(err)),
     };
-    if !payload_ok {
+    if actual_id != Some(expected_id) || !expected_id.is_dir {
+        return Ok(PurgeOutcome::Untrusted(
+            "trash payload failed object identity proof".to_owned(),
+        ));
+    }
+
+    let marker_ok = layout
+        .verify_ownership_marker(
+            &payload_path,
+            &origin.entry,
+            origin.generation,
+            expected_token,
+        )
+        .map_err(lease_error_to_io)?;
+
+    if marker_ok {
+        if has_nested_ownership_marker(&payload_path)? {
+            return Ok(PurgeOutcome::Untrusted(
+                "trash payload contains nested ownership marker".to_owned(),
+            ));
+        }
+
+        // Remove ONLY the proven `payload` subtree while keeping
+        // `payload/.ruvek-lease-marker` intact until all non-marker children
+        // have been removed, then persist `PurgeFinalizing` before unlinking
+        // `.ruvek-lease-marker` and removing `payload`.
+        purge_payload_preserving_proof(layout, &payload_path, origin, hooks)?;
+    } else if origin.stage == TrashStage::PurgeFinalizing && is_empty_dir(&payload_path)? {
+        // Finalize ONLY a proven empty `payload` directory whose identity still
+        // matches `origin.object_identity` after an interruption between
+        // `.ruvek-lease-marker` unlink and `fs::remove_dir(payload_path)`.
+        hooks.before_remove_payload_dir(&payload_path)?;
+        fs::remove_dir(&payload_path)?;
+    } else {
         return Ok(PurgeOutcome::Untrusted(
             "trash payload failed ownership marker or identity proof".to_owned(),
         ));
     }
-    if has_nested_ownership_marker(&payload_path)? {
-        return Ok(PurgeOutcome::Untrusted(
-            "trash payload contains nested ownership marker".to_owned(),
-        ));
-    }
-
-    // Remove ONLY the proven `payload` subtree while keeping
-    // `payload/.ruvek-lease-marker` and `payload` intact until all non-marker
-    // children have been removed so partial purge failures remain recoverable.
-    purge_payload_preserving_proof(&payload_path, hooks)?;
 
     if !unknown_siblings.is_empty() {
         return Ok(PurgeOutcome::PreservedUnknownSiblings {
@@ -1501,7 +1605,9 @@ enum PurgeFrame {
 }
 
 fn purge_payload_preserving_proof(
+    layout: &PrivateStoreLayout,
     payload_path: &Path,
+    origin: &TrashOrigin,
     hooks: &mut impl ReclaimHooks,
 ) -> io::Result<()> {
     let mut top_children = Vec::new();
@@ -1519,18 +1625,55 @@ fn purge_payload_preserving_proof(
         remove_subtree_nofollow(&child_path, Path::new(&name), hooks)?;
     }
 
+    if !has_only_ownership_marker(payload_path)? {
+        return Err(io::Error::other(
+            "payload directory still contains non-marker entries before finalization",
+        ));
+    }
+
     let marker_path = payload_path.join(LEASE_MARKER_NAME);
     hooks.before_purge_entry(Path::new(LEASE_MARKER_NAME))?;
-    let marker_backup = fs::read(&marker_path)?;
-    fs::remove_file(&marker_path)?;
-    if let Err(error) = fs::remove_dir(payload_path) {
-        if let Ok(mut restored) = create_new_file_nofollow(&marker_path) {
-            let _ = io::Write::write_all(&mut restored, &marker_backup);
-            let _ = restored.sync_all();
-        }
-        return Err(error);
+    if origin.stage != TrashStage::PurgeFinalizing {
+        let mut finalizing = origin.clone();
+        finalizing.stage = TrashStage::PurgeFinalizing;
+        layout
+            .write_trash_origin(&finalizing)
+            .map_err(lease_error_to_io)?;
     }
+    fs::remove_file(&marker_path)?;
+    hooks.before_remove_payload_dir(payload_path)?;
+    fs::remove_dir(payload_path)?;
     Ok(())
+}
+
+fn is_empty_dir(path: &Path) -> io::Result<bool> {
+    let mut iter = fs::read_dir(path)?;
+    match iter.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(error)) => Err(error),
+    }
+}
+
+fn has_only_ownership_marker(payload_path: &Path) -> io::Result<bool> {
+    let mut saw_marker = false;
+    for entry in fs::read_dir(payload_path)? {
+        let entry = entry?;
+        if entry.file_name() == LEASE_MARKER_NAME {
+            saw_marker = true;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(saw_marker)
+}
+
+fn lease_error_to_io(error: LeaseError) -> io::Error {
+    match error {
+        LeaseError::Io { source, .. } => source,
+        LeaseError::NoSpace { detail, .. } => io::Error::new(io::ErrorKind::StorageFull, detail),
+        other => io::Error::other(other.to_string()),
+    }
 }
 
 fn remove_subtree_nofollow(
@@ -1926,10 +2069,14 @@ fn create_trash_dir(layout: &PrivateStoreLayout) -> io::Result<(String, PathBuf)
 }
 
 fn measure_remaining_conservatively(trash_path: &Path, fallback_bytes: u64) -> u64 {
-    match measure_tree_bytes(&trash_path.join("payload")) {
-        Ok(remaining) if remaining > 0 => remaining,
-        _ => fallback_bytes,
-    }
+    resolve_measured_or_fallback(
+        measure_tree_bytes(&trash_path.join("payload")),
+        fallback_bytes,
+    )
+}
+
+fn resolve_measured_or_fallback(measured: io::Result<u64>, fallback_bytes: u64) -> u64 {
+    measured.unwrap_or(fallback_bytes)
 }
 
 fn scan_unrecognized_entries(
@@ -2061,4 +2208,21 @@ fn classify_lease_failure(path: &Path, size_bytes: u64, error: &LeaseError) -> R
 
 fn is_cancelled(cancel: Option<&CancellationToken>) -> bool {
     cancel.is_some_and(CancellationToken::is_cancelled)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::resolve_measured_or_fallback;
+
+    #[test]
+    fn remaining_bytes_uses_fallback_only_on_measurement_error() {
+        assert_eq!(resolve_measured_or_fallback(Ok(0), 500), 0);
+        assert_eq!(resolve_measured_or_fallback(Ok(128), 500), 128);
+        assert_eq!(
+            resolve_measured_or_fallback(Err(io::Error::other("read failure")), 500),
+            500
+        );
+    }
 }

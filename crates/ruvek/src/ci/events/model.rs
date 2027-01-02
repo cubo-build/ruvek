@@ -7,10 +7,70 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 
-use crate::ci::changes::{FileChangeKind, ProtectedPolicyIdentity, Revision};
+use crate::ci::changes::{FileChangeKind, ProtectedPolicyIdentity, Revision, ScopeError};
 
 use super::git::GitOperation;
-use super::redact::{BlobOid, RedactedPath, RuleId};
+use super::redact::{BlobOid, RedactedPath, RuleId, sha256_hex};
+
+/// Closed set of structural parse failures for local Git raw diff output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GitParseErrorKind {
+    /// Encountered an unexpected empty header token before end of stream.
+    EmptyHeader,
+    /// Raw diff header or path was not valid UTF-8.
+    InvalidUtf8,
+    /// Raw diff header did not start with `:`.
+    MissingLeadingColon,
+    /// Raw diff header was missing the base mode field.
+    MissingBaseMode,
+    /// Raw diff header was missing the head mode field.
+    MissingHeadMode,
+    /// Raw diff header was missing the base object ID field.
+    MissingBaseOid,
+    /// Raw diff header was missing the head object ID field.
+    MissingHeadOid,
+    /// Raw diff header was missing the status code field.
+    MissingStatus,
+    /// Raw diff header contained unexpected trailing tokens.
+    ExtraHeaderToken,
+    /// Mode presence disagreed with zero/non-zero object ID.
+    InvalidModeOidBinding,
+    /// NUL-delimited path field was truncated.
+    TruncatedPath,
+    /// Path field was empty.
+    EmptyPath,
+    /// Classified regular item was missing its head object ID.
+    MissingHeadObjectId,
+}
+
+impl GitParseErrorKind {
+    /// Returns a stable static error code string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyHeader => "empty_header",
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::MissingLeadingColon => "missing_leading_colon",
+            Self::MissingBaseMode => "missing_base_mode",
+            Self::MissingHeadMode => "missing_head_mode",
+            Self::MissingBaseOid => "missing_base_oid",
+            Self::MissingHeadOid => "missing_head_oid",
+            Self::MissingStatus => "missing_status",
+            Self::ExtraHeaderToken => "extra_header_token",
+            Self::InvalidModeOidBinding => "invalid_mode_oid_binding",
+            Self::TruncatedPath => "truncated_path",
+            Self::EmptyPath => "empty_path",
+            Self::MissingHeadObjectId => "missing_head_object_id",
+        }
+    }
+}
+
+impl fmt::Display for GitParseErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Sanitized error returned by `ci::events` parsers, constructors, and Git classifiers.
 ///
@@ -41,8 +101,8 @@ pub enum EventValidationError {
     },
     /// Output from a local Git command could not be parsed safely.
     GitParseFailed {
-        /// Static description of the structural parse failure.
-        reason: &'static str,
+        /// Closed structural parse failure code.
+        kind: GitParseErrorKind,
     },
 }
 
@@ -69,8 +129,8 @@ impl fmt::Display for EventValidationError {
                 operation,
                 exit_code: None,
             } => write!(f, "local Git operation {operation} failed to execute"),
-            Self::GitParseFailed { reason } => {
-                write!(f, "could not parse local Git diff output: {reason}")
+            Self::GitParseFailed { kind } => {
+                write!(f, "could not parse local Git diff output: {kind}")
             }
         }
     }
@@ -340,6 +400,62 @@ impl EventPolicy {
         self
     }
 
+    /// Computes the canonical SHA-256 content digest (`sha256:<hex>`) of this policy's required
+    /// paths and base suppressions.
+    ///
+    /// This digest binds the policy content to [`ProtectedPolicyIdentity::policy_digest`] so a
+    /// copied identity cannot authorize added suppressions or removed required paths.
+    #[must_use]
+    pub fn content_digest(&self) -> String {
+        let mut canonical = String::from("ruvek-event-policy-v1\n");
+        for path in &self.required_paths {
+            canonical.push_str("req:");
+            canonical.push_str(path.sha256_hex());
+            canonical.push('\n');
+        }
+        for sup in &self.base_suppressions {
+            canonical.push_str("sup:");
+            canonical.push_str(sup.path_hash().sha256_hex());
+            canonical.push(':');
+            if let Some(rule) = sup.rule_id() {
+                canonical.push_str(rule.sha256_hex());
+            } else {
+                canonical.push('*');
+            }
+            canonical.push('\n');
+        }
+        format!("sha256:{}", sha256_hex(canonical.as_bytes()))
+    }
+
+    /// Returns a [`ProtectedPolicyIdentity`] pinned to `policy_ref`, `base_revision`, and this
+    /// policy's canonical [`Self::content_digest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopeError`] if `policy_ref` is empty or whitespace-only.
+    pub fn pinned_identity(
+        &self,
+        policy_ref: impl Into<String>,
+        base_revision: Revision,
+    ) -> Result<ProtectedPolicyIdentity, ScopeError> {
+        ProtectedPolicyIdentity::new(policy_ref, base_revision)?.with_digest(self.content_digest())
+    }
+
+    /// Replaces this policy's identity with one pinned to `policy_ref`, `base_revision`, and its
+    /// current canonical [`Self::content_digest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopeError`] if `policy_ref` is empty or whitespace-only.
+    pub fn with_pinned_identity(
+        mut self,
+        policy_ref: impl Into<String>,
+        base_revision: Revision,
+    ) -> Result<Self, ScopeError> {
+        self.identity = self.pinned_identity(policy_ref, base_revision)?;
+        Ok(self)
+    }
+
     /// Returns the protected-base policy identity.
     #[must_use]
     pub fn identity(&self) -> &ProtectedPolicyIdentity {
@@ -388,21 +504,31 @@ impl EventPolicy {
     }
 }
 
-/// Sanitized content finding containing only redacted path, rule ID, commit revision, and line.
+/// Sanitized content finding bound to a redacted path, exact blob OID, redacted rule ID, commit
+/// revision, and line number.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SanitizedFinding {
     path_hash: RedactedPath,
+    blob_oid: BlobOid,
     rule_id: RuleId,
     commit: Revision,
     line: u64,
 }
 
 impl SanitizedFinding {
-    /// Creates a sanitized finding by immediately hashing `path` into a [`RedactedPath`].
+    /// Creates a sanitized finding bound to `path` (immediately hashed), `blob_oid`, `rule_id`,
+    /// `commit`, and 1-based `line`.
     #[must_use]
-    pub fn new(path: &str, rule_id: RuleId, commit: Revision, line: u64) -> Self {
+    pub fn new(
+        path: &str,
+        blob_oid: BlobOid,
+        rule_id: RuleId,
+        commit: Revision,
+        line: u64,
+    ) -> Self {
         Self {
             path_hash: RedactedPath::from_path(path),
+            blob_oid,
             rule_id,
             commit,
             line,
@@ -415,7 +541,13 @@ impl SanitizedFinding {
         &self.path_hash
     }
 
-    /// Returns the validated rule identifier.
+    /// Returns the Git blob OID this finding is bound to.
+    #[must_use]
+    pub fn blob_oid(&self) -> &BlobOid {
+        &self.blob_oid
+    }
+
+    /// Returns the validated, redacted rule identifier.
     #[must_use]
     pub fn rule_id(&self) -> &RuleId {
         &self.rule_id

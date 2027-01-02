@@ -251,12 +251,16 @@ impl FromStr for BlobOid {
     }
 }
 
-/// A validated scanner or policy rule identifier containing only safe ASCII characters.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A validated and SHA-256 redacted scanner or policy rule identifier.
+///
+/// Validates that the raw rule identifier is `1..=128` safe ASCII characters (`[A-Za-z0-9._-]`)
+/// and immediately hashes it so raw rule names can never carry synthetic markers into text,
+/// structured JSON, logs, or `Debug` output.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuleId(String);
 
 impl RuleId {
-    /// Parses a rule identifier (`1..=128` ASCII alphanumeric, `-`, `_`, or `.` characters).
+    /// Parses and redacts a rule identifier (`1..=128` ASCII alphanumeric, `-`, `_`, or `.`).
     ///
     /// # Errors
     ///
@@ -271,19 +275,25 @@ impl RuleId {
         {
             return Err(EventValidationError::InvalidRuleId);
         }
-        Ok(Self(text.to_owned()))
+        Ok(Self(sha256_hex(text.as_bytes())))
     }
 
-    /// Returns the validated rule identifier string.
+    /// Returns the 64-character lowercase hexadecimal SHA-256 digest of the validated rule ID.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub fn sha256_hex(&self) -> &str {
         &self.0
     }
 }
 
 impl fmt::Display for RuleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "sha256:{}", self.0)
+    }
+}
+
+impl fmt::Debug for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RuleId(sha256:{})", self.0)
     }
 }
 

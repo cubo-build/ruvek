@@ -9,7 +9,7 @@ use std::process::Command;
 
 use crate::ci::changes::{FileChangeKind, Revision};
 
-use super::model::{EventValidationError, GitObjectMode};
+use super::model::{EventValidationError, GitObjectMode, GitParseErrorKind};
 use super::redact::{BlobOid, RedactedPath};
 
 /// Identifies which local Git operation failed, without exposing raw command stderr.
@@ -229,40 +229,40 @@ pub(crate) fn parse_raw_diff_z(raw: &[u8]) -> Result<Vec<RawDiffEntry>, EventVal
                 break;
             }
             return Err(EventValidationError::GitParseFailed {
-                reason: "unexpected empty header token",
+                kind: GitParseErrorKind::EmptyHeader,
             });
         }
 
         let header = std::str::from_utf8(header_bytes).map_err(|_| {
             EventValidationError::GitParseFailed {
-                reason: "non-UTF-8 raw diff header",
+                kind: GitParseErrorKind::InvalidUtf8,
             }
         })?;
         let header = header
             .strip_prefix(':')
             .ok_or(EventValidationError::GitParseFailed {
-                reason: "raw diff header missing leading colon",
+                kind: GitParseErrorKind::MissingLeadingColon,
             })?;
 
         let mut parts = header.split(' ');
         let base_mode_str = parts.next().ok_or(EventValidationError::GitParseFailed {
-            reason: "missing base mode",
+            kind: GitParseErrorKind::MissingBaseMode,
         })?;
         let head_mode_str = parts.next().ok_or(EventValidationError::GitParseFailed {
-            reason: "missing head mode",
+            kind: GitParseErrorKind::MissingHeadMode,
         })?;
         let base_oid_str = parts.next().ok_or(EventValidationError::GitParseFailed {
-            reason: "missing base object id",
+            kind: GitParseErrorKind::MissingBaseOid,
         })?;
         let head_oid_str = parts.next().ok_or(EventValidationError::GitParseFailed {
-            reason: "missing head object id",
+            kind: GitParseErrorKind::MissingHeadOid,
         })?;
         let status = parts.next().ok_or(EventValidationError::GitParseFailed {
-            reason: "missing status code",
+            kind: GitParseErrorKind::MissingStatus,
         })?;
         if parts.next().is_some() {
             return Err(EventValidationError::GitParseFailed {
-                reason: "unexpected extra token in raw diff header",
+                kind: GitParseErrorKind::ExtraHeaderToken,
             });
         }
 
@@ -333,11 +333,8 @@ fn parse_optional_oid(
     match (mode, oid.is_zero()) {
         (None, true) => Ok(None),
         (Some(_), false) => Ok(Some(oid)),
-        (None, false) => Err(EventValidationError::GitParseFailed {
-            reason: "absent mode paired with non-zero object id",
-        }),
-        (Some(_), true) => Err(EventValidationError::GitParseFailed {
-            reason: "present mode paired with zero object id",
+        (None, false) | (Some(_), true) => Err(EventValidationError::GitParseFailed {
+            kind: GitParseErrorKind::InvalidModeOidBinding,
         }),
     }
 }
@@ -346,15 +343,15 @@ fn next_redacted_path<'a>(
     fields: &mut impl Iterator<Item = &'a [u8]>,
 ) -> Result<RedactedPath, EventValidationError> {
     let bytes = fields.next().ok_or(EventValidationError::GitParseFailed {
-        reason: "truncated NUL-delimited path field",
+        kind: GitParseErrorKind::TruncatedPath,
     })?;
     if bytes.is_empty() {
         return Err(EventValidationError::GitParseFailed {
-            reason: "empty path field in raw diff",
+            kind: GitParseErrorKind::EmptyPath,
         });
     }
     let path = std::str::from_utf8(bytes).map_err(|_| EventValidationError::GitParseFailed {
-        reason: "non-UTF-8 path field in raw diff",
+        kind: GitParseErrorKind::InvalidUtf8,
     })?;
     Ok(RedactedPath::from_path(path))
 }

@@ -18,7 +18,7 @@ mod validate;
 pub use git::{GitCommandClassifier, GitOperation, GitRangeClassifier, RawDiffEntry};
 pub use model::{
     ClassifiedItem, ClassifiedItemKind, EventPolicy, EventValidationError, GitObjectMode,
-    SanitizedFinding, ScanEvidence, ScannedBlob, SuppressionEntry,
+    GitParseErrorKind, SanitizedFinding, ScanEvidence, ScannedBlob, SuppressionEntry,
 };
 pub use redact::{BlobOid, RedactedPath, RuleId};
 pub use validate::{

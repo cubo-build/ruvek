@@ -36,8 +36,9 @@ pub(crate) fn render_text(outcome: &EventOutcome) -> String {
     for finding in findings {
         let _ = writeln!(
             out,
-            "finding: path={} rule={} commit={} line={}",
+            "finding: path={} blob={} rule={} commit={} line={}",
             finding.path_hash(),
+            finding.blob_oid(),
             finding.rule_id(),
             finding.commit(),
             finding.line()
@@ -77,9 +78,10 @@ pub(crate) fn render_structured(outcome: &EventOutcome) -> String {
         }
         let _ = write!(
             out,
-            "{{\"path_sha256\":\"{}\",\"rule_id\":\"{}\",\"commit\":\"{}\",\"line\":{}}}",
+            "{{\"path_sha256\":\"{}\",\"blob_oid\":\"{}\",\"rule_sha256\":\"{}\",\"commit\":\"{}\",\"line\":{}}}",
             finding.path_hash().sha256_hex(),
-            finding.rule_id(),
+            finding.blob_oid(),
+            finding.rule_id().sha256_hex(),
             finding.commit(),
             finding.line()
         );
@@ -248,6 +250,11 @@ fn format_reason_text(reason: &EventIncompleteReason) -> String {
         } => format!(
             "policy_identity_mismatch expected_base={expected_base} observed_base={observed_base}"
         ),
+        EventIncompleteReason::PolicyDigestMissing => "policy_digest_missing".to_owned(),
+        EventIncompleteReason::PolicyContentMismatch => "policy_content_mismatch".to_owned(),
+        EventIncompleteReason::FindingBindingMismatch { path_hash } => {
+            format!("finding_binding_mismatch path={path_hash}")
+        }
         EventIncompleteReason::InventoryDiffMismatch {
             missing_from_diff,
             extra_in_diff,
@@ -320,6 +327,19 @@ fn write_reason_json(out: &mut String, reason: &EventIncompleteReason) {
                 "{{\"code\":\"policy_identity_mismatch\",\"expected_base\":\"{expected_base}\",\"observed_base\":\"{observed_base}\"}}"
             );
         }
+        EventIncompleteReason::PolicyDigestMissing => {
+            out.push_str("{\"code\":\"policy_digest_missing\"}");
+        }
+        EventIncompleteReason::PolicyContentMismatch => {
+            out.push_str("{\"code\":\"policy_content_mismatch\"}");
+        }
+        EventIncompleteReason::FindingBindingMismatch { path_hash } => {
+            let _ = write!(
+                out,
+                "{{\"code\":\"finding_binding_mismatch\",\"path_sha256\":\"{}\"}}",
+                path_hash.sha256_hex()
+            );
+        }
         EventIncompleteReason::InventoryDiffMismatch {
             missing_from_diff,
             extra_in_diff,
@@ -376,7 +396,7 @@ fn write_reason_json(out: &mut String, reason: &EventIncompleteReason) {
                 path_hash.sha256_hex()
             );
             if let Some(rule) = rule_id {
-                let _ = write!(out, ",\"rule_id\":\"{rule}\"");
+                let _ = write!(out, ",\"rule_sha256\":\"{}\"", rule.sha256_hex());
             }
             out.push('}');
         }

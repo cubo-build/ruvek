@@ -6,7 +6,7 @@
 use crate::ci::changes::FileChangeKind;
 
 use super::git::parse_raw_diff_z;
-use super::model::{EventValidationError, GitObjectMode};
+use super::model::{EventValidationError, GitObjectMode, GitParseErrorKind};
 use super::redact::{BlobOid, RedactedPath, RuleId, sha256_hex};
 
 #[test]
@@ -66,6 +66,24 @@ fn parsers_fail_closed_without_echoing_untrusted_input() {
     assert_eq!(
         GitObjectMode::parse_octal("040000").unwrap_err(),
         EventValidationError::UnsupportedGitMode
+    );
+}
+
+#[test]
+fn rule_id_redacts_valid_marker_in_display_and_debug() {
+    let marker = "SYNTHETIC-RULE-MARKER-9F3A7C1D";
+    let rule = RuleId::parse(marker).expect("valid ascii rule id");
+    assert!(!rule.to_string().contains(marker));
+    assert!(!format!("{rule:?}").contains(marker));
+    assert!(rule.to_string().starts_with("sha256:"));
+    assert_eq!(rule.sha256_hex().len(), 64);
+
+    let parse_err = EventValidationError::GitParseFailed {
+        kind: GitParseErrorKind::TruncatedPath,
+    };
+    assert_eq!(
+        parse_err.to_string(),
+        "could not parse local Git diff output: truncated_path"
     );
 }
 

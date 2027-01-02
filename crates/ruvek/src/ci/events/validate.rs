@@ -12,7 +12,7 @@ use super::format;
 use super::git::{GitRangeClassifier, RawDiffEntry};
 use super::model::{
     ClassifiedItem, ClassifiedItemKind, EventPolicy, EventValidationError, GitObjectMode,
-    SanitizedFinding, ScanEvidence, ScannedBlob,
+    GitParseErrorKind, SanitizedFinding, ScanEvidence, ScannedBlob,
 };
 use super::redact::{BlobOid, RedactedPath, RuleId};
 
@@ -145,6 +145,15 @@ pub enum EventIncompleteReason {
         expected_base: Revision,
         /// Base revision attached to the supplied event policy.
         observed_base: Revision,
+    },
+    /// The verified inventory policy identity did not carry a base policy content digest.
+    PolicyDigestMissing,
+    /// The supplied event policy content did not match the verified base policy snapshot digest.
+    PolicyContentMismatch,
+    /// A finding attached to a scanned blob did not match the blob's path, OID, or commit range.
+    FindingBindingMismatch {
+        /// Redacted path of the scanned blob carrying the mismatched finding.
+        path_hash: RedactedPath,
     },
     /// Classified Git diff entries disagreed with the verified file inventory.
     InventoryDiffMismatch {
@@ -434,7 +443,14 @@ impl EventValidator {
         );
 
         check_suppressions(policy, evidence, &mut counts, &mut reasons);
-        let findings = reconcile_blobs(policy, &items, evidence, &mut counts, &mut reasons);
+        let findings = reconcile_blobs(
+            inventory,
+            policy,
+            &items,
+            evidence,
+            &mut counts,
+            &mut reasons,
+        );
 
         if reasons.is_empty() {
             EventOutcome::Complete(EventReport {
@@ -472,6 +488,14 @@ fn check_bindings(
             expected_base: inventory.policy().base_revision().clone(),
             observed_base: policy.identity().base_revision().clone(),
         });
+    } else {
+        match inventory.policy().policy_digest() {
+            None => reasons.push(EventIncompleteReason::PolicyDigestMissing),
+            Some(expected_digest) if expected_digest != policy.content_digest() => {
+                reasons.push(EventIncompleteReason::PolicyContentMismatch);
+            }
+            Some(_) => {}
+        }
     }
     if evidence.base() != inventory.base() {
         reasons.push(EventIncompleteReason::BaseRevisionMismatch {
@@ -631,12 +655,19 @@ fn check_suppressions(
 }
 
 fn reconcile_blobs(
+    inventory: &VerifiedInventory,
     policy: &EventPolicy,
     items: &[ClassifiedItem],
     evidence: &ScanEvidence,
     counts: &mut EventCounts,
     reasons: &mut Vec<EventIncompleteReason>,
 ) -> Vec<SanitizedFinding> {
+    let verified_commits: BTreeSet<&Revision> = inventory
+        .commits()
+        .commits()
+        .iter()
+        .map(|commit| commit.revision())
+        .collect();
     let mut scanned_map: BTreeMap<RedactedPath, &ScannedBlob> = BTreeMap::new();
     let mut duplicated: BTreeSet<RedactedPath> = BTreeSet::new();
     for blob in evidence.scanned_blobs() {
@@ -666,7 +697,7 @@ fn reconcile_blobs(
             counts.missing_blobs += 1;
             reasons.push(EventIncompleteReason::ClassifierFailure {
                 error: EventValidationError::GitParseFailed {
-                    reason: "regular item missing head object id",
+                    kind: GitParseErrorKind::MissingHeadObjectId,
                 },
             });
             continue;
@@ -691,6 +722,18 @@ fn reconcile_blobs(
             Some(scanned) => {
                 counts.regular_blobs_scanned += 1;
                 for finding in scanned.findings() {
+                    let path_matches = finding.path_hash() == scanned.path_hash()
+                        && finding.path_hash() == item.path_hash();
+                    let oid_matches = finding.blob_oid() == scanned.blob_oid()
+                        && finding.blob_oid() == expected_oid;
+                    let commit_matches =
+                        verified_commits.is_empty() || verified_commits.contains(finding.commit());
+                    if !path_matches || !oid_matches || !commit_matches {
+                        reasons.push(EventIncompleteReason::FindingBindingMismatch {
+                            path_hash: item.path_hash().clone(),
+                        });
+                        continue;
+                    }
                     if !policy.is_finding_suppressed_at_base(finding.path_hash(), finding.rule_id())
                     {
                         findings.push(finding.clone());

@@ -106,14 +106,14 @@ impl GitFixture {
     }
 
     fn add_submodule(&self, sub_repo: &Path, mount_path: &str) {
-        let url = sub_repo.to_str().expect("utf-8 submodule path");
+        let url = git_local_url(sub_repo);
         self.git(&[
             "-c",
             "protocol.file.allow=always",
             "submodule",
             "add",
             "-q",
-            url,
+            &url,
             mount_path,
         ]);
     }
@@ -224,17 +224,34 @@ impl InventoryAdapter for LocalMirrorAdapter {
     }
 }
 
+fn format_git_local_url(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let stripped = normalized
+        .strip_prefix("//?/")
+        .or_else(|| normalized.strip_prefix("//./"))
+        .unwrap_or(&normalized);
+    if stripped.starts_with('/') {
+        format!("file://{stripped}")
+    } else {
+        format!("file:///{stripped}")
+    }
+}
+
+fn git_local_url(path: &Path) -> String {
+    format_git_local_url(path.to_str().expect("utf-8 local fixture path"))
+}
+
 fn verified_inventory_from_git(
     repo: &GitFixture,
     base: &Revision,
     head: &Revision,
+    policy: &EventPolicy,
 ) -> VerifiedInventory {
     let oracle = GitCommandOracle::new(repo.path());
     let local_files = oracle.local_files(base, head).expect("local files");
     let local_commits = oracle.local_commits(base, head).expect("local commits");
-    let policy_id = ProtectedPolicyIdentity::new("refs/heads/main", base.clone())
-        .unwrap()
-        .with_digest("sha256:trusted-base-policy")
+    let policy_id = policy
+        .pinned_identity("refs/heads/main", base.clone())
         .unwrap();
     let scope = PullRequestScope::new(
         base.clone(),
@@ -253,6 +270,16 @@ fn verified_inventory_from_git(
         .verified()
         .expect("verified inventory from local git")
         .clone()
+}
+
+fn pinned_policy(
+    base: &Revision,
+    configure: impl FnOnce(EventPolicy) -> EventPolicy,
+) -> EventPolicy {
+    let placeholder = ProtectedPolicyIdentity::new("refs/heads/main", base.clone()).unwrap();
+    configure(EventPolicy::new(placeholder))
+        .with_pinned_identity("refs/heads/main", base.clone())
+        .unwrap()
 }
 
 fn assert_marker_absent_everywhere(outcome: &EventOutcome, marker: &str) {
@@ -300,8 +327,8 @@ fn control_pointer_only_submodule_delta_accounts_for_metadata_without_inventing_
     parent.update_submodule_pointer("deps/sub", &sub_v2);
     let head = parent.commit("chore: bump submodule pointer only");
 
-    let inventory = verified_inventory_from_git(&parent, &base, &head);
-    let policy = EventPolicy::new(inventory.policy().clone());
+    let policy = pinned_policy(&base, |p| p);
+    let inventory = verified_inventory_from_git(&parent, &base, &head, &policy);
     let evidence = ScanEvidence::new(base.clone(), head.clone());
     let classifier = GitCommandClassifier::new(parent.path());
     let validator = EventValidator::new();
@@ -353,8 +380,8 @@ fn negative_omit_regular_blob_or_substitute_base_requires_incomplete_and_repeat_
     let oid_a = repo.blob_oid(&head, "src/a.rs");
     let oid_b = repo.blob_oid(&head, "src/b.rs");
 
-    let inventory = verified_inventory_from_git(&repo, &base, &head);
-    let policy = EventPolicy::new(inventory.policy().clone());
+    let policy = pinned_policy(&base, |p| p);
+    let inventory = verified_inventory_from_git(&repo, &base, &head, &policy);
     let classifier = GitCommandClassifier::new(repo.path());
     let validator = EventValidator::new();
 
@@ -471,17 +498,23 @@ fn regression_mix_rename_deletion_and_submodule_keeps_synthetic_marker_out_of_bo
     let renamed_oid = parent.blob_oid(&head, &renamed_new);
     let app_oid = parent.blob_oid(&head, "src/app.rs");
 
-    let inventory = verified_inventory_from_git(&parent, &base, &head);
-    let policy = EventPolicy::new(inventory.policy().clone());
+    let policy = pinned_policy(&base, |p| p);
+    let inventory = verified_inventory_from_git(&parent, &base, &head, &policy);
     let classifier = GitCommandClassifier::new(parent.path());
     let validator = EventValidator::new();
 
-    // Complete mixed run (with a sanitized finding attached).
-    let rule = RuleId::parse("synthetic-secret-rule").unwrap();
+    // Complete mixed run (with a sanitized finding whose RuleId itself carries the synthetic marker).
+    let rule = RuleId::parse(SYNTHETIC_MARKER).unwrap();
     let complete_evidence = ScanEvidence::new(base.clone(), head.clone())
         .with_scanned_blob(
             ScannedBlob::new(&renamed_new, renamed_oid.clone()).with_finding(
-                SanitizedFinding::new(&renamed_new, rule.clone(), head.clone(), 1),
+                SanitizedFinding::new(
+                    &renamed_new,
+                    renamed_oid.clone(),
+                    rule.clone(),
+                    head.clone(),
+                    1,
+                ),
             ),
         )
         .with_scanned_blob(ScannedBlob::new("src/app.rs", app_oid.clone()));
@@ -549,11 +582,12 @@ fn suppressed_required_file_still_counts_toward_coverage_and_head_only_suppressi
     let head = repo.commit("feat: edit required and optional");
 
     let req_oid = repo.blob_oid(&head, &required_path);
-    let inventory = verified_inventory_from_git(&repo, &base, &head);
-    let policy = EventPolicy::new(inventory.policy().clone())
-        .with_required_path(&required_path)
-        .with_base_suppression(&required_path, None)
-        .with_base_suppression(&optional_path, None);
+    let policy = pinned_policy(&base, |p| {
+        p.with_required_path(&required_path)
+            .with_base_suppression(&required_path, None)
+            .with_base_suppression(&optional_path, None)
+    });
+    let inventory = verified_inventory_from_git(&repo, &base, &head, &policy);
     let classifier = GitCommandClassifier::new(repo.path());
     let validator = EventValidator::new();
 
@@ -618,4 +652,201 @@ fn suppressed_required_file_still_counts_toward_coverage_and_head_only_suppressi
         .complete()
         .expect("repeated control must pass");
     assert_eq!(after, covered_report);
+}
+
+#[test]
+fn copied_policy_identity_cannot_add_suppressions_or_omit_blobs_and_findings_must_bind() {
+    let repo = GitFixture::new("policy-and-finding-binding");
+    repo.write("src/a.rs", "pub fn a() -> u32 { 1 }\n");
+    repo.write("src/b.rs", "pub fn b() -> u32 { 1 }\n");
+    let base = repo.commit("chore: base");
+
+    repo.write("src/a.rs", "pub fn a() -> u32 { 2 }\n");
+    repo.write("src/b.rs", "pub fn b() -> u32 { 2 }\n");
+    let head = repo.commit("feat: modify a and b");
+
+    let oid_a = repo.blob_oid(&head, "src/a.rs");
+    let oid_b = repo.blob_oid(&head, "src/b.rs");
+    let rule = RuleId::parse(SYNTHETIC_MARKER).unwrap();
+
+    // Base policy suppresses only `src/b.rs` (not `src/a.rs`).
+    let trusted_policy = pinned_policy(&base, |p| p.with_base_suppression("src/b.rs", None));
+    let inventory = verified_inventory_from_git(&repo, &base, &head, &trusted_policy);
+    let classifier = GitCommandClassifier::new(repo.path());
+    let validator = EventValidator::new();
+
+    // Valid control: `src/a.rs` is scanned with a properly bound finding.
+    let valid_evidence = ScanEvidence::new(base.clone(), head.clone()).with_scanned_blob(
+        ScannedBlob::new("src/a.rs", oid_a.clone()).with_finding(SanitizedFinding::new(
+            "src/a.rs",
+            oid_a.clone(),
+            rule.clone(),
+            head.clone(),
+            1,
+        )),
+    );
+    let before = validator
+        .validate(&inventory, &trusted_policy, &valid_evidence, &classifier)
+        .complete()
+        .expect("valid base-pinned policy and bound finding must pass")
+        .clone();
+    assert_eq!(before.counts().findings(), 1);
+    assert_marker_absent_everywhere(
+        &validator.validate(&inventory, &trusted_policy, &valid_evidence, &classifier),
+        SYNTHETIC_MARKER,
+    );
+
+    // Regression 1: copying `inventory.policy()` to add a new suppression for `src/a.rs` (attempting
+    // to authorize omitting `src/a.rs`) MUST fail closed with PolicyContentMismatch.
+    let forged_policy = EventPolicy::new(inventory.policy().clone())
+        .with_base_suppression("src/b.rs", None)
+        .with_base_suppression("src/a.rs", None);
+    let forged_outcome = validator.validate(
+        &inventory,
+        &forged_policy,
+        &ScanEvidence::new(base.clone(), head.clone()),
+        &classifier,
+    );
+    let forged_report = forged_outcome
+        .incomplete()
+        .expect("copied identity with added suppression must fail closed");
+    assert!(
+        forged_report
+            .reasons()
+            .contains(&EventIncompleteReason::PolicyContentMismatch)
+    );
+    assert_marker_absent_everywhere(&forged_outcome, SYNTHETIC_MARKER);
+
+    // Regression 2: inventory policy without a snapshot digest MUST fail closed.
+    let oracle = GitCommandOracle::new(repo.path());
+    let local_files = oracle.local_files(&base, &head).unwrap();
+    let local_commits = oracle.local_commits(&base, &head).unwrap();
+    let undigested_id = ProtectedPolicyIdentity::new("refs/heads/main", base.clone()).unwrap();
+    let undigested_scope = PullRequestScope::new(
+        base.clone(),
+        head.clone(),
+        local_files.files().len(),
+        local_commits.commits().len(),
+        undigested_id.clone(),
+    )
+    .unwrap();
+    let adapter = LocalMirrorAdapter {
+        files: local_files.into_files(),
+        commits: local_commits.into_commits(),
+    };
+    let undigested_inv = Reconciler::new()
+        .reconcile_with_local_git(&undigested_scope, &adapter, &oracle)
+        .verified()
+        .unwrap()
+        .clone();
+    let undigested_outcome = validator.validate(
+        &undigested_inv,
+        &EventPolicy::new(undigested_id),
+        &valid_evidence,
+        &classifier,
+    );
+    assert!(
+        undigested_outcome
+            .incomplete()
+            .expect("policy without base snapshot digest must fail closed")
+            .reasons()
+            .contains(&EventIncompleteReason::PolicyDigestMissing)
+    );
+
+    // Regression 3a: finding attached to `src/a.rs` claiming suppressed path `src/b.rs` MUST fail.
+    let wrong_path_finding = ScanEvidence::new(base.clone(), head.clone()).with_scanned_blob(
+        ScannedBlob::new("src/a.rs", oid_a.clone()).with_finding(SanitizedFinding::new(
+            "src/b.rs",
+            oid_a.clone(),
+            rule.clone(),
+            head.clone(),
+            1,
+        )),
+    );
+    let wrong_path_outcome = validator.validate(
+        &inventory,
+        &trusted_policy,
+        &wrong_path_finding,
+        &classifier,
+    );
+    assert!(
+        wrong_path_outcome
+            .incomplete()
+            .expect("finding with mismatched path must fail closed")
+            .reasons()
+            .contains(&EventIncompleteReason::FindingBindingMismatch {
+                path_hash: RedactedPath::from_path("src/a.rs"),
+            })
+    );
+    assert_marker_absent_everywhere(&wrong_path_outcome, SYNTHETIC_MARKER);
+
+    // Regression 3b: finding attached to `src/a.rs` claiming wrong blob OID MUST fail.
+    let wrong_oid_finding = ScanEvidence::new(base.clone(), head.clone()).with_scanned_blob(
+        ScannedBlob::new("src/a.rs", oid_a.clone()).with_finding(SanitizedFinding::new(
+            "src/a.rs",
+            oid_b,
+            rule.clone(),
+            head.clone(),
+            1,
+        )),
+    );
+    let wrong_oid_outcome =
+        validator.validate(&inventory, &trusted_policy, &wrong_oid_finding, &classifier);
+    assert!(
+        wrong_oid_outcome
+            .incomplete()
+            .expect("finding with mismatched blob oid must fail closed")
+            .reasons()
+            .contains(&EventIncompleteReason::FindingBindingMismatch {
+                path_hash: RedactedPath::from_path("src/a.rs"),
+            })
+    );
+
+    // Regression 3c: finding claiming a commit outside the verified inventory MUST fail.
+    let outside_commit = Revision::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    let wrong_commit_finding = ScanEvidence::new(base, head).with_scanned_blob(
+        ScannedBlob::new("src/a.rs", oid_a.clone()).with_finding(SanitizedFinding::new(
+            "src/a.rs",
+            oid_a,
+            rule,
+            outside_commit,
+            1,
+        )),
+    );
+    let wrong_commit_outcome = validator.validate(
+        &inventory,
+        &trusted_policy,
+        &wrong_commit_finding,
+        &classifier,
+    );
+    assert!(
+        wrong_commit_outcome
+            .incomplete()
+            .expect("finding with commit outside inventory must fail closed")
+            .reasons()
+            .contains(&EventIncompleteReason::FindingBindingMismatch {
+                path_hash: RedactedPath::from_path("src/a.rs"),
+            })
+    );
+
+    // Repeat control after all failures.
+    let after_outcome =
+        validator.validate(&inventory, &trusted_policy, &valid_evidence, &classifier);
+    let after = after_outcome
+        .complete()
+        .expect("repeated control must pass");
+    assert_eq!(after, &before);
+}
+
+#[test]
+fn git_local_url_normalizes_unix_and_windows_extended_paths() {
+    assert_eq!(
+        format_git_local_url("/tmp/ruvek/sub"),
+        "file:///tmp/ruvek/sub"
+    );
+    assert_eq!(
+        format_git_local_url(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\sub"),
+        "file:///C:/Users/runneradmin/AppData/Local/Temp/sub"
+    );
+    assert_eq!(format_git_local_url(r"C:\Temp\sub"), "file:///C:/Temp/sub");
 }

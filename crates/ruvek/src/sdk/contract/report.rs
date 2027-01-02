@@ -307,9 +307,8 @@ pub fn parse_check_report_json(json: &str, example: &str) -> Result<ReportSummar
 /// (including positions, messages, actions, error categories, and excerpts), and `complete`
 /// from a previous-version report fixture.
 ///
-/// Note: live conversion from prior schema versions is owned by the separate upgrade converter
-/// contract (`sdk::upgrade`). This helper validates the post-migration preservation invariant
-/// without duplicating conversion logic.
+/// Pair this check with [`crate::sdk::upgrade::migrate_report_str`] when upgrading legacy
+/// synthetic v0 report fixtures to documented schema v1 JSON.
 ///
 /// # Errors
 /// Returns [`ContractError::InvalidReportJson`], [`ContractError::UnsupportedReportVersion`], or

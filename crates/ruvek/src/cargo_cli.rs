@@ -18,7 +18,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             mode,
             passthrough_args,
         }) => (mode, passthrough_args),
-        Err(_) => {
+        Ok(_) | Err(_) => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }

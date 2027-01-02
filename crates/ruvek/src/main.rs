@@ -43,7 +43,7 @@ fn main() -> ExitCode {
                 eprintln!("{message}");
                 ExitCode::from(2)
             }
-            Err(_) => usage_error(),
+            Ok(_) | Err(_) => usage_error(),
         },
         Some(command) if command == OsStr::new("init") => {
             let code = ruvek::sdk::init::cli::run_args(

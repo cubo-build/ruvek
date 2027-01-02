@@ -13,6 +13,7 @@ use ruvek::sdk::contract::{
 };
 #[cfg(feature = "check")]
 use ruvek::sdk::contract::{WalkthroughPhase, WalkthroughStep};
+use ruvek::sdk::upgrade::{ReportSchemaVersion, UpgradeError, migrate_report_str};
 
 struct TempFixture(PathBuf);
 
@@ -335,6 +336,125 @@ fn migrated_reports_must_preserve_scope_findings_and_completion() {
             "{label}: expected MigrationDrift, got {err:?}"
         );
     }
+}
+
+#[test]
+fn previous_report_migrates_through_sdk_upgrade_and_preserves_contract() {
+    let v0_violation = concat!(
+        "{",
+        "\"format_version\":0,",
+        "\"root\":\"crates/sample\",",
+        "\"commit\":null,",
+        "\"runner\":{\"name\":\"ruvek\",\"version\":\"0.0.9\"},",
+        "\"status\":\"failed\",",
+        "\"completed\":true,",
+        "\"files\":{\"total\":2,\"checked\":2,\"read_failures\":0,\"parse_failures\":0,\"walk_failures\":0},",
+        "\"findings\":[{",
+        "\"code\":\"test-conditional-assertion\",",
+        "\"rule_id\":\"test-conditional-assertion\",",
+        "\"kind\":\"violation\",",
+        "\"summary\":\"test can pass without running an assertion\",",
+        "\"hint\":\"Verify an outcome on every successful path.\",",
+        "\"error_kind\":null,",
+        "\"file\":\"src/lib.rs\",",
+        "\"span\":{\"line\":12,\"column\":5,\"start\":180,\"end\":212},",
+        "\"snippet\":{\"line_text\":\"if ok { assert!(true); }\",\"start_col\":1,\"clipped\":false}",
+        "}]}",
+    );
+
+    let migrated = migrate_report_str(v0_violation).unwrap();
+    assert_eq!(migrated.source_version(), ReportSchemaVersion::V0);
+    assert_eq!(migrated.target_version(), ReportSchemaVersion::V1);
+    assert!(migrated.changed());
+
+    let parsed = parse_check_report_json(migrated.rendered_json(), "v0 violation -> v1").unwrap();
+    assert_eq!(
+        parsed.schema_version(),
+        u64::from(CURRENT_CHECK_SCHEMA_VERSION)
+    );
+    assert_eq!(parsed.scope(), "crates/sample");
+    assert_eq!(parsed.scope(), migrated.summary().scope());
+    assert_eq!(parsed.outcome(), "violation");
+    assert!(parsed.is_complete());
+    assert_eq!(parsed.selected(), 2);
+    assert_eq!(parsed.examined(), 2);
+    assert_eq!(parsed.diagnostics().len(), 1);
+
+    let diag = &parsed.diagnostics()[0];
+    assert_eq!(diag.id(), "test-conditional-assertion");
+    assert_eq!(diag.rule(), "test-conditional-assertion");
+    assert_eq!(diag.status(), "violation");
+    assert_eq!(diag.message(), "test can pass without running an assertion");
+    assert_eq!(diag.action(), "Verify an outcome on every successful path.");
+    assert_eq!(diag.error_category(), None);
+    assert_eq!(diag.path(), "src/lib.rs");
+    let pos = diag.position().unwrap();
+    assert_eq!(pos.line(), 12);
+    assert_eq!(pos.column(), 5);
+    assert_eq!(pos.byte_start(), 180);
+    assert_eq!(pos.byte_end(), 212);
+    let excerpt = diag.excerpt().unwrap();
+    assert_eq!(excerpt.text(), "if ok { assert!(true); }");
+    assert_eq!(excerpt.column(), 1);
+    assert!(!excerpt.is_truncated());
+
+    // Incomplete v0 fixture preserves incomplete outcome, false completion, and parse category.
+    let v0_incomplete = concat!(
+        "{",
+        "\"format_version\":0,",
+        "\"root\":\".\",",
+        "\"commit\":\"abc1234\",",
+        "\"runner\":{\"name\":\"ruvek\",\"version\":\"0.0.9\"},",
+        "\"status\":\"incomplete\",",
+        "\"completed\":false,",
+        "\"files\":{\"total\":2,\"checked\":1,\"read_failures\":0,\"parse_failures\":1,\"walk_failures\":0},",
+        "\"findings\":[{",
+        "\"code\":\"check-parse-error\",",
+        "\"rule_id\":\"test-conditional-assertion\",",
+        "\"kind\":\"incomplete\",",
+        "\"summary\":\"unexpected token\",",
+        "\"hint\":\"Fix the Rust syntax and retry.\",",
+        "\"error_kind\":\"parse\",",
+        "\"file\":\"src/broken.rs\",",
+        "\"span\":null,",
+        "\"snippet\":null",
+        "}]}",
+    );
+
+    let migrated_inc = migrate_report_str(v0_incomplete).unwrap();
+    let parsed_inc =
+        parse_check_report_json(migrated_inc.rendered_json(), "v0 incomplete -> v1").unwrap();
+    assert_eq!(parsed_inc.scope(), ".");
+    assert_eq!(parsed_inc.outcome(), "incomplete");
+    assert!(!parsed_inc.is_complete());
+    assert_eq!(parsed_inc.parse_errors(), 1);
+    assert_eq!(parsed_inc.diagnostics().len(), 1);
+    assert_eq!(parsed_inc.diagnostics()[0].error_category(), Some("parse"));
+    assert!(parsed_inc.diagnostics()[0].position().is_none());
+    assert!(parsed_inc.diagnostics()[0].excerpt().is_none());
+
+    // Negative: unknown prior report version fails closed in sdk::upgrade.
+    let unknown_version = v0_violation.replace("\"format_version\":0", "\"format_version\":99");
+    assert!(matches!(
+        migrate_report_str(&unknown_version),
+        Err(UpgradeError::UnknownVersion {
+            artifact: "report",
+            found: Some(99),
+        })
+    ));
+
+    // Negative: lossy v0 report (report-level suppressions) fails closed in sdk::upgrade.
+    let lossy = v0_violation.replace(
+        "\"findings\":[",
+        "\"suppressions\":[\"ignored-finding\"],\"findings\":[",
+    );
+    assert!(matches!(
+        migrate_report_str(&lossy),
+        Err(UpgradeError::LossyConversion {
+            artifact: "report",
+            ..
+        })
+    ));
 }
 
 #[test]

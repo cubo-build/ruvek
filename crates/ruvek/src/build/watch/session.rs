@@ -1,0 +1,411 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bounded local watch loop coordinating fingerprinting, coalescing, and supervised reruns.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Instant, SystemTime};
+
+use crate::build::process::{
+    CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, TerminalRecord,
+    TerminationProof, TerminationReason,
+};
+
+use super::coalesce::{Coalescer, EventChannel, PendingGeneration, SettledScan, WatchEventSender};
+use super::fingerprint::{WorkspaceFingerprint, WorkspaceSnapshot};
+use super::runner::{BuildExecution, WatchRunner};
+use super::{
+    GenerationRecord, GenerationStatus, RestartTrigger, WatchError, WatchNotification, WatchPolicy,
+    WatchReport,
+};
+
+type ObserverSlot = Arc<Mutex<Option<Box<dyn FnMut(WatchNotification) + Send + 'static>>>>;
+
+/// Bounded local watch session that coalesces edits into supervised ordinary Cargo reruns.
+pub struct WatchSession<R: WatchRunner> {
+    root: PathBuf,
+    policy: WatchPolicy,
+    runner: Option<R>,
+    channel: Arc<EventChannel>,
+    observer: ObserverSlot,
+}
+
+impl<R: WatchRunner> WatchSession<R> {
+    /// Create a watch session for `root` and return its bounded [`WatchEventSender`].
+    pub fn new(
+        root: impl Into<PathBuf>,
+        policy: WatchPolicy,
+        runner: R,
+    ) -> Result<(WatchEventSender, Self), WatchError> {
+        if policy.max_event_queue() == 0 {
+            return Err(WatchError::InvalidPolicy(
+                "max_event_queue must be at least 1".into(),
+            ));
+        }
+        let root_path = root.into();
+        let canonical = root_path.canonicalize().map_err(|error| {
+            WatchError::InvalidRoot(format!(
+                "cannot resolve watch root `{}`: {error}",
+                root_path.display()
+            ))
+        })?;
+        if !canonical.is_dir() {
+            return Err(WatchError::InvalidRoot(format!(
+                "watch root `{}` is not a directory",
+                canonical.display()
+            )));
+        }
+        let (sender, channel) = WatchEventSender::new(policy.max_event_queue());
+        let session = Self {
+            root: canonical,
+            policy,
+            runner: Some(runner),
+            channel,
+            observer: Arc::new(Mutex::new(None)),
+        };
+        Ok((sender, session))
+    }
+
+    /// Attach a lifecycle observer invoked on generation start, build finish, reap, and shutdown.
+    pub fn with_observer<F>(self, observer: F) -> Self
+    where
+        F: FnMut(WatchNotification) + Send + 'static,
+    {
+        let mut guard = self
+            .observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Box::new(observer));
+        drop(guard);
+        self
+    }
+
+    /// Run the bounded watch loop until [`WatchEventSender::shutdown`] is requested and any
+    /// active supervised process tree is cleanly reaped.
+    pub fn run(mut self) -> Result<WatchReport, WatchError> {
+        let mut snapshot = WorkspaceSnapshot::scan(&self.root, self.policy.fingerprint())?;
+        let mut coalescer = Coalescer::new(self.policy.debounce());
+        let mut generations: Vec<GenerationRecord> = Vec::new();
+        let mut overflow_rescans: usize = 0;
+        let mut next_generation: u64 = 1;
+        let mut shutting_down = false;
+        let mut last_reaped: Option<ReapedContext> = None;
+
+        let initial = PendingGeneration {
+            fingerprint: snapshot.fingerprint(),
+            trigger: RestartTrigger::Initial,
+        };
+        let mut active: Option<ActiveRun<R>> =
+            Some(self.spawn_generation(next_generation, initial, last_reaped)?);
+        let mut last_launched_fingerprint = initial.fingerprint;
+        next_generation += 1;
+
+        loop {
+            let deadline = if shutting_down {
+                None
+            } else {
+                coalescer.debounce_deadline()
+            };
+            let inbox = self.channel.drain_or_wait(deadline);
+
+            if inbox.shutdown {
+                shutting_down = true;
+                coalescer.clear_pending_for_shutdown();
+                if let Some(current) = active.as_ref() {
+                    current.cancel.cancel();
+                }
+            }
+
+            if !shutting_down && inbox.has_change_signal() {
+                coalescer.record_inbox(&inbox, Instant::now());
+            }
+
+            if inbox.active_done
+                && let Some(current) = active.take()
+            {
+                let (runner, outcome) = join_active(current)?;
+                self.runner = Some(runner);
+                let record = outcome.into_record(shutting_down);
+                let reaped_cleanly = record.is_reaped_cleanly();
+                let reap_proof = record.reap_proof();
+                let gen_num = record.generation();
+                let run_pid = record.run_pid();
+                let status = record.status();
+                self.emit(WatchNotification::GenerationFinished {
+                    generation: gen_num,
+                    status,
+                    run_pid,
+                    proof: reap_proof,
+                });
+                generations.push(record);
+                if !reaped_cleanly {
+                    self.channel.close();
+                    return Err(WatchError::IncompleteReap {
+                        generation: gen_num,
+                        proof: reap_proof,
+                    });
+                }
+                last_reaped = Some(ReapedContext {
+                    generation: gen_num,
+                    run_pid,
+                    proof: reap_proof.unwrap_or(TerminationProof::Complete),
+                });
+            }
+
+            if !shutting_down && let Some(scan_kind) = coalescer.take_settled(Instant::now()) {
+                let (new_snapshot, trigger) = match scan_kind {
+                    SettledScan::FullRescan => {
+                        overflow_rescans += 1;
+                        let rescanned =
+                            WorkspaceSnapshot::scan(&self.root, self.policy.fingerprint())?;
+                        let changed = rescanned.fingerprint() != last_launched_fingerprint;
+                        self.emit(WatchNotification::OverflowRescan {
+                            fingerprint: rescanned.fingerprint(),
+                            changed,
+                        });
+                        (rescanned, RestartTrigger::OverflowRescan)
+                    }
+                    SettledScan::Incremental(paths) => {
+                        let updated = snapshot.refresh_paths(
+                            &self.root,
+                            &paths,
+                            self.policy.fingerprint(),
+                        )?;
+                        (updated, RestartTrigger::SourceChange)
+                    }
+                };
+                snapshot = new_snapshot;
+                let fp = snapshot.fingerprint();
+                if fp != last_launched_fingerprint {
+                    coalescer.set_pending(PendingGeneration {
+                        fingerprint: fp,
+                        trigger,
+                    });
+                    if let Some(current) = active.as_ref() {
+                        current.cancel.cancel();
+                    }
+                }
+            }
+
+            if shutting_down {
+                if active.is_none() {
+                    break;
+                }
+                continue;
+            }
+
+            if active.is_none()
+                && let Some(pending) = coalescer.take_pending()
+            {
+                active = Some(self.spawn_generation(next_generation, pending, last_reaped)?);
+                last_launched_fingerprint = pending.fingerprint;
+                next_generation += 1;
+            } else if active.is_some()
+                && coalescer.has_pending()
+                && let Some(current) = active.as_ref()
+            {
+                current.cancel.cancel();
+            }
+        }
+
+        self.channel.close();
+        self.emit(WatchNotification::ShutdownComplete {
+            generations: generations.len(),
+        });
+
+        Ok(WatchReport::new(
+            generations,
+            overflow_rescans,
+            coalescer.coalesced_events(),
+            coalescer.superseded_pending(),
+            coalescer.max_pending_observed(),
+        ))
+    }
+
+    fn spawn_generation(
+        &mut self,
+        generation: u64,
+        pending: PendingGeneration,
+        previous: Option<ReapedContext>,
+    ) -> Result<ActiveRun<R>, WatchError> {
+        let mut runner = self.runner.take().ok_or_else(|| {
+            WatchError::InvalidPolicy("watch runner unavailable while starting generation".into())
+        })?;
+        let cancel = CancellationToken::new();
+        let cancel_worker = cancel.clone();
+        let build_policy = self.policy.build_policy();
+        let run_policy = self.policy.run_policy();
+        let channel = Arc::clone(&self.channel);
+        let observer = Arc::clone(&self.observer);
+        let started_at = SystemTime::now();
+
+        self.emit(WatchNotification::GenerationStarted {
+            generation,
+            trigger: pending.trigger,
+            fingerprint: pending.fingerprint,
+        });
+
+        let handle = thread::Builder::new()
+            .name(format!("ruvek-watch-gen-{generation}"))
+            .spawn(move || {
+                let execution = execute_generation(
+                    &mut runner,
+                    generation,
+                    pending,
+                    previous,
+                    started_at,
+                    &build_policy,
+                    &run_policy,
+                    &cancel_worker,
+                    &observer,
+                );
+                channel.mark_active_done();
+                (runner, execution)
+            })
+            .map_err(WatchError::Io)?;
+
+        Ok(ActiveRun { cancel, handle })
+    }
+
+    fn emit(&self, notification: WatchNotification) {
+        emit_to(&self.observer, notification);
+    }
+}
+
+fn emit_to(slot: &ObserverSlot, notification: WatchNotification) {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(observer) = guard.as_mut() {
+        observer(notification);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReapedContext {
+    generation: u64,
+    run_pid: Option<u32>,
+    proof: TerminationProof,
+}
+
+struct ActiveRun<R: WatchRunner> {
+    cancel: CancellationToken,
+    handle: JoinHandle<(R, Result<ExecutedGeneration, WatchError>)>,
+}
+
+fn join_active<R: WatchRunner>(
+    active: ActiveRun<R>,
+) -> Result<(R, ExecutedGeneration), WatchError> {
+    let (runner, result) = active
+        .handle
+        .join()
+        .map_err(|_| WatchError::InvalidPolicy("watch generation worker thread panicked".into()))?;
+    Ok((runner, result?))
+}
+
+struct ExecutedGeneration {
+    generation: u64,
+    trigger: RestartTrigger,
+    fingerprint: WorkspaceFingerprint,
+    build: BuildExecution,
+    run: Option<ProcessOutcome>,
+    previous: Option<ReapedContext>,
+    started_at: SystemTime,
+    finished_at: SystemTime,
+    cancelled_before_finish: bool,
+}
+
+impl ExecutedGeneration {
+    fn into_record(self, shutting_down: bool) -> GenerationRecord {
+        let build_terminal = self.build.terminal_record();
+        let run_terminal = self.run.as_ref().map(ProcessOutcome::terminal_record);
+
+        let build_reaped = terminal_reaped_cleanly(build_terminal);
+        let run_reaped = run_terminal.is_none_or(terminal_reaped_cleanly);
+
+        let status = if !build_reaped || !run_reaped {
+            GenerationStatus::IncompleteProof
+        } else if self.cancelled_before_finish
+            || build_terminal.reason() == TerminationReason::Cancelled
+            || run_terminal.is_some_and(|t| t.reason() == TerminationReason::Cancelled)
+        {
+            if shutting_down {
+                GenerationStatus::Shutdown
+            } else {
+                GenerationStatus::Superseded
+            }
+        } else if !self.build.succeeded() {
+            GenerationStatus::BuildFailed {
+                exit_code: self.build.exit_code(),
+            }
+        } else {
+            GenerationStatus::Succeeded
+        };
+
+        GenerationRecord::new(
+            self.generation,
+            self.trigger,
+            self.fingerprint,
+            Some(build_terminal),
+            run_terminal,
+            self.previous.map(|prev| prev.generation),
+            self.previous.and_then(|prev| prev.run_pid),
+            self.previous.is_some(),
+            self.previous.map(|prev| prev.proof),
+            self.started_at,
+            self.finished_at,
+            status,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_generation<R: WatchRunner>(
+    runner: &mut R,
+    generation: u64,
+    pending: PendingGeneration,
+    previous: Option<ReapedContext>,
+    started_at: SystemTime,
+    build_policy: &ProcessPolicy,
+    run_policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+    observer: &ObserverSlot,
+) -> Result<ExecutedGeneration, WatchError> {
+    let build = runner.build(generation, pending.fingerprint, build_policy, cancel)?;
+    emit_to(
+        observer,
+        WatchNotification::BuildFinished {
+            generation,
+            build_pid: build.pid(),
+            succeeded: build.succeeded(),
+        },
+    );
+
+    let run = if build.succeeded() && !cancel.is_cancelled() {
+        runner.run(generation, pending.fingerprint, run_policy, cancel)?
+    } else {
+        None
+    };
+
+    let finished_at = SystemTime::now();
+    let cancelled_before_finish = cancel.is_cancelled();
+
+    Ok(ExecutedGeneration {
+        generation,
+        trigger: pending.trigger,
+        fingerprint: pending.fingerprint,
+        build,
+        run,
+        previous,
+        started_at,
+        finished_at,
+        cancelled_before_finish,
+    })
+}
+
+pub(crate) fn terminal_reaped_cleanly(record: TerminalRecord) -> bool {
+    record.proof() == TerminationProof::Complete
+        && record.descendant_state() == DescendantState::AccountedFor
+}

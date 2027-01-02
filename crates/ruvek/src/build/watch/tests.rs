@@ -1,0 +1,266 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unit tests for `ruvek::build::watch` fingerprinting, bounded queue, and coalescing.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use super::coalesce::{Coalescer, PendingGeneration, SettledScan, WatchEventSender};
+use super::fingerprint::{FingerprintPolicy, WorkspaceSnapshot};
+use super::{
+    BuildExecution, RestartTrigger, SendOutcome, WatchError, WatchEvent, WatchPolicy, WatchRunner,
+    WatchSession, WorkspaceFingerprint,
+};
+use crate::build::process::{CancellationToken, ProcessOutcome, ProcessPolicy};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ruvek-watch-unit-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp workspace");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(path, content).expect("write fixture file");
+    }
+
+    fn remove(&self, rel: &str) {
+        let _ = fs::remove_file(self.root.join(rel));
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct NoopRunner;
+
+impl WatchRunner for NoopRunner {
+    fn build(
+        &mut self,
+        _generation: u64,
+        _fingerprint: WorkspaceFingerprint,
+        _policy: &ProcessPolicy,
+        _cancel: &CancellationToken,
+    ) -> Result<BuildExecution, WatchError> {
+        Err(WatchError::InvalidPolicy("noop".into()))
+    }
+
+    fn run(
+        &mut self,
+        _generation: u64,
+        _fingerprint: WorkspaceFingerprint,
+        _policy: &ProcessPolicy,
+        _cancel: &CancellationToken,
+    ) -> Result<Option<ProcessOutcome>, WatchError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn fingerprint_is_deterministic_and_excludes_git_and_target() {
+    let ws = TempWorkspace::new("fp-det");
+    ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    ws.write("src/lib.rs", "pub fn version() -> u32 { 1 }\n");
+    ws.write(".git/HEAD", "ref: refs/heads/main\n");
+    ws.write("target/debug/out", "artifact-1\n");
+
+    let policy = FingerprintPolicy::new();
+    let snap1 = WorkspaceSnapshot::scan(&ws.root, &policy).expect("initial scan");
+    assert_eq!(snap1.file_count(), 2);
+    assert!(snap1.contains(std::path::Path::new("Cargo.toml")));
+    assert!(snap1.contains(std::path::Path::new("src/lib.rs")));
+
+    // Editing excluded directories must not change the workspace fingerprint.
+    ws.write(".git/HEAD", "ref: refs/heads/other\n");
+    ws.write("target/debug/out", "artifact-2\n");
+    let snap2 = WorkspaceSnapshot::scan(&ws.root, &policy).expect("rescan after excluded edit");
+    assert_eq!(snap1.fingerprint(), snap2.fingerprint());
+
+    // Editing an in-scope source file must change the fingerprint.
+    ws.write("src/lib.rs", "pub fn version() -> u32 { 2 }\n");
+    let snap3 = WorkspaceSnapshot::scan(&ws.root, &policy).expect("rescan after source edit");
+    assert_ne!(snap1.fingerprint(), snap3.fingerprint());
+
+    // Reverting to the exact original content restores the exact fingerprint.
+    ws.write("src/lib.rs", "pub fn version() -> u32 { 1 }\n");
+    let snap4 = WorkspaceSnapshot::scan(&ws.root, &policy).expect("rescan after revert");
+    assert_eq!(snap1.fingerprint(), snap4.fingerprint());
+    assert_eq!(snap4.fingerprint().to_hex().len(), 64);
+}
+
+#[test]
+fn fingerprint_enforces_file_count_and_size_bounds() {
+    let ws = TempWorkspace::new("fp-bounds");
+    ws.write("a.rs", "fn a() {}");
+    ws.write("b.rs", "fn b() {}");
+
+    let count_policy = FingerprintPolicy::new().with_max_files(1);
+    let err = WorkspaceSnapshot::scan(&ws.root, &count_policy)
+        .expect_err("file count above max_files must fail closed");
+    assert!(matches!(err, WatchError::FingerprintLimit(_)));
+
+    let size_policy = FingerprintPolicy::new().with_max_file_bytes(4);
+    let err = WorkspaceSnapshot::scan(&ws.root, &size_policy)
+        .expect_err("file size above max_file_bytes must fail closed");
+    assert!(matches!(err, WatchError::FingerprintLimit(_)));
+}
+
+#[test]
+fn fingerprint_refresh_paths_matches_full_scan() {
+    let ws = TempWorkspace::new("fp-refresh");
+    ws.write("src/lib.rs", "pub fn a() -> u32 { 1 }\n");
+    let policy = FingerprintPolicy::new();
+    let base = WorkspaceSnapshot::scan(&ws.root, &policy).expect("base scan");
+
+    ws.write("src/lib.rs", "pub fn a() -> u32 { 2 }\n");
+    ws.write("src/extra.rs", "pub fn b() -> u32 { 3 }\n");
+    let refreshed = base
+        .refresh_paths(
+            &ws.root,
+            &[PathBuf::from("src/lib.rs"), PathBuf::from("src/extra.rs")],
+            &policy,
+        )
+        .expect("incremental refresh");
+    let full = WorkspaceSnapshot::scan(&ws.root, &policy).expect("full scan");
+    assert_eq!(refreshed.fingerprint(), full.fingerprint());
+    assert_eq!(refreshed.file_count(), 2);
+
+    ws.remove("src/extra.rs");
+    let after_delete = refreshed
+        .refresh_paths(&ws.root, &[PathBuf::from("src/extra.rs")], &policy)
+        .expect("refresh after delete");
+    let full_after_delete = WorkspaceSnapshot::scan(&ws.root, &policy).expect("full after delete");
+    assert_eq!(after_delete.fingerprint(), full_after_delete.fingerprint());
+    assert_eq!(after_delete.file_count(), 1);
+}
+
+#[test]
+fn event_sender_folds_queue_overflow_into_rescan_flag() {
+    let (sender, channel) = WatchEventSender::new(2);
+    assert_eq!(sender.notify_changed("a.rs"), SendOutcome::Accepted);
+    assert_eq!(sender.notify_changed("b.rs"), SendOutcome::Accepted);
+    assert_eq!(sender.notify_changed("c.rs"), SendOutcome::Overflowed);
+    assert_eq!(sender.notify_changed("d.rs"), SendOutcome::Overflowed);
+
+    let drained = channel.drain_or_wait(Some(Instant::now()));
+    assert!(drained.overflow);
+    assert!(drained.paths.is_empty());
+    assert_eq!(drained.dropped_while_overflow, 2);
+
+    channel.close();
+    assert_eq!(
+        sender.send(WatchEvent::Changed(PathBuf::from("e.rs"))),
+        SendOutcome::Closed
+    );
+}
+
+#[test]
+fn coalescer_debounces_burst_and_caps_pending_to_one() {
+    let ws = TempWorkspace::new("coalesce");
+    ws.write("src/lib.rs", "v1");
+    let fp1 = WorkspaceSnapshot::scan(&ws.root, &FingerprintPolicy::new())
+        .expect("fp1")
+        .fingerprint();
+    ws.write("src/lib.rs", "v2");
+    let fp2 = WorkspaceSnapshot::scan(&ws.root, &FingerprintPolicy::new())
+        .expect("fp2")
+        .fingerprint();
+    ws.write("src/lib.rs", "v3");
+    let fp3 = WorkspaceSnapshot::scan(&ws.root, &FingerprintPolicy::new())
+        .expect("fp3")
+        .fingerprint();
+
+    let (sender, channel) = WatchEventSender::new(16);
+    let mut coalescer = Coalescer::new(Duration::from_millis(50));
+    let t0 = Instant::now();
+
+    sender.notify_changed("src/lib.rs");
+    sender.notify_changed("src/lib.rs");
+    sender.notify_changed("src/extra.rs");
+    let inbox1 = channel.drain_or_wait(Some(t0));
+    coalescer.record_inbox(&inbox1, t0);
+    assert_eq!(coalescer.coalesced_events(), 2);
+    assert!(
+        coalescer
+            .take_settled(t0 + Duration::from_millis(20))
+            .is_none()
+    );
+
+    let settled = coalescer
+        .take_settled(t0 + Duration::from_millis(60))
+        .expect("debounce settled");
+    assert!(matches!(settled, SettledScan::Incremental(paths) if paths.len() == 2));
+
+    // Keeping at most one pending generation: pushing 3 supersedes 2.
+    coalescer.set_pending(PendingGeneration {
+        fingerprint: fp1,
+        trigger: RestartTrigger::SourceChange,
+    });
+    coalescer.set_pending(PendingGeneration {
+        fingerprint: fp2,
+        trigger: RestartTrigger::SourceChange,
+    });
+    coalescer.set_pending(PendingGeneration {
+        fingerprint: fp3,
+        trigger: RestartTrigger::SourceChange,
+    });
+    assert_eq!(coalescer.max_pending_observed(), 1);
+    assert_eq!(coalescer.superseded_pending(), 2);
+    let latest = coalescer.take_pending().expect("latest pending");
+    assert_eq!(latest.fingerprint, fp3);
+    assert!(coalescer.take_pending().is_none());
+}
+
+#[test]
+fn coalescer_overflow_forces_full_rescan() {
+    let (sender, channel) = WatchEventSender::new(8);
+    let mut coalescer = Coalescer::new(Duration::from_millis(10));
+    let t0 = Instant::now();
+
+    sender.notify_changed("src/a.rs");
+    sender.notify_overflow();
+    let inbox = channel.drain_or_wait(Some(t0));
+    coalescer.record_inbox(&inbox, t0);
+
+    let settled = coalescer
+        .take_settled(t0 + Duration::from_millis(20))
+        .expect("overflow settled");
+    assert_eq!(settled, SettledScan::FullRescan);
+}
+
+#[test]
+fn session_rejects_invalid_root_and_zero_queue_capacity() {
+    let ws = TempWorkspace::new("invalid-policy");
+    let bad_policy = WatchPolicy::new().with_max_event_queue(0);
+    let err = WatchSession::new(&ws.root, bad_policy, NoopRunner)
+        .err()
+        .expect("zero max_event_queue must fail");
+    assert!(matches!(err, WatchError::InvalidPolicy(_)));
+
+    let missing = ws.root.join("does-not-exist");
+    let err = WatchSession::new(&missing, WatchPolicy::new(), NoopRunner)
+        .err()
+        .expect("missing root must fail");
+    assert!(matches!(err, WatchError::InvalidRoot(_)));
+}

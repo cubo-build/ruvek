@@ -1,0 +1,736 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Integration tests for `ruvek::build::watch` covering bursts, overflow rescans,
+//! structural ordinary Cargo rebuilds, long responses, shutdown during restart, and
+//! post-failure control repetition.
+
+#![cfg(feature = "build")]
+
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ruvek::build::cargo::Mode;
+use ruvek::build::process::{
+    CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, TerminationProof,
+    run_supervised,
+};
+use ruvek::build::watch::{
+    BuildExecution, CargoWatchRunner, GenerationStatus, RestartTrigger, SendOutcome, WatchError,
+    WatchNotification, WatchPolicy, WatchRunner, WatchSession, WorkspaceFingerprint,
+};
+
+const FIXTURE_MODE_ENV: &str = "RUVEK_BUILD_WATCH_FIXTURE_MODE";
+const FIXTURE_TAG_FILE_ENV: &str = "RUVEK_BUILD_WATCH_TAG_FILE";
+const FIXTURE_PORT_FILE_ENV: &str = "RUVEK_BUILD_WATCH_PORT_FILE";
+const FIXTURE_GRANDCHILD_PID_FILE_ENV: &str = "RUVEK_BUILD_WATCH_GC_PID_FILE";
+const FIXTURE_SLOW_MS_ENV: &str = "RUVEK_BUILD_WATCH_SLOW_MS";
+
+static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "ruvek-build-watch-it-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(full, content).expect("write file");
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fixture_command(mode: &str) -> Command {
+    let exe = env::current_exe().expect("current test binary");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", "watch_fixture_entrypoint", "--nocapture"])
+        .env(FIXTURE_MODE_ENV, mode)
+        .env_remove(FIXTURE_TAG_FILE_ENV)
+        .env_remove(FIXTURE_PORT_FILE_ENV)
+        .env_remove(FIXTURE_GRANDCHILD_PID_FILE_ENV)
+        .env_remove(FIXTURE_SLOW_MS_ENV);
+    cmd
+}
+
+#[test]
+fn watch_fixture_entrypoint() {
+    let Ok(mode) = env::var(FIXTURE_MODE_ENV) else {
+        return;
+    };
+    let code = run_fixture(&mode);
+    std::process::exit(code);
+}
+
+fn run_fixture(mode: &str) -> i32 {
+    match mode {
+        "build-ok" => 0,
+        "build-fail" => 17,
+        "grandchild-sleep" => {
+            if let Ok(pid_file) = env::var(FIXTURE_GRANDCHILD_PID_FILE_ENV) {
+                let tmp = format!("{pid_file}.tmp.{}", std::process::id());
+                if fs::write(&tmp, format!("{}\n", std::process::id())).is_ok() {
+                    let _ = fs::rename(&tmp, &pid_file);
+                }
+            }
+            thread::sleep(Duration::from_secs(60));
+            0
+        }
+        "serve" => run_fixture_server(),
+        _ => 2,
+    }
+}
+
+fn run_fixture_server() -> i32 {
+    let tag = env::var(FIXTURE_TAG_FILE_ENV)
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let slow_ms: u64 = env::var(FIXTURE_SLOW_MS_ENV)
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(0);
+
+    let mut _grandchild = None;
+    if let Ok(gc_pid_file) = env::var(FIXTURE_GRANDCHILD_PID_FILE_ENV) {
+        let mut gc = fixture_command("grandchild-sleep");
+        gc.env(FIXTURE_GRANDCHILD_PID_FILE_ENV, gc_pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(child) = gc.spawn() {
+            _grandchild = Some(child);
+        }
+    }
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return 3;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return 4;
+    };
+    if let Ok(port_file) = env::var(FIXTURE_PORT_FILE_ENV) {
+        let tmp = format!("{port_file}.tmp.{}", std::process::id());
+        if fs::write(&tmp, format!("{}:{}\n", std::process::id(), addr.port())).is_ok() {
+            let _ = fs::rename(&tmp, &port_file);
+        }
+    }
+
+    for stream in listener.incoming().flatten() {
+        let mut stream = stream;
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        if slow_ms > 0 {
+            let _ = writeln!(stream, "START:{}:{}", std::process::id(), tag.trim());
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(slow_ms));
+        }
+        let _ = writeln!(stream, "PID={};TAG={}", std::process::id(), tag.trim());
+        let _ = stream.flush();
+    }
+    0
+}
+
+fn wait_for_port_file(path: &Path, prev_pid: Option<u32>, timeout: Duration) -> (u32, u16) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            let trimmed = text.trim();
+            if let Some((pid_s, port_s)) = trimmed.split_once(':')
+                && let (Ok(pid), Ok(port)) = (pid_s.parse::<u32>(), port_s.parse::<u16>())
+                && Some(pid) != prev_pid
+            {
+                return (pid, port);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for new server port in {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for grandchild pid in {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn query_server(port: u16) -> String {
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to local watch fixture server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read fixture response");
+    response.trim().to_owned()
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    let output = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    matches!(output, Ok(status) if status.success())
+}
+
+#[cfg(not(unix))]
+fn pid_is_alive(_pid: u32) -> bool {
+    false
+}
+
+struct FixtureWatchRunner {
+    tag_file: PathBuf,
+    port_file: PathBuf,
+    gc_pid_file: Option<PathBuf>,
+    slow_ms: u64,
+    fail_when_contains: Option<String>,
+}
+
+impl WatchRunner for FixtureWatchRunner {
+    fn build(
+        &mut self,
+        _generation: u64,
+        _fingerprint: WorkspaceFingerprint,
+        policy: &ProcessPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<BuildExecution, WatchError> {
+        let should_fail = self.fail_when_contains.as_deref().is_some_and(|needle| {
+            fs::read_to_string(&self.tag_file)
+                .ok()
+                .is_some_and(|text| text.contains(needle))
+        });
+        let mode = if should_fail {
+            "build-fail"
+        } else {
+            "build-ok"
+        };
+        let outcome = run_supervised(fixture_command(mode), policy, cancel)?;
+        Ok(BuildExecution::from_process_outcome(&outcome))
+    }
+
+    fn run(
+        &mut self,
+        _generation: u64,
+        _fingerprint: WorkspaceFingerprint,
+        policy: &ProcessPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ProcessOutcome>, WatchError> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let mut cmd = fixture_command("serve");
+        cmd.env(FIXTURE_TAG_FILE_ENV, &self.tag_file)
+            .env(FIXTURE_PORT_FILE_ENV, &self.port_file);
+        if self.slow_ms > 0 {
+            cmd.env(FIXTURE_SLOW_MS_ENV, self.slow_ms.to_string());
+        }
+        if let Some(gc_file) = &self.gc_pid_file {
+            cmd.env(FIXTURE_GRANDCHILD_PID_FILE_ENV, gc_file);
+        }
+        let outcome = run_supervised(cmd, policy, cancel)?;
+        Ok(Some(outcome))
+    }
+}
+
+#[test]
+fn burst_converges_to_latest_generation_and_reaps_old_pid_before_serving() {
+    let ws = TempDir::new("burst");
+    ws.write("src/version.txt", "v1\n");
+    let state_dir = TempDir::new("burst-state");
+    let port_file = state_dir.path.join("port.txt");
+
+    let runner = FixtureWatchRunner {
+        tag_file: ws.path.join("src/version.txt"),
+        port_file: port_file.clone(),
+        gc_pid_file: None,
+        slow_ms: 0,
+        fail_when_contains: None,
+    };
+    let policy = WatchPolicy::new()
+        .with_debounce(Duration::from_millis(80))
+        .with_run_policy(
+            ProcessPolicy::new()
+                .with_grace_period(Duration::from_millis(150))
+                .with_reap_grace(Duration::from_millis(300)),
+        );
+    let (tx, rx) = mpsc::channel();
+    let (sender, session) = WatchSession::new(&ws.path, policy, runner).expect("create session");
+    let session = session.with_observer(move |note| {
+        let _ = tx.send(note);
+    });
+
+    let handle = thread::spawn(move || session.run());
+
+    let (old_pid, old_port) = wait_for_port_file(&port_file, None, Duration::from_secs(10));
+    let old_response = query_server(old_port);
+    assert_eq!(old_response, format!("PID={old_pid};TAG=v1"));
+
+    // Rapid burst of 5 edits within one debounce window must coalesce into one rerun.
+    for version in ["v2", "v3", "v4", "v5", "v6"] {
+        ws.write("src/version.txt", &format!("{version}\n"));
+        assert_eq!(
+            sender.notify_changed("src/version.txt"),
+            SendOutcome::Accepted
+        );
+    }
+
+    // Confirm old generation finishes & is reaped before new generation starts.
+    let mut saw_gen1_reaped = false;
+    let mut saw_gen2_started = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !saw_gen2_started {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(WatchNotification::GenerationFinished {
+                generation: 1,
+                run_pid,
+                proof,
+                ..
+            }) => {
+                assert_eq!(run_pid, Some(old_pid));
+                assert_eq!(proof, Some(TerminationProof::Complete));
+                assert!(
+                    !pid_is_alive(old_pid),
+                    "old pid {old_pid} must be reaped before gen 2 starts"
+                );
+                saw_gen1_reaped = true;
+            }
+            Ok(WatchNotification::GenerationStarted { generation: 2, .. }) => {
+                assert!(
+                    saw_gen1_reaped,
+                    "generation 2 started before generation 1 was reaped"
+                );
+                saw_gen2_started = true;
+            }
+            Ok(_) => {}
+            Err(error) => panic!("timed out waiting for generation transition: {error}"),
+        }
+    }
+
+    let (new_pid, new_port) =
+        wait_for_port_file(&port_file, Some(old_pid), Duration::from_secs(10));
+    assert_ne!(old_pid, new_pid);
+    assert!(!pid_is_alive(old_pid), "old pid survived after replacement");
+    let new_response = query_server(new_port);
+    assert_eq!(new_response, format!("PID={new_pid};TAG=v6"));
+
+    assert_eq!(sender.shutdown(), SendOutcome::Accepted);
+    let report = handle.join().expect("join watch thread").expect("watch ok");
+
+    assert_eq!(report.generations().len(), 2);
+    assert_eq!(report.max_pending_observed(), 1);
+    assert!(report.coalesced_events() >= 4);
+    assert!(report.all_children_reaped());
+    assert!(!pid_is_alive(new_pid));
+
+    let gen1 = &report.generations()[0];
+    let gen2 = &report.generations()[1];
+    assert_eq!(gen1.generation(), 1);
+    assert_eq!(gen1.run_pid(), Some(old_pid));
+    assert_eq!(gen1.status(), GenerationStatus::Superseded);
+    assert_eq!(gen2.generation(), 2);
+    assert_eq!(gen2.trigger(), RestartTrigger::SourceChange);
+    assert_eq!(gen2.run_pid(), Some(new_pid));
+    assert_eq!(gen2.previous_generation(), Some(1));
+    assert_eq!(gen2.previous_run_pid(), Some(old_pid));
+    assert!(gen2.previous_reaped_before_start());
+    assert_eq!(gen2.previous_reap_proof(), Some(TerminationProof::Complete));
+    assert_eq!(gen2.status(), GenerationStatus::Shutdown);
+}
+
+#[test]
+fn dropped_event_overflow_triggers_full_rescan_and_recovers_latest_source() {
+    let ws = TempDir::new("overflow");
+    ws.write("src/version.txt", "v1\n");
+    let state_dir = TempDir::new("overflow-state");
+    let port_file = state_dir.path.join("port.txt");
+
+    let runner = FixtureWatchRunner {
+        tag_file: ws.path.join("src/version.txt"),
+        port_file: port_file.clone(),
+        gc_pid_file: None,
+        slow_ms: 0,
+        fail_when_contains: None,
+    };
+    let policy = WatchPolicy::new()
+        .with_debounce(Duration::from_millis(40))
+        .with_max_event_queue(2)
+        .with_run_policy(
+            ProcessPolicy::new()
+                .with_grace_period(Duration::from_millis(150))
+                .with_reap_grace(Duration::from_millis(300)),
+        );
+    let (sender, session) = WatchSession::new(&ws.path, policy, runner).expect("create session");
+    let handle = thread::spawn(move || session.run());
+
+    let (old_pid, old_port) = wait_for_port_file(&port_file, None, Duration::from_secs(10));
+    assert_eq!(query_server(old_port), format!("PID={old_pid};TAG=v1"));
+
+    // Modify a file WITHOUT sending its Changed event (simulating a dropped event),
+    // then trigger overflow so the watch loop must perform a full rescan.
+    ws.write("src/version.txt", "v2-dropped-event\n");
+    ws.write("src/nested/extra.rs", "pub const ADDED: u32 = 1;\n");
+    assert_eq!(sender.notify_overflow(), SendOutcome::Accepted);
+
+    let (new_pid, new_port) =
+        wait_for_port_file(&port_file, Some(old_pid), Duration::from_secs(10));
+    assert_ne!(old_pid, new_pid);
+    assert!(!pid_is_alive(old_pid));
+    assert_eq!(
+        query_server(new_port),
+        format!("PID={new_pid};TAG=v2-dropped-event")
+    );
+
+    assert_eq!(sender.shutdown(), SendOutcome::Accepted);
+    let report = handle.join().expect("join watch thread").expect("watch ok");
+
+    assert!(report.overflow_rescans() >= 1);
+    assert!(report.all_children_reaped());
+    let latest = report.latest_generation().expect("latest generation");
+    assert_eq!(latest.generation(), 2);
+    assert_eq!(latest.trigger(), RestartTrigger::OverflowRescan);
+    assert!(latest.previous_reaped_before_start());
+    assert!(!pid_is_alive(new_pid));
+}
+
+#[test]
+fn long_response_and_shutdown_during_restart_reap_child_and_grandchild_and_control_repeats_after_failure()
+ {
+    let ws = TempDir::new("long-shutdown");
+    ws.write("src/version.txt", "v1\n");
+    let state_dir = TempDir::new("long-shutdown-state");
+    let port_file = state_dir.path.join("port.txt");
+    let gc_pid_file = state_dir.path.join("gc.pid");
+
+    let runner = FixtureWatchRunner {
+        tag_file: ws.path.join("src/version.txt"),
+        port_file: port_file.clone(),
+        gc_pid_file: Some(gc_pid_file.clone()),
+        slow_ms: 4_000,
+        fail_when_contains: Some("BROKEN".to_owned()),
+    };
+    let policy = WatchPolicy::new()
+        .with_debounce(Duration::from_millis(30))
+        .with_run_policy(
+            ProcessPolicy::new()
+                .with_grace_period(Duration::from_millis(120))
+                .with_reap_grace(Duration::from_millis(400)),
+        );
+    let (tx, rx) = mpsc::channel();
+    let (sender, session) = WatchSession::new(&ws.path, policy, runner).expect("create session");
+    let session = session.with_observer(move |note| {
+        let _ = tx.send(note);
+    });
+    let handle = thread::spawn(move || session.run());
+
+    let (pid1, port1) = wait_for_port_file(&port_file, None, Duration::from_secs(10));
+    // Start a long in-flight HTTP/TCP response on generation 1.
+    let inflight = TcpStream::connect(("127.0.0.1", port1)).expect("connect slow gen1");
+    inflight
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set timeout");
+    let mut reader1 = BufReader::new(inflight);
+    let mut start_line = String::new();
+    reader1.read_line(&mut start_line).expect("read START line");
+    assert!(
+        start_line.starts_with(&format!("START:{pid1}:v1")),
+        "unexpected start line: {start_line}"
+    );
+    let gc1_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(5));
+
+    // Trigger a failing edit while the long response is in flight.
+    ws.write("src/version.txt", "BROKEN\n");
+    sender.notify_changed("src/version.txt");
+
+    // Wait for generation 2 build failure.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem) {
+            Ok(WatchNotification::GenerationFinished {
+                generation: 2,
+                status,
+                ..
+            }) => {
+                assert_eq!(
+                    status,
+                    GenerationStatus::BuildFailed {
+                        exit_code: Some(17)
+                    }
+                );
+                break;
+            }
+            Ok(_) => {}
+            Err(error) => panic!("timed out waiting for gen 2 build failure: {error}"),
+        }
+    }
+    assert!(
+        !pid_is_alive(pid1),
+        "gen1 child survived long-response restart"
+    );
+    assert!(
+        !pid_is_alive(gc1_pid),
+        "gen1 grandchild {gc1_pid} survived long-response restart"
+    );
+    drop(reader1);
+
+    // Repeat the control after failure: recover with a valid edit to confirm no leaked state.
+    let _ = fs::remove_file(&gc_pid_file);
+    ws.write("src/version.txt", "v3-recovered\n");
+    sender.notify_changed("src/version.txt");
+
+    let (pid3, port3) = wait_for_port_file(&port_file, Some(pid1), Duration::from_secs(10));
+    assert_ne!(pid1, pid3);
+    let stream3 = TcpStream::connect(("127.0.0.1", port3)).expect("connect gen3");
+    stream3
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set timeout");
+    let mut reader3 = BufReader::new(stream3);
+    let mut line3 = String::new();
+    reader3.read_line(&mut line3).expect("read gen3 START");
+    assert!(
+        line3.starts_with(&format!("START:{pid3}:v3-recovered")),
+        "unexpected gen3 start line: {line3}"
+    );
+    let gc3_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(5));
+
+    // Queue an edit AND immediately request shutdown during restart.
+    ws.write("src/version.txt", "v4-during-shutdown\n");
+    sender.notify_changed("src/version.txt");
+    sender.shutdown();
+
+    let report = handle.join().expect("join watch thread").expect("watch ok");
+    drop(reader3);
+
+    assert_eq!(report.generations().len(), 3);
+    assert!(report.all_children_reaped());
+    assert!(
+        !pid_is_alive(pid3),
+        "gen3 child survived shutdown during restart"
+    );
+    assert!(
+        !pid_is_alive(gc3_pid),
+        "gen3 grandchild {gc3_pid} survived shutdown during restart"
+    );
+}
+
+#[test]
+fn ordinary_cargo_rebuild_handles_structural_edit_and_reaps_old_pid_before_new_serves() {
+    let ws = TempDir::new("cargo-structural");
+    let state_dir = TempDir::new("cargo-structural-state");
+    let port_file = state_dir.path.join("port.txt");
+
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"watch_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    ws.write(
+        "src/main.rs",
+        r#"use std::env;
+use std::fs;
+use std::io::Write;
+use std::net::TcpListener;
+
+struct Payload {
+    tag: &'static str,
+}
+
+fn format_payload(p: &Payload) -> String {
+    format!("PID={};STRUCT={}", std::process::id(), p.tag)
+}
+
+fn main() {
+    let port_file = env::var("DEMO_PORT_FILE").expect("DEMO_PORT_FILE");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let tmp = format!("{port_file}.tmp.{}", std::process::id());
+    fs::write(&tmp, format!("{}:{}\n", std::process::id(), addr.port())).expect("write tmp");
+    fs::rename(&tmp, &port_file).expect("rename port file");
+    let payload = Payload { tag: "v1-initial" };
+    for mut stream in listener.incoming().flatten() {
+        let _ = writeln!(stream, "{}", format_payload(&payload));
+        let _ = stream.flush();
+    }
+}
+"#,
+    );
+
+    let env_target = env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let target_dir = env_target.clone().unwrap_or_else(|| ws.path.join("target"));
+    let bin_path = target_dir.join("debug").join(if cfg!(windows) {
+        "watch_demo.exe"
+    } else {
+        "watch_demo"
+    });
+    let port_file_for_run = port_file.clone();
+    let mut runner = CargoWatchRunner::new(&ws.path, Mode::Build).args(["--offline"]);
+    if env_target.is_none() {
+        runner = runner.args(["--target-dir"]).args([target_dir.as_os_str()]);
+    }
+    let runner = runner.with_run_command(move |_gen, _fp| {
+        let mut cmd = Command::new(&bin_path);
+        cmd.env("DEMO_PORT_FILE", &port_file_for_run);
+        Ok(cmd)
+    });
+
+    let policy = WatchPolicy::new()
+        .with_debounce(Duration::from_millis(50))
+        .with_build_policy(ProcessPolicy::new().with_total_deadline(Duration::from_secs(120)))
+        .with_run_policy(
+            ProcessPolicy::new()
+                .with_grace_period(Duration::from_millis(150))
+                .with_reap_grace(Duration::from_millis(400)),
+        );
+
+    let transitions: Arc<Mutex<Vec<WatchNotification>>> = Arc::new(Mutex::new(Vec::new()));
+    let transitions_obs = Arc::clone(&transitions);
+    let (sender, session) = WatchSession::new(&ws.path, policy, runner).expect("create session");
+    let session = session.with_observer(move |note| {
+        transitions_obs.lock().expect("lock").push(note);
+    });
+    let handle = thread::spawn(move || session.run());
+
+    let (old_pid, old_port) = wait_for_port_file(&port_file, None, Duration::from_secs(90));
+    let old_resp = query_server(old_port);
+    assert_eq!(old_resp, format!("PID={old_pid};STRUCT=v1-initial"));
+
+    // Structural edit: add a new module, change struct layout & function signature.
+    // No consumer reload adapter is used; ordinary Cargo rebuild handles it cleanly.
+    ws.write(
+        "src/extra.rs",
+        "pub struct ExtraMeta { pub rev: u32, pub label: &'static str }\n",
+    );
+    ws.write(
+        "src/main.rs",
+        r#"mod extra;
+
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::net::TcpListener;
+
+use extra::ExtraMeta;
+
+struct Payload {
+    tag: &'static str,
+    meta: ExtraMeta,
+}
+
+fn format_payload(p: &Payload, prefix: &str) -> String {
+    format!("{prefix}:PID={};STRUCT={};REV={}", std::process::id(), p.tag, p.meta.rev)
+}
+
+fn main() {
+    let port_file = env::var("DEMO_PORT_FILE").expect("DEMO_PORT_FILE");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let tmp = format!("{port_file}.tmp.{}", std::process::id());
+    fs::write(&tmp, format!("{}:{}\n", std::process::id(), addr.port())).expect("write tmp");
+    fs::rename(&tmp, &port_file).expect("rename port file");
+    let payload = Payload {
+        tag: "v2-structural",
+        meta: ExtraMeta { rev: 2, label: "ordinary-cargo" },
+    };
+    for mut stream in listener.incoming().flatten() {
+        let _ = writeln!(stream, "{}", format_payload(&payload, payload.meta.label));
+        let _ = stream.flush();
+    }
+}
+"#,
+    );
+    sender.notify_changed("src/extra.rs");
+    sender.notify_changed("src/main.rs");
+
+    let (new_pid, new_port) =
+        wait_for_port_file(&port_file, Some(old_pid), Duration::from_secs(90));
+    assert_ne!(old_pid, new_pid);
+    assert!(!pid_is_alive(old_pid), "old Cargo binary pid survived");
+    let new_resp = query_server(new_port);
+    assert_eq!(
+        new_resp,
+        format!("ordinary-cargo:PID={new_pid};STRUCT=v2-structural;REV=2")
+    );
+
+    sender.shutdown();
+    let report = handle.join().expect("join watch thread").expect("watch ok");
+
+    assert_eq!(report.generations().len(), 2);
+    assert!(report.all_children_reaped());
+    assert!(!pid_is_alive(new_pid));
+
+    let gen1 = &report.generations()[0];
+    let gen2 = &report.generations()[1];
+    assert!(gen1.build_pid().is_some());
+    assert!(gen2.build_pid().is_some());
+    assert_eq!(gen1.run_pid(), Some(old_pid));
+    assert_eq!(gen2.run_pid(), Some(new_pid));
+    assert_eq!(gen2.previous_run_pid(), Some(old_pid));
+    assert!(gen2.previous_reaped_before_start());
+    assert_eq!(gen2.previous_reap_proof(), Some(TerminationProof::Complete));
+    assert!(gen2.started_at() >= gen1.finished_at());
+    assert_eq!(
+        gen1.run_terminal()
+            .expect("gen1 run terminal")
+            .descendant_state(),
+        DescendantState::AccountedFor
+    );
+    assert_eq!(
+        gen2.run_terminal()
+            .expect("gen2 run terminal")
+            .descendant_state(),
+        DescendantState::AccountedFor
+    );
+    println!(
+        "cargo_structural_evidence: gen1_build_pid={:?} gen1_run_pid={} gen2_build_pid={:?} gen2_run_pid={} prev_reaped_before_start={} proof={:?}",
+        gen1.build_pid(),
+        old_pid,
+        gen2.build_pid(),
+        new_pid,
+        gen2.previous_reaped_before_start(),
+        gen2.previous_reap_proof()
+    );
+}

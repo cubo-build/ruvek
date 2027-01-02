@@ -4,4 +4,6 @@
 pub mod build;
 #[cfg(feature = "check")]
 pub mod check;
+#[cfg(feature = "ci")]
+pub mod ci;
 pub mod sdk;

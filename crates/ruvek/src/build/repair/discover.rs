@@ -71,7 +71,7 @@ pub(super) fn capture_local_and_check_inherited(
     check_local_dot_cargo(&dot_cargo, &abs_workspace)?;
     let config_path = select_local_config_file(&dot_cargo, &abs_workspace)?;
 
-    check_ancestor_configs(&abs_workspace, abs_stop.as_deref())?;
+    check_ancestor_configs(&abs_workspace, abs_stop.as_deref(), &config_path)?;
 
     let cargo_home = resolve_cargo_home(
         &abs_workspace,
@@ -86,7 +86,7 @@ pub(super) fn capture_local_and_check_inherited(
                 reason: "local `.cargo` directory overlaps with `CARGO_HOME`; refusing to edit global Cargo configuration".to_owned(),
             });
         }
-        check_inherited_dir(&home_dir, "global CARGO_HOME")?;
+        check_inherited_dir(&home_dir, "global CARGO_HOME", &config_path)?;
     }
 
     let meta = fs::symlink_metadata(&config_path).map_err(|source| Error::Read {
@@ -161,7 +161,7 @@ pub(super) fn revalidate_sources(
         })?),
         None => None,
     };
-    check_ancestor_configs(abs_workspace, abs_stop.as_deref())?;
+    check_ancestor_configs(abs_workspace, abs_stop.as_deref(), expected_config)?;
 
     let cargo_home =
         resolve_cargo_home(abs_workspace, environment, explicit_cargo_home, system_home);
@@ -172,7 +172,7 @@ pub(super) fn revalidate_sources(
                 reason: "local `.cargo` directory overlaps with `CARGO_HOME`; refusing to edit global Cargo configuration".to_owned(),
             });
         }
-        check_inherited_dir(&home_dir, "global CARGO_HOME")?;
+        check_inherited_dir(&home_dir, "global CARGO_HOME", expected_config)?;
     }
 
     Ok(())
@@ -232,7 +232,11 @@ fn select_local_config_file(dot_cargo: &Path, workspace: &Path) -> Result<PathBu
     }
 }
 
-fn check_ancestor_configs(abs_workspace: &Path, abs_stop: Option<&Path>) -> Result<(), Error> {
+fn check_ancestor_configs(
+    abs_workspace: &Path,
+    abs_stop: Option<&Path>,
+    local_config: &Path,
+) -> Result<(), Error> {
     for ancestor in abs_workspace.ancestors().skip(1) {
         if let Some(stop) = abs_stop
             && !ancestor.starts_with(stop)
@@ -241,13 +245,13 @@ fn check_ancestor_configs(abs_workspace: &Path, abs_stop: Option<&Path>) -> Resu
         }
         let dot_cargo = ancestor.join(".cargo");
         if path_exists_no_follow(&dot_cargo)? {
-            check_inherited_dir(&dot_cargo, "ancestor `.cargo`")?;
+            check_inherited_dir(&dot_cargo, "ancestor `.cargo`", local_config)?;
         }
     }
     Ok(())
 }
 
-fn check_inherited_dir(dir: &Path, label: &str) -> Result<(), Error> {
+fn check_inherited_dir(dir: &Path, label: &str, local_config: &Path) -> Result<(), Error> {
     let legacy = dir.join("config");
     let toml = dir.join("config.toml");
 
@@ -268,6 +272,13 @@ fn check_inherited_dir(dir: &Path, label: &str) -> Result<(), Error> {
     } else {
         return Ok(());
     };
+
+    if same_file(&file, local_config) {
+        return Err(Error::AmbiguousInherited {
+            source: label.to_owned(),
+            reason: "inherited Cargo config aliases the local Cargo config file; refusing to edit shared or global configuration".to_owned(),
+        });
+    }
 
     let meta = fs::metadata(&file).map_err(|err| Error::AmbiguousInherited {
         source: label.to_owned(),
@@ -344,4 +355,24 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         return true;
     }
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    false
 }

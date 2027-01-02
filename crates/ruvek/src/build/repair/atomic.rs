@@ -118,13 +118,20 @@ pub(super) fn recheck_target(expected: &ExpectedState<'_>) -> Result<Permissions
     Ok(meta.permissions())
 }
 
+/// Identity of the file installed by an atomic replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReplacedFile {
+    #[cfg(unix)]
+    pub(super) identity: (u64, u64),
+}
+
 /// Atomically replaces `expected.config_path` with `new_bytes` after rechecking
 /// sources, original bytes, and file permissions.
 pub(super) fn replace_atomically<F>(
     expected: &ExpectedState<'_>,
     new_bytes: &[u8],
     revalidate: F,
-) -> Result<(), Error>
+) -> Result<ReplacedFile, Error>
 where
     F: Fn() -> Result<(), Error>,
 {
@@ -143,7 +150,7 @@ pub(super) fn replace_atomically_with_fault<F>(
     new_bytes: &[u8],
     revalidate: F,
     fault: Option<WriteFault>,
-) -> Result<(), Error>
+) -> Result<ReplacedFile, Error>
 where
     F: Fn() -> Result<(), Error>,
 {
@@ -155,7 +162,7 @@ fn replace_atomically_inner<F>(
     new_bytes: &[u8],
     revalidate: F,
     #[cfg(test)] fault: Option<WriteFault>,
-) -> Result<(), Error>
+) -> Result<ReplacedFile, Error>
 where
     F: Fn() -> Result<(), Error>,
 {
@@ -236,6 +243,16 @@ where
         stage: "sync-temp",
         source,
     })?;
+    #[cfg(unix)]
+    let replaced_identity = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = tmp_file.metadata().map_err(|source| Error::Write {
+            path: tmp_path.clone(),
+            stage: "stat-temp",
+            source,
+        })?;
+        (meta.dev(), meta.ino())
+    };
     drop(tmp_file);
 
     // Recheck sources, bytes, identity, and permissions immediately before rename.
@@ -257,7 +274,10 @@ where
         source,
     })?;
     guard.disarm();
-    Ok(())
+    Ok(ReplacedFile {
+        #[cfg(unix)]
+        identity: replaced_identity,
+    })
 }
 
 fn create_unique_temp(parent: &Path, target: &Path) -> Result<(PathBuf, fs::File), Error> {

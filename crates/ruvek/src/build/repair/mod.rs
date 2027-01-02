@@ -24,10 +24,12 @@ use std::fmt;
 use std::fs::Permissions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
+use std::sync::{Arc, Mutex};
 
 use atomic::{ExpectedState, recheck_target, replace_atomically};
 use discover::{capture_local_and_check_inherited, revalidate_sources};
-use toml_edit::apply_edit;
+use toml_edit::{apply_edit, inspect_config};
 
 pub use diff::{ConfigDiff, DiffKind, DiffLine};
 pub use error::Error;
@@ -99,12 +101,34 @@ pub enum RestoreOutcome {
     Restored { path: PathBuf },
 }
 
+#[cfg(test)]
+type DynamicEnvState = Arc<Mutex<(Vec<(OsString, OsString)>, Option<PathBuf>)>>;
+
+#[derive(Clone)]
+enum EnvSource {
+    Process,
+    Static(Vec<(OsString, OsString)>),
+    #[cfg(test)]
+    Dynamic(DynamicEnvState),
+}
+
+impl EnvSource {
+    fn snapshot(&self) -> (Vec<(OsString, OsString)>, Option<PathBuf>) {
+        match self {
+            Self::Process => (env::vars_os().collect(), env::home_dir()),
+            Self::Static(vars) => (vars.clone(), None),
+            #[cfg(test)]
+            Self::Dynamic(shared) => shared.lock().expect("test dynamic env lock").clone(),
+        }
+    }
+}
+
 /// Request describing a local `build.target-dir` repair preview.
 #[derive(Clone)]
 pub struct RepairRequest {
     workspace_root: PathBuf,
     action: TargetDirRepair,
-    environment: Option<Vec<(OsString, OsString)>>,
+    environment: EnvSource,
     cargo_home: Option<PathBuf>,
     ancestor_stop: Option<PathBuf>,
 }
@@ -115,11 +139,13 @@ impl fmt::Debug for RepairRequest {
         s.field("workspace_root", &self.workspace_root)
             .field("action", &self.action);
         match &self.environment {
-            Some(vars) => s.field(
+            EnvSource::Static(vars) => s.field(
                 "environment",
                 &format_args!("<redacted: {} vars>", vars.len()),
             ),
-            None => s.field("environment", &"<process-env>"),
+            EnvSource::Process => s.field("environment", &"<process-env>"),
+            #[cfg(test)]
+            EnvSource::Dynamic(_) => s.field("environment", &"<dynamic-test-env>"),
         };
         s.field("cargo_home", &self.cargo_home.is_some())
             .field("ancestor_stop", &self.ancestor_stop.is_some())
@@ -134,7 +160,7 @@ impl RepairRequest {
         Self {
             workspace_root: workspace_root.into(),
             action,
-            environment: None,
+            environment: EnvSource::Process,
             cargo_home: None,
             ancestor_stop: None,
         }
@@ -146,12 +172,18 @@ impl RepairRequest {
         mut self,
         environment: impl IntoIterator<Item = (impl Into<OsString>, impl Into<OsString>)>,
     ) -> Self {
-        self.environment = Some(
+        self.environment = EnvSource::Static(
             environment
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
         );
+        self
+    }
+
+    #[cfg(test)]
+    fn with_dynamic_environment(mut self, shared: DynamicEnvState) -> Self {
+        self.environment = EnvSource::Dynamic(shared);
         self
     }
 
@@ -183,9 +215,8 @@ impl RepairRequest {
 
 #[derive(Clone)]
 struct CapturedSources {
-    environment: Vec<(OsString, OsString)>,
+    environment: EnvSource,
     explicit_cargo_home: Option<PathBuf>,
-    system_home: Option<PathBuf>,
     ancestor_stop: Option<PathBuf>,
 }
 
@@ -200,6 +231,8 @@ pub struct RepairPlan {
     permissions: Permissions,
     #[cfg(unix)]
     file_identity: (u64, u64),
+    #[cfg(unix)]
+    applied_identity: Arc<Mutex<Option<(u64, u64)>>>,
     diff: ConfigDiff,
     sources: CapturedSources,
 }
@@ -291,12 +324,13 @@ impl RepairPlan {
     }
 
     fn revalidate(&self) -> Result<(), Error> {
+        let (environment, system_home) = self.sources.environment.snapshot();
         revalidate_sources(
             &self.workspace_root,
             &self.config_path,
-            &self.sources.environment,
+            &environment,
             self.sources.explicit_cargo_home.as_deref(),
-            self.sources.system_home.as_deref(),
+            system_home.as_deref(),
             self.sources.ancestor_stop.as_deref(),
         )
     }
@@ -321,7 +355,13 @@ impl RepairPlan {
             let _ = recheck_target(&expected)?;
             return Ok(ApplyOutcome::Unchanged);
         }
-        replace_atomically(&expected, &self.proposed_bytes, || self.revalidate())?;
+        let replaced = replace_atomically(&expected, &self.proposed_bytes, || self.revalidate())?;
+        #[cfg(unix)]
+        {
+            *self.applied_identity.lock().expect("applied identity lock") = Some(replaced.identity);
+        }
+        #[cfg(not(unix))]
+        let _ = replaced;
         Ok(ApplyOutcome::Applied {
             path: self.config_path.clone(),
             rollback_bytes: self.original_bytes.clone(),
@@ -329,16 +369,17 @@ impl RepairPlan {
     }
 
     /// Atomically restores the captured [`Self::rollback_bytes`] after verifying
-    /// sources, permissions, and that the on-disk file still matches
-    /// [`Self::proposed_bytes`].
+    /// sources, permissions, Unix file identity, and that the on-disk file still
+    /// matches [`Self::proposed_bytes`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::ConfirmationRequired`] unless `confirmation` is
-    /// [`Confirmation::Apply`], [`Error::ConcurrentModification`] if the file
-    /// or its permissions changed after apply, [`Error::AmbiguousInherited`] or
-    /// [`Error::AmbiguousLocalConfig`] if parallel/inherited config changed, or
-    /// [`Error::Write`] if atomic restore fails.
+    /// [`Confirmation::Apply`], [`Error::ConcurrentModification`] if the file,
+    /// its Unix identity, or its permissions changed after apply,
+    /// [`Error::AmbiguousInherited`] or [`Error::AmbiguousLocalConfig`] if
+    /// parallel/inherited config changed, or [`Error::Write`] if atomic restore
+    /// fails.
     pub fn restore_rollback(&self, confirmation: Confirmation) -> Result<RestoreOutcome, Error> {
         if confirmation != Confirmation::Apply {
             return Err(Error::ConfirmationRequired);
@@ -349,17 +390,26 @@ impl RepairPlan {
             let _ = recheck_target(&expected)?;
             return Ok(RestoreOutcome::AlreadyOriginal);
         }
+        #[cfg(unix)]
+        let applied_id = (*self.applied_identity.lock().expect("applied identity lock"))
+            .ok_or_else(|| Error::ConcurrentModification {
+                path: self.config_path.clone(),
+            })?;
         let expected_after_apply = ExpectedState {
             workspace_root: &self.workspace_root,
             config_path: &self.config_path,
             expected_bytes: &self.proposed_bytes,
             expected_permissions: Some(&self.permissions),
             #[cfg(unix)]
-            expected_identity: None,
+            expected_identity: Some(applied_id),
         };
-        replace_atomically(&expected_after_apply, &self.original_bytes, || {
+        let _ = replace_atomically(&expected_after_apply, &self.original_bytes, || {
             self.revalidate()
         })?;
+        #[cfg(unix)]
+        {
+            *self.applied_identity.lock().expect("applied identity lock") = None;
+        }
         Ok(RestoreOutcome::Restored {
             path: self.config_path.clone(),
         })
@@ -391,12 +441,18 @@ impl RepairPlan {
             let _ = recheck_target(&expected)?;
             return Ok(ApplyOutcome::Unchanged);
         }
-        atomic::replace_atomically_with_fault(
+        let replaced = atomic::replace_atomically_with_fault(
             &expected,
             &self.proposed_bytes,
             || self.revalidate(),
             fault,
         )?;
+        #[cfg(unix)]
+        {
+            *self.applied_identity.lock().expect("applied identity lock") = Some(replaced.identity);
+        }
+        #[cfg(not(unix))]
+        let _ = replaced;
         Ok(ApplyOutcome::Applied {
             path: self.config_path.clone(),
             rollback_bytes: self.original_bytes.clone(),
@@ -424,10 +480,7 @@ pub fn plan_target_dir_repair(request: &RepairRequest) -> Result<RepairPlan, Err
         }
     }
 
-    let (environment, system_home) = match &request.environment {
-        Some(env_slice) => (env_slice.clone(), None),
-        None => (env::vars_os().collect(), env::home_dir()),
-    };
+    let (environment, system_home) = request.environment.snapshot();
 
     let captured = capture_local_and_check_inherited(
         &request.workspace_root,
@@ -437,13 +490,23 @@ pub fn plan_target_dir_repair(request: &RepairRequest) -> Result<RepairPlan, Err
         request.ancestor_stop.as_deref(),
     )?;
 
+    let before_info =
+        inspect_config(&captured.original_text).map_err(|reason| Error::AmbiguousLocalConfig {
+            path: captured.config_path.clone(),
+            reason,
+        })?;
     let proposed_text = apply_edit(&captured.original_text, &request.action).map_err(|reason| {
         Error::AmbiguousLocalConfig {
             path: captured.config_path.clone(),
             reason,
         }
     })?;
-    let diff = ConfigDiff::between(&captured.original_text, &proposed_text);
+    let before_value = before_info.target_dir.as_ref().map(|e| e.value.as_str());
+    let after_value = match &request.action {
+        TargetDirRepair::Remove => None,
+        TargetDirRepair::Set(val) => Some(val.as_str()),
+    };
+    let diff = ConfigDiff::for_target_dir(before_value, after_value);
     let proposed_bytes = proposed_text.into_bytes();
 
     Ok(RepairPlan {
@@ -455,11 +518,12 @@ pub fn plan_target_dir_repair(request: &RepairRequest) -> Result<RepairPlan, Err
         permissions: captured.permissions,
         #[cfg(unix)]
         file_identity: captured.file_identity,
+        #[cfg(unix)]
+        applied_identity: Arc::new(Mutex::new(None)),
         diff,
         sources: CapturedSources {
-            environment,
+            environment: request.environment.clone(),
             explicit_cargo_home: request.cargo_home.clone(),
-            system_home,
             ancestor_stop: request.ancestor_stop.clone(),
         },
     })

@@ -42,52 +42,26 @@ pub struct ConfigDiff {
 }
 
 impl ConfigDiff {
-    /// Builds a minimal diff between `before` and `after`.
-    ///
-    /// Returns an empty diff when `before == after`.
-    pub(super) fn between(before: &str, after: &str) -> Self {
-        if before == after {
+    /// Builds a minimal, sanitized diff representing only the `build.target-dir`
+    /// change. Never copies raw lines, inline comments, or sibling fields from
+    /// the source file into previews or `Debug` output.
+    pub(super) fn for_target_dir(before_value: Option<&str>, after_value: Option<&str>) -> Self {
+        if before_value == after_value {
             return Self { lines: Vec::new() };
         }
-        let old_lines: Vec<&str> = split_lines(before);
-        let new_lines: Vec<&str> = split_lines(after);
-
-        let prefix = old_lines
-            .iter()
-            .zip(new_lines.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-
-        let old_rem = old_lines.len() - prefix;
-        let new_rem = new_lines.len() - prefix;
-        let suffix = old_lines[prefix..]
-            .iter()
-            .rev()
-            .zip(new_lines[prefix..].iter().rev())
-            .take(old_rem.min(new_rem))
-            .take_while(|(a, b)| a == b)
-            .count();
-
-        let old_mid_end = old_lines.len() - suffix;
-        let new_mid_end = new_lines.len() - suffix;
-
-        // Emit only the changed lines; never copy unrelated adjacent lines into
-        // the diff so neighboring settings or secrets cannot leak into previews
-        // or Debug output.
         let mut lines = Vec::new();
-        for &line in &old_lines[prefix..old_mid_end] {
+        if let Some(old) = before_value {
             lines.push(DiffLine {
                 kind: DiffKind::Removed,
-                text: line.to_owned(),
+                text: format!("target-dir = {}", encode_toml_value(old)),
             });
         }
-        for &line in &new_lines[prefix..new_mid_end] {
+        if let Some(new) = after_value {
             lines.push(DiffLine {
                 kind: DiffKind::Added,
-                text: line.to_owned(),
+                text: format!("target-dir = {}", encode_toml_value(new)),
             });
         }
-
         Self { lines }
     }
 
@@ -118,8 +92,20 @@ impl fmt::Display for ConfigDiff {
     }
 }
 
-fn split_lines(text: &str) -> Vec<&str> {
-    text.split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .collect()
+fn encode_toml_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

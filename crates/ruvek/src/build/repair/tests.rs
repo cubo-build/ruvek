@@ -709,3 +709,217 @@ fn diff_preview_and_debug_redact_adjacent_values_and_environment() {
     assert!(on_disk.contains("SYNTH_TOKEN_BEFORE = \"fictional-secret-before\""));
     assert!(on_disk.contains("token = \"fictional-secret-after\""));
 }
+
+#[cfg(unix)]
+#[test]
+fn global_config_aliasing_local_file_without_target_dir_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let fx = SyntheticEnv::new("global-alias");
+    let original = b"[build]\njobs = 2\n";
+    let local_path = fx.write_local_config("config.toml", original);
+    let global_path = fx.cargo_home.join("config.toml");
+
+    // 1. Symlink from CARGO_HOME/config.toml to local config (no target-dir present).
+    symlink(&local_path, &global_path).unwrap();
+    assert!(matches!(
+        fx.request(TargetDirRepair::Set("target/custom".to_owned()))
+            .preview(),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&local_path).unwrap(), original);
+    fs::remove_file(&global_path).unwrap();
+
+    // 2. Hardlink from CARGO_HOME/config.toml to local config (no target-dir present).
+    fs::hard_link(&local_path, &global_path).unwrap();
+    assert!(matches!(
+        fx.request(TargetDirRepair::Set("target/custom".to_owned()))
+            .preview(),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&local_path).unwrap(), original);
+}
+
+#[test]
+fn dynamic_env_rereads_cargo_home_and_target_dir_before_apply_and_restore() {
+    use std::ffi::OsString;
+    use std::sync::{Arc, Mutex};
+
+    let fx = SyntheticEnv::new("dynamic-env");
+    let original = b"[build]\njobs = 2\ntarget-dir = \"alt\"\n";
+    let config_path = fx.write_local_config("config.toml", original);
+    let conflict_home = fx.root.join("conflict-cargo-home");
+    fs::create_dir_all(&conflict_home).unwrap();
+    fs::write(
+        conflict_home.join("config.toml"),
+        b"[build]\ntarget-dir = \"global-alt\"\n",
+    )
+    .unwrap();
+
+    let clean_env = vec![(
+        OsString::from("CARGO_HOME"),
+        fx.cargo_home.as_os_str().to_os_string(),
+    )];
+    let shared = Arc::new(Mutex::new((clean_env.clone(), None::<PathBuf>)));
+
+    let plan = RepairRequest::new(&fx.workspace, TargetDirRepair::Remove)
+        .with_dynamic_environment(Arc::clone(&shared))
+        .with_ancestor_stop(&fx.root)
+        .preview()
+        .unwrap();
+
+    // Adding CARGO_TARGET_DIR dynamically refuses apply.
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.0.push((
+            OsString::from("CARGO_TARGET_DIR"),
+            OsString::from("env-override"),
+        ));
+    }
+    assert!(matches!(
+        plan.apply(Confirmation::Apply),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), original);
+
+    // Switching CARGO_HOME dynamically to overlap local `.cargo` refuses apply.
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.0 = vec![(
+            OsString::from("CARGO_HOME"),
+            fx.workspace.join(".cargo").as_os_str().to_os_string(),
+        )];
+    }
+    assert!(matches!(
+        plan.apply(Confirmation::Apply),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), original);
+
+    // Restoring clean dynamic env allows apply to succeed.
+    shared.lock().unwrap().0 = clean_env.clone();
+    plan.apply(Confirmation::Apply).unwrap();
+    let expected_after = b"[build]\njobs = 2\n";
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after);
+
+    // Adding CARGO_TARGET_DIR dynamically refuses restore_rollback.
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.0.push((
+            OsString::from("CARGO_TARGET_DIR"),
+            OsString::from("env-override"),
+        ));
+    }
+    assert!(matches!(
+        plan.restore_rollback(Confirmation::Apply),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after);
+
+    // Switching CARGO_HOME dynamically to conflicting global config refuses restore_rollback.
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.0 = vec![(
+            OsString::from("CARGO_HOME"),
+            conflict_home.as_os_str().to_os_string(),
+        )];
+    }
+    assert!(matches!(
+        plan.restore_rollback(Confirmation::Apply),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after);
+
+    // Restoring clean dynamic env allows restore_rollback to succeed.
+    shared.lock().unwrap().0 = clean_env;
+    assert_eq!(
+        plan.restore_rollback(Confirmation::Apply).unwrap(),
+        RestoreOutcome::Restored {
+            path: config_path.clone()
+        }
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_rollback_checks_unix_file_identity_after_apply() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = SyntheticEnv::new("restore-inode");
+    let original = b"[build]\njobs = 2\ntarget-dir = \"alt\"\n";
+    let config_path = fx.write_local_config("config.toml", original);
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    plan.apply(Confirmation::Apply).unwrap();
+    let expected_after = fs::read(&config_path).unwrap();
+
+    // Replace with a distinct inode carrying the exact same bytes and permissions.
+    let replacement = fx.workspace.join(".cargo/replacement.tmp");
+    fs::write(&replacement, &expected_after).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::rename(&replacement, &config_path).unwrap();
+
+    assert!(matches!(
+        plan.restore_rollback(Confirmation::Apply),
+        Err(Error::ConcurrentModification { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after);
+}
+
+#[test]
+fn diff_preview_and_debug_redact_same_line_comments_and_inline_siblings() {
+    let fx = SyntheticEnv::new("redact-same-line");
+
+    // 1. Same-line comment on `target-dir = "..."`.
+    let commented = "[build]\ntarget-dir = \"alt-target\" # fictional-inline-comment\n";
+    let config_path = fx.write_local_config("config.toml", commented.as_bytes());
+
+    let set_plan = fx
+        .request(TargetDirRepair::Set("target/clean".to_owned()))
+        .preview()
+        .unwrap();
+    let mut preview_buf = Vec::new();
+    set_plan.write_preview(&mut preview_buf).unwrap();
+    let preview_text = String::from_utf8(preview_buf).unwrap();
+    for rendered in [
+        set_plan.diff().to_string(),
+        format!("{:?}", set_plan.diff()),
+        format!("{set_plan:?}"),
+        preview_text,
+    ] {
+        assert!(!rendered.contains("fictional-inline-comment"));
+    }
+    set_plan.apply(Confirmation::Apply).unwrap();
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        "[build]\ntarget-dir = \"target/clean\" # fictional-inline-comment\n"
+    );
+
+    // 2. Inline table sibling fields and same-line comment.
+    let inline = "build = { rustc-wrapper = \"fictional-sibling-wrapper\", target-dir = \"alt-target\", jobs = 4 } # fictional-table-comment\n";
+    fs::write(&config_path, inline).unwrap();
+
+    let remove_plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    let mut preview_buf2 = Vec::new();
+    remove_plan.write_preview(&mut preview_buf2).unwrap();
+    let preview_text2 = String::from_utf8(preview_buf2).unwrap();
+    for rendered in [
+        remove_plan.diff().to_string(),
+        format!("{:?}", remove_plan.diff()),
+        format!("{remove_plan:?}"),
+        preview_text2,
+    ] {
+        assert!(!rendered.contains("fictional-sibling-wrapper"));
+        assert!(!rendered.contains("jobs = 4"));
+        assert!(!rendered.contains("fictional-table-comment"));
+    }
+
+    remove_plan.apply(Confirmation::Apply).unwrap();
+    let on_disk = fs::read_to_string(&config_path).unwrap();
+    assert_eq!(
+        on_disk,
+        "build = { rustc-wrapper = \"fictional-sibling-wrapper\", jobs = 4 } # fictional-table-comment\n"
+    );
+}

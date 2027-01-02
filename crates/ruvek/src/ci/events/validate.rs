@@ -687,14 +687,24 @@ fn reconcile_blobs(
         let is_regular = item.head_mode().is_some_and(GitObjectMode::is_regular_file);
         if is_regular {
             allowed_regular_paths.insert(item.path_hash().clone());
-        }
-        if !item.requires_blob_scan() {
+        } else {
             continue;
         }
-        counts.regular_blobs_expected += 1;
+
+        let required_scan = item.requires_blob_scan();
+        if required_scan {
+            counts.regular_blobs_expected += 1;
+        }
+
+        let scanned = scanned_map.get(item.path_hash()).copied();
+        if !required_scan && scanned.is_none() {
+            continue;
+        }
 
         let Some(expected_oid) = item.head_oid() else {
-            counts.missing_blobs += 1;
+            if required_scan {
+                counts.missing_blobs += 1;
+            }
             reasons.push(EventIncompleteReason::ClassifierFailure {
                 error: EventValidationError::GitParseFailed {
                     kind: GitParseErrorKind::MissingHeadObjectId,
@@ -703,7 +713,7 @@ fn reconcile_blobs(
             continue;
         };
 
-        match scanned_map.get(item.path_hash()) {
+        match scanned {
             None => {
                 counts.missing_blobs += 1;
                 reasons.push(EventIncompleteReason::MissingScannedBlob {
@@ -712,7 +722,9 @@ fn reconcile_blobs(
                 });
             }
             Some(scanned) if scanned.blob_oid() != expected_oid => {
-                counts.missing_blobs += 1;
+                if required_scan {
+                    counts.missing_blobs += 1;
+                }
                 reasons.push(EventIncompleteReason::BlobOidMismatch {
                     path_hash: item.path_hash().clone(),
                     expected_oid: expected_oid.clone(),
@@ -720,7 +732,9 @@ fn reconcile_blobs(
                 });
             }
             Some(scanned) => {
-                counts.regular_blobs_scanned += 1;
+                if required_scan {
+                    counts.regular_blobs_scanned += 1;
+                }
                 for finding in scanned.findings() {
                     let path_matches = finding.path_hash() == scanned.path_hash()
                         && finding.path_hash() == item.path_hash();

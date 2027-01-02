@@ -129,8 +129,8 @@ impl GitFixture {
             .expect("fetch submodule");
         assert!(
             output.status.success(),
-            "submodule fetch failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "submodule fetch failed with status {}",
+            output.status
         );
         let checkout = Command::new("git")
             .current_dir(&sub_dir)
@@ -141,8 +141,8 @@ impl GitFixture {
             .expect("checkout submodule target");
         assert!(
             checkout.status.success(),
-            "submodule checkout failed: {}",
-            String::from_utf8_lossy(&checkout.stderr)
+            "submodule checkout failed with status {}",
+            checkout.status
         );
     }
 
@@ -169,21 +169,21 @@ impl GitFixture {
 
     fn git(&self, args: &[&str]) {
         let output = self.git_cmd(args).output().expect("spawn git");
+        let subcommand = args.first().copied().unwrap_or("unknown");
         assert!(
             output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
+            "git `{subcommand}` failed with status {}",
+            output.status
         );
     }
 
     fn git_stdout(&self, args: &[&str]) -> String {
         let output = self.git_cmd(args).output().expect("spawn git");
+        let subcommand = args.first().copied().unwrap_or("unknown");
         assert!(
             output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
+            "git `{subcommand}` failed with status {}",
+            output.status
         );
         String::from_utf8(output.stdout).expect("utf-8 git stdout")
     }
@@ -308,6 +308,34 @@ fn assert_marker_absent_everywhere(outcome: &EventOutcome, marker: &str) {
         "marker leaked into stderr stream"
     );
     assert!(!debug.contains(marker), "marker leaked into Debug output");
+}
+
+fn assert_rendered_outputs_exclude_tokens(outcome: &EventOutcome, forbidden: &[&str]) {
+    let text = outcome.render_text();
+    let structured = outcome.render_structured();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    outcome
+        .emit_streams(&mut stdout, &mut stderr)
+        .expect("emit both streams");
+    let stdout_str = String::from_utf8(stdout).expect("utf-8 stdout");
+    let stderr_str = String::from_utf8(stderr).expect("utf-8 stderr");
+
+    for token in forbidden {
+        assert!(!text.contains(token), "forbidden token leaked into text");
+        assert!(
+            !structured.contains(token),
+            "forbidden token leaked into structured output"
+        );
+        assert!(
+            !stdout_str.contains(token),
+            "forbidden token leaked into stdout"
+        );
+        assert!(
+            !stderr_str.contains(token),
+            "forbidden token leaked into stderr"
+        );
+    }
 }
 
 #[test]
@@ -533,10 +561,20 @@ fn regression_mix_rename_deletion_and_submodule_keeps_synthetic_marker_out_of_bo
     assert_eq!(complete_report.counts().missing_blobs(), 0);
     assert_eq!(complete_report.counts().findings(), 1);
     assert_marker_absent_everywhere(&complete_outcome, SYNTHETIC_MARKER);
+    assert_rendered_outputs_exclude_tokens(
+        &complete_outcome,
+        &[
+            base.as_str(),
+            head.as_str(),
+            renamed_oid.as_str(),
+            app_oid.as_str(),
+            sub_v2.as_str(),
+        ],
+    );
 
     // Incomplete mixed run: omit renamed blob AND attempt a head-only suppression on it.
-    let incomplete_evidence = ScanEvidence::new(base, head)
-        .with_scanned_blob(ScannedBlob::new("src/app.rs", app_oid))
+    let incomplete_evidence = ScanEvidence::new(base.clone(), head.clone())
+        .with_scanned_blob(ScannedBlob::new("src/app.rs", app_oid.clone()))
         .with_head_suppression(&renamed_new, Some(rule))
         .with_ignore_file_at_head(true);
     let incomplete_outcome =
@@ -552,6 +590,16 @@ fn regression_mix_rename_deletion_and_submodule_keeps_synthetic_marker_out_of_bo
             .contains(&EventIncompleteReason::ForbiddenIgnoreFileAtHead)
     );
     assert_marker_absent_everywhere(&incomplete_outcome, SYNTHETIC_MARKER);
+    assert_rendered_outputs_exclude_tokens(
+        &incomplete_outcome,
+        &[
+            base.as_str(),
+            head.as_str(),
+            renamed_oid.as_str(),
+            app_oid.as_str(),
+            sub_v2.as_str(),
+        ],
+    );
 
     // Repeat complete control after failure.
     let repeated_outcome = validator.validate(&inventory, &policy, &complete_evidence, &classifier);
@@ -849,4 +897,102 @@ fn git_local_url_normalizes_unix_and_windows_extended_paths() {
         "file:///C:/Users/runneradmin/AppData/Local/Temp/sub"
     );
     assert_eq!(format_git_local_url(r"C:\Temp\sub"), "file:///C:/Temp/sub");
+}
+
+#[test]
+fn optional_suppressed_blob_still_validates_supplied_oid_and_finding_binding() {
+    let repo = GitFixture::new("optional-suppressed-evidence");
+    repo.write("src/a.rs", "pub fn a() -> u32 { 1 }\n");
+    repo.write("src/opt.rs", "pub fn opt() -> u32 { 1 }\n");
+    let base = repo.commit("chore: base");
+
+    repo.write("src/a.rs", "pub fn a() -> u32 { 2 }\n");
+    repo.write("src/opt.rs", "pub fn opt() -> u32 { 2 }\n");
+    let head = repo.commit("feat: update a and opt");
+
+    let oid_a = repo.blob_oid(&head, "src/a.rs");
+    let oid_opt = repo.blob_oid(&head, "src/opt.rs");
+    let wrong_oid = BlobOid::parse(&"9".repeat(40)).unwrap();
+    let rule = RuleId::parse("optional-check").unwrap();
+
+    // Base policy suppresses `src/opt.rs` (non-required).
+    let policy = pinned_policy(&base, |p| p.with_base_suppression("src/opt.rs", None));
+    let inventory = verified_inventory_from_git(&repo, &base, &head, &policy);
+    let classifier = GitCommandClassifier::new(repo.path());
+    let validator = EventValidator::new();
+
+    // Positive control: supplying matching evidence for `src/opt.rs` passes cleanly.
+    let valid_with_opt = ScanEvidence::new(base.clone(), head.clone())
+        .with_scanned_blob(ScannedBlob::new("src/a.rs", oid_a.clone()))
+        .with_scanned_blob(
+            ScannedBlob::new("src/opt.rs", oid_opt.clone()).with_finding(SanitizedFinding::new(
+                "src/opt.rs",
+                oid_opt.clone(),
+                rule.clone(),
+                head.clone(),
+                1,
+            )),
+        );
+    let before = validator
+        .validate(&inventory, &policy, &valid_with_opt, &classifier)
+        .complete()
+        .expect("matching optional suppressed blob evidence must pass")
+        .clone();
+    assert_eq!(before.counts().regular_blobs_expected(), 1);
+    assert_eq!(before.counts().regular_blobs_scanned(), 1);
+    assert_eq!(before.counts().findings(), 0);
+
+    // Negative 1: supplied evidence for optional suppressed file with wrong OID MUST fail closed.
+    let bad_oid_opt = ScanEvidence::new(base.clone(), head.clone())
+        .with_scanned_blob(ScannedBlob::new("src/a.rs", oid_a.clone()))
+        .with_scanned_blob(ScannedBlob::new("src/opt.rs", wrong_oid.clone()));
+    let bad_oid_outcome = validator.validate(&inventory, &policy, &bad_oid_opt, &classifier);
+    let bad_oid_report = bad_oid_outcome
+        .incomplete()
+        .expect("wrong OID on optional suppressed file must fail closed");
+    assert!(
+        bad_oid_report
+            .reasons()
+            .contains(&EventIncompleteReason::BlobOidMismatch {
+                path_hash: RedactedPath::from_path("src/opt.rs"),
+                expected_oid: oid_opt.clone(),
+                scanned_oid: wrong_oid.clone(),
+            })
+    );
+    assert_rendered_outputs_exclude_tokens(
+        &bad_oid_outcome,
+        &[
+            base.as_str(),
+            head.as_str(),
+            oid_opt.as_str(),
+            wrong_oid.as_str(),
+        ],
+    );
+
+    // Negative 2: supplied evidence for optional suppressed file carrying a finding for another path
+    // MUST fail closed with FindingBindingMismatch.
+    let bad_finding_opt = ScanEvidence::new(base, head.clone())
+        .with_scanned_blob(ScannedBlob::new("src/a.rs", oid_a))
+        .with_scanned_blob(
+            ScannedBlob::new("src/opt.rs", oid_opt.clone())
+                .with_finding(SanitizedFinding::new("src/a.rs", oid_opt, rule, head, 1)),
+        );
+    let bad_finding_outcome =
+        validator.validate(&inventory, &policy, &bad_finding_opt, &classifier);
+    assert!(
+        bad_finding_outcome
+            .incomplete()
+            .expect("mismatched finding path on optional suppressed file must fail closed")
+            .reasons()
+            .contains(&EventIncompleteReason::FindingBindingMismatch {
+                path_hash: RedactedPath::from_path("src/opt.rs"),
+            })
+    );
+
+    // Repeat positive control after failures.
+    let after_outcome = validator.validate(&inventory, &policy, &valid_with_opt, &classifier);
+    let after = after_outcome
+        .complete()
+        .expect("repeated control must pass");
+    assert_eq!(after, &before);
 }

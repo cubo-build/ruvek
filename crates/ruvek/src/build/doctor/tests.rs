@@ -93,7 +93,13 @@ impl WorktreeFixture {
         }
     }
 
-    fn plan(&self, dir: &Path, mode: Mode, args: &[&str], extra_env: &[(&str, OsString)]) -> Plan {
+    fn try_plan(
+        &self,
+        dir: &Path,
+        mode: Mode,
+        args: &[&str],
+        extra_env: &[(&str, OsString)],
+    ) -> Result<Plan, crate::build::cargo::Error> {
         let mut env = self.base_env.clone();
         for (key, value) in extra_env {
             set_env(&mut env, key, value.clone());
@@ -101,7 +107,10 @@ impl WorktreeFixture {
         Request::new(dir, mode)
             .args(args.iter().copied())
             .resolve(env, Some(self.system_home.clone()))
-            .unwrap()
+    }
+
+    fn plan(&self, dir: &Path, mode: Mode, args: &[&str], extra_env: &[(&str, OsString)]) -> Plan {
+        self.try_plan(dir, mode, args, extra_env).unwrap()
     }
 
     fn assert_redacted(&self, report: &Report) {
@@ -1324,9 +1333,74 @@ fn repeated_cli_config_arrays_preserve_order_and_over255_inline_values_never_lea
     fixture.assert_redacted(&targets_cfg_same_report);
     assert_no_incompatible_fields(&targets_cfg_same_report);
 
-    // Mixing string and array across repeated `--config` fails closed as Unknown (ProbeKind::Config).
+    // Changing a single flag in the first per-target `--config` list or reversing
+    // the repeated `build.target` lists is detected in real plan comparisons.
+    let right_targets_cfg_flag_diff = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.target=["x86_64-unknown-linux-gnu"]"#,
+            "--config",
+            r#"build.target=["wasm32-unknown-unknown"]"#,
+            "--config",
+            r#"target.x86_64-unknown-linux-gnu.rustflags=["-C","opt-level=2"]"#,
+            "--config",
+            r#"target.x86_64-unknown-linux-gnu.rustflags=["-C","debuginfo=1"]"#,
+        ],
+        &[],
+    );
+    let targets_cfg_flag_diff_report = compare(&left_targets_cfg, &right_targets_cfg_flag_diff);
+    fixture.assert_redacted(&targets_cfg_flag_diff_report);
+    assert_eq!(
+        targets_cfg_flag_diff_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        targets_cfg_flag_diff_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    assert!(
+        !targets_cfg_flag_diff_report
+            .to_string()
+            .contains("opt-level")
+    );
+
+    let right_targets_order_diff = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.target=["wasm32-unknown-unknown"]"#,
+            "--config",
+            r#"build.target=["x86_64-unknown-linux-gnu"]"#,
+            "--config",
+            r#"target.x86_64-unknown-linux-gnu.rustflags=["-C","opt-level=1","-C","debuginfo=1"]"#,
+        ],
+        &[],
+    );
+    let targets_order_diff_report = compare(&left_targets_cfg, &right_targets_order_diff);
+    fixture.assert_redacted(&targets_order_diff_report);
+    assert_eq!(
+        targets_order_diff_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        targets_order_diff_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::TargetTriple)
+    );
+
+    // Mixing incompatible string and array types across repeated `--config` is
+    // rejected by Cargo metadata discovery before a `Plan` is created (verified
+    // without `unwrap`; the reader-level `Unknown` proof is isolated in `inspect::tests`).
     let left_clean = fixture.plan(&fixture.main_wt, Mode::Check, &["--offline"], &[]);
-    let right_mixed_cfg = fixture.plan(
+    let mixed_plan_attempt = fixture.try_plan(
         &fixture.linked_wt,
         Mode::Check,
         &[
@@ -1338,15 +1412,13 @@ fn repeated_cli_config_arrays_preserve_order_and_over255_inline_values_never_lea
         ],
         &[],
     );
-    let mixed_cfg_report = compare(&left_clean, &right_mixed_cfg);
-    fixture.assert_redacted(&mixed_cfg_report);
-    assert_eq!(mixed_cfg_report.compatibility(), Compatibility::Unknown);
-    assert!(!mixed_cfg_report.is_compatible());
-    assert!(mixed_cfg_report.unknown().iter().any(|u| {
-        u.side() == Side::Right
-            && u.probe() == ProbeKind::Config
-            && u.reason() == UnknownReason::UnparseableOutput
-    }));
+    match mixed_plan_attempt {
+        Ok(_) => panic!("Cargo must reject mixing string and array in repeated --config"),
+        Err(crate::build::cargo::Error::Discovery { command, .. }) => {
+            assert_eq!(command, "metadata");
+        }
+        Err(other) => panic!("expected Cargo metadata discovery rejection, got: {other}"),
+    }
 
     // 2. Synthetic >255-byte inline `--config` overrides hitting `NameTooLong` (`InvalidFilename`)
     //    must parse when valid, differentiate single-flag changes, and never use inline values

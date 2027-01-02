@@ -1837,8 +1837,9 @@ mod tests {
     use crate::build::doctor::private::PrivateDir;
 
     use super::{
-        CfgEval, CfgExpr, ConfigValues, ListSetting, eval_target_cfg, parse_build_config,
-        parse_cfg_expr, read_cli_config_overrides,
+        CfgEval, CfgExpr, ConfigValues, EffectiveRustflags, ListSetting, eval_target_cfg,
+        parse_build_config, parse_cfg_expr, read_cli_config_overrides, resolve_effective_rustflags,
+        resolve_selected_targets,
     };
 
     #[test]
@@ -1958,10 +1959,86 @@ mod tests {
         let mixed_args = [
             OsString::from(r#"build.rustflags="-C opt-level=1""#),
             OsString::from(r#"build.rustflags=["-C","debuginfo=1"]"#),
+            OsString::from(r#"target.x86_64-unknown-linux-gnu.rustflags="-C codegen-units=1""#),
+            OsString::from(r#"target.x86_64-unknown-linux-gnu.rustflags=["-D","warnings"]"#),
+            OsString::from(r#"build.target="x86_64-unknown-linux-gnu""#),
+            OsString::from(r#"build.target=["wasm32-unknown-unknown"]"#),
         ];
         let mixed = read_cli_config_overrides(ws, ws, &mixed_args, &mut unknowns);
         assert!(unknowns.is_empty());
-        assert!(mixed.rustflags.as_ref().unwrap().resolve().is_err());
+
+        let empty_file_cfg = ConfigValues::default();
+        let active_linux = ["x86_64-unknown-linux-gnu".to_owned()];
+
+        // Reader-level Unknown proofs when incompatible string and array types are combined:
+        let mut target_unknowns = Vec::new();
+        assert_eq!(
+            resolve_selected_targets(&[], &[], &mixed, &empty_file_cfg, &mut target_unknowns),
+            None
+        );
+        assert!(
+            target_unknowns
+                .iter()
+                .any(|(reason, _)| *reason == UnknownReason::UnparseableOutput)
+        );
+
+        let mut tier3_unknowns = Vec::new();
+        assert_eq!(
+            resolve_effective_rustflags(
+                &[],
+                &mixed,
+                &empty_file_cfg,
+                Some(&active_linux),
+                ws,
+                &mut tier3_unknowns,
+            ),
+            None
+        );
+        assert!(
+            tier3_unknowns
+                .iter()
+                .any(|(reason, _)| *reason == UnknownReason::UnparseableOutput)
+        );
+
+        let mixed_build_only = read_cli_config_overrides(ws, ws, &mixed_args[..2], &mut unknowns);
+        let mut build_unknowns = Vec::new();
+        assert_eq!(
+            resolve_effective_rustflags(
+                &[],
+                &mixed_build_only,
+                &empty_file_cfg,
+                Some(&active_linux),
+                ws,
+                &mut build_unknowns,
+            ),
+            None
+        );
+        assert!(
+            build_unknowns
+                .iter()
+                .any(|(reason, _)| *reason == UnknownReason::UnparseableOutput)
+        );
+
+        // Reader-level inverse control: two valid arrays in order resolve cleanly with zero unknowns.
+        let valid_build_only = read_cli_config_overrides(ws, ws, &args[..2], &mut unknowns);
+        let mut clean_unknowns = Vec::new();
+        assert_eq!(
+            resolve_effective_rustflags(
+                &[],
+                &valid_build_only,
+                &empty_file_cfg,
+                Some(&active_linux),
+                ws,
+                &mut clean_unknowns,
+            ),
+            Some(EffectiveRustflags::Uniform(vec![
+                "-C".to_owned(),
+                "opt-level=1".to_owned(),
+                "-C".to_owned(),
+                "debuginfo=1".to_owned(),
+            ]))
+        );
+        assert!(clean_unknowns.is_empty());
     }
 
     #[test]

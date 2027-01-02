@@ -58,7 +58,7 @@ pub(crate) fn check_permissions(
     }
 }
 
-/// Checks a single external `uses:` reference for SHA/digest pinning.
+/// Checks a single external step `uses:` reference for SHA/digest pinning.
 pub(crate) fn check_uses_pin(
     path: &Path,
     line: usize,
@@ -83,6 +83,75 @@ pub(crate) fn check_uses_pin(
             },
             reason,
         ));
+    }
+}
+
+/// Checks a single external job-level reusable workflow `uses:` reference
+/// (`owner/repo/.github/workflows/<file>.{yml,yaml}@<ref>`) against the active
+/// reference pinning policy.
+pub(crate) fn check_job_uses_pin(
+    path: &Path,
+    line: usize,
+    job: &str,
+    reference: &str,
+    policy: &Policy,
+    findings: &mut Vec<Finding>,
+) {
+    if !policy.is_enabled(Rule::ActionPinning) {
+        return;
+    }
+    if reference.starts_with("./") || reference.starts_with("$/") {
+        return;
+    }
+    if let Some(reason) = unpinned_job_workflow_reason(reference) {
+        findings.push(Finding::violation(
+            Location::new(path, line, Some(job.to_owned()), None),
+            Rule::ActionPinning,
+            ViolationKind::UnpinnedReference {
+                reference: reference.to_owned(),
+            },
+            reason,
+        ));
+    }
+}
+
+pub(crate) fn is_valid_external_reusable_workflow_path(workflow_path: &str) -> bool {
+    let segments: Vec<&str> = workflow_path.split('/').collect();
+    let [owner, repo, dot_github, workflows, filename] = segments.as_slice() else {
+        return false;
+    };
+    if owner.is_empty()
+        || repo.is_empty()
+        || matches!(*owner, "." | "..")
+        || matches!(*repo, "." | "..")
+        || *dot_github != ".github"
+        || *workflows != "workflows"
+    {
+        return false;
+    }
+    filename
+        .strip_suffix(".yml")
+        .or_else(|| filename.strip_suffix(".yaml"))
+        .is_some_and(|stem| !stem.is_empty() && !matches!(stem, "." | ".."))
+}
+
+fn unpinned_job_workflow_reason(reference: &str) -> Option<String> {
+    let Some((workflow_path, target)) = reference.split_once('@') else {
+        return Some(format!(
+            "`{reference}` has no `@` ref; pin a 40-character lowercase commit SHA"
+        ));
+    };
+    if !is_valid_external_reusable_workflow_path(workflow_path) {
+        return Some(format!(
+            "`{reference}` is not `owner/repo/.github/workflows/<file>.{{yml,yaml}}@<sha>`"
+        ));
+    }
+    if is_hex(target, 40) {
+        None
+    } else {
+        Some(format!(
+            "`{reference}` is not pinned to a 40-character lowercase commit SHA"
+        ))
     }
 }
 

@@ -1,8 +1,9 @@
 // Workflow, job, and step reachability propagation.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
+use super::loader::normalize_local_reference;
 use super::yaml::Node;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,15 +151,7 @@ pub(crate) fn job_reaches(
 }
 
 pub(crate) fn same_commit_workflow(reference: &str) -> Option<PathBuf> {
-    let path = reference
-        .strip_prefix("./")
-        .or_else(|| reference.strip_prefix("$/"))?;
-    Some(
-        Path::new(path)
-            .components()
-            .filter(|part| !matches!(part, Component::CurDir))
-            .collect(),
-    )
+    normalize_local_reference(reference)
 }
 
 fn is_callable_only(doc: &Node) -> bool {

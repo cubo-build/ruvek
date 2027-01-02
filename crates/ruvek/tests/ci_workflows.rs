@@ -567,3 +567,163 @@ jobs:
     assert_eq!(valid_reusable_report.files_checked(), 2);
     assert_eq!(valid_reusable_report.reachable_steps(), 2);
 }
+
+#[test]
+fn repository_fixture_job_uses_requires_analyzed_local_workflow_and_strict_external_path() {
+    let checker = WorkflowChecker::default();
+
+    // 1a. `reusable.YML` existing on disk without analysis must NOT satisfy `uses: ./.github/workflows/reusable.YML`.
+    let upper_ref_repo = TempRepo::new("reusable-upper-ref");
+    upper_ref_repo.write(
+        ".github/workflows/caller.yml",
+        "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: ./.github/workflows/reusable.YML
+",
+    );
+    upper_ref_repo.write(
+        ".github/workflows/reusable.YML",
+        "\
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  exec:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ${{ github.event.issue.title }}
+",
+    );
+    let upper_ref_report = checker.check_repository(upper_ref_repo.path());
+    assert_eq!(upper_ref_report.outcome(), Outcome::Incomplete);
+
+    // 1b. Even when caller writes lowercase `uses: ./.github/workflows/reusable.yml` on a
+    //     case-insensitive filesystem where only `reusable.YML` exists on disk, `reusable.YML`
+    //     was not discovered into `parsed_workflows`, so evaluation must be `Incomplete`.
+    let case_mismatch_repo = TempRepo::new("reusable-case-mismatch");
+    case_mismatch_repo.write(
+        ".github/workflows/caller.yml",
+        "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: ./.github/workflows/reusable.yml
+",
+    );
+    case_mismatch_repo.write(
+        ".github/workflows/reusable.YML",
+        "\
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  exec:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+",
+    );
+    let case_mismatch_report = checker.check_repository(case_mismatch_repo.path());
+    assert_eq!(case_mismatch_report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        case_mismatch_report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::UnresolvedLocalReference { reference })
+            if reference == "./.github/workflows/reusable.yml"
+    ));
+
+    // 1c. Inverse control: discovered `.yml` and `.yaml` local callees are effectively analyzed
+    //     (violations inside the callee block as `Violation`; clean callees pass).
+    let analyzed_violation_repo = TempRepo::new("reusable-analyzed-violation");
+    analyzed_violation_repo.write(
+        ".github/workflows/caller.yml",
+        "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: ./.github/workflows/reusable.yaml
+",
+    );
+    analyzed_violation_repo.write(
+        ".github/workflows/reusable.yaml",
+        "\
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  exec:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ${{ github.event.issue.title }}
+",
+    );
+    let analyzed_violation = checker.check_repository(analyzed_violation_repo.path());
+    assert_eq!(analyzed_violation.outcome(), Outcome::Violation);
+    assert_eq!(
+        analyzed_violation.findings()[0].rule(),
+        Some(Rule::UntrustedExpressions)
+    );
+
+    // 2. `owner/repo/foo.yml@SHA40` is rejected as `Incomplete` on a job, whereas
+    //    `owner/repo/.github/workflows/foo.{yml,yaml}@SHA40` on jobs and standard
+    //    action references in `steps` pass (and `@v1` on a job triggers `ActionPinning`).
+    let invalid_ext_job_repo = TempRepo::new("invalid-external-job-uses");
+    invalid_ext_job_repo.write(
+        ".github/workflows/ci.yml",
+        &format!(
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  bad_external:
+    uses: owner/repo/foo.yml@{PINNED_REF}
+"
+        ),
+    );
+    let invalid_ext_report = checker.check_repository(invalid_ext_job_repo.path());
+    assert_eq!(invalid_ext_report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        invalid_ext_report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+    ));
+
+    let valid_ext_and_steps_repo = TempRepo::new("valid-external-job-and-step-actions");
+    valid_ext_and_steps_repo.write(
+        ".github/workflows/ci.yml",
+        &format!(
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  reusable_yml:
+    uses: owner/repo/.github/workflows/build.yml@{PINNED_REF}
+  reusable_yaml:
+    uses: owner/repo/.github/workflows/release.yaml@{PINNED_REF}
+  step_actions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - uses: owner/repo/sub-action@{PINNED_REF}
+"
+        ),
+    );
+    let valid_ext_report = checker.check_repository(valid_ext_and_steps_repo.path());
+    assert_eq!(
+        valid_ext_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        valid_ext_report.findings()
+    );
+    assert_eq!(valid_ext_report.reachable_steps(), 2);
+}

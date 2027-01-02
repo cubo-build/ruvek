@@ -22,13 +22,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use loader::{
-    ReadOutcome, discover_workflows, normalize_local_reference, read_bounded, resolve_local_action,
-    resolve_local_workflow,
+    ReadOutcome, discover_workflows, has_workflow_extension, normalize_local_reference,
+    read_bounded, resolve_local_action,
 };
 use reach::{Gate, Reach, WorkflowSummary, job_reaches, same_commit_workflow};
 use rules::{
-    StepContext, check_checkout_credentials, check_permissions, check_run_script, check_uses_pin,
-    collect_env,
+    StepContext, check_checkout_credentials, check_job_uses_pin, check_permissions,
+    check_run_script, check_uses_pin, collect_env, is_valid_external_reusable_workflow_path,
 };
 use shell::{RunnerOs, classify_shell};
 use yaml::{Node, Value, YamlError};
@@ -817,11 +817,10 @@ impl WorkflowChecker {
                         state,
                     );
                 } else {
-                    check_uses_pin(
+                    check_job_uses_pin(
                         path,
                         uses_node.line,
-                        Some(&job_name),
-                        None,
+                        &job_name,
                         uses_ref,
                         &self.policy,
                         &mut state.findings,
@@ -1089,10 +1088,9 @@ impl WorkflowChecker {
         state: &mut EvalState,
     ) {
         if call.kind == LocalUseKind::JobWorkflow {
-            if let Some(callee) = same_commit_workflow(call.reference)
-                && is_local_workflow_path(&callee)
-                && parsed_workflows.contains_key(&callee)
-            {
+            if same_commit_workflow(call.reference).is_some_and(|callee| {
+                is_local_workflow_path(&callee) && parsed_workflows.contains_key(&callee)
+            }) {
                 return;
             }
             state.findings.push(Finding::incomplete(
@@ -1101,7 +1099,7 @@ impl WorkflowChecker {
                     reference: call.reference.to_owned(),
                 },
                 format!(
-                    "local reusable workflow `{}` could not be resolved",
+                    "local reusable workflow `{}` could not be resolved to an analyzed workflow",
                     call.reference
                 ),
             ));
@@ -1198,11 +1196,9 @@ impl WorkflowChecker {
         state: &mut EvalState,
     ) {
         if call.kind == LocalUseKind::JobWorkflow {
-            if resolve_local_workflow(root, call.reference).is_some()
-                || same_commit_workflow(call.reference).is_some_and(|callee| {
-                    is_local_workflow_path(&callee) && parsed_workflows.contains_key(&callee)
-                })
-            {
+            if same_commit_workflow(call.reference).is_some_and(|callee| {
+                is_local_workflow_path(&callee) && parsed_workflows.contains_key(&callee)
+            }) {
                 return;
             }
             state.findings.push(Finding::incomplete(
@@ -1211,7 +1207,7 @@ impl WorkflowChecker {
                     reference: call.reference.to_owned(),
                 },
                 format!(
-                    "local reusable workflow `{}` could not be resolved",
+                    "local reusable workflow `{}` could not be resolved to an analyzed workflow",
                     call.reference
                 ),
             ));
@@ -1339,9 +1335,9 @@ fn default_run_shell(node: &Node) -> Option<&str> {
 fn is_local_workflow_path(path: &Path) -> bool {
     path.parent() == Some(Path::new(".github/workflows"))
         && path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+            .file_stem()
+            .is_some_and(|stem| !stem.is_empty() && stem != ".")
+        && has_workflow_extension(path)
 }
 
 fn is_valid_job_workflow_uses(reference: &str) -> bool {
@@ -1357,15 +1353,9 @@ fn is_valid_job_workflow_uses(reference: &str) -> bool {
     let Some((workflow_path, git_ref)) = reference.split_once('@') else {
         return false;
     };
-    if git_ref.is_empty() {
-        return false;
-    }
-    let segments: Vec<&str> = workflow_path.split('/').collect();
-    if segments.len() < 3 || segments.iter().any(|segment| segment.is_empty()) {
-        return false;
-    }
-    let filename = segments[segments.len() - 1].to_ascii_lowercase();
-    filename.ends_with(".yml") || filename.ends_with(".yaml")
+    !git_ref.is_empty()
+        && !git_ref.contains('@')
+        && is_valid_external_reusable_workflow_path(workflow_path)
 }
 
 fn extract_composite_action_steps<'a>(

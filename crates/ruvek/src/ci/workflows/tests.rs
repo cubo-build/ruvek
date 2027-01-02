@@ -1508,3 +1508,134 @@ jobs:
     );
     assert_eq!(control_report.reachable_steps(), 2);
 }
+
+#[test]
+fn external_job_uses_requires_workflows_directory_and_pin_policy_without_affecting_step_actions() {
+    let default_checker = WorkflowChecker::default();
+    let checkout_only = WorkflowChecker::new(Policy::empty().with_rule(Rule::CheckoutCredentials));
+
+    // External job `uses` outside `owner/repo/.github/workflows/<file>.{yml,yaml}@<ref>` cannot
+    // substitute for `steps`, even when pinned to a 40-character SHA.
+    for (name, bad_uses) in [
+        ("root-yml.yml", format!("owner/repo/foo.yml@{PINNED_SHA}")),
+        (
+            "dot-github-root.yml",
+            format!("owner/repo/.github/foo.yml@{PINNED_SHA}"),
+        ),
+        (
+            "nested-workflows-subdir.yml",
+            format!("owner/repo/.github/workflows/sub/foo.yml@{PINNED_SHA}"),
+        ),
+        (
+            "uppercase-ext.yml",
+            format!("owner/repo/.github/workflows/foo.YML@{PINNED_SHA}"),
+        ),
+        (
+            "empty-stem.yml",
+            format!("owner/repo/.github/workflows/.yml@{PINNED_SHA}"),
+        ),
+    ] {
+        let workflow = format!(
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: {bad_uses}
+"
+        );
+        for checker in [&default_checker, &checkout_only] {
+            let report = checker.check_str(format!(".github/workflows/{name}"), &workflow);
+            assert_eq!(
+                report.outcome(),
+                Outcome::Incomplete,
+                "{name}: {:?}",
+                report.findings()
+            );
+            assert!(matches!(
+                report.findings()[0].kind(),
+                FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+            ));
+        }
+    }
+
+    // Valid external reusable workflow path still enforces `ActionPinning` on non-SHA refs.
+    let unpinned_external_workflow = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: owner/repo/.github/workflows/reusable.yml@v1
+";
+    let unpinned_report = default_checker.check_str(
+        ".github/workflows/unpinned-job-uses.yml",
+        unpinned_external_workflow,
+    );
+    assert_eq!(unpinned_report.outcome(), Outcome::Violation);
+    assert_eq!(unpinned_report.findings().len(), 1);
+    assert_eq!(
+        unpinned_report.findings()[0].rule(),
+        Some(Rule::ActionPinning)
+    );
+    assert_eq!(
+        unpinned_report.findings()[0].kind(),
+        &FindingKind::Violation(ViolationKind::UnpinnedReference {
+            reference: "owner/repo/.github/workflows/reusable.yml@v1".to_owned(),
+        })
+    );
+
+    // Local in-memory `reusable.YML` is not a valid `.yml`/`.yaml` analyzed workflow target.
+    let bad_local_case = default_checker.check_files(&[
+        (
+            Path::new(".github/workflows/caller.yml"),
+            "on: push\npermissions:\n  contents: read\njobs:\n  call:\n    uses: ./.github/workflows/reusable.YML\n",
+        ),
+        (
+            Path::new(".github/workflows/reusable.YML"),
+            "on: workflow_call\npermissions:\n  contents: read\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        ),
+    ]);
+    assert_eq!(bad_local_case.outcome(), Outcome::Incomplete);
+
+    // Inverse controls:
+    // 1. Pinned external `.yml` and `.yaml` reusable workflows under `.github/workflows/` pass.
+    // 2. Step-level action `uses` (`owner/repo@sha`, `owner/repo/subpath@sha`, `docker://...@sha256:...`)
+    //    keep action rules and are NOT required to match job workflow paths.
+    let digest64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let inverse_controls = format!(
+        "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call_yml:
+    uses: owner/repo/.github/workflows/reusable.yml@{PINNED_SHA}
+  call_yaml:
+    uses: owner/repo/.github/workflows/reusable.yaml@{PINNED_SHA}
+  step_actions:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Safe checkout action
+        uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Subpath repository action
+        uses: github/codeql-action/init@{PINNED_SHA}
+      - name: Pinned docker action
+        uses: docker://alpine@sha256:{digest64}
+"
+    );
+    let inverse_report = default_checker.check_str(
+        ".github/workflows/job-vs-step-uses-controls.yml",
+        &inverse_controls,
+    );
+    assert_eq!(
+        inverse_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        inverse_report.findings()
+    );
+    assert_eq!(inverse_report.reachable_steps(), 3);
+}

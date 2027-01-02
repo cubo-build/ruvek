@@ -15,6 +15,12 @@ pub(crate) enum ReadOutcome {
     Io(io::Error),
 }
 
+pub(crate) fn has_workflow_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| WORKFLOW_EXTENSIONS.contains(&ext))
+}
+
 pub(crate) fn discover_workflows(root: &Path) -> Result<Vec<PathBuf>, io::Error> {
     let workflows_dir = root.join(".github").join("workflows");
     if !workflows_dir.is_dir() {
@@ -24,11 +30,7 @@ pub(crate) fn discover_workflows(root: &Path) -> Result<Vec<PathBuf>, io::Error>
     for entry in fs::read_dir(&workflows_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| WORKFLOW_EXTENSIONS.contains(&ext))
-        {
+        if has_workflow_extension(&path) {
             files.push(path);
         }
     }
@@ -46,26 +48,6 @@ pub(crate) fn resolve_local_action(root: &Path, reference: &str) -> Option<PathB
         }
     }
     None
-}
-
-pub(crate) fn resolve_local_workflow(root: &Path, reference: &str) -> Option<PathBuf> {
-    let rel = normalize_local_reference(reference)?;
-    if rel.parent() != Some(Path::new(".github/workflows")) {
-        return None;
-    }
-    if !rel
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            WORKFLOW_EXTENSIONS
-                .iter()
-                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-        })
-    {
-        return None;
-    }
-    let candidate = root.join(rel);
-    candidate.is_file().then_some(candidate)
 }
 
 pub(crate) fn normalize_local_reference(reference: &str) -> Option<PathBuf> {

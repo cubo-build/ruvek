@@ -159,6 +159,8 @@ pub enum UnavailableReason {
     ResponseMismatch,
     /// The upstream checksum did not match the pinned package checksum.
     ChecksumMismatch,
+    /// The upstream registry response omitted a checksum required by the pinned package.
+    ChecksumMissing,
     /// The upstream registry request timed out.
     TimedOut,
     /// The upstream registry rate-limited the request.
@@ -201,6 +203,9 @@ impl fmt::Display for UnavailableReason {
             }
             Self::ChecksumMismatch => {
                 f.write_str("registry checksum did not match pinned package checksum")
+            }
+            Self::ChecksumMissing => {
+                f.write_str("registry response omitted checksum required by pinned package")
             }
             Self::TimedOut => f.write_str("upstream registry request timed out"),
             Self::RateLimited => f.write_str("upstream registry rate-limited the request"),
@@ -407,6 +412,12 @@ impl HealthCoverage {
         self.required_covered == self.required_total
             && self.required_unavailable == 0
             && self.required_not_checked_offline == 0
+    }
+
+    /// Whether any package (required or optional) was classified as `Unavailable`.
+    #[must_use]
+    pub const fn has_unavailable(&self) -> bool {
+        self.required_unavailable > 0 || self.optional_unavailable > 0
     }
 }
 
@@ -624,6 +635,9 @@ pub fn evaluate_with_cache(
         } else if previous.mode != config.mode() || previous.limits != config.limits() {
             cache.set_snapshot(None);
             (true, Some(InvalidationReason::ConfigurationChanged))
+        } else if previous.report.coverage().has_unavailable() {
+            cache.set_snapshot(None);
+            (false, None)
         } else {
             let mut reused = previous.report.clone();
             reused.requests_sent = 0;
@@ -656,7 +670,7 @@ pub fn evaluate_with_cache(
         invalidation_reason,
     );
 
-    if report.required_coverage_complete() {
+    if report.required_coverage_complete() && !report.coverage().has_unavailable() {
         cache.set_snapshot(Some(CachedSnapshot {
             fingerprint: list.fingerprint().clone(),
             mode: config.mode(),
@@ -739,7 +753,9 @@ fn evaluate_opt_in(
 
     for pkg in list.packages() {
         let key = pkg.cache_key();
-        if let Some(cached) = cache.get(&key) {
+        if let Some(cached) = cache.get(&key)
+            && !cache_entry_lacks_required_checksum(pkg, cached)
+        {
             cache_hits += 1;
             let status = status_from_cache(pkg, cached);
             entries.push(PackageHealthEntry {
@@ -790,13 +806,17 @@ fn evaluate_opt_in(
                 PackageHealth::Unavailable(UnavailableReason::ResponseMismatch)
             }
             Ok(RegistryResponse::Available { metadata, .. }) => {
-                if let (Some(expected), Some(actual)) = (pkg.checksum(), metadata.checksum())
-                    && expected != actual
-                {
-                    PackageHealth::Unavailable(UnavailableReason::ChecksumMismatch)
-                } else {
-                    cache.insert(key, CachedStatus::Available(metadata.clone()));
-                    PackageHealth::Available(metadata)
+                match (pkg.checksum(), metadata.checksum()) {
+                    (Some(_), None) => {
+                        PackageHealth::Unavailable(UnavailableReason::ChecksumMissing)
+                    }
+                    (Some(expected), Some(actual)) if expected != actual => {
+                        PackageHealth::Unavailable(UnavailableReason::ChecksumMismatch)
+                    }
+                    _ => {
+                        cache.insert(key, CachedStatus::Available(metadata.clone()));
+                        PackageHealth::Available(metadata)
+                    }
                 }
             }
             Ok(RegistryResponse::Withdrawn { reason, .. }) => {
@@ -835,17 +855,22 @@ fn evaluate_opt_in(
     )
 }
 
+fn cache_entry_lacks_required_checksum(pkg: &PinnedPackage, cached: &CachedStatus) -> bool {
+    matches!(
+        (pkg.checksum(), cached),
+        (Some(_), CachedStatus::Available(metadata)) if metadata.checksum().is_none()
+    )
+}
+
 fn status_from_cache(pkg: &PinnedPackage, cached: &CachedStatus) -> PackageHealth {
     match cached {
-        CachedStatus::Available(metadata) => {
-            if let (Some(expected), Some(actual)) = (pkg.checksum(), metadata.checksum())
-                && expected != actual
-            {
+        CachedStatus::Available(metadata) => match (pkg.checksum(), metadata.checksum()) {
+            (Some(expected), Some(actual)) if expected != actual => {
                 PackageHealth::Unavailable(UnavailableReason::ChecksumMismatch)
-            } else {
-                PackageHealth::Available(metadata.clone())
             }
-        }
+            (Some(_), None) => PackageHealth::Unavailable(UnavailableReason::ChecksumMissing),
+            _ => PackageHealth::Available(metadata.clone()),
+        },
         CachedStatus::Withdrawn { reason } => PackageHealth::Withdrawn {
             reason: reason.clone(),
         },

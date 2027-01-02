@@ -40,9 +40,12 @@ impl RegistryAdapter for CountingAdapter {
 }
 
 #[test]
-fn package_name_canonicalizes_underscores_and_rejects_invalid_names() {
-    let parsed = PackageName::parse("My_Crate-1").expect("valid package name");
-    assert_eq!(parsed.as_str(), "my-crate-1");
+fn package_name_preserves_exact_spelling_and_rejects_invalid_names() {
+    let hyphen = PackageName::parse("My-Crate-1").expect("valid hyphenated name");
+    let underscore = PackageName::parse("My_Crate-1").expect("valid underscored name");
+    assert_eq!(hyphen.as_str(), "My-Crate-1");
+    assert_eq!(underscore.as_str(), "My_Crate-1");
+    assert_ne!(hyphen, underscore);
 
     for invalid in ["", "1crate", "-crate", "../etc", "has space", "a/b"] {
         assert_eq!(
@@ -61,14 +64,38 @@ fn package_name_canonicalizes_underscores_and_rejects_invalid_names() {
 
 #[test]
 fn version_source_and_checksum_validation_fail_closed() {
-    assert_eq!(
-        PackageVersion::parse(""),
-        Err(HealthInputError::InvalidVersion)
-    );
-    assert_eq!(
-        PackageVersion::parse("1.0.0/extra"),
-        Err(HealthInputError::InvalidVersion)
-    );
+    for valid in ["0.0.0", "1.2.3", "1.2.3-rc.1", "1.2.3-alpha.0+build.001"] {
+        assert_eq!(
+            PackageVersion::parse(valid)
+                .expect("concrete semver")
+                .as_str(),
+            valid
+        );
+    }
+
+    for invalid in [
+        "",
+        "1",
+        "1.2",
+        "01.2.3",
+        "^1.2.3",
+        "~1.2.3",
+        ">=1.0.0",
+        "=1.2.3",
+        "*",
+        "1.2.x",
+        "latest",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3-01",
+        "1.0.0/extra",
+    ] {
+        assert_eq!(
+            PackageVersion::parse(invalid),
+            Err(HealthInputError::InvalidVersion),
+            "expected `{invalid}` to be rejected"
+        );
+    }
     assert_eq!(
         RegistrySource::parse("has space"),
         Err(HealthInputError::InvalidSource)
@@ -99,20 +126,29 @@ fn version_source_and_checksum_validation_fail_closed() {
 }
 
 #[test]
-fn duplicate_pinned_packages_are_rejected() {
+fn duplicate_pinned_packages_are_rejected_while_hyphen_and_underscore_remain_distinct() {
     let source = RegistrySource::parse("local://synthetic").expect("source");
-    let first = PinnedPackage::required(
+    let underscore = PinnedPackage::required(
         source.clone(),
         PackageName::parse("my_pkg").expect("name"),
         PackageVersion::parse("1.2.3").expect("version"),
     );
-    let duplicate = PinnedPackage::optional(
+    let hyphen = PinnedPackage::optional(
+        source.clone(),
+        PackageName::parse("my-pkg").expect("distinct exact name"),
+        PackageVersion::parse("1.2.3").expect("version"),
+    );
+    let distinct = PinnedPackageList::new([underscore.clone(), hyphen])
+        .expect("distinct hyphen and underscore names are preserved");
+    assert_eq!(distinct.len(), 2);
+
+    let exact_duplicate = PinnedPackage::optional(
         source,
-        PackageName::parse("my-pkg").expect("canonical duplicate"),
+        PackageName::parse("my_pkg").expect("exact duplicate"),
         PackageVersion::parse("1.2.3").expect("version"),
     );
     assert!(matches!(
-        PinnedPackageList::new([first, duplicate]),
+        PinnedPackageList::new([underscore, exact_duplicate]),
         Err(HealthInputError::DuplicatePackage { .. })
     ));
 }

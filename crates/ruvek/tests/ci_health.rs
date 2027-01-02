@@ -155,7 +155,7 @@ fn control_local_registry_resolves_exact_available_dependency() {
     registry.publish_available(source, "alpha-core", "1.2.4", UpstreamMetadata::new());
 
     let exact_list =
-        PinnedPackageList::new([pin_required(source, "alpha_core", "1.2.3")]).expect("pinned list");
+        PinnedPackageList::new([pin_required(source, "alpha-core", "1.2.3")]).expect("pinned list");
     let report = evaluate(
         &exact_list,
         HealthConfig::opt_in_registry(),
@@ -173,6 +173,20 @@ fn control_local_registry_resolves_exact_available_dependency() {
     assert_eq!(
         report.entries()[0].status(),
         &PackageHealth::Available(metadata)
+    );
+
+    // Exact name preservation: underscore spelling does not alias hyphen spelling.
+    let underscore_list =
+        PinnedPackageList::new([pin_required(source, "alpha_core", "1.2.3")]).expect("pinned list");
+    let underscore_report = evaluate(
+        &underscore_list,
+        HealthConfig::opt_in_registry(),
+        Some(&registry),
+    );
+    assert_eq!(underscore_report.outcome(), HealthOutcome::Blocked);
+    assert_eq!(
+        underscore_report.entries()[0].status(),
+        &PackageHealth::Unknown
     );
 
     // Exact version matching: an unrequested/absent version resolves as Unknown and blocks.
@@ -493,7 +507,65 @@ fn response_mismatch_and_checksum_mismatch_fail_closed_without_caching() {
 }
 
 #[test]
-fn optional_package_outage_is_recorded_without_marking_required_coverage_incomplete() {
+fn missing_required_checksum_requeries_cache_fails_incomplete_and_recovers_hot() {
+    let registry = SyntheticRegistry::new();
+    let source = "local://synthetic-index";
+    let expected_sum = "c".repeat(64);
+
+    // 1. First run without a pinned checksum caches Available without checksum evidence.
+    registry.publish_available(source, "alpha", "1.0.0", UpstreamMetadata::new());
+    let mut cache = HealthCache::new();
+    let config = HealthConfig::opt_in_registry();
+    let unpinned_sum_list =
+        PinnedPackageList::new([pin_required(source, "alpha", "1.0.0")]).expect("list");
+    let first = evaluate_with_cache(&unpinned_sum_list, config, Some(&registry), &mut cache);
+    assert_eq!(first.outcome(), HealthOutcome::Passed);
+    assert_eq!(first.requests_sent(), 1);
+    assert_eq!(cache.len(), 1);
+
+    // 2. Second run requires a checksum: cache lacks checksum evidence, so it MUST requery
+    //    the adapter and return Incomplete when upstream still omits the checksum.
+    let pinned_sum_list = PinnedPackageList::new([pin_required(source, "alpha", "1.0.0")
+        .with_checksum(&expected_sum)
+        .expect("checksum")])
+    .expect("list");
+    let missing = evaluate_with_cache(&pinned_sum_list, config, Some(&registry), &mut cache);
+    assert!(missing.snapshot_invalidated());
+    assert_eq!(missing.cache_hits(), 0);
+    assert_eq!(missing.requests_sent(), 1);
+    assert_eq!(registry.total_calls(), 2);
+    assert_eq!(missing.outcome(), HealthOutcome::Incomplete);
+    assert!(!missing.required_coverage_complete());
+    assert_eq!(
+        missing.entries()[0].status(),
+        &PackageHealth::Unavailable(UnavailableReason::ChecksumMissing)
+    );
+    assert!(!cache.has_snapshot());
+
+    // 3. Hot recovery: once upstream supplies the matching checksum, requery succeeds and caches it.
+    registry.publish_available(
+        source,
+        "alpha",
+        "1.0.0",
+        UpstreamMetadata::new().with_checksum(expected_sum),
+    );
+    let recovered = evaluate_with_cache(&pinned_sum_list, config, Some(&registry), &mut cache);
+    assert_eq!(recovered.outcome(), HealthOutcome::Passed);
+    assert!(recovered.required_coverage_complete());
+    assert_eq!(recovered.requests_sent(), 1);
+    assert_eq!(registry.total_calls(), 3);
+    assert!(cache.has_snapshot());
+
+    // 4. Subsequent identical run reuses the verified snapshot with zero requests.
+    let reused = evaluate_with_cache(&pinned_sum_list, config, Some(&registry), &mut cache);
+    assert_eq!(reused.outcome(), HealthOutcome::Passed);
+    assert!(reused.snapshot_reused());
+    assert_eq!(reused.requests_sent(), 0);
+    assert_eq!(registry.total_calls(), 3);
+}
+
+#[test]
+fn optional_package_outage_does_not_persist_snapshot_and_recovers_hot() {
     let registry = SyntheticRegistry::new();
     let source = "local://synthetic-index";
     registry.publish_available(source, "core-dep", "1.0.0", UpstreamMetadata::new());
@@ -504,13 +576,37 @@ fn optional_package_outage_is_recorded_without_marking_required_coverage_incompl
         pin_optional(source, "opt-dep", "0.1.0"),
     ])
     .expect("list");
-    let report = evaluate(&list, HealthConfig::opt_in_registry(), Some(&registry));
-    assert_eq!(report.outcome(), HealthOutcome::Passed);
-    assert!(report.required_coverage_complete());
-    assert_eq!(report.coverage().required_available(), 1);
-    assert_eq!(report.coverage().optional_unavailable(), 1);
+    let mut cache = HealthCache::new();
+    let config = HealthConfig::opt_in_registry();
+
+    // 1. Optional outage keeps required coverage complete, but does NOT persist a snapshot.
+    let first = evaluate_with_cache(&list, config, Some(&registry), &mut cache);
+    assert_eq!(first.outcome(), HealthOutcome::Passed);
+    assert!(first.required_coverage_complete());
+    assert!(first.coverage().has_unavailable());
+    assert_eq!(first.coverage().required_available(), 1);
+    assert_eq!(first.coverage().optional_unavailable(), 1);
     assert_eq!(
-        report.entries()[1].status(),
+        first.entries()[1].status(),
         &PackageHealth::Unavailable(UnavailableReason::TimedOut)
     );
+    assert!(!cache.has_snapshot());
+
+    // 2. Hot recovery on the same cache: core-dep is served from cache, opt-dep is requeried.
+    registry.publish_available(source, "opt-dep", "0.1.0", UpstreamMetadata::new());
+    let recovered = evaluate_with_cache(&list, config, Some(&registry), &mut cache);
+    assert_eq!(recovered.outcome(), HealthOutcome::Passed);
+    assert!(recovered.required_coverage_complete());
+    assert!(!recovered.coverage().has_unavailable());
+    assert_eq!(recovered.cache_hits(), 1);
+    assert_eq!(recovered.requests_sent(), 1);
+    assert_eq!(recovered.coverage().optional_available(), 1);
+    assert_eq!(recovered.coverage().optional_unavailable(), 0);
+    assert!(cache.has_snapshot());
+
+    // 3. Repeat control reuses the clean snapshot with zero requests.
+    let reused = evaluate_with_cache(&list, config, Some(&registry), &mut cache);
+    assert_eq!(reused.outcome(), HealthOutcome::Passed);
+    assert!(reused.snapshot_reused());
+    assert_eq!(reused.requests_sent(), 0);
 }

@@ -65,12 +65,12 @@ impl fmt::Display for HealthInputError {
 
 impl Error for HealthInputError {}
 
-/// Validated canonical crate name (`_` normalized to `-`, lowercase ASCII).
+/// Validated exact package name preserving hyphens, underscores, and case.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackageName(String);
 
 impl PackageName {
-    /// Validates and canonicalizes a package name.
+    /// Validates an exact package name without folding `-`, `_`, or ASCII case.
     ///
     /// # Errors
     ///
@@ -88,17 +88,10 @@ impl PackageName {
         {
             return Err(HealthInputError::InvalidPackageName);
         }
-        let canonical = raw
-            .bytes()
-            .map(|b| match b {
-                b'_' => '-',
-                _ => b.to_ascii_lowercase() as char,
-            })
-            .collect();
-        Ok(Self(canonical))
+        Ok(Self(raw.to_owned()))
     }
 
-    /// Canonical lowercase hyphenated package name.
+    /// Exact validated package name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -111,25 +104,23 @@ impl fmt::Display for PackageName {
     }
 }
 
-/// Validated exact pinned package version (for example `1.2.3`).
+/// Validated concrete pinned SemVer 2.0.0 package version (for example `1.2.3`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackageVersion(String);
 
 impl PackageVersion {
-    /// Validates an exact package version string.
+    /// Validates a concrete SemVer 2.0.0 version (`MAJOR.MINOR.PATCH`, with
+    /// optional `-prerelease` and `+build` segments).
+    ///
+    /// Version ranges, wildcards, partial versions, and leading-zero numeric
+    /// identifiers are rejected.
     ///
     /// # Errors
     ///
-    /// Returns [`HealthInputError::InvalidVersion`] when the version is empty,
-    /// exceeds 128 bytes, or contains whitespace, control characters, or path
-    /// separators (`/` or `\`).
+    /// Returns [`HealthInputError::InvalidVersion`] when `raw` is not a
+    /// concrete SemVer 2.0.0 version or exceeds 128 bytes.
     pub fn parse(raw: &str) -> Result<Self, HealthInputError> {
-        if raw.is_empty()
-            || raw.len() > MAX_VERSION_LEN
-            || !raw
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && b != b'/' && b != b'\\')
-        {
+        if !is_concrete_semver(raw) {
             return Err(HealthInputError::InvalidVersion);
         }
         Ok(Self(raw.to_owned()))
@@ -140,6 +131,75 @@ impl PackageVersion {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn is_concrete_semver(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_VERSION_LEN {
+        return false;
+    }
+    let (without_build, build) = match raw.split_once('+') {
+        Some((before, after)) => (before, Some(after)),
+        None => (raw, None),
+    };
+    if let Some(build_meta) = build
+        && !is_valid_build_metadata(build_meta)
+    {
+        return false;
+    }
+    let (core, pre) = match without_build.split_once('-') {
+        Some((before, after)) => (before, Some(after)),
+        None => (without_build, None),
+    };
+    if let Some(prerelease) = pre
+        && !is_valid_prerelease(prerelease)
+    {
+        return false;
+    }
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    is_valid_numeric_ident(major) && is_valid_numeric_ident(minor) && is_valid_numeric_ident(patch)
+}
+
+fn is_valid_numeric_ident(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && (part.len() == 1 || !part.starts_with('0'))
+}
+
+fn is_valid_prerelease(pre: &str) -> bool {
+    if pre.is_empty() {
+        return false;
+    }
+    pre.split('.').all(|ident| {
+        if ident.is_empty()
+            || !ident
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        if ident.bytes().all(|b| b.is_ascii_digit()) {
+            ident.len() == 1 || !ident.starts_with('0')
+        } else {
+            true
+        }
+    })
+}
+
+fn is_valid_build_metadata(build: &str) -> bool {
+    if build.is_empty() {
+        return false;
+    }
+    build.split('.').all(|ident| {
+        !ident.is_empty()
+            && ident
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 impl fmt::Display for PackageVersion {

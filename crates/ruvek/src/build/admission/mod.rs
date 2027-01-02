@@ -11,9 +11,11 @@
 //! build child) from before process spawn until [`crate::build::process::run_supervised`]
 //! has proved complete termination and reaped the contained descendant tree.
 //!
-//! If supervision reports surviving descendants or incomplete termination proof,
-//! the reservation is **not** released: it is retained fail-closed on disk so
-//! excess work is never admitted over an un-reaped tree.
+//! Before spawning a child, the reservation persists a pending `spawning` state
+//! and disarms `Drop`-based release. Only proven absence of spawn or proven
+//! complete termination and descendant reap releases the reservation; any
+//! retention write failure, post-spawn supervision error, surviving descendant,
+//! or incomplete termination proof retains the reservation fail-closed on disk.
 //!
 //! Because Cargo itself may spawn multiple internal `rustc` workers, callers
 //! invoking Cargo through [`AdmissionGate::run_supervised`] should align Cargo's
@@ -25,15 +27,14 @@
 //!
 //! Every live reservation holds an exclusive OS file lock (`File::try_lock`) on
 //! its holder entry in the local state directory alongside metadata recording
-//! the owner PID, process group, and reserved CPU/memory. Under the turnstile
-//! lock (`admission.lock`), stale holder entries are reclaimed **only** when:
+//! the owner PID, process group, launch state, and linked supervised child tree
+//! (`child_pid` and distinct `child_pgid` on Unix). Under the turnstile lock
+//! (`admission.lock`), stale holder entries are reclaimed **only** when:
 //! 1. the holder lock file exists and its exclusive OS lock is acquired without blocking,
-//! 2. the reservation was not marked reap-incomplete, and
-//! 3. both the recorded owner PID and any tracked descendant/process-group tree
-//!    are verified dead by the OS.
-//!
-//! Missing lock files, live children after holder exit, or uncertain ownership
-//! all fail closed and continue counting against the active budget.
+//! 2. the launch state is not `spawning` or `incomplete`, and
+//! 3. both the recorded owner PID and any linked child/process-group tree
+//!    (including a supervised Unix child in a separate process group reparented
+//!    to PID 1 after holder crash) are verified dead by the OS.
 
 mod error;
 mod ownership;
@@ -43,17 +44,19 @@ mod store;
 mod tests;
 
 use std::fs::File;
+use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::build::process::{
-    CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, TerminationProof,
+    CancellationToken, ContainmentMode, DescendantState, ProcessOutcome, ProcessPolicy,
+    SupervisedRunError, TerminationProof, run_supervised_with_on_spawn,
 };
 
 pub use error::Error;
-use store::Store;
+use store::{LaunchState, Store};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -329,6 +332,7 @@ pub struct Reservation {
     request: AdmissionRequest,
     wait: WaitReport,
     lock_file: Option<File>,
+    release_on_drop: bool,
 }
 
 impl Reservation {
@@ -361,24 +365,44 @@ impl Reservation {
     /// # Errors
     /// Returns [`Error::Io`] if releasing the on-disk reservation fails.
     pub fn release(mut self) -> Result<(), Error> {
+        self.release_on_drop = false;
         if let Some(lock_file) = self.lock_file.take() {
             self.store.release_holder(self.id, lock_file)?;
         }
         Ok(())
     }
 
-    fn retain_incomplete(mut self) -> Result<(), Error> {
-        self.store.mark_holder_incomplete(self.id)?;
-        // Drop the file handle without removing `.meta` or `.lock` so the
-        // fail-closed `reap_incomplete=1` entry stays reserved on disk.
+    /// Persist `launch_state=spawning` and disarm automatic `Drop` release so
+    /// any failure after entering spawn fails closed unless absence of spawn or
+    /// complete reap is proved.
+    fn begin_supervised_launch(&mut self) -> Result<(), Error> {
+        self.release_on_drop = false;
+        self.store
+            .update_holder_launch_state(self.id, LaunchState::Spawning, 0, 0)
+    }
+
+    /// Retain the reservation fail-closed on disk without releasing it on drop.
+    fn retain_incomplete(mut self, child_pid: u32, child_pgid: u32) -> Result<(), Error> {
+        self.release_on_drop = false;
+        let result = self.store.update_holder_launch_state(
+            self.id,
+            LaunchState::Incomplete,
+            child_pid,
+            child_pgid,
+        );
+        // Drop the file handle without removing `.meta` or `.lock`, even if
+        // persisting `Incomplete` failed (the prior `Spawning`/`Running` state
+        // already fails closed on disk).
         let _ = self.lock_file.take();
-        Ok(())
+        result
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Some(lock_file) = self.lock_file.take() {
+        if self.release_on_drop
+            && let Some(lock_file) = self.lock_file.take()
+        {
             let _ = self.store.release_holder(self.id, lock_file);
         }
     }
@@ -534,6 +558,7 @@ impl AdmissionGate {
                 request,
                 wait,
                 lock_file: Some(lock_file),
+                release_on_drop: true,
             }));
         }
         Ok(None)
@@ -594,6 +619,7 @@ impl AdmissionGate {
                     request,
                     wait,
                     lock_file: Some(lock_file),
+                    release_on_drop: true,
                 });
             }
 
@@ -664,21 +690,20 @@ impl AdmissionGate {
                     request,
                     wait,
                     lock_file: Some(lock_file),
+                    release_on_drop: true,
                 });
             }
         }
     }
 
-    /// Admit `request`, execute `command` under [`crate::build::process::run_supervised`],
-    /// and release the reservation only when termination and descendant reap are proved complete.
-    ///
-    /// If supervision reports surviving descendants or incomplete termination proof,
-    /// the reservation is retained fail-closed on disk and [`AdmittedRun::reservation_released`]
-    /// returns `false`.
+    /// Admit `request`, persist pending launch state before spawning `command`
+    /// under [`crate::build::process::run_supervised`], link the spawned child
+    /// tree on disk, and release the reservation only on proven absence of spawn
+    /// or proven complete termination and descendant reap.
     ///
     /// # Errors
     /// Returns an admission error if the request cannot be admitted or is cancelled
-    /// while waiting, or [`Error::Io`] if process supervision fails to spawn/wait.
+    /// while waiting, or [`Error::Io`] if process supervision fails.
     pub fn run_supervised(
         &self,
         request: AdmissionRequest,
@@ -686,13 +711,49 @@ impl AdmissionGate {
         policy: &ProcessPolicy,
         cancel: &CancellationToken,
     ) -> Result<AdmittedRun, Error> {
-        let reservation = self.acquire(request, cancel)?;
+        let mut reservation = self.acquire(request, cancel)?;
         let reservation_id = reservation.id();
         let wait = reservation.wait_report();
         let granularity = reservation.granularity();
 
-        let outcome = crate::build::process::run_supervised(command, policy, cancel)
-            .map_err(|source| Error::io("supervise admitted build command", source))?;
+        // Persist pending `spawning` state and disarm `Drop` release BEFORE spawn.
+        reservation.begin_supervised_launch()?;
+
+        let isolated = policy.containment() == ContainmentMode::Isolated;
+        let store_for_spawn = self.store.clone();
+        let mut linked_child_pid = 0_u32;
+        let mut linked_child_pgid = 0_u32;
+
+        let outcome = match run_supervised_with_on_spawn(command, policy, cancel, |child_pid| {
+            linked_child_pid = child_pid;
+            linked_child_pgid = if cfg!(unix) && isolated { child_pid } else { 0 };
+            let next_state = if isolated {
+                LaunchState::Running
+            } else {
+                // Uncontained runs cannot prove tree cleanup on supervisor crash.
+                LaunchState::Incomplete
+            };
+            store_for_spawn
+                .update_holder_launch_state(
+                    reservation_id,
+                    next_state,
+                    linked_child_pid,
+                    linked_child_pgid,
+                )
+                .map_err(|error| io::Error::other(error.to_string()))
+        }) {
+            Ok(outcome) => outcome,
+            Err(SupervisedRunError::SpawnFailed(source)) => {
+                // Proven absence of spawn: safe to release the reservation.
+                reservation.release()?;
+                return Err(Error::io("supervise admitted build command", source));
+            }
+            Err(SupervisedRunError::PostSpawnFailed(source)) => {
+                // Child was already spawned; never release on Drop or error.
+                let _ = reservation.retain_incomplete(linked_child_pid, linked_child_pgid);
+                return Err(Error::io("supervise admitted build command", source));
+            }
+        };
 
         let reap_complete = outcome.proof() == TerminationProof::Complete
             && outcome.descendant_state() == DescendantState::AccountedFor;
@@ -700,7 +761,7 @@ impl AdmissionGate {
         if reap_complete {
             reservation.release()?;
         } else {
-            reservation.retain_incomplete()?;
+            reservation.retain_incomplete(linked_child_pid, linked_child_pgid)?;
         }
 
         Ok(AdmittedRun {

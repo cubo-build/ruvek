@@ -162,11 +162,8 @@ fn run_fixture(mode: &str) -> i32 {
             let _ = stream.read(&mut buf);
             0
         }
-        "hold-with-live-child" => {
+        "supervise-child-until-killed" => {
             let Ok(state_dir) = env::var(FIXTURE_STATE_ENV) else {
-                return 2;
-            };
-            let Ok(holder_addr) = env::var(FIXTURE_ADDR_ENV) else {
                 return 2;
             };
             let Ok(child_addr) = env::var(FIXTURE_CHILD_ADDR_ENV) else {
@@ -190,34 +187,17 @@ fn run_fixture(mode: &str) -> i32 {
             let Ok(req) = AdmissionRequest::new(cpu, mem) else {
                 return 5;
             };
-            let cancel = CancellationToken::new();
-            let Ok(_reservation) = gate.acquire(req, &cancel) else {
-                return 6;
-            };
 
-            // Spawn a child in our same process group that stays alive after we crash.
+            // Exercise the real supervisor path: `build::process::run_supervised`
+            // spawns the child in its own distinct process group (`process_group(0)`).
             let mut child_cmd = fixture_command("rendezvous");
-            child_cmd
-                .env(FIXTURE_ADDR_ENV, child_addr)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if child_cmd.spawn().is_err() {
-                return 7;
+            child_cmd.env(FIXTURE_ADDR_ENV, child_addr);
+            let policy = ProcessPolicy::new().with_total_deadline(Duration::from_secs(30));
+            let cancel = CancellationToken::new();
+            match gate.run_supervised(req, child_cmd, &policy, &cancel) {
+                Ok(_) => 0,
+                Err(_) => 6,
             }
-
-            let Ok(mut stream) = TcpStream::connect(&holder_addr) else {
-                return 8;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            if stream.write_all(b"H").is_err() {
-                return 9;
-            }
-
-            let mut buf = [0_u8; 1];
-            let _ = stream.read(&mut buf);
-            0
         }
         _ => 1,
     }
@@ -576,70 +556,44 @@ fn regression_incomplete_proof_retains_reservation_without_releasing() {
 
 #[cfg(unix)]
 #[test]
-fn regression_unix_live_child_blocks_reclamation_after_holder_exit() {
-    use std::os::unix::process::CommandExt as _;
-
-    let tmp = TempDir::new("unix-live-child");
+fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separate_pgid_child() {
+    let tmp = TempDir::new("unix-supervisor-crash");
     let state_dir = tmp.path().join("state");
     let budget = Budget::new(2, 64 * MIB, 1)
         .unwrap()
         .with_poll_interval(Duration::from_millis(10));
     let gate = AdmissionGate::open(&state_dir, budget).unwrap();
 
-    let holder_listener = TcpListener::bind("127.0.0.1:0").expect("bind holder listener");
-    let holder_addr = holder_listener
-        .local_addr()
-        .expect("holder addr")
-        .to_string();
     let child_listener = TcpListener::bind("127.0.0.1:0").expect("bind child listener");
     let child_addr = child_listener.local_addr().expect("child addr").to_string();
 
-    let mut cmd = fixture_command("hold-with-live-child");
-    cmd.env(FIXTURE_STATE_ENV, &state_dir)
-        .env(FIXTURE_ADDR_ENV, &holder_addr)
+    // Spawn the real supervisor fixture WITHOUT forcing a shared process group:
+    // `gate.run_supervised` spawns the child in its own separate process group (`process_group(0)`).
+    let mut supervisor_child = fixture_command("supervise-child-until-killed")
+        .env(FIXTURE_STATE_ENV, &state_dir)
         .env(FIXTURE_CHILD_ADDR_ENV, &child_addr)
         .env(FIXTURE_CPU_ENV, "2")
         .env(FIXTURE_MEM_ENV, (64 * MIB).to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn external supervisor");
 
-    // Isolate the holder into its own process group so its child stays tracked after holder exit.
-    unsafe extern "C" {
-        fn setpgid(pid: std::ffi::c_int, pgid: std::ffi::c_int) -> std::ffi::c_int;
-    }
-    // SAFETY: `setpgid(0, 0)` is async-signal-safe and places the spawned holder in its own PGID.
-    unsafe {
-        cmd.pre_exec(|| {
-            if setpgid(0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut holder_child = cmd.spawn().expect("spawn isolated holder");
-
-    let mut holder_stream = accept_with_timeout(&holder_listener, Duration::from_secs(10));
-    let mut held_sig = [0_u8; 1];
-    holder_stream
-        .read_exact(&mut held_sig)
-        .expect("holder HELD signal");
-    assert_eq!(held_sig, *b"H");
-
+    // Wait until the supervised child (in its separate PGID) is live and connected.
     let mut child_stream = accept_with_timeout(&child_listener, Duration::from_secs(10));
     let mut child_sig = [0_u8; 1];
     child_stream
         .read_exact(&mut child_sig)
-        .expect("grandchild ready signal");
+        .expect("supervised child ready signal");
     assert_eq!(child_sig, *b"R");
 
-    // Crash the holder while its Unix child is still alive in the same process group.
-    holder_child.kill().expect("crash holder");
-    let _ = holder_child.wait().expect("reap holder");
-    drop(holder_stream);
+    // Crash the supervisor abruptly and reap it: the supervised child survives in its
+    // separate process group and is reparented to PID 1.
+    supervisor_child.kill().expect("crash supervisor");
+    let _ = supervisor_child.wait().expect("reap supervisor");
 
-    // Reclamation MUST NOT succeed while the Unix child is still alive.
+    // Reclamation MUST NOT succeed while the reparented child in its separate PGID is alive.
     let blocked_reclaim = gate.reclaim_stale().unwrap();
     assert_eq!(blocked_reclaim.reclaimed_holders(), 0);
     assert_eq!(blocked_reclaim.unresolved_holders(), 1);
@@ -647,10 +601,10 @@ fn regression_unix_live_child_blocks_reclamation_after_holder_exit() {
         gate.try_acquire(AdmissionRequest::new(1, 32 * MIB).unwrap())
             .unwrap()
             .is_none(),
-        "capacity must remain reserved while Unix child is still alive"
+        "capacity must remain reserved while reparented supervised child is still alive"
     );
 
-    // Release the surviving child and wait for the tree to clear.
+    // Release the surviving child so it exits cleanly and the linked PGID clears.
     child_stream.write_all(b"G").expect("release Unix child");
     drop(child_stream);
 
@@ -660,7 +614,7 @@ fn regression_unix_live_child_blocks_reclamation_after_holder_exit() {
                 .map(|r| r.reclaimed_holders() == 1 || r.unresolved_holders() == 0)
                 .unwrap_or(false)
         }),
-        "reservation should reclaim once the surviving Unix child exits"
+        "reservation should reclaim once the reparented child exits"
     );
 
     // Repeat the two-fitting-requests control on the same gate to prove clean recovery.

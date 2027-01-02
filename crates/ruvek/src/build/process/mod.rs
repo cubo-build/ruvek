@@ -565,6 +565,22 @@ pub(super) struct CleanupReport {
     pub(super) proof: TerminationProof,
 }
 
+#[derive(Debug)]
+pub(crate) enum SupervisedRunError {
+    /// Process spawn itself failed; no child process was created.
+    SpawnFailed(io::Error),
+    /// A failure occurred after the child process had already been spawned.
+    PostSpawnFailed(io::Error),
+}
+
+impl SupervisedRunError {
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::SpawnFailed(error) | Self::PostSpawnFailed(error) => error,
+        }
+    }
+}
+
 /// Run `command` under process-tree supervision with bounded output and cancellation.
 ///
 /// # Errors
@@ -581,6 +597,26 @@ pub fn run_supervised(
         StreamDrainer::spawn,
         StreamDrainer::spawn,
         PlatformSupervisor::try_wait,
+    )
+}
+
+pub(crate) fn run_supervised_with_on_spawn<OnSpawn>(
+    command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+    on_spawn: OnSpawn,
+) -> Result<ProcessOutcome, SupervisedRunError>
+where
+    OnSpawn: FnOnce(u32) -> io::Result<()>,
+{
+    run_supervised_core(
+        command,
+        policy,
+        cancel,
+        StreamDrainer::spawn,
+        StreamDrainer::spawn,
+        PlatformSupervisor::try_wait,
+        on_spawn,
     )
 }
 
@@ -629,12 +665,12 @@ impl Drop for ArmedSupervisor {
 }
 
 fn run_supervised_with<OutSpawn, ErrSpawn, WaitFn>(
-    mut command: Command,
+    command: Command,
     policy: &ProcessPolicy,
     cancel: &CancellationToken,
-    mut spawn_stdout: OutSpawn,
-    mut spawn_stderr: ErrSpawn,
-    mut try_wait: WaitFn,
+    spawn_stdout: OutSpawn,
+    spawn_stderr: ErrSpawn,
+    try_wait: WaitFn,
 ) -> io::Result<ProcessOutcome>
 where
     OutSpawn:
@@ -642,6 +678,35 @@ where
     ErrSpawn:
         FnMut(std::process::ChildStderr, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
     WaitFn: FnMut(&mut PlatformSupervisor) -> io::Result<Option<ExitStatus>>,
+{
+    run_supervised_core(
+        command,
+        policy,
+        cancel,
+        spawn_stdout,
+        spawn_stderr,
+        try_wait,
+        |_| Ok(()),
+    )
+    .map_err(SupervisedRunError::into_io)
+}
+
+fn run_supervised_core<OutSpawn, ErrSpawn, WaitFn, OnSpawn>(
+    mut command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+    mut spawn_stdout: OutSpawn,
+    mut spawn_stderr: ErrSpawn,
+    mut try_wait: WaitFn,
+    on_spawn: OnSpawn,
+) -> Result<ProcessOutcome, SupervisedRunError>
+where
+    OutSpawn:
+        FnMut(std::process::ChildStdout, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
+    ErrSpawn:
+        FnMut(std::process::ChildStderr, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
+    WaitFn: FnMut(&mut PlatformSupervisor) -> io::Result<Option<ExitStatus>>,
+    OnSpawn: FnOnce(u32) -> io::Result<()>,
 {
     let mut state = ProcessStateMachine::new();
     let started_at = SystemTime::now();
@@ -667,11 +732,16 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut guard = ArmedSupervisor::new(
-        PlatformSupervisor::spawn(command, *policy)?,
-        policy.reap_grace(),
-    );
+    let supervisor =
+        PlatformSupervisor::spawn(command, *policy).map_err(SupervisedRunError::SpawnFailed)?;
+    let mut guard = ArmedSupervisor::new(supervisor, policy.reap_grace());
     let _ = state.apply(ProcessEvent::Start);
+
+    let child_pid = guard.supervisor_mut().child_mut().id();
+    if let Err(error) = on_spawn(child_pid) {
+        guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
+        return Err(SupervisedRunError::PostSpawnFailed(error));
+    }
 
     let started = Instant::now();
     let monitor = Arc::new(StreamMonitor::new(started));
@@ -687,7 +757,7 @@ where
         Ok(drainer) => drainer,
         Err(error) => {
             guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
-            return Err(error);
+            return Err(SupervisedRunError::PostSpawnFailed(error));
         }
     };
     let stderr_drainer = match guard
@@ -702,7 +772,7 @@ where
         Err(error) => {
             guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
             let _ = StreamDrainer::finish_pair(stdout_drainer, None, policy.reap_grace());
-            return Err(error);
+            return Err(SupervisedRunError::PostSpawnFailed(error));
         }
     };
 
@@ -717,7 +787,7 @@ where
                 guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
                 let _ =
                     StreamDrainer::finish_pair(stdout_drainer, stderr_drainer, policy.reap_grace());
-                return Err(error);
+                return Err(SupervisedRunError::PostSpawnFailed(error));
             }
         };
         if let Some(status) = polled {

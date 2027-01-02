@@ -6,12 +6,12 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{AdmissionGate, AdmissionGranularity, AdmissionRequest, Budget, Error};
-use crate::build::process::CancellationToken;
+use crate::build::process::{CancellationToken, ProcessPolicy};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -172,7 +172,7 @@ fn unlocked_holder_with_live_owner_pid_is_not_reclaimed() {
     fs::write(
         &meta,
         format!(
-            "version=1\nid=1\npid={}\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nreap_incomplete=0\n",
+            "version=1\nid=1\npid={}\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nlaunch_state=idle\nchild_pid=0\nchild_pgid=0\n",
             process::id(),
             64 * MIB
         ),
@@ -207,7 +207,7 @@ fn missing_lock_file_never_reclaims_holder() {
     fs::write(
         &meta,
         format!(
-            "version=1\nid=2\npid=999999\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nreap_incomplete=0\n",
+            "version=1\nid=2\npid=999999\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nlaunch_state=idle\nchild_pid=0\nchild_pgid=0\n",
             64 * MIB
         ),
     )
@@ -221,6 +221,99 @@ fn missing_lock_file_never_reclaims_holder() {
         gate.try_acquire(AdmissionRequest::new(1, 16 * MIB).unwrap())
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn spawning_holder_with_dead_owner_never_reclaims() {
+    let tmp = TempState::new("spawning-fail-closed");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(2, 64 * MIB, 0).unwrap();
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    let holders = gate.store.root().join("holders");
+    let meta = holders.join("00000000000000000003.meta");
+    let lock = holders.join("00000000000000000003.lock");
+    fs::write(
+        &meta,
+        format!(
+            "version=1\nid=3\npid=999999\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nlaunch_state=spawning\nchild_pid=0\nchild_pgid=0\n",
+            64 * MIB
+        ),
+    )
+    .unwrap();
+    fs::write(&lock, b"").unwrap();
+
+    let report = gate.reclaim_stale().unwrap();
+    assert_eq!(report.reclaimed_holders(), 0);
+    assert_eq!(report.unresolved_holders(), 1);
+    assert!(
+        meta.exists(),
+        "pending spawning holder cannot prove absence of spawn"
+    );
+}
+
+#[test]
+fn next_id_recovers_after_interrupted_write_and_cleans_temps() {
+    let tmp = TempState::new("next-id-recovery");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(4, 128 * MIB, 1).unwrap();
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    // Simulate an interrupted sequence update: empty next_id + stale temp file + existing holder 42.
+    let stale_tmp = gate.store.root().join(".next_id.999.1.tmp");
+    fs::write(&stale_tmp, b"42\n").unwrap();
+    fs::write(gate.store.root().join("next_id"), b"").unwrap();
+    let holders = gate.store.root().join("holders");
+    fs::write(
+        holders.join("00000000000000000042.meta"),
+        format!(
+            "version=1\nid=42\npid={}\npgid=0\ntree_isolated=0\ncpu=1\nmemory={}\nlaunch_state=idle\nchild_pid=0\nchild_pgid=0\n",
+            process::id(),
+            16 * MIB
+        ),
+    )
+    .unwrap();
+    fs::write(holders.join("00000000000000000042.lock"), b"").unwrap();
+
+    let req = AdmissionRequest::new(1, 16 * MIB).unwrap();
+    let res = gate.try_acquire(req).unwrap().expect("should allocate 43");
+    assert_eq!(res.id(), 43);
+    assert!(
+        !stale_tmp.exists(),
+        "stale next_id temp file should be cleaned"
+    );
+    assert_eq!(
+        fs::read_to_string(gate.store.root().join("next_id"))
+            .unwrap()
+            .trim(),
+        "43"
+    );
+    res.release().unwrap();
+}
+
+#[test]
+fn spawn_failure_proving_no_spawn_releases_reservation() {
+    let tmp = TempState::new("spawn-failed");
+    let budget = Budget::new(2, 64 * MIB, 0).unwrap();
+    let gate = AdmissionGate::open(tmp.path().join("state"), budget).unwrap();
+
+    let missing_bin = tmp.path().join("definitely-missing-ruvek-binary");
+    let cmd = Command::new(missing_bin);
+    let policy = ProcessPolicy::new().with_total_deadline(Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    let req = AdmissionRequest::new(2, 64 * MIB).unwrap();
+
+    assert!(matches!(
+        gate.run_supervised(req, cmd, &policy, &cancel),
+        Err(Error::Io { .. })
+    ));
+
+    let snap = gate.snapshot().unwrap();
+    assert_eq!(
+        snap.active_holders(),
+        0,
+        "proven absence of spawn must release the reservation"
     );
 }
 

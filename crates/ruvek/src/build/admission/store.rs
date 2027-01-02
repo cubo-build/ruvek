@@ -6,9 +6,9 @@
 //! Layout under `state_dir`:
 //! - `admission.lock` — exclusive turnstile lock serializing scan, admit, queue, and release
 //! - `budget.meta` — single shared budget enforced across all callers sharing `state_dir`
-//! - `next_id` — monotonic non-truncating `u64` sequence counter updated under `admission.lock`
+//! - `next_id` — monotonic non-truncating `u64` sequence counter updated atomically via temp+rename
 //! - `holders/<id>.lock` — exclusive OS file lock held by the live reservation owner
-//! - `holders/<id>.meta` — reservation metadata readable while `.lock` is held
+//! - `holders/<id>.meta` — reservation metadata (owner, launch state, linked child tree)
 //! - `queue/<key>.lock` — exclusive OS file lock held by a live waiting client
 //! - `queue/<key>.meta` — waiter metadata readable while `.lock` is held
 
@@ -16,6 +16,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Budget;
 use super::error::Error;
@@ -23,6 +24,45 @@ use super::ownership::{self, OwnerStatus};
 
 const MAX_META_BYTES: u64 = 4096;
 const META_VERSION: u32 = 1;
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Lifecycle state persisted on disk for an active holder reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchState {
+    /// Reservation acquired without spawning a supervised child.
+    Idle,
+    /// Pending child spawn; fails closed if the holder crashes before recording the child.
+    Spawning,
+    /// Supervised child spawned and linked via `child_pid` / `child_pgid`.
+    Running,
+    /// Supervision finished with incomplete proof, surviving descendants, or post-spawn failure.
+    Incomplete,
+}
+
+impl LaunchState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Spawning => "spawning",
+            Self::Running => "running",
+            Self::Incomplete => "incomplete",
+        }
+    }
+
+    fn parse(path: &Path, value: &str) -> Result<Self, Error> {
+        match value {
+            "idle" => Ok(Self::Idle),
+            "spawning" => Ok(Self::Spawning),
+            "running" => Ok(Self::Running),
+            "incomplete" => Ok(Self::Incomplete),
+            _ => Err(Error::CorruptState {
+                path: path.to_path_buf(),
+                reason: format!("unknown launch_state `{value}`"),
+            }),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HolderRecord {
@@ -32,7 +72,9 @@ pub(crate) struct HolderRecord {
     pub(crate) tree_isolated: bool,
     pub(crate) cpu_units: u32,
     pub(crate) memory_bytes: u64,
-    pub(crate) reap_incomplete: bool,
+    pub(crate) launch_state: LaunchState,
+    pub(crate) child_pid: u32,
+    pub(crate) child_pgid: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +117,6 @@ impl ScanResult {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Store {
-    #[cfg(test)]
     root: PathBuf,
     turnstile: PathBuf,
     budget_file: PathBuf,
@@ -98,7 +139,6 @@ impl Store {
         let _ = open_private_rw(&turnstile)?;
 
         let store = Self {
-            #[cfg(test)]
             root,
             turnstile,
             budget_file,
@@ -120,8 +160,9 @@ impl Store {
     }
 
     /// Scan all holders and waiters under the turnstile lock, reclaiming only
-    /// entries whose exclusive lock file exists and is unlocked, whose reap was
-    /// not marked incomplete, and whose owner process and tracked tree are dead.
+    /// entries whose lock file exists and is unlocked, whose launch state allows
+    /// recovery (`Idle` or `Running` with linked tree), and whose owner process
+    /// and tracked child tree are confirmed dead.
     pub(crate) fn scan_and_reclaim(&self, _turnstile: &File) -> Result<ScanResult, Error> {
         let mut result = ScanResult::default();
         self.scan_holders(&mut result)?;
@@ -147,7 +188,9 @@ impl Store {
             tree_isolated,
             cpu_units,
             memory_bytes,
-            reap_incomplete: false,
+            launch_state: LaunchState::Idle,
+            child_pid: 0,
+            child_pgid: 0,
         };
         let lock_path = self.holder_lock_path(id);
         let meta_path = self.holder_meta_path(id);
@@ -170,7 +213,7 @@ impl Store {
             }
         }
 
-        if let Err(error) = write_holder_meta(&meta_path, &record, true) {
+        if let Err(error) = write_holder_meta_atomic(&self.holders_dir, &meta_path, &record) {
             drop(lock_file);
             let _ = fs::remove_file(&lock_path);
             return Err(error);
@@ -178,15 +221,21 @@ impl Store {
         Ok((record, lock_file))
     }
 
-    /// Mark an active holder entry as having an incomplete reap so its capacity
-    /// stays reserved (fail-closed) even after the caller returns or drops.
-    pub(crate) fn mark_holder_incomplete(&self, id: u64) -> Result<(), Error> {
+    /// Atomically update a holder's launch state and linked child tree under `admission.lock`.
+    pub(crate) fn update_holder_launch_state(
+        &self,
+        id: u64,
+        launch_state: LaunchState,
+        child_pid: u32,
+        child_pgid: u32,
+    ) -> Result<(), Error> {
         let _turnstile = self.lock_turnstile()?;
         let meta_path = self.holder_meta_path(id);
         let mut record = read_holder_meta(&meta_path)?;
-        record.reap_incomplete = true;
-        write_holder_meta(&meta_path, &record, false)?;
-        Ok(())
+        record.launch_state = launch_state;
+        record.child_pid = child_pid;
+        record.child_pgid = child_pgid;
+        write_holder_meta_atomic(&self.holders_dir, &meta_path, &record)
     }
 
     /// Release a holder entry under the turnstile lock.
@@ -292,8 +341,13 @@ impl Store {
         }
     }
 
+    /// Allocate the next monotonic `u64` ID under `admission.lock`, updating
+    /// `next_id` atomically via temp+sync+rename and recovering cleanly if a
+    /// previous write was interrupted or left behind stale `.tmp` files.
     fn allocate_id(&self, _turnstile: &File) -> Result<u64, Error> {
-        let current = match fs::symlink_metadata(&self.sequence_file) {
+        cleanup_stale_temps(&self.root, ".next_id.")?;
+
+        let persisted = match fs::symlink_metadata(&self.sequence_file) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(Error::UnsafePath {
@@ -302,30 +356,65 @@ impl Store {
                     });
                 }
                 let text = read_bounded_utf8(&self.sequence_file)?;
-                text.trim()
-                    .parse::<u64>()
-                    .map_err(|_| Error::CorruptState {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    // Recover from an interrupted empty sequence file by falling back to the on-disk high-water mark.
+                    0
+                } else {
+                    trimmed.parse::<u64>().map_err(|_| Error::CorruptState {
                         path: self.sequence_file.clone(),
                         reason: "invalid sequence counter".to_owned(),
                     })?
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
             Err(source) => return Err(Error::io("inspect sequence counter", source)),
         };
 
-        let next = current.checked_add(1).ok_or_else(|| Error::CorruptState {
+        let existing_max = self.max_existing_sequence()?;
+        let base = persisted.max(existing_max);
+        let next = base.checked_add(1).ok_or_else(|| Error::CorruptState {
             path: self.sequence_file.clone(),
             reason: "sequence counter exhausted".to_owned(),
         })?;
 
-        let mut file = open_private_rw(&self.sequence_file)?;
-        file.set_len(0)
-            .map_err(|source| Error::io("truncate sequence counter", source))?;
-        file.write_all(format!("{next}\n").as_bytes())
-            .map_err(|source| Error::io("write sequence counter", source))?;
-        file.sync_data()
-            .map_err(|source| Error::io("sync sequence counter", source))?;
+        write_atomic_file(
+            &self.root,
+            &self.sequence_file,
+            ".next_id.",
+            format!("{next}\n").as_bytes(),
+        )?;
         Ok(next)
+    }
+
+    fn max_existing_sequence(&self) -> Result<u64, Error> {
+        let mut max_id = 0_u64;
+        for entry in fs::read_dir(&self.holders_dir)
+            .map_err(|source| Error::io("scan holders for sequence recovery", source))?
+        {
+            let entry = entry.map_err(|source| Error::io("read holder entry", source))?;
+            if let Some(stem) = entry.file_name().to_str().and_then(|name| {
+                name.strip_suffix(".meta")
+                    .or_else(|| name.strip_suffix(".lock"))
+            }) && let Ok(id) = stem.parse::<u64>()
+            {
+                max_id = max_id.max(id);
+            }
+        }
+        for entry in fs::read_dir(&self.queue_dir)
+            .map_err(|source| Error::io("scan queue for sequence recovery", source))?
+        {
+            let entry = entry.map_err(|source| Error::io("read queue entry", source))?;
+            if let Some(stem) = entry.file_name().to_str().and_then(|name| {
+                name.strip_suffix(".meta")
+                    .or_else(|| name.strip_suffix(".lock"))
+            }) && let Some((seq_str, _)) = stem.split_once('-')
+                && let Ok(seq) = seq_str.parse::<u64>()
+            {
+                max_id = max_id.max(seq);
+            }
+        }
+        Ok(max_id)
     }
 
     fn scan_holders(&self, result: &mut ScanResult) -> Result<(), Error> {
@@ -393,8 +482,18 @@ impl Store {
                     return Err(Error::io("probe holder lock", source));
                 }
                 Ok(()) => {
-                    // Never reclaim a reservation whose supervised reap was incomplete.
-                    if record.reap_incomplete {
+                    // Fail closed if a spawn was pending (unknown child) or reap was incomplete.
+                    if matches!(
+                        record.launch_state,
+                        LaunchState::Spawning | LaunchState::Incomplete
+                    ) {
+                        drop(lock_file);
+                        result.unresolved_holders += 1;
+                        result.active_holders.push(record);
+                        continue;
+                    }
+                    // A Running holder must carry a linked child_pid to prove tree cleanup.
+                    if record.launch_state == LaunchState::Running && record.child_pid == 0 {
                         drop(lock_file);
                         result.unresolved_holders += 1;
                         result.active_holders.push(record);
@@ -404,6 +503,8 @@ impl Store {
                         record.pid,
                         record.pgid,
                         record.tree_isolated,
+                        record.child_pid,
+                        record.child_pgid,
                     ) {
                         OwnerStatus::Dead => {
                             remove_if_exists(&meta_path)?;
@@ -521,6 +622,49 @@ impl Store {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
+}
+
+fn write_atomic_file(
+    dir: &Path,
+    target: &Path,
+    tmp_prefix: &str,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{tmp_prefix}{}.{nonce}.tmp", process::id()));
+    let mut file = create_private_new(&tmp_path)?;
+    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_data()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::io("write temporary admission state file", source));
+    }
+    drop(file);
+    if let Err(source) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::io("atomically replace admission state file", source));
+    }
+    Ok(())
+}
+
+fn cleanup_stale_temps(dir: &Path, prefix: &str) -> Result<(), Error> {
+    for entry in
+        fs::read_dir(dir).map_err(|source| Error::io("scan state dir for temp files", source))?
+    {
+        let entry = entry.map_err(|source| Error::io("read state dir entry", source))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|source| Error::io("inspect state dir entry", source))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && name.starts_with(prefix)
+            && name.ends_with(".tmp")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
 }
 
 fn reject_parent_traversal(path: &Path) -> Result<(), Error> {
@@ -680,29 +824,24 @@ fn read_budget_meta(path: &Path) -> Result<(u32, u64, usize), Error> {
     Ok((max_cpu, max_memory, max_queue))
 }
 
-fn write_holder_meta(path: &Path, record: &HolderRecord, create_new: bool) -> Result<(), Error> {
-    let mut file = if create_new {
-        create_private_new(path)?
-    } else {
-        open_private_rw(path)?
-    };
+fn write_holder_meta_atomic(
+    holders_dir: &Path,
+    meta_path: &Path,
+    record: &HolderRecord,
+) -> Result<(), Error> {
     let content = format!(
-        "version={META_VERSION}\nid={}\npid={}\npgid={}\ntree_isolated={}\ncpu={}\nmemory={}\nreap_incomplete={}\n",
+        "version={META_VERSION}\nid={}\npid={}\npgid={}\ntree_isolated={}\ncpu={}\nmemory={}\nlaunch_state={}\nchild_pid={}\nchild_pgid={}\n",
         record.id,
         record.pid,
         record.pgid,
         u8::from(record.tree_isolated),
         record.cpu_units,
         record.memory_bytes,
-        u8::from(record.reap_incomplete),
+        record.launch_state.as_str(),
+        record.child_pid,
+        record.child_pgid,
     );
-    file.set_len(0)
-        .map_err(|source| Error::io("truncate holder metadata", source))?;
-    file.write_all(content.as_bytes())
-        .map_err(|source| Error::io("write holder metadata", source))?;
-    file.sync_data()
-        .map_err(|source| Error::io("sync holder metadata", source))?;
-    Ok(())
+    write_atomic_file(holders_dir, meta_path, ".holder.", content.as_bytes())
 }
 
 fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
@@ -714,7 +853,9 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
     let mut tree_isolated = None;
     let mut cpu_units = None;
     let mut memory_bytes = None;
-    let mut reap_incomplete = None;
+    let mut launch_state = None;
+    let mut child_pid = None;
+    let mut child_pgid = None;
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -731,7 +872,9 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
             "tree_isolated" => tree_isolated = Some(parse_bool_flag(path, key, value)?),
             "cpu" => cpu_units = parse_field(path, key, value)?,
             "memory" => memory_bytes = parse_field(path, key, value)?,
-            "reap_incomplete" => reap_incomplete = Some(parse_bool_flag(path, key, value)?),
+            "launch_state" => launch_state = Some(LaunchState::parse(path, value)?),
+            "child_pid" => child_pid = parse_field(path, key, value)?,
+            "child_pgid" => child_pgid = parse_field(path, key, value)?,
             _ => {
                 return Err(Error::CorruptState {
                     path: path.to_path_buf(),
@@ -754,7 +897,9 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
         Some(tree_isolated),
         Some(cpu_units),
         Some(memory_bytes),
-        Some(reap_incomplete),
+        Some(launch_state),
+        Some(child_pid),
+        Some(child_pgid),
     ) = (
         id,
         pid,
@@ -762,7 +907,9 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
         tree_isolated,
         cpu_units,
         memory_bytes,
-        reap_incomplete,
+        launch_state,
+        child_pid,
+        child_pgid,
     )
     else {
         return Err(Error::CorruptState {
@@ -783,7 +930,9 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
         tree_isolated,
         cpu_units,
         memory_bytes,
-        reap_incomplete,
+        launch_state,
+        child_pid,
+        child_pgid,
     })
 }
 

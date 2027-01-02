@@ -18,9 +18,9 @@ use std::process::{Command, Stdio};
 /// [`OwnerStatus::Alive`] and [`OwnerStatus::Uncertain`] fail closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnerStatus {
-    /// Owner process or at least one tracked descendant is still alive.
+    /// Owner process or at least one tracked descendant/child group member is still alive.
     Alive,
-    /// Owner process and tracked process tree are confirmed dead/reaped.
+    /// Owner process and all tracked process trees are confirmed dead/reaped.
     Dead,
     /// Ownership or tree liveness could not be established safely.
     Uncertain,
@@ -48,21 +48,37 @@ pub(crate) fn check_owner(pid: u32) -> OwnerStatus {
     check_owner_platform(pid)
 }
 
-/// Verify that both the holder `pid` and any tracked process tree (children or
-/// isolated Unix process group members) are dead before permitting reclamation.
-pub(crate) fn check_owner_and_tree(pid: u32, pgid: u32, tree_isolated: bool) -> OwnerStatus {
+/// Verify that the holder `pid`, any tracked holder process group, and any
+/// linked supervised child (`child_pid` / `child_pgid` in its own separate
+/// process group, even if reparented to PID 1 on Unix) are all dead.
+pub(crate) fn check_owner_and_tree(
+    pid: u32,
+    pgid: u32,
+    tree_isolated: bool,
+    child_pid: u32,
+    child_pgid: u32,
+) -> OwnerStatus {
     match check_owner(pid) {
         OwnerStatus::Alive => return OwnerStatus::Alive,
         OwnerStatus::Uncertain => return OwnerStatus::Uncertain,
         OwnerStatus::Dead => {}
     }
+
+    if child_pid != 0 {
+        match check_owner(child_pid) {
+            OwnerStatus::Alive => return OwnerStatus::Alive,
+            OwnerStatus::Uncertain => return OwnerStatus::Uncertain,
+            OwnerStatus::Dead => {}
+        }
+    }
+
     #[cfg(unix)]
     {
-        check_unix_tree(pid, pgid, tree_isolated)
+        check_unix_tree(pid, pgid, tree_isolated, child_pid, child_pgid)
     }
     #[cfg(not(unix))]
     {
-        let _ = (pgid, tree_isolated);
+        let _ = (pgid, tree_isolated, child_pgid);
         OwnerStatus::Dead
     }
 }
@@ -102,47 +118,86 @@ fn check_owner_platform(pid: u32) -> OwnerStatus {
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 struct UnixProcEntry {
+    pid: u32,
     ppid: u32,
     pgid: u32,
     is_zombie: bool,
 }
 
 #[cfg(unix)]
-fn check_unix_tree(pid: u32, pgid: u32, tree_isolated: bool) -> OwnerStatus {
-    if tree_isolated && pgid > 1 {
-        let Ok(raw_pgid) = c_int::try_from(pgid) else {
-            return OwnerStatus::Uncertain;
-        };
-        // SAFETY: `kill(-pgid, 0)` probes whether any process remains in `pgid`
-        // without delivering a signal (`raw_pgid > 1`).
-        let rc = unsafe { kill(-raw_pgid, 0) };
-        if rc == 0 || io::Error::last_os_error().raw_os_error() == Some(EPERM) {
-            // Confirm whether any non-zombie member remains in this process group.
-            let Some(entries) = list_unix_processes() else {
-                return OwnerStatus::Uncertain;
-            };
-            if entries
-                .iter()
-                .any(|entry| !entry.is_zombie && (entry.pgid == pgid || entry.ppid == pid))
-            {
-                return OwnerStatus::Alive;
-            }
-            return OwnerStatus::Dead;
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(ESRCH) {
-            return OwnerStatus::Uncertain;
-        }
+fn probe_pgid_exists(pgid: u32) -> OwnerStatus {
+    if pgid <= 1 {
+        return OwnerStatus::Dead;
     }
+    let Ok(raw_pgid) = c_int::try_from(pgid) else {
+        return OwnerStatus::Uncertain;
+    };
+    // SAFETY: `kill(-pgid, 0)` probes whether any process remains in `pgid`
+    // without delivering a signal (`raw_pgid > 1`).
+    let rc = unsafe { kill(-raw_pgid, 0) };
+    if rc == 0 {
+        return OwnerStatus::Alive;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(ESRCH) => OwnerStatus::Dead,
+        Some(EPERM) => OwnerStatus::Alive,
+        _ => OwnerStatus::Uncertain,
+    }
+}
+
+#[cfg(unix)]
+fn check_unix_tree(
+    pid: u32,
+    pgid: u32,
+    tree_isolated: bool,
+    child_pid: u32,
+    child_pgid: u32,
+) -> OwnerStatus {
+    // Probe both the isolated holder PGID (if any) and the supervised child's
+    // distinct PGID (which survives even after the supervisor crashes and the
+    // child is reparented to PID 1).
+    let holder_pgid_active = if tree_isolated && pgid > 1 {
+        match probe_pgid_exists(pgid) {
+            OwnerStatus::Uncertain => return OwnerStatus::Uncertain,
+            OwnerStatus::Alive => true,
+            OwnerStatus::Dead => false,
+        }
+    } else {
+        false
+    };
+
+    let child_pgid_active = if child_pgid > 1 {
+        match probe_pgid_exists(child_pgid) {
+            OwnerStatus::Uncertain => return OwnerStatus::Uncertain,
+            OwnerStatus::Alive => true,
+            OwnerStatus::Dead => false,
+        }
+    } else {
+        false
+    };
 
     let Some(entries) = list_unix_processes() else {
         return OwnerStatus::Uncertain;
     };
-    if entries
-        .iter()
-        .any(|entry| !entry.is_zombie && entry.ppid == pid)
-    {
-        return OwnerStatus::Alive;
+
+    for entry in &entries {
+        if entry.is_zombie {
+            continue;
+        }
+        if entry.ppid == pid {
+            return OwnerStatus::Alive;
+        }
+        if holder_pgid_active && entry.pgid == pgid {
+            return OwnerStatus::Alive;
+        }
+        if child_pid != 0 && (entry.pid == child_pid || entry.ppid == child_pid) {
+            return OwnerStatus::Alive;
+        }
+        if child_pgid_active && entry.pgid == child_pgid {
+            return OwnerStatus::Alive;
+        }
     }
+
     OwnerStatus::Dead
 }
 
@@ -169,9 +224,9 @@ fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+        let Ok(pid) = name_str.parse::<u32>() else {
             continue;
-        }
+        };
         let Ok(stat) = fs::read(entry.path().join("stat")) else {
             continue;
         };
@@ -188,6 +243,7 @@ fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
             continue;
         };
         result.push(UnixProcEntry {
+            pid,
             ppid,
             pgid,
             is_zombie: state == "Z",
@@ -208,7 +264,6 @@ fn check_unix_run_state(pid: c_int) -> OwnerStatus {
             let stat = String::from_utf8_lossy(&out.stdout);
             let trimmed = stat.trim();
             if trimmed.is_empty() {
-                // Process may have exited between `kill(pid, 0)` and `ps`.
                 // SAFETY: `kill(pid, 0)` probes existence without delivering a signal.
                 let rc = unsafe { kill(pid, 0) };
                 if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
@@ -229,7 +284,7 @@ fn check_unix_run_state(pid: c_int) -> OwnerStatus {
 #[cfg(all(unix, not(target_os = "linux")))]
 fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
     let output = Command::new("/bin/ps")
-        .args(["-axo", "ppid=,pgid=,stat="])
+        .args(["-axo", "pid=,ppid=,pgid=,stat="])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -241,14 +296,20 @@ fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
     let mut result = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(ppid_s), Some(pgid_s), Some(stat)) = (parts.next(), parts.next(), parts.next())
+        let (Some(pid_s), Some(ppid_s), Some(pgid_s), Some(stat)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
-        let (Ok(ppid), Ok(pgid)) = (ppid_s.parse::<u32>(), pgid_s.parse::<u32>()) else {
+        let (Ok(pid), Ok(ppid), Ok(pgid)) = (
+            pid_s.parse::<u32>(),
+            ppid_s.parse::<u32>(),
+            pgid_s.parse::<u32>(),
+        ) else {
             continue;
         };
         result.push(UnixProcEntry {
+            pid,
             ppid,
             pgid,
             is_zombie: stat.starts_with('Z'),

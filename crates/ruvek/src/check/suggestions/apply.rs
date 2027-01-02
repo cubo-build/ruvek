@@ -361,6 +361,13 @@ struct FileFingerprint {
     ino: u64,
 }
 
+impl FileFingerprint {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn same_file_identity(self, other: Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
 fn fingerprint_from_metadata(
     meta: &fs::Metadata,
     rel_path: &Path,
@@ -535,6 +542,13 @@ pub(super) struct SwapHooks<AfterSync, BeforeCommit, BeforeRollback> {
     pub(super) before_rollback: BeforeRollback,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) struct CommitExchangeHooks<AfterCommitSwap, BeforeRollback, BeforeRollbackSwap> {
+    pub(super) after_commit_swap: AfterCommitSwap,
+    pub(super) before_rollback: BeforeRollback,
+    pub(super) before_rollback_swap: BeforeRollbackSwap,
+}
+
 struct PreparedSwap {
     _locked_target: File,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -604,7 +618,23 @@ where
 {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        atomic_replace_with_exchange(target, new_bytes, hooks, || {}, atomic_exchange_paths)
+        let SwapHooks {
+            after_temp_sync,
+            before_commit,
+            before_rollback,
+        } = hooks;
+        atomic_replace_with_exchange(
+            target,
+            new_bytes,
+            after_temp_sync,
+            before_commit,
+            CommitExchangeHooks {
+                after_commit_swap: || {},
+                before_rollback,
+                before_rollback_swap: || {},
+            },
+            atomic_exchange_paths,
+        )
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -621,11 +651,12 @@ where
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn atomic_replace_with_exchange<A, B, C, D, E>(
+pub(super) fn atomic_replace_with_exchange<A, B, C, D, F, E>(
     target: &SwapTarget<'_>,
     new_bytes: &[u8],
-    hooks: SwapHooks<A, B, C>,
-    before_rollback_swap: D,
+    after_temp_sync: A,
+    before_commit: B,
+    commit_hooks: CommitExchangeHooks<C, D, F>,
     exchange: E,
 ) -> Result<(), SuggestionError>
 where
@@ -633,15 +664,11 @@ where
     B: FnOnce(),
     C: FnOnce(),
     D: FnOnce(),
+    F: FnOnce(),
     E: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    let SwapHooks {
-        after_temp_sync,
-        before_commit,
-        before_rollback,
-    } = hooks;
     let prepared = prepare_locked_swap(target, new_bytes, after_temp_sync, before_commit)?;
-    prepared.commit_with_exchange(target, before_rollback, before_rollback_swap, exchange)
+    prepared.commit_with_exchange(target, commit_hooks, exchange)
 }
 
 fn prepare_locked_swap(
@@ -691,11 +718,19 @@ fn prepare_locked_swap(
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut tmp_opts = OpenOptions::new();
+        tmp_opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "macos")]
+            const O_NOFOLLOW: i32 = 0x0100;
+            #[cfg(target_os = "linux")]
+            const O_NOFOLLOW: i32 = 0x20000;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            tmp_opts.custom_flags(O_NOFOLLOW);
+        }
+        match tmp_opts.open(&candidate) {
             Ok(file) => break (file, candidate),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
@@ -710,17 +745,52 @@ fn prepare_locked_swap(
     let mut guard = TempFileGuard::new(tmp_path.clone());
     tmp_file
         .write_all(new_bytes)
-        .and_then(|()| tmp_file.sync_all())
         .and_then(|()| tmp_file.set_permissions(permissions))
+        .and_then(|()| tmp_file.sync_all())
         .map_err(|error| SuggestionError::Io {
             path: Some(tmp_path.clone()),
             message: format!("could not write temporary swap file: {error}"),
         })?;
+
+    // Verify synced temporary file bytes and on-disk fingerprint before binding ownership.
+    tmp_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| SuggestionError::Io {
+            path: Some(tmp_path.clone()),
+            message: format!("could not seek temporary swap file for verification: {error}"),
+        })?;
+    let mut synced_bytes = Vec::with_capacity(new_bytes.len());
+    tmp_file
+        .read_to_end(&mut synced_bytes)
+        .map_err(|error| SuggestionError::Io {
+            path: Some(tmp_path.clone()),
+            message: format!("could not read back temporary swap file: {error}"),
+        })?;
+    if sha256::digest(&synced_bytes) != *target.proposed_sha256 {
+        return Err(SuggestionError::Io {
+            path: Some(tmp_path.clone()),
+            message: "temporary swap file digest mismatch after sync".to_owned(),
+        });
+    }
+
     let proposed_meta = tmp_file.metadata().map_err(|error| SuggestionError::Io {
         path: Some(tmp_path.clone()),
         message: format!("could not inspect temporary swap file: {error}"),
     })?;
+    let proposed_lstat = fs::symlink_metadata(&tmp_path).map_err(|error| SuggestionError::Io {
+        path: Some(tmp_path.clone()),
+        message: format!("could not inspect temporary swap path on disk: {error}"),
+    })?;
     let proposed_fp = fingerprint_from_metadata(&proposed_meta, &tmp_path)?;
+    if proposed_lstat.file_type().is_symlink()
+        || !proposed_lstat.file_type().is_file()
+        || fingerprint_from_metadata(&proposed_lstat, &tmp_path)? != proposed_fp
+    {
+        return Err(SuggestionError::Io {
+            path: Some(tmp_path.clone()),
+            message: "temporary swap path changed during initialization".to_owned(),
+        });
+    }
     guard.bind_owned(proposed_fp);
     drop(tmp_file);
 
@@ -755,6 +825,20 @@ fn prepare_locked_swap(
 
     before_commit_hook();
 
+    // Re-verify our temporary swap file immediately before exchange so a tampered or replaced
+    // temp path can never be installed onto `target_abs`.
+    if !path_matches_fingerprint_and_digest(
+        &tmp_path,
+        target.rel_path,
+        proposed_fp,
+        target.proposed_sha256,
+    ) {
+        return Err(SuggestionError::Io {
+            path: Some(tmp_path),
+            message: "temporary swap file failed pre-commit verification".to_owned(),
+        });
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         Ok(PreparedSwap {
@@ -768,7 +852,6 @@ fn prepare_locked_swap(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = tmp_path;
         Ok(PreparedSwap {
             _locked_target: locked_target,
             _guard: guard,
@@ -778,15 +861,24 @@ fn prepare_locked_swap(
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl PreparedSwap {
-    fn commit_with_exchange(
+    fn commit_with_exchange<C, D, F>(
         mut self,
         target: &SwapTarget<'_>,
-        before_rollback_hook: impl FnOnce(),
-        before_rollback_swap_hook: impl FnOnce(),
+        commit_hooks: CommitExchangeHooks<C, D, F>,
         mut exchange: impl FnMut(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), SuggestionError> {
-        // Atomically exchange `tmp_path` and `target_abs`. After exchange, `tmp_path`
-        // points to the exact file displaced from `target_abs` at the commit instant.
+    ) -> Result<(), SuggestionError>
+    where
+        C: FnOnce(),
+        D: FnOnce(),
+        F: FnOnce(),
+    {
+        let CommitExchangeHooks {
+            after_commit_swap,
+            before_rollback,
+            before_rollback_swap,
+        } = commit_hooks;
+
+        // 1st swap: atomically exchange `tmp_path` and `target_abs`.
         exchange(&self.tmp_path, target.target_abs).map_err(|error| {
             if error.kind() == io::ErrorKind::Unsupported {
                 refuse_unsupported_atomic_exchange(target.rel_path, Some(&error))
@@ -800,6 +892,8 @@ impl PreparedSwap {
             }
         })?;
 
+        after_commit_swap();
+
         // Verify the displaced inode at `tmp_path` still matches `initial_fp` and
         // `expected_sha256`.
         let displaced_ok = verify_displaced_matches(
@@ -811,14 +905,86 @@ impl PreparedSwap {
         );
         match displaced_ok {
             Ok(()) => {
-                // Confirmed unchanged up to the exact commit instant; delete displaced old file.
+                // Verify the proposed file (`self.proposed_fp` and `proposed_sha256`) is
+                // effectively installed at `target_abs` before deleting the displaced original.
+                if !path_matches_fingerprint_and_digest(
+                    target.target_abs,
+                    target.rel_path,
+                    self.proposed_fp,
+                    target.proposed_sha256,
+                ) {
+                    let same_installed_inode = path_has_same_file_identity(
+                        target.target_abs,
+                        target.rel_path,
+                        self.proposed_fp,
+                    );
+                    if same_installed_inode {
+                        // Our installed temp inode failed verification; restore displaced original.
+                        if let Err(restore_err) = exchange(&self.tmp_path, target.target_abs) {
+                            self.guard.disarm();
+                            return Err(SuggestionError::Io {
+                                path: Some(target.rel_path.to_path_buf()),
+                                message: format!(
+                                    "installed proposal failed post-swap verification and rollback failed ({restore_err}); original preserved at {}",
+                                    self.tmp_path.display()
+                                ),
+                            });
+                        }
+                        if path_has_same_file_identity(
+                            &self.tmp_path,
+                            target.rel_path,
+                            self.proposed_fp,
+                        ) {
+                            let _ = fs::remove_file(&self.tmp_path);
+                            self.guard.disarm();
+                            return Err(SuggestionError::Io {
+                                path: Some(target.rel_path.to_path_buf()),
+                                message: "installed proposal failed post-swap verification; restored original source".to_owned(),
+                            });
+                        }
+                        // A concurrent edit raced into `target_abs` right before restore; 3rd swap
+                        // puts the concurrent edit back at `target_abs` while preserving original.
+                        self.guard.disarm();
+                        if let Err(third_err) = exchange(&self.tmp_path, target.target_abs) {
+                            return Err(SuggestionError::Io {
+                                path: Some(target.rel_path.to_path_buf()),
+                                message: format!(
+                                    "installed proposal verification failed and third-swap recovery failed ({third_err}); displaced edit preserved at {}",
+                                    self.tmp_path.display()
+                                ),
+                            });
+                        }
+                        return Err(SuggestionError::SourceChanged {
+                            path: target.rel_path.to_path_buf(),
+                            expected_sha256: sha256::to_hex(target.proposed_sha256),
+                            actual_sha256: format!(
+                                "concurrent-edit-during-restore-original-preserved-at-{}",
+                                self.tmp_path.display()
+                            ),
+                        });
+                    }
+
+                    // A foreign concurrent edit replaced `target_abs` immediately after commit:
+                    // keep the concurrent edit live and preserve displaced original at `tmp_path`.
+                    self.guard.disarm();
+                    return Err(SuggestionError::SourceChanged {
+                        path: target.rel_path.to_path_buf(),
+                        expected_sha256: sha256::to_hex(target.proposed_sha256),
+                        actual_sha256: format!(
+                            "replaced-after-commit-original-preserved-at-{}",
+                            self.tmp_path.display()
+                        ),
+                    });
+                }
+
+                // Confirmed: displaced file was original AND our verified proposal is installed.
                 let _ = fs::remove_file(&self.tmp_path);
                 self.guard.disarm();
                 Ok(())
             }
             Err(conflict_err) => {
                 // `tmp_path` holds a concurrent edit (`concurrent_1`), NEVER delete it blindly.
-                before_rollback_hook();
+                before_rollback();
 
                 // Check whether `target_abs` still holds our `proposed_fp`. If a second
                 // concurrent edit (`concurrent_2`) already replaced `target_abs`, keep
@@ -834,9 +1000,9 @@ impl PreparedSwap {
                     return Err(conflict_err);
                 }
 
-                before_rollback_swap_hook();
+                before_rollback_swap();
 
-                // Attempt to swap `concurrent_1` back onto `target_abs`.
+                // 2nd swap: attempt to swap `concurrent_1` back onto `target_abs`.
                 if let Err(rollback_err) = exchange(&self.tmp_path, target.target_abs) {
                     self.guard.disarm();
                     return Err(SuggestionError::Io {
@@ -851,16 +1017,25 @@ impl PreparedSwap {
                 // Verify what landed in `tmp_path` after the rollback exchange:
                 // - If it is our own `proposed_fp`, `TempFileGuard` safely removes it on drop.
                 // - If a second concurrent edit (`concurrent_2`) raced into `target_abs` right
-                //   before rollback, `tmp_path` now holds `concurrent_2`; swap it back to
-                //   `target_abs` and disarm `guard` so neither concurrent edit is deleted.
+                //   before rollback, `tmp_path` now holds `concurrent_2`; 3rd swap restores it
+                //   to `target_abs` and disarms `guard`, reporting the recoverable path if the
+                //   3rd swap itself fails.
                 if !path_matches_fingerprint_and_digest(
                     &self.tmp_path,
                     target.rel_path,
                     self.proposed_fp,
                     target.proposed_sha256,
                 ) {
-                    let _ = exchange(&self.tmp_path, target.target_abs);
                     self.guard.disarm();
+                    if let Err(recovery_err) = exchange(&self.tmp_path, target.target_abs) {
+                        return Err(SuggestionError::Io {
+                            path: Some(target.rel_path.to_path_buf()),
+                            message: format!(
+                                "concurrent edit detected during rollback and third-swap recovery failed ({recovery_err}); displaced edit preserved at {}",
+                                self.tmp_path.display()
+                            ),
+                        });
+                    }
                 }
                 Err(conflict_err)
             }
@@ -869,6 +1044,14 @@ impl PreparedSwap {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn path_has_same_file_identity(path: &Path, rel_path: &Path, expected_fp: FileFingerprint) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+        .and_then(|meta| fingerprint_from_metadata(&meta, rel_path).ok())
+        .is_some_and(|fp| fp.same_file_identity(expected_fp))
+}
+
 fn path_matches_fingerprint_and_digest(
     path: &Path,
     rel_path: &Path,

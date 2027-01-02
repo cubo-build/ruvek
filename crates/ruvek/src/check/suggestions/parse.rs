@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::apply::{
     apply_replacements, authorize_source_path, is_excluded_config_path,
@@ -42,9 +42,26 @@ struct RawSuggestionSpan {
     applicability: String,
 }
 
+/// Root-relative identity of a local `path+file://` Cargo package within the active
+/// workspace or disposable validation copy.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct LocalPackageOrigin {
+    rel_dir: PathBuf,
+    name: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct VerifiedRecordOrigin {
+    package_origin: Option<LocalPackageOrigin>,
+    manifest_rel_path: Option<PathBuf>,
+    has_positive_origin: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TargetKey {
-    package_key: Option<String>,
+    package_origin: Option<LocalPackageOrigin>,
+    manifest_rel_path: Option<PathBuf>,
     name: String,
     kinds: Vec<String>,
 }
@@ -153,14 +170,19 @@ pub(super) fn parse_suggestion_stream(
         records.push(record_result.map_err(SuggestionError::MalformedDiagnostic)?);
     }
 
-    // Pass 1: collect compiler-artifact metadata (features + compilation profile) per target.
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+
+    // Pass 1: collect compiler-artifact metadata (features + compilation profile) only for
+    // local workspace artifacts proven to originate inside `root`.
     let mut artifacts: BTreeMap<TargetKey, ObservedArtifact> = BTreeMap::new();
     let mut saw_build_finished = false;
     for record in &records {
         match record.get("reason").and_then(Json::text) {
             Some("build-finished") => saw_build_finished = true,
             Some("compiler-artifact") => {
-                if let Some((key, feats, profile)) = extract_artifact_info(record) {
+                if let Some((key, feats, profile)) =
+                    extract_local_artifact_info(record, root, &canonical_root)
+                {
                     let entry = artifacts.entry(key).or_default();
                     if let Some(feats) = feats {
                         entry.features = Some(feats);
@@ -219,7 +241,20 @@ pub(super) fn parse_suggestion_stream(
             .unwrap_or_default()
             .to_owned();
 
-        let target = extract_target(record, &artifacts);
+        let record_origin = match verify_record_origin_within_root(record, root, &canonical_root) {
+            Ok(origin) => origin,
+            Err(reason) => {
+                let path = first_group_path(&groups).unwrap_or_else(|| PathBuf::from("<external>"));
+                rejected.push(RejectedSuggestion {
+                    rule: Some(rule),
+                    path: Some(path.clone()),
+                    reason: SuggestionError::UnauthorizedSource { path, reason },
+                });
+                continue;
+            }
+        };
+
+        let target = extract_target(record, &record_origin, &artifacts);
 
         if groups.len() > 1 {
             rejected.push(RejectedSuggestion {
@@ -275,18 +310,227 @@ pub(super) fn parse_suggestion_stream(
     })
 }
 
-/// Normalize a Cargo `package_id` to its path-independent package suffix (`name@version`)
-/// so staged copies in a different directory match the original package identity.
-fn normalize_package_key(package_id: &str) -> String {
-    if let Some((_, suffix)) = package_id.rsplit_once('#')
-        && !suffix.is_empty()
-    {
-        return suffix.to_owned();
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
-    package_id.to_owned()
 }
 
-fn extract_target_key(record: &Json) -> Option<TargetKey> {
+fn percent_decode_url_path(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let Some(&hi_b) = bytes.get(idx + 1) else {
+                return Err(format!("malformed percent-encoding in `{raw}`"));
+            };
+            let Some(&lo_b) = bytes.get(idx + 2) else {
+                return Err(format!("malformed percent-encoding in `{raw}`"));
+            };
+            let (Some(hi), Some(lo)) = (hex_nibble(hi_b), hex_nibble(lo_b)) else {
+                return Err(format!("invalid hex escape in `{raw}`"));
+            };
+            let value = (hi << 4) | lo;
+            if value == 0 {
+                return Err("NUL byte in package URL path".to_owned());
+            }
+            decoded.push(value);
+            idx += 3;
+        } else {
+            decoded.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| format!("non-UTF-8 package URL path `{raw}`"))
+}
+
+fn normalize_contained_rel_path(
+    raw_path: &str,
+    root: &Path,
+    canonical_root: &Path,
+) -> Result<PathBuf, String> {
+    let raw = Path::new(raw_path);
+    if !raw.is_absolute() && !raw.has_root() {
+        return Err(format!(
+            "artifact origin path `{raw_path}` must be an absolute path inside `{}`",
+            root.display()
+        ));
+    }
+    let rel = normalize_path_with_roots(raw_path, &[canonical_root], root);
+    if rel.is_absolute()
+        || rel.has_root()
+        || rel.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "artifact origin `{raw_path}` lies outside `{}`",
+            root.display()
+        ));
+    }
+    if rel != Path::new(".") {
+        let joined = canonical_root.join(&rel);
+        if let Ok(lstat) = fs::symlink_metadata(&joined) {
+            if lstat.file_type().is_symlink() {
+                return Err(format!(
+                    "artifact origin `{raw_path}` traverses a symbolic link"
+                ));
+            }
+            if let Ok(canonical_item) = fs::canonicalize(&joined)
+                && !canonical_item.starts_with(canonical_root)
+            {
+                return Err(format!(
+                    "artifact origin `{raw_path}` resolves outside `{}`",
+                    root.display()
+                ));
+            }
+        }
+    }
+    Ok(rel)
+}
+
+/// Parse and verify a Cargo `package_id` against `(root, canonical_root)`, refusing
+/// external registries, git dependencies, and `path+file://` packages outside `root`.
+fn parse_local_package_origin(
+    package_id: &str,
+    root: &Path,
+    canonical_root: &Path,
+) -> Result<LocalPackageOrigin, String> {
+    let (raw_url_tail, name, version) = if let Some(rest) = package_id.strip_prefix("path+file://")
+    {
+        let (url_path, fragment) = match rest.rsplit_once('#') {
+            Some((left, right)) => (left, Some(right)),
+            None => (rest, None),
+        };
+        let (pkg_name, pkg_ver) = match fragment {
+            Some(frag) if !frag.is_empty() => {
+                if let Some((n, v)) = frag.split_once('@') {
+                    (
+                        (!n.is_empty()).then(|| n.to_owned()),
+                        (!v.is_empty()).then(|| v.to_owned()),
+                    )
+                } else {
+                    (None, Some(frag.to_owned()))
+                }
+            }
+            _ => (None, None),
+        };
+        (url_path, pkg_name, pkg_ver)
+    } else if let Some((prefix, rest)) = package_id.split_once(" (path+file://")
+        && let Some(url_path) = rest.strip_suffix(')')
+    {
+        let mut parts = prefix.split_whitespace();
+        let pkg_name = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        let pkg_ver = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        (url_path, pkg_name, pkg_ver)
+    } else {
+        return Err(format!(
+            "package `{package_id}` is not a local `path+file://` workspace package"
+        ));
+    };
+
+    let without_host = raw_url_tail
+        .strip_prefix("localhost")
+        .filter(|tail| tail.starts_with('/'))
+        .unwrap_or(raw_url_tail);
+    let decoded = percent_decode_url_path(without_host)?;
+
+    #[cfg(windows)]
+    let os_path = {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes.len() == 3 || bytes[3] == b'/')
+        {
+            decoded[1..].to_owned()
+        } else {
+            decoded
+        }
+    };
+    #[cfg(not(windows))]
+    let os_path = decoded;
+
+    let rel_dir = normalize_contained_rel_path(&os_path, root, canonical_root)?;
+    let inferred_name = name.or_else(|| {
+        Path::new(&os_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    Ok(LocalPackageOrigin {
+        rel_dir,
+        name: inferred_name,
+        version,
+    })
+}
+
+fn verify_record_origin_within_root(
+    record: &Json,
+    root: &Path,
+    canonical_root: &Path,
+) -> Result<VerifiedRecordOrigin, String> {
+    let mut has_positive_origin = false;
+    let package_origin = match record.get("package_id").and_then(Json::text) {
+        Some(pkg_id) if !pkg_id.is_empty() => {
+            has_positive_origin = true;
+            Some(parse_local_package_origin(pkg_id, root, canonical_root)?)
+        }
+        _ => None,
+    };
+
+    let manifest_rel_path = match record.get("manifest_path").and_then(Json::text) {
+        Some(raw_manifest) if !raw_manifest.is_empty() => {
+            has_positive_origin = true;
+            let rel_manifest = normalize_contained_rel_path(raw_manifest, root, canonical_root)?;
+            if rel_manifest.file_name().and_then(|s| s.to_str()) != Some("Cargo.toml") {
+                return Err(format!(
+                    "`manifest_path` `{raw_manifest}` is not a `Cargo.toml` file"
+                ));
+            }
+            let manifest_dir = match rel_manifest.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            if let Some(ref pkg) = package_origin
+                && pkg.rel_dir != manifest_dir
+            {
+                return Err(format!(
+                    "`manifest_path` directory `{}` disagrees with `package_id` directory `{}`",
+                    manifest_dir.display(),
+                    pkg.rel_dir.display()
+                ));
+            }
+            Some(rel_manifest)
+        }
+        _ => None,
+    };
+
+    if let Some(raw_src) = record.at(&["target", "src_path"]).and_then(Json::text)
+        && !raw_src.is_empty()
+    {
+        has_positive_origin = true;
+        let _ = normalize_contained_rel_path(raw_src, root, canonical_root)?;
+    }
+
+    Ok(VerifiedRecordOrigin {
+        package_origin,
+        manifest_rel_path,
+        has_positive_origin,
+    })
+}
+
+fn extract_target_key(record: &Json, origin: &VerifiedRecordOrigin) -> Option<TargetKey> {
     let target = record.get("target")?;
     let name = target
         .get("name")
@@ -304,13 +548,9 @@ fn extract_target_key(record: &Json) -> Option<TargetKey> {
     if kinds.is_empty() {
         return None;
     }
-    let package_key = record
-        .get("package_id")
-        .and_then(Json::text)
-        .filter(|value| !value.is_empty())
-        .map(normalize_package_key);
     Some(TargetKey {
-        package_key,
+        package_origin: origin.package_origin.clone(),
+        manifest_rel_path: origin.manifest_rel_path.clone(),
         name,
         kinds,
     })
@@ -337,14 +577,20 @@ fn extract_profile(record: &Json) -> Option<CompilationProfile> {
     })
 }
 
-fn extract_artifact_info(
+fn extract_local_artifact_info(
     record: &Json,
+    root: &Path,
+    canonical_root: &Path,
 ) -> Option<(
     TargetKey,
     Option<BTreeSet<String>>,
     Option<CompilationProfile>,
 )> {
-    let key = extract_target_key(record)?;
+    let origin = verify_record_origin_within_root(record, root, canonical_root).ok()?;
+    if !origin.has_positive_origin {
+        return None;
+    }
+    let key = extract_target_key(record, &origin)?;
     let features = record.get("features").map(|val| {
         val.items()
             .iter()
@@ -356,14 +602,41 @@ fn extract_artifact_info(
     Some((key, features, profile))
 }
 
+fn find_observed_artifact<'a>(
+    key: &TargetKey,
+    artifacts: &'a BTreeMap<TargetKey, ObservedArtifact>,
+) -> Option<&'a ObservedArtifact> {
+    if let Some(exact) = artifacts.get(key) {
+        return Some(exact);
+    }
+    artifacts
+        .iter()
+        .find(|(cand_key, _)| {
+            cand_key.name == key.name
+                && cand_key.kinds == key.kinds
+                && match (&key.package_origin, &cand_key.package_origin) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                }
+                && match (&key.manifest_rel_path, &cand_key.manifest_rel_path) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, _) | (_, None) => true,
+                }
+        })
+        .map(|(_, obs)| obs)
+}
+
 fn extract_target(
     record: &Json,
+    origin: &VerifiedRecordOrigin,
     artifacts: &BTreeMap<TargetKey, ObservedArtifact>,
 ) -> Option<SuggestionTarget> {
-    let key = extract_target_key(record)?;
-    let observed = artifacts.get(&key);
+    let key = extract_target_key(record, origin)?;
+    let observed = find_observed_artifact(&key, artifacts);
     Some(SuggestionTarget {
-        package_key: key.package_key,
+        package_origin: key.package_origin,
+        manifest_rel_path: key.manifest_rel_path,
         name: key.name,
         kinds: key.kinds,
         features: observed.and_then(|item| item.features.clone()),
@@ -730,7 +1003,7 @@ pub(super) fn verify_validation_output(
     let edited_lines = edited_line_range(candidate, proposed_source);
     let canonical_stage = fs::canonicalize(stage_root).unwrap_or_else(|_| stage_root.to_path_buf());
     let mut finished = None;
-    let mut matched_target_base = candidate.target.is_none();
+    let mut matched_target_base = false;
     let mut matched_profiles: BTreeSet<CompilationProfile> = BTreeSet::new();
 
     for record_result in json_lines(output.stdout.lines()) {
@@ -745,27 +1018,42 @@ pub(super) fn verify_validation_output(
                 });
             }
             Some("compiler-artifact") => {
-                if let (Some(expected), Some((actual_key, actual_feats, actual_profile))) =
-                    (&candidate.target, extract_artifact_info(&record))
-                {
-                    let pkg_matches = match (&expected.package_key, &actual_key.package_key) {
-                        (Some(exp), Some(act)) => exp == act,
-                        (None, _) => true,
-                        (Some(_), None) => false,
-                    };
-                    let target_matches = pkg_matches
-                        && actual_key.name == expected.name
-                        && actual_key.kinds == expected.kinds;
-                    let features_match = match (&expected.features, &actual_feats) {
-                        (Some(exp), Some(act)) => exp == act,
-                        (None, _) => true,
-                        (Some(_), None) => false,
-                    };
-                    if target_matches && features_match {
-                        matched_target_base = true;
-                        if let Some(profile) = actual_profile {
-                            matched_profiles.insert(profile);
+                let Some((actual_key, actual_feats, actual_profile)) =
+                    extract_local_artifact_info(&record, stage_root, &canonical_stage)
+                else {
+                    continue;
+                };
+                match &candidate.target {
+                    Some(expected) => {
+                        let pkg_matches =
+                            match (&expected.package_origin, &actual_key.package_origin) {
+                                (Some(exp), Some(act)) => exp == act,
+                                (None, _) => true,
+                                (Some(_), None) => false,
+                            };
+                        let manifest_matches =
+                            match (&expected.manifest_rel_path, &actual_key.manifest_rel_path) {
+                                (Some(exp), Some(act)) => exp == act,
+                                (None, _) | (_, None) => true,
+                            };
+                        let target_matches = pkg_matches
+                            && manifest_matches
+                            && actual_key.name == expected.name
+                            && actual_key.kinds == expected.kinds;
+                        let features_match = match (&expected.features, &actual_feats) {
+                            (Some(exp), Some(act)) => exp == act,
+                            (None, _) => true,
+                            (Some(_), None) => false,
+                        };
+                        if target_matches && features_match {
+                            matched_target_base = true;
+                            if let Some(profile) = actual_profile {
+                                matched_profiles.insert(profile);
+                            }
                         }
+                    }
+                    None => {
+                        matched_target_base = true;
                     }
                 }
             }
@@ -851,12 +1139,16 @@ pub(super) fn verify_validation_output(
                 if !matched_target_base || !profiles_ok {
                     return Err(SuggestionError::ValidationFailed {
                         reason: format!(
-                            "staged validation did not compile originating target `{}` ({}) with matching features, cfg(test), and compilation profile (dev/release/debug_assertions)",
+                            "staged validation did not compile originating target `{}` ({}) from staged copy with matching package origin, features, cfg(test), and compilation profile",
                             expected.name,
                             expected.kinds.join("+")
                         ),
                     });
                 }
+            } else if !matched_target_base {
+                return Err(SuggestionError::ValidationFailed {
+                    reason: "staged validation did not emit any local compiler-artifact originating inside the disposable staging copy".to_owned(),
+                });
             }
             Ok(())
         }

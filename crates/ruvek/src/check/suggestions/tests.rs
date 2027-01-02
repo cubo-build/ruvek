@@ -90,6 +90,38 @@ fn build_finished_ok() -> ToolOutput {
     }
 }
 
+fn package_id_for(dir: &Path, spec: &str) -> String {
+    let raw = dir.to_string_lossy();
+    let unverbatim = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut encoded = String::with_capacity(unverbatim.len() + 16);
+    for ch in unverbatim.chars() {
+        match ch {
+            '\\' => encoded.push('/'),
+            ' ' => encoded.push_str("%20"),
+            '%' => encoded.push_str("%25"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    let prefix = if encoded.starts_with('/') {
+        "path+file://"
+    } else {
+        "path+file:///"
+    };
+    format!("{prefix}{encoded}#{spec}")
+}
+
+fn staged_artifact_ok(stage_dir: &Path) -> ToolOutput {
+    let pkg_id = package_id_for(stage_dir, "sample@0.1.0");
+    ToolOutput {
+        status: Some(0),
+        stdout: format!(
+            "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}}}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+        ),
+        stderr: String::new(),
+    }
+}
+
 fn line_col(source: &str, byte_offset: usize) -> (usize, usize) {
     let clamped = byte_offset.min(source.len());
     let prefix = &source[..clamped];
@@ -325,9 +357,9 @@ fn refuses_changed_source_before_preview_and_during_validation_toctou() {
     // TOCTOU: mutate live source while staged validation is running.
     let live_path = project.path().join("src/lib.rs");
     let mutated = "pub fn demo() -> i32 {\n    let mut x = 2;\n    x\n}\n";
-    let runner = runner(|_dir, _program, _args| {
+    let runner = runner(|dir, _program, _args| {
         fs::write(&live_path, mutated).unwrap();
-        Ok(build_finished_ok())
+        Ok(staged_artifact_ok(dir))
     });
     let error = apply_selected_with_runner(
         project.path(),
@@ -388,7 +420,7 @@ fn refuses_when_validation_is_interrupted_and_cleans_up_staging() {
     assert!(!stage_path.exists(), "staging directory must be cleaned up");
 
     // Clean retry succeeds on platforms with verified atomic exchange; fails closed on others.
-    let ok_runner = runner(|_dir, _program, _args| Ok(build_finished_ok()));
+    let ok_runner = runner(|dir, _program, _args| Ok(staged_artifact_ok(dir)));
     let result = apply_selected_with_runner(
         project.path(),
         &catalog,
@@ -598,14 +630,10 @@ fn rejects_clippy_downgrade_to_check_and_requires_originating_target_artifact() 
 
     // Inverse control: validation runs `cargo clippy ... --lib` and emits originating artifact.
     let observed_args = RefCell::new(Vec::<String>::new());
-    let valid_runner = runner(|_, program, args| {
+    let valid_runner = runner(|stage_dir, program, args| {
         assert_eq!(program, "cargo");
         *observed_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
-        Ok(ToolOutput {
-            status: Some(0),
-            stdout: "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]}}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
-            stderr: String::new(),
-        })
+        Ok(staged_artifact_ok(stage_dir))
     });
     let result = apply_selected_with_runner(
         project.path(),
@@ -762,17 +790,18 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let err_d = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            apply::SwapHooks {
-                after_temp_sync: || {},
-                before_commit: || {
-                    fs::write(&other_tmp_b3, concurrent_b).unwrap();
-                    fs::rename(&other_tmp_b3, &abs_path).unwrap();
-                },
-                before_rollback: || {},
-            },
+            || {},
             || {
-                fs::write(&other_tmp_d, concurrent_d).unwrap();
-                fs::rename(&other_tmp_d, &abs_path).unwrap();
+                fs::write(&other_tmp_b3, concurrent_b).unwrap();
+                fs::rename(&other_tmp_b3, &abs_path).unwrap();
+            },
+            apply::CommitExchangeHooks {
+                after_commit_swap: || {},
+                before_rollback: || {},
+                before_rollback_swap: || {
+                    fs::write(&other_tmp_d, concurrent_d).unwrap();
+                    fs::rename(&other_tmp_d, &abs_path).unwrap();
+                },
             },
             apply::atomic_exchange_paths,
         )
@@ -791,23 +820,24 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         );
         fs::remove_file(preserved_after_race[0].path()).unwrap();
 
-        // Negative 5: rollback exchange fails after displacing `concurrent_b` -> disarms guard
-        // so `concurrent_b` is never deleted on Drop.
+        // Negative 5: rollback exchange (2nd swap) fails after displacing `concurrent_b` ->
+        // disarms guard so `concurrent_b` is never deleted on Drop and reports recoverable path.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b4 = project.path().join("src/.concurrent-b4.tmp");
         let mut exchange_calls = 0usize;
         let rollback_fail_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            apply::SwapHooks {
-                after_temp_sync: || {},
-                before_commit: || {
-                    fs::write(&other_tmp_b4, concurrent_b).unwrap();
-                    fs::rename(&other_tmp_b4, &abs_path).unwrap();
-                },
-                before_rollback: || {},
-            },
             || {},
+            || {
+                fs::write(&other_tmp_b4, concurrent_b).unwrap();
+                fs::rename(&other_tmp_b4, &abs_path).unwrap();
+            },
+            apply::CommitExchangeHooks {
+                after_commit_swap: || {},
+                before_rollback: || {},
+                before_rollback_swap: || {},
+            },
             |from, to| {
                 exchange_calls += 1;
                 if exchange_calls == 1 {
@@ -821,24 +851,181 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         assert!(matches!(rollback_fail_err, SuggestionError::Io { .. }));
         let preserved_on_fail = count_suggest_temps();
         assert_eq!(preserved_on_fail.len(), 1);
+        assert!(
+            rollback_fail_err
+                .to_string()
+                .contains(&preserved_on_fail[0].path().to_string_lossy().into_owned()),
+            "rollback failure must report recoverable path: {rollback_fail_err}"
+        );
         assert_eq!(
             fs::read_to_string(preserved_on_fail[0].path()).unwrap(),
             concurrent_b
         );
         fs::remove_file(preserved_on_fail[0].path()).unwrap();
 
-        // Negative 6: filesystem/OS without atomic exchange support (`ErrorKind::Unsupported`)
+        // Negative 6: third-swap recovery failure (`exchange_calls == 3`) after a second
+        // concurrent edit (`concurrent_d`) raced into `target_abs` right before rollback ->
+        // preserves `concurrent_b` at `target_abs`, preserves `concurrent_d` at `tmp_path`,
+        // and reports the recoverable `tmp_path` in `SuggestionError::Io`.
+        fs::write(&abs_path, original).unwrap();
+        let other_tmp_b5 = project.path().join("src/.concurrent-b5.tmp");
+        let other_tmp_d2 = project.path().join("src/.concurrent-d2.tmp");
+        let mut third_swap_calls = 0usize;
+        let third_swap_err = apply::atomic_replace_with_exchange(
+            &swap_target,
+            proposed.as_bytes(),
+            || {},
+            || {
+                fs::write(&other_tmp_b5, concurrent_b).unwrap();
+                fs::rename(&other_tmp_b5, &abs_path).unwrap();
+            },
+            apply::CommitExchangeHooks {
+                after_commit_swap: || {},
+                before_rollback: || {},
+                before_rollback_swap: || {
+                    fs::write(&other_tmp_d2, concurrent_d).unwrap();
+                    fs::rename(&other_tmp_d2, &abs_path).unwrap();
+                },
+            },
+            |from, to| {
+                third_swap_calls += 1;
+                if third_swap_calls <= 2 {
+                    apply::atomic_exchange_paths(from, to)
+                } else {
+                    Err(io::Error::other("simulated third-swap failure"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(third_swap_calls, 3);
+        assert!(matches!(third_swap_err, SuggestionError::Io { .. }));
+        assert_eq!(project.read_lib(), concurrent_b);
+        let preserved_third = count_suggest_temps();
+        assert_eq!(preserved_third.len(), 1);
+        let recoverable_third_path = preserved_third[0].path();
+        assert!(
+            third_swap_err
+                .to_string()
+                .contains(&recoverable_third_path.to_string_lossy().into_owned()),
+            "third-swap failure must report recoverable path: {third_swap_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&recoverable_third_path).unwrap(),
+            concurrent_d
+        );
+        fs::remove_file(recoverable_third_path).unwrap();
+
+        // Negative 7: post-swap verification of the effectively installed proposal catches
+        // in-place corruption of the installed temp inode (`after_commit_swap`), restores the
+        // displaced original back to `target_abs`, and cleans up the corrupted temp inode.
+        fs::write(&abs_path, original).unwrap();
+        let corrupt_installed_err = apply::atomic_replace_with_exchange(
+            &swap_target,
+            proposed.as_bytes(),
+            || {},
+            || {},
+            apply::CommitExchangeHooks {
+                after_commit_swap: || {
+                    let mut f = fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&abs_path)
+                        .unwrap();
+                    io::Write::write_all(&mut f, b"corrupted installed bytes\n").unwrap();
+                },
+                before_rollback: || {},
+                before_rollback_swap: || {},
+            },
+            apply::atomic_exchange_paths,
+        )
+        .unwrap_err();
+        assert!(matches!(corrupt_installed_err, SuggestionError::Io { .. }));
+        assert_eq!(
+            project.read_lib(),
+            original,
+            "original source must be restored when installed proposal fails post-swap verification"
+        );
+        assert!(count_suggest_temps().is_empty());
+
+        // Negative 8: post-swap verification catches a concurrent atomic rename arriving
+        // immediately after commit exchange (`after_commit_swap`), keeping the new concurrent
+        // edit live at `target_abs` and preserving `original` at the reported temp path.
+        fs::write(&abs_path, original).unwrap();
+        let other_tmp_post = project.path().join("src/.concurrent-post.tmp");
+        let post_swap_race_err = apply::atomic_replace_with_exchange(
+            &swap_target,
+            proposed.as_bytes(),
+            || {},
+            || {},
+            apply::CommitExchangeHooks {
+                after_commit_swap: || {
+                    fs::write(&other_tmp_post, concurrent_c).unwrap();
+                    fs::rename(&other_tmp_post, &abs_path).unwrap();
+                },
+                before_rollback: || {},
+                before_rollback_swap: || {},
+            },
+            apply::atomic_exchange_paths,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            post_swap_race_err,
+            SuggestionError::SourceChanged { .. }
+        ));
+        assert_eq!(project.read_lib(), concurrent_c);
+        let preserved_orig = count_suggest_temps();
+        assert_eq!(preserved_orig.len(), 1);
+        assert!(
+            post_swap_race_err
+                .to_string()
+                .contains(&preserved_orig[0].path().to_string_lossy().into_owned()),
+            "post-swap replacement must report preserved original path: {post_swap_race_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(preserved_orig[0].path()).unwrap(),
+            original
+        );
+        fs::remove_file(preserved_orig[0].path()).unwrap();
+
+        // Negative 9: pre-commit tampering with `.ruvek-suggest-*.tmp` before exchange is caught
+        // before `target_abs` is touched.
+        fs::write(&abs_path, original).unwrap();
+        let tamper_pre_err = apply::atomic_replace_with_exchange(
+            &swap_target,
+            proposed.as_bytes(),
+            || {},
+            || {
+                for entry in count_suggest_temps() {
+                    fs::write(entry.path(), "tampered temp before commit\n").unwrap();
+                }
+            },
+            apply::CommitExchangeHooks {
+                after_commit_swap: || {},
+                before_rollback: || {},
+                before_rollback_swap: || {},
+            },
+            apply::atomic_exchange_paths,
+        )
+        .unwrap_err();
+        assert!(matches!(tamper_pre_err, SuggestionError::Io { .. }));
+        assert_eq!(project.read_lib(), original);
+        for entry in count_suggest_temps() {
+            fs::remove_file(entry.path()).unwrap();
+        }
+
+        // Negative 10: filesystem/OS without atomic exchange support (`ErrorKind::Unsupported`)
         // fails closed, preserves original source bytes, and cleans up owned temp file on Drop.
         fs::write(&abs_path, original).unwrap();
         let unsupported_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            apply::SwapHooks {
-                after_temp_sync: || {},
-                before_commit: || {},
-                before_rollback: || {},
-            },
             || {},
+            || {},
+            apply::CommitExchangeHooks {
+                after_commit_swap: || {},
+                before_rollback: || {},
+                before_rollback_swap: || {},
+            },
             |_from, _to| Err(io::Error::from(io::ErrorKind::Unsupported)),
         )
         .unwrap_err();
@@ -910,15 +1097,17 @@ fn captures_and_enforces_release_profile_and_debug_assertions() {
     let (ls, cs) = line_col(source, start);
     let (le, ce) = line_col(source, end);
 
+    let orig_pkg_id = package_id_for(project.path(), "sample@0.1.0");
     let capture_stdout = format!(
         concat!(
-            r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+            r#"{{"reason":"compiler-message","package_id":"{pkg_id}","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
             "\n",
-            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"3","debug_assertions":false,"test":false}},"features":[]}}"#,
+            r#"{{"reason":"compiler-artifact","package_id":"{pkg_id}","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"3","debug_assertions":false,"test":false}},"features":[]}}"#,
             "\n",
             r#"{{"reason":"build-finished","success":true}}"#,
             "\n"
         ),
+        pkg_id = orig_pkg_id,
         start = start,
         end = end,
         ls = ls,
@@ -979,10 +1168,13 @@ fn captures_and_enforces_release_profile_and_debug_assertions() {
         &catalog,
         &Selection::exact(id.clone()),
         &ValidationPolicy::new(),
-        &runner(|_, _, _| {
+        &runner(|stage_dir, _, _| {
+            let stage_pkg_id = package_id_for(stage_dir, "sample@0.1.0");
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{stage_pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
                 stderr: String::new(),
             })
         }),
@@ -1001,11 +1193,14 @@ fn captures_and_enforces_release_profile_and_debug_assertions() {
         &catalog,
         &Selection::exact(id),
         &ValidationPolicy::new().with_extra_cargo_arg("--quiet"),
-        &runner(|_, _, args| {
+        &runner(|stage_dir, _, args| {
+            let stage_pkg_id = package_id_for(stage_dir, "sample@0.1.0");
             *seen_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"3\",\"debug_assertions\":false,\"test\":false},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{stage_pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"3\",\"debug_assertions\":false,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
                 stderr: String::new(),
             })
         }),
@@ -1028,15 +1223,17 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
     let (ls, cs) = line_col(source, start);
     let (le, ce) = line_col(source, end);
 
+    let orig_pkg_id = package_id_for(project.path(), "sample@0.1.0");
     let capture_stdout = format!(
         concat!(
-            r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+            r#"{{"reason":"compiler-message","package_id":"{pkg_id}","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
             "\n",
-            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"0","debug_assertions":true,"test":true}},"features":["extra"]}}"#,
+            r#"{{"reason":"compiler-artifact","package_id":"{pkg_id}","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"0","debug_assertions":true,"test":true}},"features":["extra"]}}"#,
             "\n",
             r#"{{"reason":"build-finished","success":true}}"#,
             "\n"
         ),
+        pkg_id = orig_pkg_id,
         start = start,
         end = end,
         ls = ls,
@@ -1080,10 +1277,13 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
         &catalog,
         &Selection::exact(id.clone()),
         &ValidationPolicy::new(),
-        &runner(|_, _, _| {
+        &runner(|stage_dir, _, _| {
+            let stage_pkg_id = package_id_for(stage_dir, "sample@0.1.0");
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":true},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{stage_pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":true}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
                 stderr: String::new(),
             })
         }),
@@ -1100,10 +1300,13 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
         &catalog,
         &Selection::exact(id.clone()),
         &ValidationPolicy::new(),
-        &runner(|_, _, _| {
+        &runner(|stage_dir, _, _| {
+            let stage_pkg_id = package_id_for(stage_dir, "sample@0.1.0");
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false},\"features\":[\"extra\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{stage_pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[\"extra\"]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
                 stderr: String::new(),
             })
         }),
@@ -1122,11 +1325,14 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
         &catalog,
         &Selection::exact(id),
         &ValidationPolicy::new(),
-        &runner(|_, _, args| {
+        &runner(|stage_dir, _, args| {
+            let stage_pkg_id = package_id_for(stage_dir, "sample@0.1.0");
             *seen_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":true},\"features\":[\"extra\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{stage_pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":true}},\"features\":[\"extra\"]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
                 stderr: String::new(),
             })
         }),
@@ -1254,15 +1460,17 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
     let (ls, cs) = line_col(source, start);
     let (le, ce) = line_col(source, end);
 
+    let orig_pkg_id = package_id_for(project.path(), "sample@0.1.0");
     let dev_capture_stdout = format!(
         concat!(
-            r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+            r#"{{"reason":"compiler-message","package_id":"{pkg_id}","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
             "\n",
-            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"0","debug_assertions":true,"test":false}},"features":[]}}"#,
+            r#"{{"reason":"compiler-artifact","package_id":"{pkg_id}","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"0","debug_assertions":true,"test":false}},"features":[]}}"#,
             "\n",
             r#"{{"reason":"build-finished","success":true}}"#,
             "\n"
         ),
+        pkg_id = orig_pkg_id,
         start = start,
         end = end,
         ls = ls,
@@ -1321,13 +1529,14 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
     // operational flags (`--color never --quiet`) before `--`.
     let release_multi_stdout = format!(
         concat!(
-            r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+            r#"{{"reason":"compiler-message","package_id":"{pkg_id}","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
             "\n",
-            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"3","debug_assertions":false,"test":false}},"features":["a","b"]}}"#,
+            r#"{{"reason":"compiler-artifact","package_id":"{pkg_id}","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"3","debug_assertions":false,"test":false}},"features":["a","b"]}}"#,
             "\n",
             r#"{{"reason":"build-finished","success":true}}"#,
             "\n"
         ),
+        pkg_id = orig_pkg_id,
         start = start,
         end = end,
         ls = ls,
@@ -1375,7 +1584,12 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
     );
     let multi_id = multi_catalog.candidates()[0].id().clone();
 
-    let valid_artifact_stdout = "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"3\",\"debug_assertions\":false,\"test\":false},\"features\":[\"a\",\"b\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n";
+    let stage_release_stdout = |stage_dir: &Path| -> String {
+        let stage_pkg_id = package_id_for(stage_dir, "sample@0.1.0");
+        format!(
+            "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{stage_pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"3\",\"debug_assertions\":false,\"test\":false}},\"features\":[\"a\",\"b\"]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+        )
+    };
 
     // Reusing the exact same `capture_policy` plus operational flags must not duplicate scope
     // flags and must place operational flags BEFORE `--`.
@@ -1389,11 +1603,11 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
         &multi_catalog,
         &Selection::exact(multi_id.clone()),
         &val_policy,
-        &runner(|_, _, args| {
+        &runner(|stage_dir, _, args| {
             *seen_val_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: valid_artifact_stdout.to_owned(),
+                stdout: stage_release_stdout(stage_dir),
                 stderr: String::new(),
             })
         }),
@@ -1435,12 +1649,12 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
         &multi_catalog,
         &Selection::exact(multi_id),
         &capture_policy,
-        &runner(|_, _, args| {
+        &runner(|stage_dir, _, args| {
             *seen_same_policy_args.borrow_mut() =
                 args.iter().map(|arg| (*arg).to_owned()).collect();
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: valid_artifact_stdout.to_owned(),
+                stdout: stage_release_stdout(stage_dir),
                 stderr: String::new(),
             })
         }),
@@ -1482,11 +1696,11 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
         &ext_catalog,
         &Selection::exact(ext_id),
         &capture_policy,
-        &runner(|_, _, args| {
+        &runner(|stage_dir, _, args| {
             *seen_ext_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: valid_artifact_stdout.to_owned(),
+                stdout: stage_release_stdout(stage_dir),
                 stderr: String::new(),
             })
         }),
@@ -1513,4 +1727,372 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
         ext_result.unwrap_err(),
         SuggestionError::Io { .. }
     ));
+}
+
+#[test]
+fn restricts_capture_and_validation_to_readonly_args_and_contained_manifests() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let outside = TempCrate::new(source);
+    let snap = project.snapshot();
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let stream = diagnostic_for_source(
+        source,
+        "unused_mut",
+        "src/lib.rs",
+        start,
+        end,
+        "",
+        "MachineApplicable",
+    );
+    let ext_catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
+    let ext_id = ext_catalog.candidates()[0].id().clone();
+
+    let outside_manifest = outside.path().join("Cargo.toml");
+    let live_abs_manifest = project.path().join("Cargo.toml");
+
+    let mut forbidden_policies = vec![
+        ValidationPolicy::new().with_extra_cargo_arg("--fix"),
+        ValidationPolicy::new()
+            .with_origin(SuggestionOrigin::Clippy)
+            .with_extra_cargo_arg("--fix"),
+        ValidationPolicy::new().with_extra_cargo_arg("--allow-dirty"),
+        ValidationPolicy::new().with_extra_cargo_arg("--allow-staged"),
+        ValidationPolicy::new().with_extra_cargo_arg("--broken-code"),
+        ValidationPolicy::new().with_extra_cargo_arg("--edition-idioms"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--")
+            .with_extra_cargo_arg("--fix"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--")
+            .with_extra_cargo_arg("-o")
+            .with_extra_cargo_arg("out.rmeta"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--out-dir")
+            .with_extra_cargo_arg("artifacts"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--target-dir")
+            .with_extra_cargo_arg("override-target"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--lockfile-path")
+            .with_extra_cargo_arg("Cargo.lock"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--config")
+            .with_extra_cargo_arg("build.jobs=4"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("-C")
+            .with_extra_cargo_arg(outside.path().to_string_lossy().into_owned()),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--manifest-path")
+            .with_extra_cargo_arg(outside_manifest.to_string_lossy().into_owned()),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg(format!("--manifest-path={}", outside_manifest.display())),
+        // Even an absolute path to the live workspace's own `Cargo.toml` must be refused because
+        // replaying it during staged validation would compile the live crate outside `stage_dir`.
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--manifest-path")
+            .with_extra_cargo_arg(live_abs_manifest.to_string_lossy().into_owned()),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--manifest-path")
+            .with_extra_cargo_arg("../outside/Cargo.toml"),
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--features")
+            .with_extra_cargo_arg("--fix"),
+    ];
+
+    forbidden_policies.push(
+        ValidationPolicy::new()
+            .with_extra_cargo_arg("--manifest-path")
+            .with_extra_cargo_arg("missing/Cargo.toml"),
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(outside.path(), project.path().join("linked_sub")).unwrap();
+        forbidden_policies.push(
+            ValidationPolicy::new()
+                .with_extra_cargo_arg("--manifest-path")
+                .with_extra_cargo_arg("linked_sub/Cargo.toml"),
+        );
+    }
+
+    for bad_policy in &forbidden_policies {
+        let capture_called = RefCell::new(false);
+        let cap_err = capture_with_runner(
+            project.path(),
+            bad_policy,
+            &runner(|_, _, _| {
+                *capture_called.borrow_mut() = true;
+                Ok(build_finished_ok())
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(cap_err, SuggestionError::ValidationFailed { .. }),
+            "expected ValidationFailed on capture for {bad_policy:?}, got {cap_err:?}"
+        );
+        assert!(
+            !*capture_called.borrow(),
+            "Cargo must never be spawned during capture for {bad_policy:?}"
+        );
+
+        let val_called = RefCell::new(false);
+        let val_err = apply_selected_with_runner(
+            project.path(),
+            &ext_catalog,
+            &Selection::exact(ext_id.clone()),
+            bad_policy,
+            &runner(|stage_dir, _, _| {
+                *val_called.borrow_mut() = true;
+                Ok(staged_artifact_ok(stage_dir))
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(val_err, SuggestionError::ValidationFailed { .. }),
+            "expected ValidationFailed on validation for {bad_policy:?}, got {val_err:?}"
+        );
+        assert!(
+            !*val_called.borrow(),
+            "Cargo must never be spawned during validation for {bad_policy:?}"
+        );
+    }
+    assert_eq!(project.read_lib(), source);
+
+    // Inverse control: a relative, non-symlink `Cargo.toml` contained inside the workspace and
+    // disposable validation copy is permitted.
+    let pkg_id = package_id_for(project.path(), "sample@0.1.0");
+    let (ls, cs) = line_col(source, start);
+    let (le, ce) = line_col(source, end);
+    let ok_capture_stdout = format!(
+        "{{\"reason\":\"compiler-message\",\"package_id\":\"{pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"message\":{{\"code\":{{\"code\":\"unused_mut\",\"explanation\":null}},\"level\":\"warning\",\"message\":\"unused mut\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"byte_start\":{start},\"byte_end\":{end},\"line_start\":{ls},\"line_end\":{le},\"column_start\":{cs},\"column_end\":{ce},\"is_primary\":true,\"suggested_replacement\":null,\"suggestion_applicability\":null}}],\"children\":[{{\"level\":\"help\",\"message\":\"remove mut\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"byte_start\":{start},\"byte_end\":{end},\"line_start\":{ls},\"line_end\":{le},\"column_start\":{cs},\"column_end\":{ce},\"is_primary\":true,\"suggested_replacement\":\"\",\"suggestion_applicability\":\"MachineApplicable\"}}]}}]}}}}\n{{\"reason\":\"compiler-artifact\",\"package_id\":\"{pkg_id}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+    );
+    let contained_policy = ValidationPolicy::new()
+        .with_extra_cargo_arg("--manifest-path")
+        .with_extra_cargo_arg("Cargo.toml")
+        .with_extra_cargo_arg("--locked");
+    let ok_cat = capture_with_runner(
+        project.path(),
+        &contained_policy,
+        &runner(|_, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: ok_capture_stdout.clone(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap();
+    assert_eq!(ok_cat.candidates().len(), 1);
+    let ok_id = ok_cat.candidates()[0].id().clone();
+    let seen_stage_args = RefCell::new(Vec::<String>::new());
+    let ok_apply = apply_selected_with_runner(
+        project.path(),
+        &ok_cat,
+        &Selection::exact(ok_id),
+        &ValidationPolicy::new(),
+        &runner(|stage_dir, _, args| {
+            *seen_stage_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let stage_pkg = package_id_for(stage_dir, "sample@0.1.0");
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{stage_pkg}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
+                stderr: String::new(),
+            })
+        }),
+    );
+    let stage_args = seen_stage_args.borrow();
+    assert!(
+        stage_args
+            .windows(2)
+            .any(|w| w == ["--manifest-path", "Cargo.toml"])
+    );
+    assert!(stage_args.iter().any(|arg| arg == "--locked"));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(ok_apply.is_ok());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(matches!(ok_apply.unwrap_err(), SuggestionError::Io { .. }));
+}
+
+#[test]
+fn verifies_compiler_artifact_originates_inside_workspace_and_staging_copy() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let outside = TempCrate::new(source);
+    fs::create_dir_all(project.path().join("crates/member_a/src")).unwrap();
+    fs::create_dir_all(project.path().join("crates/member_b/src")).unwrap();
+    fs::write(
+        project.path().join("crates/member_a/Cargo.toml"),
+        "[package]\nname = \"member_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("crates/member_b/Cargo.toml"),
+        "[package]\nname = \"member_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(project.path().join("crates/member_a/src/lib.rs"), source).unwrap();
+    fs::write(project.path().join("crates/member_b/src/lib.rs"), source).unwrap();
+
+    let snap = project.snapshot();
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let (ls, cs) = line_col(source, start);
+    let (le, ce) = line_col(source, end);
+
+    // 1. Diagnostics claiming a non-path (`registry+...`) or out-of-workspace `package_id` are
+    // refused during parsing.
+    let outside_pkg_id = package_id_for(outside.path(), "sample@0.1.0");
+    for foreign_pkg in [
+        "registry+https://github.com/rust-lang/crates.io-index#sample@0.1.0",
+        outside_pkg_id.as_str(),
+    ] {
+        let foreign_msg = format!(
+            "{{\"reason\":\"compiler-message\",\"package_id\":\"{foreign_pkg}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"message\":{{\"code\":{{\"code\":\"unused_mut\",\"explanation\":null}},\"level\":\"warning\",\"message\":\"unused mut\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"byte_start\":{start},\"byte_end\":{end},\"line_start\":{ls},\"line_end\":{le},\"column_start\":{cs},\"column_end\":{ce},\"is_primary\":true,\"suggested_replacement\":null,\"suggestion_applicability\":null}}],\"children\":[{{\"level\":\"help\",\"message\":\"remove mut\",\"spans\":[{{\"file_name\":\"src/lib.rs\",\"byte_start\":{start},\"byte_end\":{end},\"line_start\":{ls},\"line_end\":{le},\"column_start\":{cs},\"column_end\":{ce},\"is_primary\":true,\"suggested_replacement\":\"\",\"suggestion_applicability\":\"MachineApplicable\"}}]}}]}}}}\n"
+        );
+        let cat = parse_suggestions(project.path(), &snap, &foreign_msg).unwrap();
+        assert!(cat.candidates().is_empty(), "foreign_pkg={foreign_pkg}");
+        assert!(matches!(
+            cat.rejected()[0].reason(),
+            SuggestionError::UnauthorizedSource { .. }
+        ));
+    }
+
+    // 2. Capture from `crates/member_a#0.1.0` (modern Cargo `#0.1.0` shorthand without `name@`).
+    let member_a_pkg = package_id_for(&project.path().join("crates/member_a"), "0.1.0");
+    let member_a_stream = format!(
+        "{{\"reason\":\"compiler-message\",\"package_id\":\"{member_a_pkg}\",\"target\":{{\"name\":\"shared_lib\",\"kind\":[\"lib\"]}},\"message\":{{\"code\":{{\"code\":\"unused_mut\",\"explanation\":null}},\"level\":\"warning\",\"message\":\"unused mut\",\"spans\":[{{\"file_name\":\"crates/member_a/src/lib.rs\",\"byte_start\":{start},\"byte_end\":{end},\"line_start\":{ls},\"line_end\":{le},\"column_start\":{cs},\"column_end\":{ce},\"is_primary\":true,\"suggested_replacement\":null,\"suggestion_applicability\":null}}],\"children\":[{{\"level\":\"help\",\"message\":\"remove mut\",\"spans\":[{{\"file_name\":\"crates/member_a/src/lib.rs\",\"byte_start\":{start},\"byte_end\":{end},\"line_start\":{ls},\"line_end\":{le},\"column_start\":{cs},\"column_end\":{ce},\"is_primary\":true,\"suggested_replacement\":\"\",\"suggestion_applicability\":\"MachineApplicable\"}}]}}]}}}}\n{{\"reason\":\"compiler-artifact\",\"package_id\":\"{member_a_pkg}\",\"target\":{{\"name\":\"shared_lib\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+    );
+    let catalog = parse_suggestions(project.path(), &snap, &member_a_stream).unwrap();
+    assert_eq!(catalog.candidates().len(), 1);
+    let id = catalog.candidates()[0].id().clone();
+
+    // Negative A: validation emits artifact for the LIVE workspace (`project.path()`) instead of
+    // `stage_dir` -> must fail closed!
+    let live_artifact_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &runner(|_stage_dir, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{member_a_pkg}\",\"target\":{{\"name\":\"shared_lib\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        live_artifact_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+
+    // Negative B: validation emits artifact for sibling workspace member `crates/member_b#0.1.0`
+    // (same `#0.1.0` suffix, same target name `shared_lib`, different relative package path!) ->
+    // must fail closed!
+    let wrong_member_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &runner(|stage_dir, _, _| {
+            let member_b_stage = package_id_for(&stage_dir.join("crates/member_b"), "0.1.0");
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{member_b_stage}\",\"target\":{{\"name\":\"shared_lib\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        wrong_member_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+
+    // Negative C: validation emits a registry artifact with matching name/version -> fails closed!
+    let registry_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &runner(|_stage_dir, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"registry+https://github.com/rust-lang/crates.io-index#member_a@0.1.0\",\"target\":{\"name\":\"shared_lib\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        registry_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+
+    // Negative D: `package_id` claims `stage_dir`, while `manifest_path` or `target.src_path`
+    // points outside `stage_dir` -> fails closed!
+    let live_manifest_str = project
+        .path()
+        .join("crates/member_a/Cargo.toml")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mismatched_manifest_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &runner(|stage_dir, _, _| {
+            let member_a_stage = package_id_for(&stage_dir.join("crates/member_a"), "0.1.0");
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{member_a_stage}\",\"manifest_path\":\"{live_manifest_str}\",\"target\":{{\"name\":\"shared_lib\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        mismatched_manifest_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+
+    // Inverse control: validation emits artifact originating at `stage_dir/crates/member_a#0.1.0`.
+    let valid_res = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id),
+        &ValidationPolicy::new(),
+        &runner(|stage_dir, _, _| {
+            let member_a_stage = package_id_for(&stage_dir.join("crates/member_a"), "0.1.0");
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: format!(
+                    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{member_a_stage}\",\"target\":{{\"name\":\"shared_lib\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false}},\"features\":[]}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+                ),
+                stderr: String::new(),
+            })
+        }),
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        valid_res.unwrap();
+        assert_eq!(
+            fs::read_to_string(project.path().join("crates/member_a/src/lib.rs")).unwrap(),
+            "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n"
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(matches!(valid_res.unwrap_err(), SuggestionError::Io { .. }));
 }

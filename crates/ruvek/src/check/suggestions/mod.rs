@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod apply;
@@ -194,7 +194,8 @@ impl CompilationProfile {
 /// Originating Cargo target identity captured from a compiler diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuggestionTarget {
-    package_key: Option<String>,
+    package_origin: Option<parse::LocalPackageOrigin>,
+    manifest_rel_path: Option<PathBuf>,
     name: String,
     kinds: Vec<String>,
     features: Option<BTreeSet<String>>,
@@ -780,6 +781,7 @@ pub fn capture_with_runner(
     let pre_cargo_snapshot = SourceSnapshot::capture(root)?;
     let origin = policy.origin.unwrap_or(SuggestionOrigin::Rustc);
     let args = build_cargo_args(
+        root,
         origin,
         policy,
         policy.target_dir.as_deref(),
@@ -944,6 +946,7 @@ pub fn apply_selected_with_runner(
         },
     };
     let args = build_cargo_args(
+        staging.path(),
         candidate.origin,
         policy,
         Some(stage_target.as_path()),
@@ -1007,6 +1010,155 @@ struct PartitionedCargoArgs {
     passthrough: Vec<String>,
 }
 
+fn is_mutating_or_disallowed_cargo_flag(arg: &str) -> Option<&'static str> {
+    if arg == "--fix"
+        || arg.starts_with("--fix=")
+        || matches!(
+            arg,
+            "--allow-dirty"
+                | "--allow-staged"
+                | "--allow-no-vcs"
+                | "--broken-code"
+                | "--edition"
+                | "--edition-idioms"
+        )
+    {
+        return Some(
+            "suggestion capture and validation are strictly read-only (`--fix` and source-mutating flags are refused)",
+        );
+    }
+    if arg == "-C"
+        || arg.starts_with("-C")
+        || arg == "--directory"
+        || arg.starts_with("--directory=")
+    {
+        return Some(
+            "directory-switching Cargo flags are refused so execution stays within the workspace or validation copy",
+        );
+    }
+    if arg == "--lockfile-path" || arg.starts_with("--lockfile-path=") {
+        return Some("external `--lockfile-path` selection is refused");
+    }
+    if arg == "--out-dir"
+        || arg.starts_with("--out-dir=")
+        || arg == "--artifact-dir"
+        || arg.starts_with("--artifact-dir=")
+        || arg == "--target-dir"
+        || arg.starts_with("--target-dir=")
+    {
+        return Some("output and target directory overrides in extra Cargo arguments are refused");
+    }
+    if arg == "--config"
+        || arg.starts_with("--config=")
+        || arg == "-Z"
+        || arg.starts_with("-Z")
+        || arg == "--message-format"
+        || arg.starts_with("--message-format=")
+    {
+        return Some(
+            "configuration, unstable, and message-format overrides in extra Cargo arguments are refused",
+        );
+    }
+    None
+}
+
+fn validate_contained_manifest_path(
+    active_root: &Path,
+    raw_manifest: &str,
+) -> Result<(), SuggestionError> {
+    if raw_manifest.is_empty() || raw_manifest.contains('\0') {
+        return Err(SuggestionError::ValidationFailed {
+            reason: "refusing empty or invalid `--manifest-path`".to_owned(),
+        });
+    }
+    let rel = Path::new(raw_manifest);
+    if rel.is_absolute() || rel.has_root() {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing `--manifest-path {raw_manifest}`: absolute manifest paths can select a manifest outside the validation copy"
+            ),
+        });
+    }
+
+    let mut normal_parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => normal_parts.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SuggestionError::ValidationFailed {
+                    reason: format!(
+                        "refusing `--manifest-path {raw_manifest}`: manifest path must stay inside the validation copy"
+                    ),
+                });
+            }
+        }
+    }
+
+    if normal_parts.is_empty()
+        || rel.file_name().and_then(|name| name.to_str()) != Some("Cargo.toml")
+    {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing `--manifest-path {raw_manifest}`: expected a relative `Cargo.toml` inside the workspace"
+            ),
+        });
+    }
+
+    let canonical_root = fs::canonicalize(active_root).map_err(|error| SuggestionError::Io {
+        path: Some(active_root.to_path_buf()),
+        message: format!("could not resolve active workspace root for manifest check: {error}"),
+    })?;
+
+    let mut current = canonical_root.clone();
+    for part in normal_parts {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current).map_err(|error| {
+            SuggestionError::ValidationFailed {
+                reason: format!(
+                    "refusing `--manifest-path {raw_manifest}`: manifest does not exist inside workspace or validation copy ({error})"
+                ),
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(SuggestionError::ValidationFailed {
+                reason: format!(
+                    "refusing `--manifest-path {raw_manifest}`: symbolic links are not permitted along manifest path"
+                ),
+            });
+        }
+    }
+
+    let final_meta =
+        fs::symlink_metadata(&current).map_err(|error| SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing `--manifest-path {raw_manifest}`: could not inspect manifest ({error})"
+            ),
+        })?;
+    if !final_meta.file_type().is_file() {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing `--manifest-path {raw_manifest}`: target is not a regular `Cargo.toml` file"
+            ),
+        });
+    }
+    let canonical_manifest = fs::canonicalize(&current).map_err(|error| {
+        SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing `--manifest-path {raw_manifest}`: could not canonicalize manifest ({error})"
+            ),
+        }
+    })?;
+    if !canonical_manifest.starts_with(&canonical_root) {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing `--manifest-path {raw_manifest}`: resolved manifest escapes workspace or validation copy"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn scope_flag_takes_value(arg: &str) -> bool {
     matches!(
         arg,
@@ -1022,12 +1174,11 @@ fn scope_flag_takes_value(arg: &str) -> bool {
             | "--bench"
             | "--target"
             | "--manifest-path"
-            | "--config"
     )
 }
 
-fn is_standalone_scope_flag(arg: &str) -> bool {
-    matches!(
+fn is_standalone_scope_flag(arg: &str) -> Result<bool, SuggestionError> {
+    if matches!(
         arg,
         "--release"
             | "-r"
@@ -1041,33 +1192,166 @@ fn is_standalone_scope_flag(arg: &str) -> bool {
             | "--examples"
             | "--benches"
             | "--all-targets"
-    ) || arg.starts_with("--profile=")
-        || arg.starts_with("--features=")
-        || arg.starts_with("--package=")
-        || arg.starts_with("--exclude=")
-        || arg.starts_with("--bin=")
-        || arg.starts_with("--test=")
-        || arg.starts_with("--example=")
-        || arg.starts_with("--bench=")
-        || arg.starts_with("--target=")
-        || arg.starts_with("--manifest-path=")
-        || arg.starts_with("--config=")
-        || ((arg.starts_with("-F") || arg.starts_with("-p")) && arg.len() > 2)
-}
-
-fn operational_flag_takes_value(arg: &str) -> bool {
-    matches!(arg, "--color" | "--lockfile-path")
-}
-
-fn take_flag_unit(args: &[String], idx: usize, takes_value: bool) -> Vec<String> {
-    if takes_value && idx + 1 < args.len() && args[idx + 1] != "--" {
-        args[idx..=idx + 1].to_vec()
-    } else {
-        vec![args[idx].clone()]
+    ) {
+        return Ok(true);
     }
+    if let Some(val) = arg.strip_prefix("--features=") {
+        if val.starts_with('-') {
+            return Err(SuggestionError::ValidationFailed {
+                reason: format!("invalid feature value in `{arg}`"),
+            });
+        }
+        return Ok(true);
+    }
+    for prefix in [
+        "--profile=",
+        "--package=",
+        "--exclude=",
+        "--bin=",
+        "--test=",
+        "--example=",
+        "--bench=",
+        "--target=",
+    ] {
+        if let Some(val) = arg.strip_prefix(prefix) {
+            if val.is_empty() || val.starts_with('-') {
+                return Err(SuggestionError::ValidationFailed {
+                    reason: format!("missing or invalid value in Cargo scope argument `{arg}`"),
+                });
+            }
+            return Ok(true);
+        }
+    }
+    for short_prefix in ["-F", "-p"] {
+        if let Some(val) = arg.strip_prefix(short_prefix)
+            && !val.is_empty()
+        {
+            if val.starts_with('-') {
+                return Err(SuggestionError::ValidationFailed {
+                    reason: format!("invalid value in Cargo scope argument `{arg}`"),
+                });
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-fn partition_cargo_args(args: &[String]) -> PartitionedCargoArgs {
+fn is_standalone_operational_flag(arg: &str) -> Result<bool, SuggestionError> {
+    if matches!(
+        arg,
+        "--locked"
+            | "--frozen"
+            | "--offline"
+            | "--quiet"
+            | "-q"
+            | "--verbose"
+            | "-v"
+            | "-vv"
+            | "--keep-going"
+            | "--no-deps"
+            | "--future-incompat-report"
+    ) {
+        return Ok(true);
+    }
+    if let Some(color) = arg.strip_prefix("--color=") {
+        if matches!(color, "auto" | "always" | "never") {
+            return Ok(true);
+        }
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!("unsupported `--color` value in `{arg}`"),
+        });
+    }
+    Ok(false)
+}
+
+fn require_flag_value(
+    args: &[String],
+    idx: usize,
+    allow_empty: bool,
+) -> Result<&str, SuggestionError> {
+    let flag = &args[idx];
+    let Some(next) = args.get(idx + 1) else {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!("Cargo argument `{flag}` is missing its value"),
+        });
+    };
+    if next == "--" || next.starts_with('-') || (!allow_empty && next.is_empty()) {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!("Cargo argument `{flag}` has invalid value `{next}`"),
+        });
+    }
+    Ok(next.as_str())
+}
+
+fn validate_passthrough_args(passthrough_tail: &[String]) -> Result<(), SuggestionError> {
+    let mut idx = 1usize; // index 0 is `"--"`
+    while idx < passthrough_tail.len() {
+        let arg = &passthrough_tail[idx];
+        if let Some(why) = is_mutating_or_disallowed_cargo_flag(arg) {
+            return Err(SuggestionError::ValidationFailed {
+                reason: format!("refusing passthrough argument `{arg}`: {why}"),
+            });
+        }
+        if matches!(
+            arg.as_str(),
+            "-W" | "--warn"
+                | "-A"
+                | "--allow"
+                | "-D"
+                | "--deny"
+                | "-F"
+                | "--forbid"
+                | "--cap-lints"
+                | "--cfg"
+                | "--check-cfg"
+        ) {
+            let Some(val) = passthrough_tail.get(idx + 1) else {
+                return Err(SuggestionError::ValidationFailed {
+                    reason: format!("passthrough flag `{arg}` is missing its value"),
+                });
+            };
+            if val.is_empty() || val.starts_with('-') {
+                return Err(SuggestionError::ValidationFailed {
+                    reason: format!("passthrough flag `{arg}` has invalid value `{val}`"),
+                });
+            }
+            idx += 2;
+            continue;
+        }
+        let inline_ok = [
+            "--warn=",
+            "--allow=",
+            "--deny=",
+            "--forbid=",
+            "--cap-lints=",
+            "--cfg=",
+            "--check-cfg=",
+        ]
+        .iter()
+        .any(|prefix| {
+            arg.strip_prefix(prefix)
+                .is_some_and(|val| !val.is_empty() && !val.starts_with('-'))
+        }) || ["-W", "-A", "-D", "-F"].iter().any(|short| {
+            arg.strip_prefix(short)
+                .is_some_and(|val| !val.is_empty() && !val.starts_with('-'))
+        });
+        if !inline_ok {
+            return Err(SuggestionError::ValidationFailed {
+                reason: format!(
+                    "refusing non-read-only or unsupported passthrough argument `{arg}`"
+                ),
+            });
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+fn validate_and_partition_cargo_args(
+    active_root: &Path,
+    args: &[String],
+) -> Result<PartitionedCargoArgs, SuggestionError> {
     let mut pre_passthrough = Vec::new();
     let mut scope_units = Vec::new();
     let mut operational_units = Vec::new();
@@ -1077,33 +1361,65 @@ fn partition_cargo_args(args: &[String]) -> PartitionedCargoArgs {
     while idx < args.len() {
         let arg = &args[idx];
         if arg == "--" {
+            validate_passthrough_args(&args[idx..])?;
             passthrough.extend_from_slice(&args[idx..]);
             break;
         }
-        if scope_flag_takes_value(arg) {
-            let unit = take_flag_unit(args, idx, true);
-            idx += unit.len();
-            pre_passthrough.extend(unit.iter().cloned());
-            scope_units.push(unit);
-        } else if is_standalone_scope_flag(arg) {
+        if let Some(why) = is_mutating_or_disallowed_cargo_flag(arg) {
+            return Err(SuggestionError::ValidationFailed {
+                reason: format!("refusing Cargo argument `{arg}`: {why}"),
+            });
+        }
+        if let Some(raw_manifest) = arg.strip_prefix("--manifest-path=") {
+            validate_contained_manifest_path(active_root, raw_manifest)?;
             let unit = vec![arg.clone()];
             idx += 1;
             pre_passthrough.extend(unit.iter().cloned());
             scope_units.push(unit);
-        } else {
-            let unit = take_flag_unit(args, idx, operational_flag_takes_value(arg));
-            idx += unit.len();
+        } else if scope_flag_takes_value(arg) {
+            let allow_empty = matches!(arg.as_str(), "--features" | "-F");
+            let val = require_flag_value(args, idx, allow_empty)?;
+            if arg == "--manifest-path" {
+                validate_contained_manifest_path(active_root, val)?;
+            }
+            let unit = args[idx..=idx + 1].to_vec();
+            idx += 2;
+            pre_passthrough.extend(unit.iter().cloned());
+            scope_units.push(unit);
+        } else if is_standalone_scope_flag(arg)? {
+            let unit = vec![arg.clone()];
+            idx += 1;
+            pre_passthrough.extend(unit.iter().cloned());
+            scope_units.push(unit);
+        } else if arg == "--color" {
+            let val = require_flag_value(args, idx, false)?;
+            if !matches!(val, "auto" | "always" | "never") {
+                return Err(SuggestionError::ValidationFailed {
+                    reason: format!("unsupported `--color` value `{val}`"),
+                });
+            }
+            let unit = args[idx..=idx + 1].to_vec();
+            idx += 2;
             pre_passthrough.extend(unit.iter().cloned());
             operational_units.push(unit);
+        } else if is_standalone_operational_flag(arg)? {
+            let unit = vec![arg.clone()];
+            idx += 1;
+            pre_passthrough.extend(unit.iter().cloned());
+            operational_units.push(unit);
+        } else {
+            return Err(SuggestionError::ValidationFailed {
+                reason: format!("refusing unsupported or non-read-only Cargo argument `{arg}`"),
+            });
         }
     }
 
-    PartitionedCargoArgs {
+    Ok(PartitionedCargoArgs {
         pre_passthrough,
         scope_units,
         operational_units,
         passthrough,
-    }
+    })
 }
 
 fn has_explicit_target_selector(args: &[String]) -> bool {
@@ -1130,6 +1446,7 @@ fn has_explicit_target_selector(args: &[String]) -> bool {
 }
 
 fn build_cargo_args(
+    active_root: &Path,
     origin: SuggestionOrigin,
     policy: &ValidationPolicy,
     target_dir: Option<&Path>,
@@ -1151,15 +1468,24 @@ fn build_cargo_args(
         args.push("--offline".to_owned());
     }
 
+    let requested = validate_and_partition_cargo_args(active_root, &policy.extra_cargo_args)?;
+
     let (target, effective_extra) = match source {
-        CargoArgsSource::Capture => (None, policy.extra_cargo_args.clone()),
-        CargoArgsSource::ExternalStream { target } => (target, policy.extra_cargo_args.clone()),
+        CargoArgsSource::Capture => {
+            let mut full = requested.pre_passthrough;
+            full.extend(requested.passthrough);
+            (None, full)
+        }
+        CargoArgsSource::ExternalStream { target } => {
+            let mut full = requested.pre_passthrough;
+            full.extend(requested.passthrough);
+            (target, full)
+        }
         CargoArgsSource::CapturedRun {
             captured_extra_args,
             target,
         } => {
-            let captured = partition_cargo_args(captured_extra_args);
-            let requested = partition_cargo_args(&policy.extra_cargo_args);
+            let captured = validate_and_partition_cargo_args(active_root, captured_extra_args)?;
 
             let policy_sets_scope =
                 !requested.scope_units.is_empty() || !requested.passthrough.is_empty();

@@ -1,74 +1,122 @@
-use std::ffi::OsStr;
+#[cfg(feature = "build")]
+mod cargo_cli;
+
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ruvek::{CheckOutcome, CheckReport, check};
+use ruvek::check::profiles::{ProjectProfile, check_project};
+use ruvek::sdk::contract::{
+    CHECK_USAGE, CheckFormat, CheckParseError, CliParseError, ParsedCheckArgs, ParsedCheckCommand,
+    ParsedCliCommand, parse_cli_args,
+};
 
-const USAGE: &str = "Usage: ruvek check [DIRECTORY]";
 const CHECK_HELP: &str = "\
 Scan Rust source files in DIRECTORY (default: current directory).
+Loads ruvek.toml from DIRECTORY when present and resolves built-in rules before discovery.
 Check for assertion bypasses in supported if and if let shapes in native #[test] functions.
 The rule considers one unresolved branch choice and models explicit unit and Result returns.
 It skips expected panics, unsupported patterns, match, loops, callbacks, and macro expansion.
 The scan excludes .git, target, fixtures, testdata, test-data, and symbolic links.
+
+Use --format text for the detailed text report, or --json for the versioned JSON report.
+Use --preset to override the framework preset and --rule <id>=blocking|off for rule overrides.
 
 Exit codes:
   0  Scan completed without a violation in scope.
   1  Scan completed with a violation.
   2  Scan incomplete (input missing, unreadable, invalid, or empty), or invalid usage.";
 
-fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref() {
-        Some(command) if command == OsStr::new("check") => {
-            let directory = args.next();
-            match (directory.as_deref(), args.next()) {
-                (Some(help), None) if help == OsStr::new("--help") => {
-                    println!("{USAGE}\n\n{CHECK_HELP}");
-                    ExitCode::SUCCESS
-                }
-                (directory, None) => render(&check(directory.map_or(Path::new("."), Path::new))),
-                _ => usage_error(),
-            }
-        }
-        Some(help) if help == OsStr::new("--help") && args.next().is_none() => {
-            println!("{USAGE}\n\n{CHECK_HELP}");
-            ExitCode::SUCCESS
-        }
-        _ => usage_error(),
+fn top_usage() -> String {
+    #[cfg(not(feature = "build"))]
+    {
+        CHECK_USAGE.to_owned()
+    }
+    #[cfg(feature = "build")]
+    {
+        let cargo_clause = ruvek::sdk::contract::CARGO_USAGE
+            .strip_prefix("Usage: ")
+            .unwrap_or(ruvek::sdk::contract::CARGO_USAGE);
+        format!("{CHECK_USAGE}\n       {cargo_clause}")
     }
 }
 
-fn render(report: &CheckReport) -> ExitCode {
-    let rule = report.rule();
-    for diagnostic in report.diagnostics() {
-        let status = if diagnostic.is_violation() {
-            "violation"
-        } else {
-            "incomplete"
-        };
-        let path = diagnostic.path().display();
-        let location = diagnostic.position().map_or_else(
-            || path.to_string(),
-            |(line, column)| format!("{path}:{line}:{column}"),
-        );
-        eprintln!("{status} [{rule}] {location} — {}", diagnostic.message());
-        eprintln!("  action: {}", diagnostic.action());
-    }
-    match report.outcome() {
-        CheckOutcome::Passed => {
-            println!(
-                "passed [{rule}] — examined {} Rust source file(s)",
-                report.examined()
+fn main() -> ExitCode {
+    match parse_cli_args(std::env::args_os().skip(1)) {
+        Ok(ParsedCliCommand::Help) => help(),
+        #[cfg(feature = "build")]
+        Ok(ParsedCliCommand::Cargo(command)) => cargo_cli::run(command),
+        Ok(ParsedCliCommand::Check(ParsedCheckCommand::Help)) => help(),
+        Ok(ParsedCliCommand::Check(ParsedCheckCommand::Run(parsed))) => run(&parsed),
+        Ok(ParsedCliCommand::Init(command)) => {
+            let code = ruvek::sdk::init::cli::run_parsed(
+                command,
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
             );
-            ExitCode::SUCCESS
+            ExitCode::from(code)
         }
-        CheckOutcome::Violation => ExitCode::from(1),
-        CheckOutcome::Incomplete => ExitCode::from(2),
+        Err(CliParseError::Check(CheckParseError::Message(message)))
+        | Err(CliParseError::Init(message)) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+        #[cfg(feature = "build")]
+        Err(CliParseError::Cargo(_)) => cargo_cli::usage_error(),
+        Ok(_) | Err(_) => usage_error(),
     }
+}
+
+fn run(args: &ParsedCheckArgs) -> ExitCode {
+    let root = Path::new(args.directory());
+    let outcome = match check_project(
+        root,
+        args.config_overrides(),
+        &ProjectProfile::new(),
+        args.rule_overrides(),
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(error.exit_code());
+        }
+    };
+
+    for alias in outcome.plan().used_aliases() {
+        eprintln!(
+            "note: rule id `{}` is deprecated; use `{}`",
+            alias.former, alias.canonical
+        );
+    }
+
+    let report = outcome.report();
+    let result = match args.format() {
+        CheckFormat::Summary => {
+            report.write_summary(root, &mut io::stdout().lock(), &mut io::stderr().lock())
+        }
+        CheckFormat::Text => report.write_text(&mut io::stdout().lock()),
+        CheckFormat::Json => report.write_json(&mut io::stdout().lock()),
+        _ => return usage_error(),
+    };
+
+    if let Err(error) = result {
+        eprintln!("could not write check report: {error}");
+        return ExitCode::from(2);
+    }
+
+    ExitCode::from(outcome.exit_code())
+}
+
+fn help() -> ExitCode {
+    println!(
+        "{}\n{}\n\n{CHECK_HELP}",
+        top_usage(),
+        ruvek::sdk::init::cli::USAGE
+    );
+    ExitCode::SUCCESS
 }
 
 fn usage_error() -> ExitCode {
-    eprintln!("{USAGE}");
+    eprintln!("{}", top_usage());
     ExitCode::from(2)
 }

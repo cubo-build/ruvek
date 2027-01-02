@@ -1,6 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg(feature = "check")]
+
+#[path = "check/comments.rs"]
+mod comments;
+#[path = "check/profiles.rs"]
+mod profiles;
+#[path = "check/report.rs"]
+mod report;
+#[path = "check/tools.rs"]
+mod tools;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

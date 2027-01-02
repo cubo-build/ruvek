@@ -232,7 +232,7 @@ pub(crate) fn check_run_script(
                 IncompleteKind::UnsupportedShell {
                     shell: "unproven".to_owned(),
                 },
-                "default `run` shell cannot be proven POSIX because `runs-on` may select Windows; declare an explicit `shell:`",
+                "default `run` shell cannot be proven POSIX from `runs-on` (runner platform is unproven or may select Windows); declare an explicit `shell:`",
             ));
             return;
         }

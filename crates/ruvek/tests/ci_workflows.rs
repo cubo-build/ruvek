@@ -407,3 +407,163 @@ jobs:
         proven_report.findings()
     );
 }
+
+#[test]
+fn repository_fixture_positive_platform_evidence_and_evaluable_job_steps_or_uses() {
+    let checker = WorkflowChecker::default();
+
+    // 1. `ubuntu-latest + self-hosted` matrix without `shell:` is Incomplete;
+    //    explicit `shell: bash` or positive `[self-hosted, linux]` passes.
+    let mixed_self_hosted_repo = TempRepo::new("mixed-self-hosted");
+    mixed_self_hosted_repo.write(
+        ".github/workflows/ci.yml",
+        "\
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, self-hosted]
+    steps:
+      - run: echo ok
+",
+    );
+    let mixed_report = checker.check_repository(mixed_self_hosted_repo.path());
+    assert_eq!(mixed_report.outcome(), Outcome::Incomplete);
+    assert_eq!(
+        mixed_report.findings()[0].kind(),
+        &FindingKind::Incomplete(IncompleteKind::UnsupportedShell {
+            shell: "unproven".to_owned(),
+        })
+    );
+
+    let positive_os_repo = TempRepo::new("positive-os");
+    positive_os_repo.write(
+        ".github/workflows/ci.yml",
+        "\
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  mixed_with_bash:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, self-hosted]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: echo ok
+  linux_self_hosted:
+    runs-on: [self-hosted, linux]
+    steps:
+      - run: echo ok
+",
+    );
+    let positive_os_report = checker.check_repository(positive_os_repo.path());
+    assert_eq!(
+        positive_os_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        positive_os_report.findings()
+    );
+
+    // 2. Reachable jobs with map-formatted `steps:` or without valid `uses` / `steps` fail closed;
+    //    valid local reusable workflow `uses:` and sequence `steps:` pass.
+    for (label, yaml) in [
+        (
+            "map-steps-job",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      first:
+        run: echo ${{ github.event.issue.title }}
+",
+        ),
+        (
+            "missing-uses-and-steps-job",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+",
+        ),
+        (
+            "invalid-job-uses",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    uses: not-a-reusable-workflow
+",
+        ),
+    ] {
+        let repo = TempRepo::new(label);
+        repo.write(".github/workflows/ci.yml", yaml);
+        let report = checker.check_repository(repo.path());
+        assert_eq!(
+            report.outcome(),
+            Outcome::Incomplete,
+            "{label}: {:?}",
+            report.findings()
+        );
+        assert!(matches!(
+            report.findings()[0].kind(),
+            FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+        ));
+    }
+
+    let valid_reusable_repo = TempRepo::new("valid-reusable-and-steps");
+    valid_reusable_repo.write(
+        ".github/workflows/caller.yml",
+        "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call_local:
+    uses: ./.github/workflows/reusable.yml
+",
+    );
+    valid_reusable_repo.write(
+        ".github/workflows/reusable.yml",
+        &format!(
+            "\
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  exec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - run: echo ok
+"
+        ),
+    );
+    let valid_reusable_report = checker.check_repository(valid_reusable_repo.path());
+    assert_eq!(
+        valid_reusable_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        valid_reusable_report.findings()
+    );
+    assert_eq!(valid_reusable_report.files_checked(), 2);
+    assert_eq!(valid_reusable_report.reachable_steps(), 2);
+}

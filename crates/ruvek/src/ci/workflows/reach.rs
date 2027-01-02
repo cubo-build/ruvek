@@ -168,11 +168,11 @@ fn is_callable_only(doc: &Node) -> bool {
     if let Some(text) = on_node.text() {
         return text.trim() == "workflow_call";
     }
-    let items = on_node.items();
-    if !items.is_empty() {
-        return items
-            .iter()
-            .all(|item| item.text().is_some_and(|t| t.trim() == "workflow_call"));
+    if let Some(items) = on_node.as_seq() {
+        return !items.is_empty()
+            && items
+                .iter()
+                .all(|item| item.text().is_some_and(|t| t.trim() == "workflow_call"));
     }
     let entries = on_node.entries();
     !entries.is_empty() && entries.iter().all(|(key, _)| key == "workflow_call")
@@ -190,8 +190,9 @@ fn parse_needs(node: Option<&Node>) -> Vec<String> {
             vec![trimmed.to_owned()]
         };
     }
-    node.items()
-        .iter()
+    node.as_seq()
+        .into_iter()
+        .flatten()
         .filter_map(Node::text)
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty())

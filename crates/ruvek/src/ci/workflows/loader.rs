@@ -50,6 +50,20 @@ pub(crate) fn resolve_local_action(root: &Path, reference: &str) -> Option<PathB
 
 pub(crate) fn resolve_local_workflow(root: &Path, reference: &str) -> Option<PathBuf> {
     let rel = normalize_local_reference(reference)?;
+    if rel.parent() != Some(Path::new(".github/workflows")) {
+        return None;
+    }
+    if !rel
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            WORKFLOW_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+    {
+        return None;
+    }
     let candidate = root.join(rel);
     candidate.is_file().then_some(candidate)
 }

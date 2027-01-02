@@ -46,10 +46,10 @@ impl Node {
         }
     }
 
-    pub(crate) fn items(&self) -> &[Self] {
+    pub(crate) fn as_seq(&self) -> Option<&[Self]> {
         match &self.value {
-            Value::Seq(items) => items,
-            Value::Scalar(_) | Value::Map(_) | Value::Alias(_) => &[],
+            Value::Seq(items) => Some(items),
+            Value::Scalar(_) | Value::Map(_) | Value::Alias(_) => None,
         }
     }
 

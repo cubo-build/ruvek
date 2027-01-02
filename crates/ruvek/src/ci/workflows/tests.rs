@@ -1150,3 +1150,361 @@ jobs:
         )));
     }
 }
+
+#[test]
+fn unproven_runner_labels_and_mixed_self_hosted_matrices_require_explicit_shell() {
+    let checker = WorkflowChecker::default();
+
+    // Matrix combining `ubuntu-latest` + `self-hosted` without explicit `shell:` does not prove NonWindows.
+    let mixed_self_hosted_matrix = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, self-hosted]
+    steps:
+      - name: Unproven self-hosted branch
+        run: echo ok
+";
+    let report = checker.check_str(
+        ".github/workflows/matrix-self-hosted.yml",
+        mixed_self_hosted_matrix,
+    );
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Incomplete(IncompleteKind::UnsupportedShell {
+            shell: "unproven".to_owned(),
+        })
+    );
+
+    // Static `self-hosted`, `[self-hosted, x64]`, and custom labels without OS evidence also fail closed.
+    for (name, runs_on) in [
+        ("self-hosted-scalar.yml", "self-hosted"),
+        ("self-hosted-arch.yml", "[self-hosted, x64]"),
+        ("custom-label.yml", "custom-runner-pool"),
+    ] {
+        let workflow = format!(
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  run_job:
+    runs-on: {runs_on}
+    steps:
+      - run: echo ok
+"
+        );
+        let report = checker.check_str(format!(".github/workflows/{name}"), &workflow);
+        assert_eq!(
+            report.outcome(),
+            Outcome::Incomplete,
+            "{name}: {:?}",
+            report.findings()
+        );
+        assert_eq!(
+            report.findings()[0].kind(),
+            &FindingKind::Incomplete(IncompleteKind::UnsupportedShell {
+                shell: "unproven".to_owned(),
+            })
+        );
+    }
+
+    // Inverse control 1: explicit POSIX `shell:` on `ubuntu-latest + self-hosted` matrix and bare `self-hosted`.
+    let mixed_matrix_with_explicit_shell = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  matrix_job:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, self-hosted]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: echo ok
+  step_shell_job:
+    runs-on: self-hosted
+    steps:
+      - shell: bash
+        run: echo ok
+";
+    let explicit_shell_report = checker.check_str(
+        ".github/workflows/self-hosted-explicit-shell.yml",
+        mixed_matrix_with_explicit_shell,
+    );
+    assert_eq!(
+        explicit_shell_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        explicit_shell_report.findings()
+    );
+
+    // Inverse control 2: positive non-Windows OS label (`[self-hosted, linux]`, `[self-hosted, macOS]`).
+    let positive_os_labels = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  self_hosted_linux:
+    runs-on: [self-hosted, linux]
+    steps:
+      - run: echo ok
+  self_hosted_macos:
+    runs-on: [self-hosted, macOS]
+    steps:
+      - run: echo ok
+";
+    let positive_os_report = checker.check_str(
+        ".github/workflows/self-hosted-positive-os.yml",
+        positive_os_labels,
+    );
+    assert_eq!(
+        positive_os_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        positive_os_report.findings()
+    );
+}
+
+#[test]
+fn reachable_jobs_without_valid_uses_or_evaluable_steps_sequence_are_incomplete() {
+    let default_checker = WorkflowChecker::default();
+    let checkout_only = WorkflowChecker::new(Policy::empty().with_rule(Rule::CheckoutCredentials));
+
+    let malformed_cases: &[(&str, &str)] = &[
+        (
+            "job-without-uses-or-steps.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+",
+        ),
+        (
+            "steps-as-map.yml",
+            "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      first:
+        run: echo ${{ github.event.issue.title }}
+",
+        ),
+        (
+            "steps-empty-seq.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: []
+",
+        ),
+        (
+            "steps-scalar.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: echo ok
+",
+        ),
+        (
+            "step-item-not-map.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - echo ok
+",
+        ),
+        (
+            "step-without-uses-or-run.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Empty step
+",
+        ),
+        (
+            "step-run-as-map.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run:
+          cmd: echo ok
+",
+        ),
+        (
+            "job-blank-uses.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses:
+",
+        ),
+        (
+            "job-map-uses.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses:
+      workflow: ./.github/workflows/reusable.yml
+",
+        ),
+        (
+            "job-action-instead-of-workflow-uses.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+",
+        ),
+        (
+            "job-both-uses-and-steps.yml",
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: octo/repo/.github/workflows/reusable.yml@0123456789abcdef0123456789abcdef01234567
+    steps:
+      - run: echo ok
+",
+        ),
+    ];
+
+    for (name, yaml) in malformed_cases {
+        for checker in [&default_checker, &checkout_only] {
+            let report = checker.check_str(format!(".github/workflows/{name}"), yaml);
+            assert_eq!(
+                report.outcome(),
+                Outcome::Incomplete,
+                "{name}: {:?}",
+                report.findings()
+            );
+            assert!(
+                report.findings().iter().any(|finding| matches!(
+                    finding.kind(),
+                    FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+                )),
+                "{name}: {:?}",
+                report.findings()
+            );
+        }
+    }
+
+    // Composite action with map-formatted `runs.steps` also fails closed as Incomplete.
+    let caller_of_bad_action = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/map-steps
+";
+    let bad_action = "\
+name: MapSteps
+runs:
+  using: composite
+  steps:
+    first:
+      run: echo ${{ github.event.issue.title }}
+      shell: bash
+";
+    let bad_action_report = default_checker.check_files(&[
+        (Path::new(".github/workflows/ci.yml"), caller_of_bad_action),
+        (
+            Path::new(".github/actions/map-steps/action.yml"),
+            bad_action,
+        ),
+    ]);
+    assert_eq!(bad_action_report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        bad_action_report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+    ));
+
+    // Inverse controls:
+    // 1. Reachable job with valid `steps` sequence, plus unreachable (`if: false`) job without `steps`,
+    //    plus reachable job with valid pinned external reusable workflow `uses`.
+    let valid_controls = format!(
+        "\
+on: push
+permissions:
+  contents: read
+jobs:
+  skipped_stub:
+    if: false
+    runs-on: ubuntu-latest
+  call_external:
+    uses: octo/repo/.github/workflows/reusable.yml@{PINNED_SHA}
+  run_steps:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Safe checkout
+        uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Safe command
+        run: echo ok
+"
+    );
+    let control_report =
+        default_checker.check_str(".github/workflows/valid-job-controls.yml", &valid_controls);
+    assert_eq!(
+        control_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        control_report.findings()
+    );
+    assert_eq!(control_report.reachable_steps(), 2);
+}

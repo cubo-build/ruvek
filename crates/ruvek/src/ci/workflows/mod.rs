@@ -688,6 +688,16 @@ impl WorkflowChecker {
     ) {
         let mut workflow_env = BTreeMap::new();
         collect_env(doc.get("env"), &mut workflow_env);
+        if has_non_scalar_default_shell(doc) {
+            state.findings.push(Finding::incomplete(
+                Location::new(path, doc.line, None, None),
+                IncompleteKind::ParseError {
+                    message: "workflow `defaults.run.shell` must be a string".to_owned(),
+                },
+                "workflow `defaults.run.shell` must be a string",
+            ));
+            return;
+        }
         let workflow_default_shell = default_run_shell(doc);
 
         let Some(jobs_node) = doc.get("jobs") else {
@@ -736,8 +746,8 @@ impl WorkflowChecker {
             }
             let reach = job_reaches.get(idx).copied().unwrap_or(Reach::Blocking);
             if reach == Reach::Never {
-                if let Some(steps) = job_node.get("steps") {
-                    state.skipped_steps += steps.items().len();
+                if let Some(steps) = job_node.get("steps").and_then(Node::as_seq) {
+                    state.skipped_steps += steps.len();
                 }
                 continue;
             }
@@ -753,10 +763,48 @@ impl WorkflowChecker {
         );
 
         for (job_name, job_node) in reachable_jobs {
-            if let Some(uses_node) = job_node.get("uses")
-                && let Some(uses_ref) = uses_node.text()
-            {
-                let uses_ref = uses_ref.trim();
+            let uses_node = job_node.get("uses");
+            let steps_node = job_node.get("steps");
+            if uses_node.is_some() && steps_node.is_some() {
+                state.findings.push(Finding::incomplete(
+                    Location::new(path, job_node.line, Some(job_name.clone()), None),
+                    IncompleteKind::ParseError {
+                        message: format!("job `{job_name}` cannot declare both `uses` and `steps`"),
+                    },
+                    format!("job `{job_name}` cannot declare both `uses` and `steps`"),
+                ));
+                continue;
+            }
+
+            if let Some(uses_node) = uses_node {
+                let Some(uses_ref) = uses_node.text().map(str::trim) else {
+                    state.findings.push(Finding::incomplete(
+                        Location::new(path, uses_node.line, Some(job_name.clone()), None),
+                        IncompleteKind::ParseError {
+                            message: format!(
+                                "job `{job_name}` `uses` must be a reusable workflow reference string"
+                            ),
+                        },
+                        format!(
+                            "job `{job_name}` `uses` must be a reusable workflow reference string"
+                        ),
+                    ));
+                    continue;
+                };
+                if !is_valid_job_workflow_uses(uses_ref) {
+                    state.findings.push(Finding::incomplete(
+                        Location::new(path, uses_node.line, Some(job_name.clone()), None),
+                        IncompleteKind::ParseError {
+                            message: format!(
+                                "job `{job_name}` `uses` `{uses_ref}` is not a valid reusable workflow reference"
+                            ),
+                        },
+                        format!(
+                            "job `{job_name}` `uses` `{uses_ref}` is not a valid reusable workflow reference"
+                        ),
+                    ));
+                    continue;
+                }
                 if uses_ref.starts_with("./") || uses_ref.starts_with("$/") {
                     resolve_local(
                         LocalUse {
@@ -779,6 +827,53 @@ impl WorkflowChecker {
                         &mut state.findings,
                     );
                 }
+                continue;
+            }
+
+            let Some(steps_node) = steps_node else {
+                state.findings.push(Finding::incomplete(
+                    Location::new(path, job_node.line, Some(job_name.clone()), None),
+                    IncompleteKind::ParseError {
+                        message: format!(
+                            "reachable job `{job_name}` must declare a valid `uses` workflow or a non-empty `steps` sequence"
+                        ),
+                    },
+                    format!(
+                        "reachable job `{job_name}` must declare a valid `uses` workflow or a non-empty `steps` sequence"
+                    ),
+                ));
+                continue;
+            };
+            let Some(steps) = steps_node.as_seq() else {
+                state.findings.push(Finding::incomplete(
+                    Location::new(path, steps_node.line, Some(job_name.clone()), None),
+                    IncompleteKind::ParseError {
+                        message: format!("job `{job_name}` `steps` must be a YAML sequence"),
+                    },
+                    format!("job `{job_name}` `steps` must be a YAML sequence"),
+                ));
+                continue;
+            };
+            if steps.is_empty() {
+                state.findings.push(Finding::incomplete(
+                    Location::new(path, steps_node.line, Some(job_name.clone()), None),
+                    IncompleteKind::ParseError {
+                        message: format!("job `{job_name}` `steps` sequence must not be empty"),
+                    },
+                    format!("job `{job_name}` `steps` sequence must not be empty"),
+                ));
+                continue;
+            }
+
+            if has_non_scalar_default_shell(job_node) {
+                state.findings.push(Finding::incomplete(
+                    Location::new(path, job_node.line, Some(job_name.clone()), None),
+                    IncompleteKind::ParseError {
+                        message: format!("job `{job_name}` `defaults.run.shell` must be a string"),
+                    },
+                    format!("job `{job_name}` `defaults.run.shell` must be a string"),
+                ));
+                continue;
             }
 
             let mut job_env = workflow_env.clone();
@@ -786,9 +881,6 @@ impl WorkflowChecker {
             let job_default_shell = default_run_shell(job_node).or(workflow_default_shell);
             let runner_os = job_runner_os(job_node);
 
-            let Some(steps_node) = job_node.get("steps") else {
-                continue;
-            };
             self.evaluate_steps(
                 StepScope {
                     path,
@@ -799,7 +891,7 @@ impl WorkflowChecker {
                         runner_os,
                     },
                 },
-                steps_node.items(),
+                steps,
                 state,
                 resolve_local,
             );
@@ -818,6 +910,16 @@ impl WorkflowChecker {
         let parent_env = scope.parent_env;
         let shell_defaults = scope.shell_defaults;
         for step_node in steps {
+            if !matches!(step_node.value, Value::Map(_)) {
+                state.findings.push(Finding::incomplete(
+                    Location::new(path, step_node.line, job_name.map(str::to_owned), None),
+                    IncompleteKind::ParseError {
+                        message: "workflow step must be a mapping".to_owned(),
+                    },
+                    "workflow step must be a mapping",
+                ));
+                continue;
+            }
             let step_gate = Gate::from_node(step_node);
             if step_gate.reach() == Reach::Never {
                 state.skipped_steps += 1;
@@ -830,10 +932,60 @@ impl WorkflowChecker {
                 .and_then(Node::text)
                 .map(str::trim);
 
-            if let Some(uses_node) = step_node.get("uses")
-                && let Some(uses_ref) = uses_node.text()
-            {
-                let uses_ref = uses_ref.trim();
+            let uses_node = step_node.get("uses");
+            let run_node = step_node.get("run");
+            if uses_node.is_none() && run_node.is_none() {
+                state.findings.push(Finding::incomplete(
+                    Location::new(
+                        path,
+                        step_node.line,
+                        job_name.map(str::to_owned),
+                        step_label.map(str::to_owned),
+                    ),
+                    IncompleteKind::ParseError {
+                        message: "reachable step must declare `uses` or `run`".to_owned(),
+                    },
+                    "reachable step must declare `uses` or `run`",
+                ));
+                continue;
+            }
+            if uses_node.is_some() && run_node.is_some() {
+                state.findings.push(Finding::incomplete(
+                    Location::new(
+                        path,
+                        step_node.line,
+                        job_name.map(str::to_owned),
+                        step_label.map(str::to_owned),
+                    ),
+                    IncompleteKind::ParseError {
+                        message: "step cannot declare both `uses` and `run`".to_owned(),
+                    },
+                    "step cannot declare both `uses` and `run`",
+                ));
+                continue;
+            }
+
+            if let Some(uses_node) = uses_node {
+                let Some(uses_ref) = uses_node.text().map(str::trim).filter(|value| {
+                    !value.is_empty()
+                        && !value.chars().any(char::is_whitespace)
+                        && value.contains('/')
+                }) else {
+                    state.findings.push(Finding::incomplete(
+                        Location::new(
+                            path,
+                            uses_node.line,
+                            job_name.map(str::to_owned),
+                            step_label.map(str::to_owned),
+                        ),
+                        IncompleteKind::ParseError {
+                            message: "step `uses` must be a valid action reference string"
+                                .to_owned(),
+                        },
+                        "step `uses` must be a valid action reference string",
+                    ));
+                    continue;
+                };
                 if uses_ref.starts_with("./") || uses_ref.starts_with("$/") {
                     resolve_local(
                         LocalUse {
@@ -870,28 +1022,60 @@ impl WorkflowChecker {
                 }
             }
 
-            if let Some(run_node) = step_node.get("run")
-                && self.policy.requires_shell_analysis()
-            {
-                let mut step_env = parent_env.clone();
-                collect_env(step_node.get("env"), &mut step_env);
-                let effective_shell = step_node
-                    .get("shell")
-                    .and_then(Node::text)
-                    .or(shell_defaults.default_shell);
-                let step_shell = classify_shell(effective_shell, shell_defaults.runner_os);
-                check_run_script(
-                    StepContext {
-                        path,
-                        job: job_name,
-                        step_name: step_label,
-                    },
-                    run_node,
-                    &step_shell,
-                    &step_env,
-                    &self.policy,
-                    &mut state.findings,
-                );
+            if let Some(run_node) = run_node {
+                if run_node.text().is_none() {
+                    state.findings.push(Finding::incomplete(
+                        Location::new(
+                            path,
+                            run_node.line,
+                            job_name.map(str::to_owned),
+                            step_label.map(str::to_owned),
+                        ),
+                        IncompleteKind::ParseError {
+                            message: "step `run` script must be a string".to_owned(),
+                        },
+                        "step `run` script must be a string",
+                    ));
+                    continue;
+                }
+                if let Some(shell_node) = step_node.get("shell")
+                    && shell_node.text().is_none()
+                {
+                    state.findings.push(Finding::incomplete(
+                        Location::new(
+                            path,
+                            shell_node.line,
+                            job_name.map(str::to_owned),
+                            step_label.map(str::to_owned),
+                        ),
+                        IncompleteKind::ParseError {
+                            message: "step `shell` must be a string".to_owned(),
+                        },
+                        "step `shell` must be a string",
+                    ));
+                    continue;
+                }
+                if self.policy.requires_shell_analysis() {
+                    let mut step_env = parent_env.clone();
+                    collect_env(step_node.get("env"), &mut step_env);
+                    let effective_shell = step_node
+                        .get("shell")
+                        .and_then(Node::text)
+                        .or(shell_defaults.default_shell);
+                    let step_shell = classify_shell(effective_shell, shell_defaults.runner_os);
+                    check_run_script(
+                        StepContext {
+                            path,
+                            job: job_name,
+                            step_name: step_label,
+                        },
+                        run_node,
+                        &step_shell,
+                        &step_env,
+                        &self.policy,
+                        &mut state.findings,
+                    );
+                }
             }
         }
     }
@@ -906,6 +1090,7 @@ impl WorkflowChecker {
     ) {
         if call.kind == LocalUseKind::JobWorkflow {
             if let Some(callee) = same_commit_workflow(call.reference)
+                && is_local_workflow_path(&callee)
                 && parsed_workflows.contains_key(&callee)
             {
                 return;
@@ -966,31 +1151,32 @@ impl WorkflowChecker {
         let text = by_path[&action_path];
         match yaml::parse(text, self.policy.limits()) {
             Ok(doc) if matches!(doc.value, Value::Map(_)) => {
-                if let Some(steps) = doc.get("runs").and_then(|runs| runs.get("steps")) {
-                    let empty_env = BTreeMap::new();
-                    self.evaluate_steps(
-                        StepScope {
-                            path: &action_path,
-                            job_name: None,
-                            parent_env: &empty_env,
-                            shell_defaults: ShellDefaults {
-                                default_shell: None,
-                                runner_os: RunnerOs::Unproven,
-                            },
+                let Some(steps) = extract_composite_action_steps(&action_path, &doc, state) else {
+                    return;
+                };
+                let empty_env = BTreeMap::new();
+                self.evaluate_steps(
+                    StepScope {
+                        path: &action_path,
+                        job_name: None,
+                        parent_env: &empty_env,
+                        shell_defaults: ShellDefaults {
+                            default_shell: None,
+                            runner_os: RunnerOs::Unproven,
                         },
-                        steps.items(),
-                        state,
-                        &mut |nested_call, state| {
-                            self.resolve_memory_local(
-                                by_path,
-                                parsed_workflows,
-                                &action_path,
-                                nested_call,
-                                state,
-                            );
-                        },
-                    );
-                }
+                    },
+                    steps,
+                    state,
+                    &mut |nested_call, state| {
+                        self.resolve_memory_local(
+                            by_path,
+                            parsed_workflows,
+                            &action_path,
+                            nested_call,
+                            state,
+                        );
+                    },
+                );
             }
             Ok(doc) => state.findings.push(Finding::incomplete(
                 Location::new(&action_path, doc.line, None, None),
@@ -1013,8 +1199,9 @@ impl WorkflowChecker {
     ) {
         if call.kind == LocalUseKind::JobWorkflow {
             if resolve_local_workflow(root, call.reference).is_some()
-                || same_commit_workflow(call.reference)
-                    .is_some_and(|callee| parsed_workflows.contains_key(&callee))
+                || same_commit_workflow(call.reference).is_some_and(|callee| {
+                    is_local_workflow_path(&callee) && parsed_workflows.contains_key(&callee)
+                })
             {
                 return;
             }
@@ -1056,31 +1243,33 @@ impl WorkflowChecker {
         match read_bounded(&full_action, self.policy.limits().max_file_bytes()) {
             ReadOutcome::Text(text) => match yaml::parse(&text, self.policy.limits()) {
                 Ok(doc) if matches!(doc.value, Value::Map(_)) => {
-                    if let Some(steps) = doc.get("runs").and_then(|runs| runs.get("steps")) {
-                        let empty_env = BTreeMap::new();
-                        self.evaluate_steps(
-                            StepScope {
-                                path: &rel_action,
-                                job_name: None,
-                                parent_env: &empty_env,
-                                shell_defaults: ShellDefaults {
-                                    default_shell: None,
-                                    runner_os: RunnerOs::Unproven,
-                                },
+                    let Some(steps) = extract_composite_action_steps(&rel_action, &doc, state)
+                    else {
+                        return;
+                    };
+                    let empty_env = BTreeMap::new();
+                    self.evaluate_steps(
+                        StepScope {
+                            path: &rel_action,
+                            job_name: None,
+                            parent_env: &empty_env,
+                            shell_defaults: ShellDefaults {
+                                default_shell: None,
+                                runner_os: RunnerOs::Unproven,
                             },
-                            steps.items(),
-                            state,
-                            &mut |nested_call, state| {
-                                self.resolve_disk_local(
-                                    root,
-                                    parsed_workflows,
-                                    &rel_action,
-                                    nested_call,
-                                    state,
-                                );
-                            },
-                        );
-                    }
+                        },
+                        steps,
+                        state,
+                        &mut |nested_call, state| {
+                            self.resolve_disk_local(
+                                root,
+                                parsed_workflows,
+                                &rel_action,
+                                nested_call,
+                                state,
+                            );
+                        },
+                    );
                 }
                 Ok(doc) => state.findings.push(Finding::incomplete(
                     Location::new(&rel_action, doc.line, None, None),
@@ -1131,6 +1320,13 @@ struct ShellDefaults<'a> {
     runner_os: RunnerOs,
 }
 
+fn has_non_scalar_default_shell(node: &Node) -> bool {
+    node.get("defaults")
+        .and_then(|defaults| defaults.get("run"))
+        .and_then(|run| run.get("shell"))
+        .is_some_and(|shell| shell.text().is_none())
+}
+
 fn default_run_shell(node: &Node) -> Option<&str> {
     node.get("defaults")
         .and_then(|defaults| defaults.get("run"))
@@ -1138,6 +1334,120 @@ fn default_run_shell(node: &Node) -> Option<&str> {
         .and_then(Node::text)
         .map(str::trim)
         .filter(|shell| !shell.is_empty())
+}
+
+fn is_local_workflow_path(path: &Path) -> bool {
+    path.parent() == Some(Path::new(".github/workflows"))
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+}
+
+fn is_valid_job_workflow_uses(reference: &str) -> bool {
+    if reference.is_empty()
+        || reference.chars().any(char::is_whitespace)
+        || reference.starts_with("docker://")
+    {
+        return false;
+    }
+    if reference.starts_with("./") || reference.starts_with("$/") {
+        return same_commit_workflow(reference).is_some_and(|path| is_local_workflow_path(&path));
+    }
+    let Some((workflow_path, git_ref)) = reference.split_once('@') else {
+        return false;
+    };
+    if git_ref.is_empty() {
+        return false;
+    }
+    let segments: Vec<&str> = workflow_path.split('/').collect();
+    if segments.len() < 3 || segments.iter().any(|segment| segment.is_empty()) {
+        return false;
+    }
+    let filename = segments[segments.len() - 1].to_ascii_lowercase();
+    filename.ends_with(".yml") || filename.ends_with(".yaml")
+}
+
+fn extract_composite_action_steps<'a>(
+    action_path: &Path,
+    doc: &'a Node,
+    state: &mut EvalState,
+) -> Option<&'a [Node]> {
+    let Some(runs_node) = doc.get("runs") else {
+        state.findings.push(Finding::incomplete(
+            Location::new(action_path, doc.line, None, None),
+            IncompleteKind::ParseError {
+                message: "action YAML must declare a `runs` mapping".to_owned(),
+            },
+            "action YAML must declare a `runs` mapping",
+        ));
+        return None;
+    };
+    if !matches!(runs_node.value, Value::Map(_)) {
+        state.findings.push(Finding::incomplete(
+            Location::new(action_path, runs_node.line, None, None),
+            IncompleteKind::ParseError {
+                message: "action `runs` must be a mapping".to_owned(),
+            },
+            "action `runs` must be a mapping",
+        ));
+        return None;
+    }
+    if let Some(using_node) = runs_node.get("using") {
+        let Some(using) = using_node.text().map(str::trim) else {
+            state.findings.push(Finding::incomplete(
+                Location::new(action_path, using_node.line, None, None),
+                IncompleteKind::ParseError {
+                    message: "action `runs.using` must be a string".to_owned(),
+                },
+                "action `runs.using` must be a string",
+            ));
+            return None;
+        };
+        if !using.eq_ignore_ascii_case("composite") {
+            state.findings.push(Finding::incomplete(
+                Location::new(action_path, using_node.line, None, None),
+                IncompleteKind::ParseError {
+                    message: format!(
+                        "local action `runs.using: {using}` is not a composite step sequence"
+                    ),
+                },
+                format!("local action `runs.using: {using}` is not a composite step sequence"),
+            ));
+            return None;
+        }
+    }
+    let Some(steps_node) = runs_node.get("steps") else {
+        state.findings.push(Finding::incomplete(
+            Location::new(action_path, runs_node.line, None, None),
+            IncompleteKind::ParseError {
+                message: "composite action `runs` must declare a `steps` sequence".to_owned(),
+            },
+            "composite action `runs` must declare a `steps` sequence",
+        ));
+        return None;
+    };
+    let Some(steps) = steps_node.as_seq() else {
+        state.findings.push(Finding::incomplete(
+            Location::new(action_path, steps_node.line, None, None),
+            IncompleteKind::ParseError {
+                message: "composite action `runs.steps` must be a YAML sequence".to_owned(),
+            },
+            "composite action `runs.steps` must be a YAML sequence",
+        ));
+        return None;
+    };
+    if steps.is_empty() {
+        state.findings.push(Finding::incomplete(
+            Location::new(action_path, steps_node.line, None, None),
+            IncompleteKind::ParseError {
+                message: "composite action `runs.steps` sequence must not be empty".to_owned(),
+            },
+            "composite action `runs.steps` sequence must not be empty",
+        ));
+        return None;
+    }
+    Some(steps)
 }
 
 fn job_runner_os(job_node: &Node) -> RunnerOs {
@@ -1151,41 +1461,56 @@ fn classify_runs_on_node(runs_on: &Node, job_node: &Node) -> RunnerOs {
     if let Some(text) = runs_on.text() {
         return classify_runner_label(text, job_node);
     }
-    if !runs_on.items().is_empty() {
-        return classify_runner_label_list(runs_on.items(), job_node);
+    if let Some(items) = runs_on.as_seq() {
+        return classify_runner_label_list(items, job_node);
     }
     if let Some(labels) = runs_on.get("labels") {
-        return classify_runs_on_node(labels, job_node);
+        if let Some(text) = labels.text() {
+            return classify_runner_label(text, job_node);
+        }
+        if let Some(items) = labels.as_seq() {
+            return classify_runner_label_list(items, job_node);
+        }
     }
     RunnerOs::Unproven
 }
 
 fn classify_runner_label_list(items: &[Node], job_node: &Node) -> RunnerOs {
-    let mut has_explicit_posix_os = false;
-    let mut has_unproven = false;
+    let mut has_proven_non_windows = false;
     for item in items {
         let Some(text) = item.text() else {
             return RunnerOs::Unproven;
         };
         match classify_runner_label(text, job_node) {
             RunnerOs::Windows => return RunnerOs::Windows,
-            RunnerOs::Unproven => has_unproven = true,
-            RunnerOs::NonWindows => {
-                let lower = text.to_ascii_lowercase();
-                if !text.contains("${{")
-                    && (lower.contains("linux")
-                        || lower.contains("ubuntu")
-                        || lower.contains("macos"))
-                {
-                    has_explicit_posix_os = true;
-                }
-            }
+            RunnerOs::NonWindows => has_proven_non_windows = true,
+            RunnerOs::Unproven => {}
         }
     }
-    if has_unproven && !has_explicit_posix_os {
-        RunnerOs::Unproven
-    } else {
+    if has_proven_non_windows {
         RunnerOs::NonWindows
+    } else {
+        RunnerOs::Unproven
+    }
+}
+
+fn classify_static_runner_label(label: &str) -> RunnerOs {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return RunnerOs::Unproven;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("windows") {
+        return RunnerOs::Windows;
+    }
+    let is_positive_posix_os = matches!(lower.as_str(), "ubuntu" | "linux" | "macos")
+        || lower.starts_with("ubuntu-")
+        || lower.starts_with("linux-")
+        || lower.starts_with("macos-");
+    if is_positive_posix_os {
+        RunnerOs::NonWindows
+    } else {
+        RunnerOs::Unproven
     }
 }
 
@@ -1195,11 +1520,7 @@ fn classify_runner_label(raw_label: &str, job_node: &Node) -> RunnerOs {
         return RunnerOs::Unproven;
     }
     if !trimmed.contains("${{") {
-        return if trimmed.to_ascii_lowercase().contains("windows") {
-            RunnerOs::Windows
-        } else {
-            RunnerOs::NonWindows
-        };
+        return classify_static_runner_label(trimmed);
     }
     let Some(expanded) = expand_single_matrix_placeholder(trimmed, job_node) else {
         return RunnerOs::Unproven;
@@ -1207,18 +1528,16 @@ fn classify_runner_label(raw_label: &str, job_node: &Node) -> RunnerOs {
     if expanded.is_empty() {
         return RunnerOs::Unproven;
     }
-    let any_windows = expanded
+    let classified: Vec<RunnerOs> = expanded
         .iter()
-        .any(|candidate| candidate.to_ascii_lowercase().contains("windows"));
-    let all_windows = expanded
-        .iter()
-        .all(|candidate| candidate.to_ascii_lowercase().contains("windows"));
-    if all_windows {
-        RunnerOs::Windows
-    } else if any_windows {
-        RunnerOs::Unproven
-    } else {
+        .map(|candidate| classify_static_runner_label(candidate))
+        .collect();
+    if classified.iter().all(|&os| os == RunnerOs::NonWindows) {
         RunnerOs::NonWindows
+    } else if classified.iter().all(|&os| os == RunnerOs::Windows) {
+        RunnerOs::Windows
+    } else {
+        RunnerOs::Unproven
     }
 }
 
@@ -1244,10 +1563,11 @@ fn expand_single_matrix_placeholder(label: &str, job_node: &Node) -> Option<Vec<
     let mut values = Vec::new();
     let base_dim = matrix.get(dim);
     if let Some(dim_node) = base_dim {
-        if !matches!(dim_node.value, Value::Seq(_)) || dim_node.items().is_empty() {
+        let items = dim_node.as_seq()?;
+        if items.is_empty() {
             return None;
         }
-        for item in dim_node.items() {
+        for item in items {
             let val = item.text()?.trim();
             if val.is_empty() || val.contains("${{") {
                 return None;
@@ -1256,24 +1576,16 @@ fn expand_single_matrix_placeholder(label: &str, job_node: &Node) -> Option<Vec<
         }
     }
     if let Some(include_node) = matrix.get("include") {
-        if !matches!(include_node.value, Value::Seq(_)) {
-            return None;
-        }
-        for row in include_node.items() {
+        let rows = include_node.as_seq()?;
+        for row in rows {
             if !matches!(row.value, Value::Map(_)) {
                 return None;
             }
-            match row.get(dim) {
-                Some(val_node) => {
-                    let val = val_node.text()?.trim();
-                    if val.is_empty() || val.contains("${{") {
-                        return None;
-                    }
-                    values.push(format!("{prefix}{val}{suffix}"));
-                }
-                None if base_dim.is_none() => return None,
-                None => {}
+            let val = row.get(dim)?.text()?.trim();
+            if val.is_empty() || val.contains("${{") {
+                return None;
             }
+            values.push(format!("{prefix}{val}{suffix}"));
         }
     }
     (!values.is_empty()).then_some(values)

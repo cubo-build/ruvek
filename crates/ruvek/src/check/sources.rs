@@ -54,6 +54,10 @@ enum EntryKind {
 }
 
 trait FsOps {
+    fn read_dir(&mut self, path: &Path) -> io::Result<fs::ReadDir> {
+        fs::read_dir(path)
+    }
+
     fn read_ignore(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => fs::read(path).map(Some),
@@ -90,9 +94,16 @@ struct ValidRoot<'a> {
 
 struct RepoScope {
     canonical_root: PathBuf,
-    requested_root: Option<PathBuf>,
     ignore_base: PathBuf,
     ignore_layers: Vec<Ignore>,
+}
+
+#[derive(Default)]
+struct DirNode {
+    has_direct_files: bool,
+    has_direct_error: bool,
+    has_direct_unreadable: bool,
+    child_dirs: Vec<PathBuf>,
 }
 
 pub(super) fn discover_single_root(root: &Path, report: &mut CheckReport) -> Discovery {
@@ -168,14 +179,14 @@ fn discover_roots_in_workspace_with<P: AsRef<Path>, F: FsOps>(
         }
     }
 
+    let root_labels = build_root_labels(&valid_roots, mode);
     let display_base = common_ancestor(valid_roots.iter().map(|root| root.canonical.as_path()));
     let mut state = WalkState {
-        mode,
         display_base: display_base.as_deref(),
+        root_labels: &root_labels,
         files: BTreeMap::new(),
         visited_dirs: BTreeSet::new(),
-        failed_dirs: BTreeSet::new(),
-        unreadable_files: BTreeSet::new(),
+        dir_nodes: BTreeMap::new(),
         io,
         #[cfg(test)]
         discovery: &mut discovery,
@@ -187,26 +198,17 @@ fn discover_roots_in_workspace_with<P: AsRef<Path>, F: FsOps>(
     }
 
     let files = state.files;
-    let failed_dirs = state.failed_dirs;
-    let unreadable_files = state.unreadable_files;
+    let dir_nodes = state.dir_nodes;
     let mut reported_empty = BTreeSet::new();
     for valid_root in &valid_roots {
-        let has_files = files
-            .keys()
-            .any(|path| path.starts_with(&valid_root.canonical));
-        let has_error = failed_dirs
-            .iter()
-            .any(|path| path.starts_with(&valid_root.canonical));
-        let has_unreadable = unreadable_files
-            .iter()
-            .any(|path| path.starts_with(&valid_root.canonical));
-        if !has_files
-            && !has_error
-            && !has_unreadable
+        if !reachable_has_activity(&valid_root.canonical, &dir_nodes)
             && reported_empty.insert(valid_root.canonical.as_path())
         {
+            let label = root_labels
+                .get(&valid_root.canonical)
+                .map_or(mode.root_path(valid_root.requested), PathBuf::as_path);
             report.record(
-                mode.root_path(valid_root.requested),
+                label,
                 None,
                 Some(CheckErrorKind::Empty),
                 "no Rust source files were selected",
@@ -235,13 +237,54 @@ fn discover_roots_in_workspace_with<P: AsRef<Path>, F: FsOps>(
     discovery
 }
 
+fn build_root_labels(valid_roots: &[ValidRoot<'_>], mode: ScopeMode) -> BTreeMap<PathBuf, PathBuf> {
+    let mut labels: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for valid in valid_roots {
+        let candidate = mode.root_path(valid.requested).to_path_buf();
+        match labels.get_mut(&valid.canonical) {
+            Some(existing) => {
+                let candidate_len = candidate.as_os_str().len();
+                let existing_len = existing.as_os_str().len();
+                if candidate_len < existing_len
+                    || (candidate_len == existing_len && candidate < *existing)
+                {
+                    *existing = candidate;
+                }
+            }
+            None => {
+                labels.insert(valid.canonical.clone(), candidate);
+            }
+        }
+    }
+    labels
+}
+
+fn reachable_has_activity(start: &Path, dir_nodes: &BTreeMap<PathBuf, DirNode>) -> bool {
+    let mut stack = vec![start];
+    let mut seen = BTreeSet::new();
+    while let Some(dir) = stack.pop() {
+        if !seen.insert(dir) {
+            continue;
+        }
+        let Some(node) = dir_nodes.get(dir) else {
+            continue;
+        };
+        if node.has_direct_files || node.has_direct_error || node.has_direct_unreadable {
+            return true;
+        }
+        for child in &node.child_dirs {
+            stack.push(child.as_path());
+        }
+    }
+    false
+}
+
 struct WalkState<'a, F> {
-    mode: ScopeMode,
     display_base: Option<&'a Path>,
+    root_labels: &'a BTreeMap<PathBuf, PathBuf>,
     files: BTreeMap<PathBuf, PathBuf>,
     visited_dirs: BTreeSet<PathBuf>,
-    failed_dirs: BTreeSet<PathBuf>,
-    unreadable_files: BTreeSet<PathBuf>,
+    dir_nodes: BTreeMap<PathBuf, DirNode>,
     io: &'a mut F,
     #[cfg(test)]
     discovery: &'a mut Discovery,
@@ -250,7 +293,10 @@ struct WalkState<'a, F> {
 
 impl<F: FsOps> WalkState<'_, F> {
     fn record_error(&mut self, canonical_dir: &Path, display_path: &Path, message: String) {
-        self.failed_dirs.insert(canonical_dir.to_path_buf());
+        self.dir_nodes
+            .entry(canonical_dir.to_path_buf())
+            .or_default()
+            .has_direct_error = true;
         self.report
             .record(display_path, None, Some(CheckErrorKind::Discovery), message);
     }
@@ -258,7 +304,6 @@ impl<F: FsOps> WalkState<'_, F> {
     fn walk_root(&mut self, valid_root: &mut ValidRoot<'_>) {
         let mut scopes = vec![RepoScope {
             canonical_root: valid_root.canonical.clone(),
-            requested_root: Some(valid_root.requested.to_path_buf()),
             ignore_base: valid_root.ignore_base.clone(),
             ignore_layers: std::mem::take(&mut valid_root.ignore_layers),
         }];
@@ -287,7 +332,6 @@ impl<F: FsOps> WalkState<'_, F> {
             if !is_scope_root && has_git_boundary(&canonical_dir) {
                 scopes.push(RepoScope {
                     canonical_root: canonical_dir.clone(),
-                    requested_root: None,
                     ignore_base: canonical_dir,
                     ignore_layers: Vec::new(),
                 });
@@ -296,11 +340,13 @@ impl<F: FsOps> WalkState<'_, F> {
             if !self.visited_dirs.insert(canonical_dir.clone()) {
                 continue;
             }
-            let display_dir = match (&scope.requested_root, is_scope_root) {
-                (Some(requested), true) => self.mode.root_path(requested).to_path_buf(),
-                _ => relative_display(self.display_base, &canonical_dir),
-            };
-            let entries = match fs::read_dir(&canonical_dir) {
+            self.dir_nodes.entry(canonical_dir.clone()).or_default();
+            let display_dir = self
+                .root_labels
+                .get(&canonical_dir)
+                .cloned()
+                .unwrap_or_else(|| relative_display(self.display_base, &canonical_dir));
+            let entries = match self.io.read_dir(&canonical_dir) {
                 Ok(entries) => entries,
                 Err(error) => {
                     self.record_error(&canonical_dir, &display_dir, error.to_string());
@@ -366,12 +412,24 @@ impl<F: FsOps> WalkState<'_, F> {
                     continue;
                 }
                 if is_dir {
+                    self.dir_nodes
+                        .entry(canonical_dir.clone())
+                        .or_default()
+                        .child_dirs
+                        .push(canonical_entry);
                     pending.push(rel_path);
                 } else if rel_path.extension() == Some(OsStr::new("rs")) {
                     if kind == EntryKind::RegularFile {
+                        self.dir_nodes
+                            .entry(canonical_dir.clone())
+                            .or_default()
+                            .has_direct_files = true;
                         self.files.entry(canonical_entry).or_insert(display_entry);
                     } else {
-                        self.unreadable_files.insert(canonical_entry);
+                        self.dir_nodes
+                            .entry(canonical_dir.clone())
+                            .or_default()
+                            .has_direct_unreadable = true;
                         self.report.record(
                             &display_entry,
                             None,
@@ -572,6 +630,17 @@ mod tests {
         }
     }
 
+    fn render_pair(report: &CheckReport) -> (String, String) {
+        let mut text = Vec::new();
+        let mut json = Vec::new();
+        report.write_text(&mut text).unwrap();
+        report.write_json(&mut json).unwrap();
+        (
+            String::from_utf8(text).unwrap(),
+            String::from_utf8(json).unwrap(),
+        )
+    }
+
     #[test]
     fn tracks_exclusions_separately_from_discovery_errors() {
         let tree = TempTree::new("exclusions");
@@ -702,6 +771,148 @@ mod tests {
             .collect();
         assert_eq!(reverse_paths, expected);
         assert_eq!(forward.files, reverse.files);
+    }
+
+    #[test]
+    fn pruned_nested_git_child_does_not_mask_empty_parent_in_either_order() {
+        let tree = TempTree::new("pruned-nested-git");
+        let parent = tree.mkdir("parent");
+        tree.write("parent/.gitignore", "/sub/\n");
+        let sub = tree.mkdir("parent/sub");
+        tree.mkdir("parent/sub/.git");
+        tree.write("parent/sub/lib.rs", "fn clean() {}\n");
+
+        let mut solo_parent_report = CheckReport::new();
+        let solo_parent = discover_single_root(&parent, &mut solo_parent_report);
+        assert!(solo_parent.files.is_empty());
+        assert_eq!(solo_parent_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(
+            solo_parent_report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Empty)
+        );
+
+        let mut forward_report = CheckReport::new();
+        let forward_roots = [parent.clone(), sub.clone()];
+        let forward = discover_roots(&forward_roots, &mut forward_report);
+
+        let mut reverse_report = CheckReport::new();
+        let reverse_roots = [sub, parent.clone()];
+        let reverse = discover_roots(&reverse_roots, &mut reverse_report);
+
+        assert_eq!(forward.files, reverse.files);
+        assert_eq!(forward.files.len(), 1);
+        assert_eq!(
+            forward.files[0].display_path,
+            Path::new("sub").join("lib.rs")
+        );
+        assert_eq!(forward_report.diagnostics(), reverse_report.diagnostics());
+        assert_eq!(render_pair(&forward_report), render_pair(&reverse_report));
+        assert_eq!(forward_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(forward_report.diagnostics().len(), 1);
+        assert_eq!(
+            forward_report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Empty)
+        );
+        assert_eq!(
+            forward_report.diagnostics()[0].location().path(),
+            parent.as_path()
+        );
+    }
+
+    #[test]
+    fn precomputed_root_labels_keep_unreadable_child_diagnostics_identical_across_orders() {
+        struct DenyReadDir(PathBuf);
+
+        impl FsOps for DenyReadDir {
+            fn read_dir(&mut self, path: &Path) -> io::Result<fs::ReadDir> {
+                if path == self.0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "permission denied listing directory",
+                    ));
+                }
+                RealFs.read_dir(path)
+            }
+        }
+
+        let tree = TempTree::new("unreadable-child-order");
+        tree.write("top.rs", "fn clean() {}\n");
+        let child = tree.mkdir("locked_child");
+        tree.write("locked_child/lib.rs", "fn clean() {}\n");
+        let denied_canonical = child.canonicalize().unwrap();
+
+        let normal_child = {
+            #[cfg(windows)]
+            {
+                child
+                    .to_str()
+                    .and_then(|text| text.strip_prefix(r"\\?\"))
+                    .map_or(child.as_path(), Path::new)
+            }
+            #[cfg(not(windows))]
+            {
+                child.as_path()
+            }
+        };
+        let child_alias = normal_child.join("..").join("locked_child");
+
+        let mut forward_fs = DenyReadDir(denied_canonical.clone());
+        let mut forward_report = CheckReport::new();
+        let forward_roots = [tree.0.clone(), child.clone(), child_alias.clone()];
+        let forward = discover_roots_in_workspace_with(
+            None,
+            &forward_roots,
+            ScopeMode::MultiRoot,
+            &mut forward_fs,
+            &mut forward_report,
+        );
+        forward_report.sort_diagnostics();
+
+        let mut reverse_fs = DenyReadDir(denied_canonical.clone());
+        let mut reverse_report = CheckReport::new();
+        let reverse_roots = [child_alias, child.clone(), tree.0.clone()];
+        let reverse = discover_roots_in_workspace_with(
+            None,
+            &reverse_roots,
+            ScopeMode::MultiRoot,
+            &mut reverse_fs,
+            &mut reverse_report,
+        );
+        reverse_report.sort_diagnostics();
+
+        assert_eq!(forward.files, reverse.files);
+        assert_eq!(forward.files.len(), 1);
+        assert_eq!(forward.files[0].display_path, Path::new("top.rs"));
+        assert_eq!(forward_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(forward_report.coverage().discovery_errors(), 1);
+        assert_eq!(forward_report.diagnostics().len(), 1);
+        assert_eq!(
+            forward_report.diagnostics()[0].location().path(),
+            child.as_path()
+        );
+        assert_eq!(
+            forward_report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Discovery)
+        );
+        assert_eq!(forward_report.diagnostics(), reverse_report.diagnostics());
+        assert_eq!(render_pair(&forward_report), render_pair(&reverse_report));
+
+        // When only the parent is requested, the unreadable child keeps its relative label.
+        let mut parent_only_fs = DenyReadDir(denied_canonical);
+        let mut parent_only_report = CheckReport::new();
+        let parent_only = discover_roots_in_workspace_with(
+            None,
+            std::slice::from_ref(&tree.0),
+            ScopeMode::SingleRoot,
+            &mut parent_only_fs,
+            &mut parent_only_report,
+        );
+        assert_eq!(parent_only.files.len(), 1);
+        assert_eq!(parent_only_report.diagnostics().len(), 1);
+        assert_eq!(
+            parent_only_report.diagnostics()[0].location().path(),
+            Path::new("locked_child")
+        );
     }
 
     #[test]

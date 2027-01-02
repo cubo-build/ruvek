@@ -377,4 +377,122 @@ mod tests {
 
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn pruned_nested_git_child_preserves_empty_parent_and_single_pass_across_orders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let workspace = loop {
+            let candidate = temp.join(format!(
+                "ruvek-pruned-nested-git-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("could not create temp dir: {error}"),
+            }
+        };
+        let parent = workspace.join("parent");
+        let sub = parent.join("sub");
+        let sibling = workspace.join("sibling");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(parent.join(".gitignore"), "/sub/\n").unwrap();
+        fs::write(sub.join("lib.rs"), "fn clean_sub() {}\n").unwrap();
+        fs::write(sibling.join("sib.rs"), "fn clean_sib() {}\n").unwrap();
+
+        let normal_parent = {
+            #[cfg(windows)]
+            {
+                parent
+                    .to_str()
+                    .and_then(|text| text.strip_prefix(r"\\?\"))
+                    .map_or(parent.as_path(), Path::new)
+            }
+            #[cfg(not(windows))]
+            {
+                parent.as_path()
+            }
+        };
+        let parent_alias = normal_parent.join("..").join("parent");
+        let sub_alias = normal_parent.join("sub").join("..").join("sub");
+
+        let forward_roots = [
+            parent.clone(),
+            parent_alias.clone(),
+            sub.clone(),
+            sub_alias.clone(),
+            sibling.clone(),
+        ];
+        let reverse_roots = [
+            sibling.clone(),
+            sub_alias,
+            sub.clone(),
+            parent_alias,
+            parent.clone(),
+        ];
+
+        for requested in [&forward_roots, &reverse_roots] {
+            let mut report = CheckReport::new();
+            let discovery = sources::discover_roots(requested, &mut report);
+            let mut reads = Vec::new();
+            let mut parses = Vec::new();
+            scan_files(
+                discovery.files,
+                &mut report,
+                |path| {
+                    reads.push(path.to_owned());
+                    fs::read_to_string(path)
+                },
+                |text| {
+                    parses.push(text.to_owned());
+                    syn::parse_file(text)
+                },
+            );
+            assert_eq!(reads.len(), 2);
+            assert_eq!(parses.len(), 2);
+            assert_eq!(report.coverage().selected(), 2);
+            assert_eq!(report.coverage().examined(), 2);
+            assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+            assert_eq!(report.diagnostics().len(), 1);
+            assert_eq!(
+                report.diagnostics()[0].error_kind(),
+                Some(CheckErrorKind::Empty)
+            );
+            assert_eq!(report.diagnostics()[0].location().path(), parent.as_path());
+        }
+
+        // Control: adding parent/top.rs makes parent non-empty while preserving single-pass reads.
+        fs::write(parent.join("top.rs"), "fn clean_top() {}\n").unwrap();
+        for requested in [&forward_roots, &reverse_roots] {
+            let mut report = CheckReport::new();
+            let discovery = sources::discover_roots(requested, &mut report);
+            let mut reads = Vec::new();
+            let mut parses = Vec::new();
+            scan_files(
+                discovery.files,
+                &mut report,
+                |path| {
+                    reads.push(path.to_owned());
+                    fs::read_to_string(path)
+                },
+                |text| {
+                    parses.push(text.to_owned());
+                    syn::parse_file(text)
+                },
+            );
+            assert_eq!(reads.len(), 3);
+            assert_eq!(parses.len(), 3);
+            assert_eq!(report.coverage().selected(), 3);
+            assert_eq!(report.coverage().examined(), 3);
+            assert_eq!(report.outcome(), CheckOutcome::Passed);
+            assert!(report.diagnostics().is_empty());
+        }
+
+        fs::remove_dir_all(&workspace).unwrap();
+    }
 }

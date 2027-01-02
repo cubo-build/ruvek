@@ -90,6 +90,17 @@ fn summary_stderr(report: &CheckReport, root: &Path) -> String {
     String::from_utf8(errors).unwrap()
 }
 
+fn render_pair(report: &CheckReport) -> (String, String) {
+    let mut text = Vec::new();
+    let mut json = Vec::new();
+    report.write_text(&mut text).unwrap();
+    report.write_json(&mut json).unwrap();
+    (
+        String::from_utf8(text).unwrap(),
+        String::from_utf8(json).unwrap(),
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct DiagnosticKey {
     path: PathBuf,
@@ -474,6 +485,8 @@ fn unreadable_root_and_subdirectory_are_distinguished_from_empty_coverage() {
     let root_report = check(&locked_root);
     let multi_root_report = check_roots([&locked_root]);
     let sub_report = check(&parent);
+    let parent_then_sub = check_roots([&parent, &locked_sub]);
+    let sub_then_parent = check_roots([&locked_sub, &parent]);
 
     fs::set_permissions(&locked_root, root_original).unwrap();
     fs::set_permissions(&locked_sub, sub_original).unwrap();
@@ -519,6 +532,14 @@ fn unreadable_root_and_subdirectory_are_distinguished_from_empty_coverage() {
             sub_report.diagnostics()[0].action(),
             "Provide a readable directory and retry."
         );
+        assert_eq!(parent_then_sub.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(parent_then_sub.diagnostics().len(), 1);
+        assert_eq!(
+            parent_then_sub.diagnostics()[0].location().path(),
+            locked_sub.as_path()
+        );
+        assert_eq!(parent_then_sub.diagnostics(), sub_then_parent.diagnostics());
+        assert_eq!(render_pair(&parent_then_sub), render_pair(&sub_then_parent));
     }
 }
 
@@ -721,4 +742,84 @@ fn fifo_rust_source_reports_read_error_without_blocking_or_empty_diagnostic() {
         !stderr(&cli).contains("no Rust source files were selected"),
         "{cli:?}"
     );
+}
+
+#[test]
+fn pruned_nested_git_child_keeps_empty_parent_incomplete_and_passes_with_control() {
+    let fixture = Fixture::new("pruned-nested-git-e2e");
+    let parent = fixture.mkdir("parent");
+    fixture.write("parent/.gitignore", "/sub/\n");
+    let sub = fixture.mkdir("parent/sub");
+    fixture.mkdir("parent/sub/.git");
+    fixture.write("parent/sub/lib.rs", CLEAN);
+    let sibling = fixture.mkdir("sibling");
+    fixture.write("sibling/sib.rs", CLEAN);
+
+    let solo_parent = check(&parent);
+    assert_eq!(solo_parent.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(solo_parent.coverage().examined(), 0);
+    assert_eq!(
+        solo_parent.diagnostics()[0].error_kind(),
+        Some(CheckErrorKind::Empty)
+    );
+
+    let solo_sub = check(&sub);
+    assert_eq!(solo_sub.outcome(), CheckOutcome::Passed);
+    assert_eq!(solo_sub.coverage().examined(), 1);
+
+    let solo_sibling = check(&sibling);
+    assert_eq!(solo_sibling.outcome(), CheckOutcome::Passed);
+    assert_eq!(solo_sibling.coverage().examined(), 1);
+
+    let pair_forward = check_roots([&parent, &sub]);
+    let pair_reverse = check_roots([&sub, &parent]);
+    assert_eq!(pair_forward.diagnostics(), pair_reverse.diagnostics());
+    assert_eq!(render_pair(&pair_forward), render_pair(&pair_reverse));
+    for report in [&pair_forward, &pair_reverse] {
+        assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(report.coverage().selected(), 1);
+        assert_eq!(report.coverage().examined(), 1);
+        assert_eq!(report.diagnostics().len(), 1);
+        assert_eq!(
+            report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Empty)
+        );
+        assert_eq!(report.diagnostics()[0].location().path(), parent.as_path());
+    }
+
+    let normal_parent = non_verbatim(&parent);
+    let parent_alias = normal_parent.join("..").join("parent");
+    let sub_alias = normal_parent.join("sub").join("..").join("sub");
+
+    let all_forward = check_roots([&parent, &parent_alias, &sub, &sub_alias, &sibling]);
+    let all_reverse = check_roots([&sibling, &sub_alias, &sub, &parent_alias, &parent]);
+    assert_eq!(all_forward.diagnostics(), all_reverse.diagnostics());
+    assert_eq!(render_pair(&all_forward), render_pair(&all_reverse));
+    for report in [&all_forward, &all_reverse] {
+        assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(report.coverage().selected(), 2);
+        assert_eq!(report.coverage().examined(), 2);
+        assert_eq!(report.diagnostics().len(), 1);
+        assert_eq!(
+            report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Empty)
+        );
+        assert_eq!(report.diagnostics()[0].location().path(), parent.as_path());
+    }
+
+    // Control: adding top.rs gives parent reachable coverage of its own.
+    fixture.write("parent/top.rs", CLEAN);
+    let control_parent = check(&parent);
+    assert_eq!(control_parent.outcome(), CheckOutcome::Passed);
+    assert_eq!(control_parent.coverage().examined(), 1);
+
+    let control_forward = check_roots([&parent, &parent_alias, &sub, &sub_alias, &sibling]);
+    let control_reverse = check_roots([&sibling, &sub_alias, &sub, &parent_alias, &parent]);
+    assert_eq!(render_pair(&control_forward), render_pair(&control_reverse));
+    for report in [&control_forward, &control_reverse] {
+        assert_eq!(report.outcome(), CheckOutcome::Passed);
+        assert_eq!(report.coverage().selected(), 3);
+        assert_eq!(report.coverage().examined(), 3);
+        assert!(report.diagnostics().is_empty());
+    }
 }

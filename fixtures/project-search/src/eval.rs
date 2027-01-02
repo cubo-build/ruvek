@@ -164,6 +164,9 @@ pub struct PairCounterSummary {
     pub candidate: BTreeMap<String, u64>,
 }
 
+/// Search hits captured for every frozen query in one paired batch (`queries -> hits`).
+pub type QueryBatchHits = Vec<Vec<SearchHit>>;
+
 /// Validates every measured pair of control (`ExactSearch`) vs. `LossyExactDrop`
 /// strictly outside the timer.
 ///
@@ -175,8 +178,8 @@ pub struct PairCounterSummary {
 ///   query (`30/30`, rejecting missed intents and lower-ranked hits).
 pub fn validate_lossy_pair_runs(
     queries: &[FrozenQuery],
-    ctrl_runs: &[Vec<Vec<SearchHit>>],
-    cand_runs: &[Vec<Vec<SearchHit>>],
+    ctrl_runs: &[QueryBatchHits],
+    cand_runs: &[QueryBatchHits],
     expected_pairs: usize,
 ) -> Result<PairCounterSummary, String> {
     if ctrl_runs.len() != expected_pairs || cand_runs.len() != expected_pairs {
@@ -316,7 +319,9 @@ mod tests {
     use crate::exact::SearchHit;
     use crate::paired::DEFAULT_PAIRS;
 
-    use super::validate_lossy_pair_runs;
+    use super::{QueryBatchHits, validate_lossy_pair_runs};
+
+    type PairedLossyRuns = (Vec<QueryBatchHits>, Vec<QueryBatchHits>);
 
     fn hit(path: &str, line: usize, score_milli: u64) -> SearchHit {
         SearchHit {
@@ -327,7 +332,7 @@ mod tests {
         }
     }
 
-    fn clean_lossy_runs() -> (Vec<Vec<Vec<SearchHit>>>, Vec<Vec<Vec<SearchHit>>>) {
+    fn clean_lossy_runs() -> PairedLossyRuns {
         let pairs = usize::from(DEFAULT_PAIRS);
         let mut ctrl_runs = Vec::with_capacity(pairs);
         let mut cand_runs = Vec::with_capacity(pairs);

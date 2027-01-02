@@ -761,14 +761,18 @@ fn is_valid_integer(token: &str) -> bool {
     if let Some(rest) = token.strip_prefix("0b") {
         return is_valid_digits(rest, |b| matches!(b, b'0' | b'1'));
     }
-    is_valid_decimal_int(token)
+    is_valid_signed_decimal_int(token)
 }
 
-fn is_valid_decimal_int(token: &str) -> bool {
+fn is_valid_signed_decimal_int(token: &str) -> bool {
     let body = token
         .strip_prefix('+')
         .or_else(|| token.strip_prefix('-'))
         .unwrap_or(token);
+    is_valid_unsigned_decimal_int(body)
+}
+
+fn is_valid_unsigned_decimal_int(body: &str) -> bool {
     if body == "0" {
         return true;
     }
@@ -795,7 +799,7 @@ fn is_valid_float(token: &str) -> bool {
     if frac_part.is_none() && exponent.is_none() {
         return false;
     }
-    if !is_valid_decimal_int(int_part) {
+    if !is_valid_unsigned_decimal_int(int_part) {
         return false;
     }
     if let Some(frac) = frac_part

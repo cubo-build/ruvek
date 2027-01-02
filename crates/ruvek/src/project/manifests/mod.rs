@@ -924,6 +924,15 @@ fn reconcile_internal(workspace_root: &Path, label: Option<String>) -> ManifestI
     for missing in &missing_members {
         hasher.update_len_prefixed(b"missing:", missing.as_os_str().as_encoded_bytes());
     }
+    let mut discovery_issues = issues.clone();
+    discovery_issues.sort();
+    for issue in &discovery_issues {
+        hasher.update_len_prefixed(b"discovery-issue-kind:", issue.kind().as_str().as_bytes());
+        hasher.update_len_prefixed(
+            b"discovery-issue-path:",
+            issue.path().as_os_str().as_encoded_bytes(),
+        );
+    }
 
     // Read and parse every required member manifest at most once.
     let mut parsed_tables: Vec<(PathBuf, PathBuf, toml_doc::TomlTable)> = Vec::new();

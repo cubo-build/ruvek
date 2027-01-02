@@ -806,6 +806,141 @@ dt = 2026-01-01T12:30:45Z
     assert!(valid.member_by_name("good").is_some());
 }
 
+#[cfg(unix)]
+#[test]
+fn regression_glob_symlink_candidate_reports_boundary_and_respects_exclude() {
+    use std::os::unix::fs::symlink;
+
+    let ws = TempWorkspace::new("glob-symlink-candidate");
+    let outside = TempWorkspace::new("glob-symlink-outside");
+    outside.write(
+        "Cargo.toml",
+        r#"[package]
+name = "outside-pkg"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+    ws.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+
+    let before = reconcile(ws.path());
+    assert_eq!(before.outcome(), ManifestOutcome::Complete);
+    assert_eq!(before.members().len(), 1);
+
+    // Inclusion case: unexcluded symlink matching `crates/*` must fail closed as Boundary
+    // without following the symlink and must change the snapshot revision.
+    symlink(outside.path(), ws.path().join("crates/linked")).unwrap();
+
+    let included = reconcile(ws.path());
+    assert_eq!(included.outcome(), ManifestOutcome::Incomplete);
+    assert!(included.member_by_name("outside-pkg").is_none());
+    assert_ne!(before.revision(), included.revision());
+    assert!(included.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::Boundary && issue.path() == Path::new("crates/linked")
+    }));
+
+    // Exclusion case: explicitly excluded symlink matching `crates/*` is skipped cleanly
+    // without following it and still produces a distinct revision.
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+exclude = ["crates/linked"]
+"#,
+    );
+
+    let excluded = reconcile(ws.path());
+    assert_eq!(excluded.outcome(), ManifestOutcome::Complete);
+    assert!(excluded.member_by_name("outside-pkg").is_none());
+    assert_eq!(
+        excluded.excluded_members(),
+        &[PathBuf::from("crates/linked")]
+    );
+    assert_ne!(before.revision(), excluded.revision());
+    assert_ne!(included.revision(), excluded.revision());
+}
+
+#[test]
+fn regression_duplicate_sign_scalars_are_rejected_while_valid_signed_scalars_pass() {
+    for bad in [
+        "--1.0", "++1.0", "+-1.0", "-+1.0", "--1e2", "++1e2", "1e++2", "1e--2", "1e+-2", "--1",
+        "++1",
+    ] {
+        let ws = TempWorkspace::new("dup-sign-scalar");
+        ws.write(
+            "Cargo.toml",
+            r#"[workspace]
+members = ["crates/signs"]
+"#,
+        );
+        ws.write(
+            "crates/signs/Cargo.toml",
+            &format!(
+                "package.name = \"signs\"\npackage.version = \"0.1.0\"\npackage.edition = \"2024\"\npackage.metadata.n = {bad}\n"
+            ),
+        );
+
+        let inventory = reconcile(ws.path());
+        assert_eq!(
+            inventory.outcome(),
+            ManifestOutcome::Incomplete,
+            "expected duplicate-sign scalar '{bad}' to fail closed"
+        );
+        assert!(
+            inventory.issues().iter().any(|issue| {
+                issue.kind() == ManifestIssueKind::Parse
+                    && issue.path() == Path::new("crates/signs/Cargo.toml")
+            }),
+            "expected Parse issue for duplicate-sign scalar '{bad}'"
+        );
+    }
+
+    let valid_ws = TempWorkspace::new("valid-signed-scalars");
+    valid_ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/signs"]
+"#,
+    );
+    valid_ws.write(
+        "crates/signs/Cargo.toml",
+        r#"[package]
+name = "signs"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata]
+neg_float = -1.0
+pos_float = +1.0
+neg_half = -0.5
+pos_half = +0.5
+neg_zero = -0
+pos_zero = +0
+exp_neg = 1e-2
+exp_pos = 1e+2
+neg_int = -42
+pos_int = +42
+"#,
+    );
+    let valid = reconcile(valid_ws.path());
+    assert_eq!(valid.outcome(), ManifestOutcome::Complete);
+    assert!(valid.member_by_name("signs").is_some());
+}
+
 // --- Minimal JSON extractor for the independent `cargo metadata` oracle ---
 
 struct OraclePackage {

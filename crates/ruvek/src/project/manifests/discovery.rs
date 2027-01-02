@@ -109,20 +109,27 @@ pub(super) fn discover_workspace_members(
         .filter(|pattern| !pattern.is_empty() && is_glob(pattern))
         .collect();
     let mut walked_dirs: Option<Vec<String>> = None;
+    let mut walked_symlinks: Option<Vec<String>> = None;
     if !normalized_globs.is_empty() {
         let skip_root_target = !glob_patterns_may_match_root_target(&normalized_globs);
         let mut dirs = Vec::new();
+        let mut symlinks = Vec::new();
         walk_directories(
             canonical_root,
             Path::new(""),
             skip_root_target,
             &mut dirs,
+            &mut symlinks,
             &mut result.issues,
         );
         dirs.sort();
         dirs.dedup();
+        symlinks.sort();
+        symlinks.dedup();
         walked_dirs = Some(dirs);
+        walked_symlinks = Some(symlinks);
     }
+    let mut reported_symlink_candidates: BTreeSet<PathBuf> = BTreeSet::new();
 
     for raw_pattern in member_patterns {
         let pattern = normalize_pattern(raw_pattern);
@@ -136,6 +143,27 @@ pub(super) fn discover_workspace_members(
         }
 
         if is_glob(&pattern) {
+            if let Some(symlinks) = walked_symlinks.as_deref() {
+                for sym_str in symlinks {
+                    if !matches_member_pattern(&pattern, sym_str) {
+                        continue;
+                    }
+                    let rel_sym = PathBuf::from(sym_str);
+                    if is_excluded(sym_str, &normalized_excludes) {
+                        excluded_set.insert(rel_sym);
+                        continue;
+                    }
+                    if reported_symlink_candidates.insert(rel_sym.clone()) {
+                        result.issues.push(ManifestIssue::new(
+                            rel_sym,
+                            ManifestIssueKind::Boundary,
+                            format!(
+                                "workspace glob '{raw_pattern}' matched symbolic link '{sym_str}'; refusing to follow symbolic links"
+                            ),
+                        ));
+                    }
+                }
+            }
             let Some(dirs) = walked_dirs.as_deref() else {
                 continue;
             };
@@ -341,7 +369,8 @@ fn walk_directories(
     canonical_root: &Path,
     relative: &Path,
     skip_root_target: bool,
-    out: &mut Vec<String>,
+    dirs: &mut Vec<String>,
+    symlinks: &mut Vec<String>,
     issues: &mut Vec<ManifestIssue>,
 ) {
     let dir = if relative.as_os_str().is_empty() {
@@ -407,13 +436,26 @@ fn walk_directories(
                 continue;
             }
         };
-        if file_type.is_symlink() || !file_type.is_dir() {
+        if file_type.is_symlink() {
+            if let Some(rel_str) = path_to_slash(&child_rel) {
+                symlinks.push(rel_str);
+            }
+            continue;
+        }
+        if !file_type.is_dir() {
             continue;
         }
         if let Some(rel_str) = path_to_slash(&child_rel) {
-            out.push(rel_str);
+            dirs.push(rel_str);
         }
-        walk_directories(canonical_root, &child_rel, skip_root_target, out, issues);
+        walk_directories(
+            canonical_root,
+            &child_rel,
+            skip_root_target,
+            dirs,
+            symlinks,
+            issues,
+        );
     }
 }
 

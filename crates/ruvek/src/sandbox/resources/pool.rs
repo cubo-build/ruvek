@@ -1363,51 +1363,56 @@ impl ResourcePool {
             if let Some(proof) = &claimed.consumed_proof {
                 proof.unconsume();
             }
-            let mut returned_error = attempt.error;
             let mut guard = self
                 .leases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(active) = guard.get_mut(&claimed.lease_id) {
-                if attempt.effective_dir == active.run_dir {
+            let returned_error = if let Some(active) = guard.get_mut(&claimed.lease_id) {
+                let was_proven_stopped = matches!(
+                    claimed.prev_state,
+                    LeaseExecutionState::ProvenStopped
+                        | LeaseExecutionState::CleanupQuarantined {
+                            was_proven_stopped: true
+                        }
+                );
+                let rename_stranded = if attempt.effective_dir == active.run_dir {
                     active.cleanup_staging_dir = None;
+                    false
                 } else {
                     active.cleanup_staging_dir = Some(attempt.effective_dir.clone());
-                }
+                    true
+                };
                 #[cfg(windows)]
-                {
-                    let was_proven_stopped = matches!(
-                        claimed.prev_state,
-                        LeaseExecutionState::ProvenStopped
-                            | LeaseExecutionState::CleanupQuarantined {
-                                was_proven_stopped: true
-                            }
-                    );
-                    if active.lock.is_none() {
-                        match LeaseLock::acquire_exclusive(&attempt.effective_dir) {
-                            Ok(reacquired) => {
-                                active.lock = Some(reacquired);
-                                active.exec_state = claimed.prev_state;
-                            }
-                            Err(lock_error) => {
-                                active.exec_state =
-                                    LeaseExecutionState::CleanupQuarantined { was_proven_stopped };
-                                returned_error = append_lock_reacquire_failure(
-                                    returned_error,
-                                    &attempt.effective_dir,
-                                    &lock_error,
-                                );
-                            }
+                let (lock_failed, final_error) = if active.lock.is_none() {
+                    match LeaseLock::acquire_exclusive(&attempt.effective_dir) {
+                        Ok(reacquired) => {
+                            active.lock = Some(reacquired);
+                            (false, attempt.error)
                         }
-                    } else {
-                        active.exec_state = claimed.prev_state;
+                        Err(lock_error) => (
+                            true,
+                            append_lock_reacquire_failure(
+                                attempt.error,
+                                &attempt.effective_dir,
+                                &lock_error,
+                            ),
+                        ),
                     }
-                }
+                } else {
+                    (false, attempt.error)
+                };
                 #[cfg(not(windows))]
-                {
-                    active.exec_state = claimed.prev_state;
-                }
-            }
+                let (lock_failed, final_error) = (false, attempt.error);
+
+                active.exec_state = if rename_stranded || lock_failed {
+                    LeaseExecutionState::CleanupQuarantined { was_proven_stopped }
+                } else {
+                    claimed.prev_state
+                };
+                final_error
+            } else {
+                attempt.error
+            };
             return Err(returned_error);
         }
 
@@ -1481,7 +1486,12 @@ impl ResourcePool {
         let mut consumed_proof: Option<ExecutionProof> = None;
         match mode {
             ReleaseClaimMode::IdleToken => {
-                if active.exec_state != LeaseExecutionState::Idle {
+                let is_idle_retryable = active.exec_state == LeaseExecutionState::Idle
+                    || (matches!(
+                        active.exec_state,
+                        LeaseExecutionState::CleanupQuarantined { .. }
+                    ) && active.execution_id.is_none());
+                if !is_idle_retryable {
                     return Err(ResourceError::ReleaseBlockedByDescendants {
                         lease_id: token.lease_id(),
                         reason:
@@ -1781,8 +1791,12 @@ fn verify_metadata_matches(run_dir: &Path, proof: &ExecutionProof) -> Result<(),
     Ok(())
 }
 
+fn remove_dir_all_path(path: &Path) -> io::Result<()> {
+    fs::remove_dir_all(path)
+}
+
 fn atomic_remove_run_dir(runs_dir: &Path, disk_dir: &Path) -> Result<(), CleanupAttemptError> {
-    atomic_remove_run_dir_with(runs_dir, disk_dir, fs::remove_dir_all)
+    atomic_remove_run_dir_with(runs_dir, disk_dir, remove_dir_all_path)
 }
 
 fn atomic_remove_run_dir_with<R>(

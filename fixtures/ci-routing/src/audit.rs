@@ -818,7 +818,7 @@ impl<'a> ScriptScanner<'a> {
     fn match_declared_wrapper(&self, invoked: &[String]) -> Option<(String, WrapperKind)> {
         let program = invoked.first()?;
         let norm = normalize_rel_path(Path::new(program))?;
-        let key = norm.to_string_lossy().into_owned();
+        let key = slash_path(&norm);
         self.input
             .policy
             .wrappers
@@ -850,7 +850,7 @@ impl<'a> ScriptScanner<'a> {
                 rendered_cmd.to_owned(),
                 format!(
                     "recursive local script cycle detected at `{}`",
-                    norm.display()
+                    slash_path(&norm)
                 ),
                 origin,
             );
@@ -861,7 +861,7 @@ impl<'a> ScriptScanner<'a> {
                 rendered_cmd.to_owned(),
                 format!(
                     "referenced local script `{}` is missing from fixture",
-                    norm.display()
+                    slash_path(&norm)
                 ),
                 origin,
             );
@@ -869,7 +869,7 @@ impl<'a> ScriptScanner<'a> {
         };
         self.active_scripts.insert(norm.clone());
         self.cost.scripts_followed += 1;
-        let next_origin = format!("{origin} -> {}", norm.display());
+        let next_origin = format!("{origin} -> {}", slash_path(&norm));
         self.scan_script(body, &next_origin, depth);
         self.active_scripts.remove(&norm);
     }
@@ -1294,6 +1294,13 @@ fn direct_script_path(invoked: &[String]) -> Option<&str> {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sh")));
     Some(program.as_str()).filter(|p| looks_like_script && !p.contains(['$', '`']))
+}
+
+fn slash_path(path: &Path) -> String {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn normalize_rel_path(path: &Path) -> Option<PathBuf> {

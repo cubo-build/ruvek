@@ -1075,7 +1075,8 @@ fn disabled_rules_validate_roots_with_exit_2_across_cli_sdk_and_callbacks_withou
         "clean/src/lib.rs",
         "#[test]\nfn ok() {\n    assert_eq!(2, 2);\n}\n",
     );
-    let not_a_dir = workspace.write("plain-file.txt", "not a directory\n");
+    workspace.write("plain-file.txt", "not a directory\n");
+    let not_a_dir = workspace.0.join("plain-file.txt");
 
     let disabled =
         RuleInvocationOverrides::new().with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off);
@@ -1099,6 +1100,8 @@ fn disabled_rules_validate_roots_with_exit_2_across_cli_sdk_and_callbacks_withou
         .output()
         .unwrap();
     assert_eq!(cli_file_root.status.code(), Some(2), "{cli_file_root:?}");
+    assert!(stdout(&cli_file_root).is_empty(), "{cli_file_root:?}");
+    assert!(!stderr(&cli_file_root).is_empty(), "{cli_file_root:?}");
 
     let cli_valid_disabled = command()
         .current_dir(&workspace.0)

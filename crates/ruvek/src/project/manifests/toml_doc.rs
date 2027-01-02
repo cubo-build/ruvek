@@ -13,7 +13,7 @@ const MAX_DEPTH: usize = 64;
 
 /// A parsed TOML value.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum TomlValue {
+pub(in crate::project) enum TomlValue {
     String(String),
     Bool(bool),
     Scalar(String),
@@ -22,28 +22,28 @@ pub(super) enum TomlValue {
 }
 
 impl TomlValue {
-    pub(super) fn as_str(&self) -> Option<&str> {
+    pub(in crate::project) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(value) => Some(value.as_str()),
             _ => None,
         }
     }
 
-    pub(super) fn as_bool(&self) -> Option<bool> {
+    pub(in crate::project) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(value) => Some(*value),
             _ => None,
         }
     }
 
-    pub(super) fn as_array(&self) -> Option<&[Self]> {
+    pub(in crate::project) fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(items) => Some(items.as_slice()),
             _ => None,
         }
     }
 
-    pub(super) fn as_table(&self) -> Option<&TomlTable> {
+    pub(in crate::project) fn as_table(&self) -> Option<&TomlTable> {
         match self {
             Self::Table(table) => Some(table),
             _ => None,
@@ -53,31 +53,31 @@ impl TomlValue {
 
 /// A parsed TOML table with sorted keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct TomlTable {
+pub(in crate::project) struct TomlTable {
     entries: BTreeMap<String, TomlValue>,
 }
 
 impl TomlTable {
-    pub(super) fn get(&self, key: &str) -> Option<&TomlValue> {
+    pub(in crate::project) fn get(&self, key: &str) -> Option<&TomlValue> {
         self.entries.get(key)
     }
 
-    pub(super) fn get_table(&self, key: &str) -> Option<&Self> {
+    pub(in crate::project) fn get_table(&self, key: &str) -> Option<&Self> {
         self.entries.get(key).and_then(TomlValue::as_table)
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &TomlValue)> {
+    pub(in crate::project) fn iter(&self) -> impl Iterator<Item = (&str, &TomlValue)> {
         self.entries.iter().map(|(k, v)| (k.as_str(), v))
     }
 
-    pub(super) fn contains_key(&self, key: &str) -> bool {
+    pub(in crate::project) fn contains_key(&self, key: &str) -> bool {
         self.entries.contains_key(key)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ParseError {
-    pub(super) message: String,
+pub(in crate::project) struct ParseError {
+    pub(in crate::project) message: String,
 }
 
 impl ParseError {
@@ -88,7 +88,7 @@ impl ParseError {
     }
 }
 
-pub(super) fn parse(input: &str) -> Result<TomlTable, ParseError> {
+pub(in crate::project) fn parse(input: &str) -> Result<TomlTable, ParseError> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut parser = Parser {
         chars: input.chars().collect(),

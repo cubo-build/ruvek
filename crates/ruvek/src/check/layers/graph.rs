@@ -44,7 +44,16 @@ struct UseRef {
 #[derive(Clone, Debug, Default)]
 struct BlockScope {
     aliases: BTreeMap<String, Vec<String>>,
+    local_modules: BTreeMap<String, String>,
     shadowed_non_aliases: BTreeSet<String>,
+}
+
+impl BlockScope {
+    fn is_empty(&self) -> bool {
+        self.aliases.is_empty()
+            && self.local_modules.is_empty()
+            && self.shadowed_non_aliases.is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +96,7 @@ struct WalkState {
     visited_bindings: BTreeSet<(usize, String)>,
     checked_include_files: BTreeSet<usize>,
     checked_escapes: BTreeSet<(usize, ModDir)>,
+    next_block_mod_id: usize,
 }
 
 type Adjacency = BTreeMap<String, BTreeMap<String, EdgeSite>>;
@@ -179,6 +189,7 @@ fn analyze_root_group(
         visited_bindings: BTreeSet::new(),
         checked_include_files: BTreeSet::new(),
         checked_escapes: BTreeSet::new(),
+        next_block_mod_id: 0,
     };
     let mut queue: VecDeque<WorkItem> = VecDeque::new();
 
@@ -431,6 +442,7 @@ fn drain_worklist(
             &file.ast.items,
             &mut state.modules,
             &mut external_mods,
+            &mut state.next_block_mod_id,
         );
         resolve_external_mods(
             root,
@@ -569,6 +581,7 @@ fn collect_module_items(
     items: &[Item],
     modules: &mut BTreeMap<String, ModuleData>,
     external_mods: &mut Vec<ExternalMod>,
+    next_block_mod_id: &mut usize,
 ) {
     for item in items {
         if is_test_only(item_attrs(item)) {
@@ -585,57 +598,92 @@ fn collect_module_items(
             Item::Mod(item_mod) => {
                 let ident = item_mod.ident.to_string();
                 let child_module = format!("{module_name}::{ident}");
-                let path_attrs = path_attr_values(&item_mod.attrs);
-                if let Some((_, inline_items)) = &item_mod.content {
-                    let mod_depth = mod_dir.lexical_depth();
-                    let escaped = path_attrs
-                        .iter()
-                        .any(|(value, _)| path_escapes_root(value, mod_depth));
-                    modules.entry(child_module.clone()).or_default();
-                    if !escaped {
-                        let inline_attr = path_attrs.first().map(|(value, _)| value.as_str());
-                        let child_dir = mod_dir.enter_inline(&ident, inline_attr);
-                        collect_module_items(
-                            &child_module,
-                            &child_dir,
-                            file_idx,
-                            ancestors,
-                            prefix,
-                            inline_items,
-                            modules,
-                            external_mods,
-                        );
-                    }
-                } else {
-                    external_mods.push(ExternalMod {
-                        parent_mod_dir: mod_dir.clone(),
-                        child_module,
-                        ident,
-                        file_idx,
-                        ancestors: ancestors.clone(),
-                        site: EdgeSite {
-                            file_idx,
-                            bytes: original_bytes(item_mod.ident.span(), prefix),
-                        },
-                        path_attrs,
-                    });
-                }
+                register_item_mod(
+                    item_mod,
+                    &child_module,
+                    mod_dir,
+                    file_idx,
+                    ancestors,
+                    prefix,
+                    modules,
+                    external_mods,
+                    next_block_mod_id,
+                );
             }
             Item::Use(item_use) => {
                 let data = modules.entry(module_name.to_owned()).or_default();
                 record_use_item(item_use, file_idx, prefix, true, &[], data);
             }
             _ => {
-                let data = modules.entry(module_name.to_owned()).or_default();
+                modules.entry(module_name.to_owned()).or_default();
                 let mut collector = PathCollector {
+                    module_name,
+                    mod_dir: mod_dir.clone(),
+                    ancestors,
                     file_idx,
                     prefix,
-                    data,
+                    modules,
+                    external_mods,
+                    next_block_mod_id,
                     lexical_scopes: Vec::new(),
                 };
                 collector.visit_item(item);
             }
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper registering inline and external module items across module and block scopes"
+)]
+fn register_item_mod(
+    item_mod: &syn::ItemMod,
+    child_module: &str,
+    mod_dir: &ModDir,
+    file_idx: usize,
+    ancestors: &BTreeSet<usize>,
+    prefix: usize,
+    modules: &mut BTreeMap<String, ModuleData>,
+    external_mods: &mut Vec<ExternalMod>,
+    next_block_mod_id: &mut usize,
+) {
+    let ident = item_mod.ident.to_string();
+    let path_attrs = path_attr_values(&item_mod.attrs);
+    if let Some((_, inline_items)) = &item_mod.content {
+        let mod_depth = mod_dir.lexical_depth();
+        let escaped = path_attrs
+            .iter()
+            .any(|(value, _)| path_escapes_root(value, mod_depth));
+        modules.entry(child_module.to_owned()).or_default();
+        if !escaped {
+            let inline_attr = path_attrs.first().map(|(value, _)| value.as_str());
+            let child_dir = mod_dir.enter_inline(&ident, inline_attr);
+            collect_module_items(
+                child_module,
+                &child_dir,
+                file_idx,
+                ancestors,
+                prefix,
+                inline_items,
+                modules,
+                external_mods,
+                next_block_mod_id,
+            );
+        }
+    } else {
+        external_mods.push(ExternalMod {
+            parent_mod_dir: mod_dir.clone(),
+            child_module: child_module.to_owned(),
+            ident,
+            file_idx,
+            ancestors: ancestors.clone(),
+            site: EdgeSite {
+                file_idx,
+                bytes: original_bytes(item_mod.ident.span(), prefix),
+            },
+            path_attrs,
+        });
     }
 }
 
@@ -697,8 +745,13 @@ fn record_use_item(
     }
 }
 
-fn collect_block_scope(block: &syn::Block) -> BlockScope {
+fn collect_block_scope<'ast>(
+    block: &'ast syn::Block,
+    module_name: &str,
+    next_block_mod_id: &mut usize,
+) -> (BlockScope, Vec<(&'ast syn::ItemMod, String)>) {
     let mut scope = BlockScope::default();
+    let mut block_mods = Vec::new();
     for stmt in &block.stmts {
         if is_test_only(stmt_attrs(stmt)) {
             continue;
@@ -715,12 +768,22 @@ fn collect_block_scope(block: &syn::Block) -> BlockScope {
                         && let Some(name) = alias
                     {
                         scope.shadowed_non_aliases.remove(&name);
+                        scope.local_modules.remove(&name);
                         scope.aliases.insert(name, segments);
                     }
                 }
             }
+            Item::Mod(node) => {
+                let ident = node.ident.to_string();
+                let id = *next_block_mod_id;
+                *next_block_mod_id += 1;
+                let child_module = format!("{module_name}::{ident}#{id}");
+                scope.shadowed_non_aliases.remove(&ident);
+                scope.aliases.remove(&ident);
+                scope.local_modules.insert(ident, child_module.clone());
+                block_mods.push((node, child_module));
+            }
             Item::Enum(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
-            Item::Mod(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
             Item::Struct(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
             Item::Trait(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
             Item::TraitAlias(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
@@ -729,32 +792,54 @@ fn collect_block_scope(block: &syn::Block) -> BlockScope {
             _ => {}
         }
     }
-    scope
+    (scope, block_mods)
 }
 
 fn record_type_shadow(scope: &mut BlockScope, name: &str) {
-    if !scope.aliases.contains_key(name) {
+    if !scope.aliases.contains_key(name) && !scope.local_modules.contains_key(name) {
         scope.shadowed_non_aliases.insert(name.to_owned());
     }
 }
 
 struct PathCollector<'a> {
+    module_name: &'a str,
+    mod_dir: ModDir,
+    ancestors: &'a BTreeSet<usize>,
     file_idx: usize,
     prefix: usize,
-    data: &'a mut ModuleData,
+    modules: &'a mut BTreeMap<String, ModuleData>,
+    external_mods: &'a mut Vec<ExternalMod>,
+    next_block_mod_id: &'a mut usize,
     lexical_scopes: Vec<Arc<BlockScope>>,
 }
 
 impl<'ast> Visit<'ast> for PathCollector<'_> {
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        let scope = collect_block_scope(node);
-        if scope.aliases.is_empty() && scope.shadowed_non_aliases.is_empty() {
+        let saved_mod_dir = self.mod_dir.clone();
+        self.mod_dir = saved_mod_dir.enter_block();
+        let (scope, block_mods) =
+            collect_block_scope(node, self.module_name, self.next_block_mod_id);
+        for (item_mod, child_module) in block_mods {
+            register_item_mod(
+                item_mod,
+                &child_module,
+                &self.mod_dir,
+                self.file_idx,
+                self.ancestors,
+                self.prefix,
+                self.modules,
+                self.external_mods,
+                self.next_block_mod_id,
+            );
+        }
+        if scope.is_empty() {
             visit::visit_block(self, node);
         } else {
             self.lexical_scopes.push(Arc::new(scope));
             visit::visit_block(self, node);
             self.lexical_scopes.pop();
         }
+        self.mod_dir = saved_mod_dir;
     }
 
     fn visit_item(&mut self, node: &'ast Item) {
@@ -792,13 +877,14 @@ impl<'ast> Visit<'ast> for PathCollector<'_> {
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        let data = self.modules.entry(self.module_name.to_owned()).or_default();
         record_use_item(
             node,
             self.file_idx,
             self.prefix,
             false,
             &self.lexical_scopes,
-            self.data,
+            data,
         );
     }
 
@@ -816,15 +902,19 @@ impl<'ast> Visit<'ast> for PathCollector<'_> {
                 .iter()
                 .map(|segment| segment.ident.to_string())
                 .collect();
-            self.data.references.push(PathRef {
-                segments,
-                site: EdgeSite {
-                    file_idx: self.file_idx,
-                    bytes: original_bytes(first.ident.span(), self.prefix),
-                },
-                lexical_scopes: self.lexical_scopes.clone(),
-                self_binding: None,
-            });
+            self.modules
+                .entry(self.module_name.to_owned())
+                .or_default()
+                .references
+                .push(PathRef {
+                    segments,
+                    site: EdgeSite {
+                        file_idx: self.file_idx,
+                        bytes: original_bytes(first.ident.span(), self.prefix),
+                    },
+                    lexical_scopes: self.lexical_scopes.clone(),
+                    self_binding: None,
+                });
         }
         visit::visit_path(self, path);
     }
@@ -914,12 +1004,26 @@ fn resolve_external_mods(
                         Some(CheckErrorKind::Discovery),
                         format!(
                             "missing required module `{}` at {}",
-                            ext.child_module,
+                            display_module_name(&ext.child_module),
                             wire_path(&target)
                         ),
                     );
                 }
             }
+            continue;
+        }
+
+        if !ext.parent_mod_dir.can_load_unpathed_mod() {
+            report.record_for_rule(
+                RULE_ID,
+                &host.path,
+                Some((&snapshots[ext.file_idx], ext.site.bytes.clone())),
+                Some(CheckErrorKind::Discovery),
+                format!(
+                    "cannot declare file module `{}` inside a block without `#[path]`",
+                    ext.ident
+                ),
+            );
             continue;
         }
 
@@ -1384,27 +1488,49 @@ enum AnchorResult {
 }
 
 enum AliasExpansion {
-    Expanded(Vec<String>),
+    Expanded(Vec<String>, usize),
     Cycle,
+}
+
+enum ScopedModule<'a> {
+    Found(&'a str),
+    Shadowed,
+    None,
+}
+
+fn lookup_scoped_module<'a>(
+    name: &str,
+    max_level: usize,
+    lexical_scopes: &'a [Arc<BlockScope>],
+) -> ScopedModule<'a> {
+    if max_level == 0 {
+        return ScopedModule::None;
+    }
+    for level in (1..=max_level).rev() {
+        let scope = &lexical_scopes[level - 1];
+        if let Some(mod_path) = scope.local_modules.get(name) {
+            return ScopedModule::Found(mod_path.as_str());
+        }
+        if scope.shadowed_non_aliases.contains(name) || scope.aliases.contains_key(name) {
+            return ScopedModule::Shadowed;
+        }
+    }
+    ScopedModule::None
 }
 
 fn lookup_scoped_alias<'a>(
     name: &str,
     max_level: usize,
-    skip_exact_level: Option<usize>,
     lexical_scopes: &'a [Arc<BlockScope>],
     module_data: Option<&'a ModuleData>,
 ) -> Option<(usize, &'a [String])> {
     for level in (0..=max_level).rev() {
-        if skip_exact_level == Some(level) {
-            continue;
-        }
         if level >= 1 {
             let scope = &lexical_scopes[level - 1];
             if let Some(segments) = scope.aliases.get(name) {
                 return Some((level, segments.as_slice()));
             }
-            if scope.shadowed_non_aliases.contains(name) {
+            if scope.local_modules.contains_key(name) || scope.shadowed_non_aliases.contains(name) {
                 return None;
             }
         } else if let Some(alias) = module_data.and_then(|data| data.local_aliases.get(name)) {
@@ -1423,7 +1549,7 @@ fn expand_chained_aliases(
 ) -> AliasExpansion {
     let module_data = modules.get(module);
     if module_data.is_none() && lexical_scopes.is_empty() {
-        return AliasExpansion::Expanded(segments.to_vec());
+        return AliasExpansion::Expanded(segments.to_vec(), 0);
     }
     let mut current = segments.to_vec();
     let mut max_level = lexical_scopes.len();
@@ -1434,7 +1560,7 @@ fn expand_chained_aliases(
     loop {
         while current.first().is_some_and(|seg| seg == "self") {
             if current.len() == 1 {
-                return AliasExpansion::Expanded(current);
+                return AliasExpansion::Expanded(current, 0);
             }
             anchored_self = true;
             max_level = 0;
@@ -1454,21 +1580,25 @@ fn expand_chained_aliases(
             .map(|(lvl, _)| *lvl);
 
         let found = if let Some(skip_lvl) = skip_self_binding {
-            if let Some(outer) = lookup_scoped_alias(
-                first,
-                max_level,
-                Some(skip_lvl),
-                lexical_scopes,
-                module_data,
-            ) {
+            let outer_max = skip_lvl - 1;
+            if let Some(outer) = lookup_scoped_alias(first, outer_max, lexical_scopes, module_data)
+            {
                 Some(outer)
-            } else if modules.contains_key(&format!("{module}::{first}")) {
-                None
             } else {
-                return AliasExpansion::Cycle;
+                let is_outer_mod = match lookup_scoped_module(first, outer_max, lexical_scopes) {
+                    ScopedModule::Found(_) => true,
+                    ScopedModule::Shadowed => false,
+                    ScopedModule::None => modules.contains_key(&format!("{module}::{first}")),
+                };
+                if is_outer_mod {
+                    max_level = outer_max;
+                    None
+                } else {
+                    return AliasExpansion::Cycle;
+                }
             }
         } else {
-            lookup_scoped_alias(first, max_level, None, lexical_scopes, module_data)
+            lookup_scoped_alias(first, max_level, lexical_scopes, module_data)
         };
 
         let Some((found_level, alias_segments)) = found else {
@@ -1496,7 +1626,7 @@ fn expand_chained_aliases(
         current = restored;
     }
 
-    AliasExpansion::Expanded(current)
+    AliasExpansion::Expanded(current, max_level)
 }
 
 fn anchor_in_module(
@@ -1506,9 +1636,9 @@ fn anchor_in_module(
     self_binding: Option<&(usize, String)>,
     modules: &BTreeMap<String, ModuleData>,
 ) -> AnchorResult {
-    let expanded =
+    let (expanded, max_level) =
         match expand_chained_aliases(module, segments, lexical_scopes, self_binding, modules) {
-            AliasExpansion::Expanded(segs) => segs,
+            AliasExpansion::Expanded(segs, level) => (segs, level),
             AliasExpansion::Cycle => return AnchorResult::Unresolved,
         };
     let Some((first, rest)) = expanded.split_first() else {
@@ -1521,14 +1651,20 @@ fn anchor_in_module(
             Some((parent, tail)) => AnchorResult::Anchored(parent, tail),
             None => AnchorResult::Unresolved,
         },
-        _ => {
-            let child = format!("{module}::{first}");
-            if modules.contains_key(&child) {
-                AnchorResult::Anchored(child, rest.to_vec())
-            } else {
-                AnchorResult::External
+        _ => match lookup_scoped_module(first, max_level, lexical_scopes) {
+            ScopedModule::Found(local_mod) => {
+                AnchorResult::Anchored(local_mod.to_owned(), rest.to_vec())
             }
-        }
+            ScopedModule::Shadowed => AnchorResult::External,
+            ScopedModule::None => {
+                let child = format!("{module}::{first}");
+                if modules.contains_key(&child) {
+                    AnchorResult::Anchored(child, rest.to_vec())
+                } else {
+                    AnchorResult::External
+                }
+            }
+        },
     }
 }
 
@@ -1648,6 +1784,14 @@ fn reconstruct_path<'a>(
     hops
 }
 
+fn display_module_name(module: &str) -> String {
+    module
+        .split("::")
+        .map(|seg| seg.split_once('#').map_or(seg, |(base, _)| base))
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
 fn format_path_chain(
     hops: &[(&str, &str, &EdgeSite)],
     parsed: &[ParsedFile],
@@ -1656,14 +1800,14 @@ fn format_path_chain(
     let mut out = String::new();
     for (index, (from, to, site)) in hops.iter().enumerate() {
         if index == 0 {
-            out.push_str(from);
+            out.push_str(&display_module_name(from));
         }
         let path = wire_path(&parsed[site.file_idx].path);
         let loc = match snapshots[site.file_idx].position(site.bytes.start) {
             Some((line, col)) => format!("{path}:{line}:{col}"),
             None => path,
         };
-        out.push_str(&format!(" ({loc}) -> {to}"));
+        out.push_str(&format!(" ({loc}) -> {}", display_module_name(to)));
     }
     out
 }

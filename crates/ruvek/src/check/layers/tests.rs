@@ -1824,3 +1824,261 @@ fn symlink_followed_by_parent_dir_cannot_escape_root_while_in_root_symlink_contr
     assert_eq!(viol_in_root.outcome(), CheckOutcome::Violation);
     assert_eq!(viol_in_root.diagnostics().len(), 1);
 }
+
+#[test]
+fn function_local_module_reexports_resolve_edges_and_incomplete_targets_with_inverse_controls() {
+    let policy = LayerPolicy::new()
+        .with_layer("domain", ["domain"], Vec::<&str>::new())
+        .with_layer("infra", ["infra", "outer::inner::infra"], ["domain"]);
+
+    // 1. Reviewer example (`mod domain { fn run() { mod local { pub use crate::infra::Db; } let _ = local::Db; } }`)
+    //    plus unlayered facade named/glob re-exports, local alias chaining, nested block modules,
+    //    and `#[path]` block modules all resolve the forbidden `domain -> infra` edge.
+    for lib_src in [
+        concat!(
+            "mod domain { fn run() { mod local { pub use crate::infra::Db; } let _ = local::Db; } }\n",
+            "pub mod infra { pub struct Db; }\n",
+        ),
+        concat!(
+            "pub mod facade { pub use crate::infra::Db; }\n",
+            "pub mod infra { pub struct Db; }\n",
+            "mod domain { fn run() { mod local { pub use crate::facade as f; } let _ = local::f::Db; } }\n",
+        ),
+        concat!(
+            "pub mod facade { pub use crate::infra::Db; }\n",
+            "pub mod infra { pub struct Db; }\n",
+            "mod domain { fn run() { mod local { pub use crate::facade::*; } let _ = local::Db; } }\n",
+        ),
+        concat!(
+            "pub mod facade { pub use crate::infra::Db; }\n",
+            "pub mod infra { pub struct Db; }\n",
+            "mod domain {\n",
+            "    fn run() {\n",
+            "        mod local { pub mod sub { pub use crate::facade::Db; } }\n",
+            "        use local::sub as s;\n",
+            "        let _ = s::Db;\n",
+            "    }\n",
+            "}\n",
+        ),
+        concat!(
+            "pub mod facade { pub use crate::infra::Db; }\n",
+            "pub mod infra { pub struct Db; }\n",
+            "mod domain {\n",
+            "    fn run() {\n",
+            "        mod local { pub use crate::facade::Db; }\n",
+            "        use local::Db;\n",
+            "        let _ = Db;\n",
+            "    }\n",
+            "}\n",
+        ),
+    ] {
+        let files = sources(&[("src/lib.rs", lib_src)]);
+        let rep = check_sources(&files, &policy);
+        assert_eq!(
+            rep.outcome(),
+            CheckOutcome::Violation,
+            "expected violation for `{lib_src}`, got {:?}",
+            rep.diagnostics()
+        );
+        assert!(
+            rep.diagnostics()
+                .iter()
+                .any(|item| item.message().contains("crate::infra"))
+        );
+    }
+
+    let pathed_block_mod = sources(&[
+        ("src/lib.rs", "pub mod domain;\npub mod infra;\n"),
+        (
+            "src/domain.rs",
+            "pub fn run() { #[path = \"local_impl.rs\"] mod local; let _ = local::Db; }\n",
+        ),
+        ("src/local_impl.rs", "pub use crate::infra::Db;\n"),
+        ("src/infra.rs", "pub struct Db;\n"),
+    ]);
+    let pathed_rep = check_sources(&pathed_block_mod, &policy);
+    assert_eq!(pathed_rep.outcome(), CheckOutcome::Violation);
+    assert!(
+        pathed_rep
+            .diagnostics()
+            .iter()
+            .any(|item| item.message().contains("crate::infra"))
+    );
+
+    // 2. Unprovable mandatory targets inside block-declared modules fail closed as Incomplete.
+    let unresolved_reexport = sources(&[(
+        "src/lib.rs",
+        concat!(
+            "pub mod facade {}\n",
+            "mod domain { fn run() { mod local { pub use crate::facade::Missing; } let _ = local::Missing; } }\n",
+        ),
+    )]);
+    let unresolved_rep = check_sources(&unresolved_reexport, &policy);
+    assert_eq!(unresolved_rep.outcome(), CheckOutcome::Incomplete);
+    assert!(unresolved_rep.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item.message().contains("unresolved module reference")
+    }));
+
+    let unpathed_file_mod_in_block = sources(&[
+        ("src/lib.rs", "pub mod domain;\n"),
+        (
+            "src/domain.rs",
+            "pub fn run() { mod local; let _ = local::Safe; }\n",
+        ),
+        ("src/domain/local.rs", "pub struct Safe;\n"),
+        ("src/local.rs", "pub struct Safe;\n"),
+    ]);
+    let unpathed_rep = check_sources(&unpathed_file_mod_in_block, &policy);
+    assert_eq!(unpathed_rep.outcome(), CheckOutcome::Incomplete);
+    assert!(unpathed_rep.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("cannot declare file module `local` inside a block without `#[path]`")
+    }));
+
+    // 3. Inverse controls: clean block modules, duplicate `mod local` names across sibling
+    //    functions, block `mod local` shadowing an outer unlayered facade alias, and non-leakage
+    //    to sibling functions all pass cleanly.
+    let inverse_control = sources(&[(
+        "src/lib.rs",
+        concat!(
+            "pub mod outer { pub mod inner { pub mod infra { pub struct Db; } } }\n",
+            "pub mod infra { pub struct Db; }\n",
+            "mod domain {\n",
+            "    use crate::outer as local;\n",
+            "    pub struct Shared;\n",
+            "    fn clean_a() {\n",
+            "        mod local {\n",
+            "            pub struct Safe;\n",
+            "            pub mod inner { pub mod infra { pub struct SafeNested; } }\n",
+            "            pub fn check(_: super::Shared) {}\n",
+            "        }\n",
+            "        let _ = local::Safe;\n",
+            "        let _ = local::inner::infra::SafeNested;\n",
+            "        local::check(Shared);\n",
+            "    }\n",
+            "    fn clean_b() {\n",
+            "        mod local { pub struct OtherSafe; }\n",
+            "        let _ = local::OtherSafe;\n",
+            "    }\n",
+            "    fn sibling_isolation(_: scoped_mod::ExternalType) {}\n",
+            "    fn defines_scoped() {\n",
+            "        mod scoped_mod { pub struct OnlyHere; }\n",
+            "        let _ = scoped_mod::OnlyHere;\n",
+            "    }\n",
+            "}\n",
+        ),
+    )]);
+    let control_rep = check_sources(&inverse_control, &policy);
+    assert_eq!(
+        control_rep.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        control_rep.diagnostics()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn absolute_symlink_destination_verifies_missing_or_external_components_before_parent_dir() {
+    use std::os::unix::fs::symlink;
+
+    let policy = standard_policy();
+
+    // 1. Synthetic disposable workspace where `src/link` targets the absolute path
+    //    `<root>/src/missing/../real_sub` with `missing` absent (and `not_dir.rs/../real_sub`
+    //    with a regular file before `..`). Must fail closed as Incomplete before reducing
+    //    `missing/..` or `link/../inside.rs`.
+    let ws = TempWorkspace::new("abs-link-missing-parent");
+    ws.write("src/real_sub/keep.txt", "ok\n");
+    ws.write("src/inside.rs", "pub struct Order;\n");
+    ws.write("src/not_dir.rs", "pub struct NotDir;\n");
+    symlink(
+        ws.path().join("src/missing/../real_sub"),
+        ws.path().join("src/link"),
+    )
+    .unwrap();
+    symlink(
+        ws.path().join("src/not_dir.rs/../real_sub"),
+        ws.path().join("src/file_link"),
+    )
+    .unwrap();
+
+    for lib_src in [
+        "include!(\"link/../inside.rs\");\npub mod domain { pub struct Order; }\n",
+        "#[path = \"link/../inside.rs\"] pub mod domain;\n",
+        "#[path = \"file_link/../inside.rs\"] pub mod domain;\n",
+    ] {
+        ws.write("src/lib.rs", lib_src);
+        let rep = check(ws.path(), &policy);
+        assert_eq!(rep.outcome(), CheckOutcome::Incomplete, "{lib_src}");
+        assert!(rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item.message().contains("cannot resolve source symlink")
+        }));
+    }
+
+    // 2. External symlinks must never be followed, even if an external symlink bounces back
+    //    into `<root>/src/real_sub`.
+    let outside = TempWorkspace::new("abs-link-external-bounce");
+    symlink(
+        ws.path().join("src/real_sub"),
+        outside.path().join("bounce_back"),
+    )
+    .unwrap();
+    symlink(
+        outside.path().join("bounce_back"),
+        ws.path().join("src/ext_bounce"),
+    )
+    .unwrap();
+    for lib_src in [
+        "include!(\"ext_bounce/../inside.rs\");\n",
+        "#[path = \"ext_bounce/../inside.rs\"] pub mod domain;\n",
+    ] {
+        ws.write("src/lib.rs", lib_src);
+        let rep = check(ws.path(), &policy);
+        assert_eq!(rep.outcome(), CheckOutcome::Incomplete, "{lib_src}");
+        assert!(rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item
+                    .message()
+                    .contains("source symlink escapes the scan root")
+        }));
+    }
+
+    // 3. Inverse control: when `<root>/src/existing_dir` is a real directory inside the scan root,
+    //    `<root>/src/existing_dir/../real_sub` followed by `good_link/../inside.rs` passes when
+    //    clean and reports Violation when `src/inside.rs` violates layer direction.
+    let ws_ok = TempWorkspace::new("abs-link-verified-control");
+    ws_ok.write("src/existing_dir/keep.txt", "ok\n");
+    ws_ok.write("src/real_sub/keep.txt", "ok\n");
+    ws_ok.write("src/inside.rs", "pub struct Order;\n");
+    ws_ok.write("src/infra.rs", "pub struct Db;\n");
+    ws_ok.write(
+        "src/lib.rs",
+        "#[path = \"good_link/../inside.rs\"] pub mod domain;\npub mod infra;\nconst _: &str = include_str!(\"good_link/../inside.rs\");\n",
+    );
+    symlink(
+        ws_ok.path().join("src/existing_dir/../real_sub"),
+        ws_ok.path().join("src/good_link"),
+    )
+    .unwrap();
+
+    let clean_rep = check(ws_ok.path(), &policy);
+    assert_eq!(
+        clean_rep.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        clean_rep.diagnostics()
+    );
+
+    ws_ok.write(
+        "src/inside.rs",
+        "use crate::infra::Db;\npub fn bad(_: Db) {}\n",
+    );
+    let viol_rep = check(ws_ok.path(), &policy);
+    assert_eq!(viol_rep.outcome(), CheckOutcome::Violation);
+    assert_eq!(viol_rep.diagnostics().len(), 1);
+}

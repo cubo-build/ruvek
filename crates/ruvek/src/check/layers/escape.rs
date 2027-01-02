@@ -17,6 +17,7 @@ const MAX_SYMLINK_HOPS: usize = 40;
 pub(super) enum DirOwnership {
     Owned,
     UnownedViaMod { sub: String },
+    UnownedViaBlock,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,21 +83,40 @@ impl ModDir {
         normalize_relative(&self.dir_path).components().count()
     }
 
+    pub(super) fn can_load_unpathed_mod(&self) -> bool {
+        !matches!(self.ownership, DirOwnership::UnownedViaBlock)
+    }
+
+    pub(super) fn enter_block(&self) -> Self {
+        Self {
+            dir_path: self.dir_path.clone(),
+            ownership: DirOwnership::UnownedViaBlock,
+        }
+    }
+
     pub(super) fn child_search_dir(&self) -> PathBuf {
         match &self.ownership {
-            DirOwnership::Owned => self.dir_path.clone(),
+            DirOwnership::Owned | DirOwnership::UnownedViaBlock => self.dir_path.clone(),
             DirOwnership::UnownedViaMod { sub } => self.dir_path.join(sub),
         }
     }
 
     pub(super) fn enter_inline(&self, ident: &str, path_attr: Option<&str>) -> Self {
-        let dir_path = match path_attr {
-            Some(raw) => self.dir_path.join(raw.replace('\\', "/")),
-            None => self.child_search_dir().join(ident),
-        };
-        Self {
-            dir_path,
-            ownership: DirOwnership::Owned,
+        match path_attr {
+            Some(raw) => Self {
+                dir_path: self.dir_path.join(raw.replace('\\', "/")),
+                ownership: DirOwnership::Owned,
+            },
+            None => {
+                let ownership = match self.ownership {
+                    DirOwnership::UnownedViaBlock => DirOwnership::UnownedViaBlock,
+                    DirOwnership::Owned | DirOwnership::UnownedViaMod { .. } => DirOwnership::Owned,
+                };
+                Self {
+                    dir_path: self.child_search_dir().join(ident),
+                    ownership,
+                }
+            }
         }
     }
 }
@@ -237,8 +257,12 @@ fn verify_disk_relative_path(
     while let Some(step) = pending.pop_front() {
         match step {
             PathStep::CurDir => {
-                if current_is_non_dir {
-                    return Err("cannot verify source path origin");
+                if current_is_non_dir || !missing_tail.is_empty() {
+                    return Err(if saw_symlink {
+                        "cannot resolve source symlink"
+                    } else {
+                        "cannot verify source path origin"
+                    });
                 }
             }
             PathStep::ParentDir => {
@@ -250,7 +274,11 @@ fn verify_disk_relative_path(
                     });
                 }
                 if current_is_non_dir {
-                    return Err("cannot verify source path origin before `..`");
+                    return Err(if saw_symlink {
+                        "cannot resolve source symlink"
+                    } else {
+                        "cannot verify source path origin before `..`"
+                    });
                 }
                 if current == canonical_root || !current.starts_with(&canonical_root) {
                     return Err(if saw_symlink {
@@ -288,44 +316,33 @@ fn verify_disk_relative_path(
                             || link_dest.components().any(|comp| {
                                 matches!(comp, Component::Prefix(_) | Component::RootDir)
                             });
-                        if !is_rooted {
-                            let mut link_steps = Vec::new();
-                            for comp in link_dest.components() {
-                                match comp {
-                                    Component::CurDir => link_steps.push(PathStep::CurDir),
-                                    Component::ParentDir => link_steps.push(PathStep::ParentDir),
-                                    Component::Normal(seg) => {
-                                        link_steps.push(PathStep::Normal(seg.to_os_string()))
-                                    }
-                                    Component::Prefix(_) | Component::RootDir => {
-                                        return Err("cannot resolve source symlink");
-                                    }
-                                }
-                            }
-                            for link_step in link_steps.into_iter().rev() {
-                                pending.push_front(link_step);
-                            }
-                        } else {
-                            let Some(resolved_dest) = link_target(&link_dest) else {
-                                return Err("cannot resolve source symlink");
-                            };
-                            if !resolved_dest.starts_with(&canonical_root) {
-                                return Err("source symlink escapes the scan root");
-                            }
-                            let Ok(rel_inside) = resolved_dest.strip_prefix(&canonical_root) else {
+                        let rel_link = if is_rooted {
+                            let Some(stripped) =
+                                strip_scan_root_prefix(&link_dest, root_dir, &canonical_root)
+                            else {
                                 return Err("source symlink escapes the scan root");
                             };
                             current = canonical_root.clone();
                             current_is_non_dir = false;
-                            let mut rel_steps = Vec::new();
-                            for comp in rel_inside.components() {
-                                if let Component::Normal(seg) = comp {
-                                    rel_steps.push(PathStep::Normal(seg.to_os_string()));
+                            stripped
+                        } else {
+                            link_dest.as_path()
+                        };
+                        let mut link_steps = Vec::new();
+                        for comp in rel_link.components() {
+                            match comp {
+                                Component::CurDir => link_steps.push(PathStep::CurDir),
+                                Component::ParentDir => link_steps.push(PathStep::ParentDir),
+                                Component::Normal(seg) => {
+                                    link_steps.push(PathStep::Normal(seg.to_os_string()));
+                                }
+                                Component::Prefix(_) | Component::RootDir => {
+                                    return Err("cannot resolve source symlink");
                                 }
                             }
-                            for rel_step in rel_steps.into_iter().rev() {
-                                pending.push_front(rel_step);
-                            }
+                        }
+                        for link_step in link_steps.into_iter().rev() {
+                            pending.push_front(link_step);
                         }
                     }
                     Ok(meta) => {
@@ -357,48 +374,23 @@ pub(super) fn escaping_symlink_issue(root: &Path, relative: &Path) -> Option<&'s
     verify_disk_relative_path(root, relative).err()
 }
 
-fn link_target(link: &Path) -> Option<PathBuf> {
-    if let Ok(target) = fs::canonicalize(link) {
-        return Some(target);
+fn strip_scan_root_prefix<'a>(
+    link_dest: &'a Path,
+    root_dir: &Path,
+    canonical_root: &Path,
+) -> Option<&'a Path> {
+    if let Ok(rel) = link_dest.strip_prefix(canonical_root) {
+        return Some(rel);
     }
-    let mut path = link.to_path_buf();
-    for _ in 0..MAX_SYMLINK_HOPS {
-        let (target, complete) = resolve_step(&path)?;
-        if complete {
-            return Some(target);
-        }
-        path = target;
+    if let Ok(abs_root) = std::path::absolute(root_dir)
+        && !abs_root
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+        && let Ok(rel) = link_dest.strip_prefix(&abs_root)
+    {
+        return Some(rel);
     }
     None
-}
-
-fn resolve_step(path: &Path) -> Option<(PathBuf, bool)> {
-    let mut resolved = PathBuf::new();
-    let mut parts = path.components();
-    while let Some(part) = parts.next() {
-        match part {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                resolved.push(name);
-                if let Some(next) = redirect(&resolved).ok()? {
-                    return Some((next.join(parts.as_path()), false));
-                }
-            }
-            Component::Prefix(_) | Component::RootDir | Component::CurDir => resolved.push(part),
-        }
-    }
-    Some((resolved, true))
-}
-
-fn redirect(path: &Path) -> io::Result<Option<PathBuf>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => Ok(Some(path.with_file_name(fs::read_link(path)?))),
-        Ok(_) => Ok(None),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
 }
 
 pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
@@ -559,6 +551,13 @@ impl EscapeScan {
 }
 
 impl<'ast> Visit<'ast> for EscapeScan {
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        let saved = self.mod_dir.clone();
+        self.mod_dir = saved.enter_block();
+        visit::visit_block(self, node);
+        self.mod_dir = saved;
+    }
+
     fn visit_item(&mut self, node: &'ast Item) {
         if !is_test_only(item_attrs(node)) {
             visit::visit_item(self, node);

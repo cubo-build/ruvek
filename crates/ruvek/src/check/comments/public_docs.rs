@@ -76,7 +76,7 @@ impl PublicDocs {
             && node
                 .trait_
                 .as_ref()
-                .is_none_or(|(_, path, _)| !self.is_private_path(path))
+                .is_none_or(|(path, _)| !self.is_private_path(path))
     }
 }
 

@@ -3,6 +3,7 @@
 
 //! Bounded local watch loop coordinating fingerprinting, coalescing, and supervised reruns.
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -176,9 +177,19 @@ impl<R: WatchRunner> WatchSession<R> {
                             },
                         )
                     }
-                    SettledScan::Incremental(paths) => snapshot
-                        .refresh_paths(&self.root, &paths, self.policy.fingerprint())
-                        .map(|updated| (updated, RestartTrigger::SourceChange)),
+                    SettledScan::Incremental(paths) => {
+                        match snapshot.refresh_paths(&self.root, &paths, self.policy.fingerprint())
+                        {
+                            Ok(updated) => Ok((updated, RestartTrigger::SourceChange)),
+                            Err(WatchError::Io(error))
+                                if error.kind() == io::ErrorKind::NotADirectory =>
+                            {
+                                WorkspaceSnapshot::scan(&self.root, self.policy.fingerprint())
+                                    .map(|rescanned| (rescanned, RestartTrigger::SourceChange))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                 };
                 let (new_snapshot, trigger) = match scan_result {
                     Ok(pair) => pair,

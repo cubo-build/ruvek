@@ -363,22 +363,111 @@ fn fingerprint_refresh_paths_handles_rename_at_max_files_and_dir_to_file_replace
         .expect_err("two files on disk with max_files=1 must fail closed");
     assert!(matches!(err, WatchError::FingerprintLimit(_)));
 
-    // Replacing a directory with a regular file must drop obsolete children and match scan.
+    // Replacing a directory with a regular file must drop obsolete children and match scan
+    // whether notified for the parent alone or for both parent and child in either order.
     let dir_ws = TempWorkspace::new("fp-dir-to-file");
+    dir_ws.write("keep.rs", "pub fn keep() {}\n");
     dir_ws.write("sub/child.rs", "pub fn c() {}\n");
     let default_policy = FingerprintPolicy::new();
     let with_dir = WorkspaceSnapshot::scan(&dir_ws.root, &default_policy).expect("scan dir");
     assert!(with_dir.contains(std::path::Path::new("sub/child.rs")));
     fs::remove_dir_all(dir_ws.root.join("sub")).expect("remove dir");
     dir_ws.write("sub", "now a regular file\n");
-    let replaced = with_dir
-        .refresh_paths(&dir_ws.root, &[PathBuf::from("sub")], &default_policy)
-        .expect("refresh dir->file replacement");
     let full_replaced = WorkspaceSnapshot::scan(&dir_ws.root, &default_policy).expect("full scan");
-    assert!(!replaced.contains(std::path::Path::new("sub/child.rs")));
-    assert!(replaced.contains(std::path::Path::new("sub")));
-    assert_eq!(replaced.fingerprint(), full_replaced.fingerprint());
-    assert_eq!(replaced.file_count(), full_replaced.file_count());
+
+    for batch in [
+        vec![PathBuf::from("sub")],
+        vec![PathBuf::from("sub"), PathBuf::from("sub/child.rs")],
+        vec![PathBuf::from("sub/child.rs"), PathBuf::from("sub")],
+    ] {
+        let replaced = with_dir
+            .refresh_paths(&dir_ws.root, &batch, &default_policy)
+            .unwrap_or_else(|err| panic!("refresh dir->file batch {batch:?} failed: {err}"));
+        assert!(!replaced.contains(std::path::Path::new("sub/child.rs")));
+        assert!(replaced.contains(std::path::Path::new("sub")));
+        assert!(replaced.contains(std::path::Path::new("keep.rs")));
+        assert_eq!(replaced.fingerprint(), full_replaced.fingerprint());
+        assert_eq!(replaced.file_count(), full_replaced.file_count());
+    }
+
+    // Intermediate ancestor levels turning from directories into regular files must also
+    // rescan cleanly in both parent-first and child-first batch orders.
+    let nested_ws = TempWorkspace::new("fp-intermediate-dir-to-file");
+    nested_ws.write("sub/mid/deep/child.rs", "pub fn deep() {}\n");
+    nested_ws.write("sub/mid/sibling.rs", "pub fn sib() {}\n");
+    let with_nested =
+        WorkspaceSnapshot::scan(&nested_ws.root, &default_policy).expect("scan nested");
+    assert!(with_nested.contains(std::path::Path::new("sub/mid/deep/child.rs")));
+    fs::remove_dir_all(nested_ws.root.join("sub/mid")).expect("remove intermediate dir");
+    nested_ws.write("sub/mid", "intermediate regular file\n");
+    let full_nested =
+        WorkspaceSnapshot::scan(&nested_ws.root, &default_policy).expect("full scan nested");
+
+    for batch in [
+        vec![
+            PathBuf::from("sub/mid"),
+            PathBuf::from("sub/mid/deep/child.rs"),
+        ],
+        vec![
+            PathBuf::from("sub/mid/deep/child.rs"),
+            PathBuf::from("sub/mid"),
+        ],
+        vec![
+            PathBuf::from("sub/mid"),
+            PathBuf::from("sub/mid/deep"),
+            PathBuf::from("sub/mid/deep/child.rs"),
+        ],
+        vec![
+            PathBuf::from("sub/mid/deep/child.rs"),
+            PathBuf::from("sub/mid/deep"),
+            PathBuf::from("sub/mid"),
+        ],
+    ] {
+        let replaced_nested = with_nested
+            .refresh_paths(&nested_ws.root, &batch, &default_policy)
+            .unwrap_or_else(|err| panic!("refresh nested batch {batch:?} failed: {err}"));
+        assert!(!replaced_nested.contains(std::path::Path::new("sub/mid/deep/child.rs")));
+        assert!(!replaced_nested.contains(std::path::Path::new("sub/mid/sibling.rs")));
+        assert!(replaced_nested.contains(std::path::Path::new("sub/mid")));
+        assert_eq!(replaced_nested.fingerprint(), full_nested.fingerprint());
+        assert_eq!(replaced_nested.file_count(), full_nested.file_count());
+    }
+
+    // Independent errors (such as max_file_bytes overflow or permission errors) must not be
+    // masked when a directory-to-file batch triggers a rescan.
+    let tight_bytes_policy = FingerprintPolicy::new().with_max_file_bytes(8);
+    for batch in [
+        vec![PathBuf::from("sub"), PathBuf::from("sub/child.rs")],
+        vec![PathBuf::from("sub/child.rs"), PathBuf::from("sub")],
+    ] {
+        let err = with_dir
+            .refresh_paths(&dir_ws.root, &batch, &tight_bytes_policy)
+            .expect_err("independent max_file_bytes violation must not be masked");
+        assert!(matches!(err, WatchError::FingerprintLimit(_)));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let blocked = dir_ws.root.join("keep.rs");
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 keep.rs");
+        let perm_probe = fs::File::open(&blocked);
+        if perm_probe.is_err() {
+            for batch in [
+                vec![PathBuf::from("sub"), PathBuf::from("sub/child.rs")],
+                vec![PathBuf::from("sub/child.rs"), PathBuf::from("sub")],
+            ] {
+                let err = with_dir
+                    .refresh_paths(&dir_ws.root, &batch, &default_policy)
+                    .expect_err("independent PermissionDenied must not be masked");
+                assert!(matches!(err, WatchError::Io(_)));
+            }
+        }
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o600))
+            .expect("restore permissions on keep.rs");
+    }
 }
 
 #[test]

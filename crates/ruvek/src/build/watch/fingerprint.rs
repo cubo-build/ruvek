@@ -135,7 +135,8 @@ impl WorkspaceSnapshot {
     }
 
     /// Update the snapshot for a specific set of changed paths, falling back to a full scan
-    /// if a path is a directory, outside the root, or removed with children.
+    /// if a path is a directory, has a non-directory ancestor, is outside the root, or is
+    /// removed with children.
     pub fn refresh_paths(
         &self,
         root: &Path,
@@ -165,10 +166,26 @@ impl WorkspaceSnapshot {
             if policy.is_excluded(&relative) {
                 continue;
             }
-            if has_symlink_ancestor(&canonical, &relative)? {
-                entries.remove(&relative);
-                entries.retain(|existing, _| !existing.starts_with(&relative));
-                continue;
+            match inspect_ancestors(&canonical, &relative)? {
+                AncestorDisposition::Clear => {}
+                AncestorDisposition::Symlink(ancestor) => {
+                    entries.remove(&ancestor);
+                    entries.retain(|existing, _| !existing.starts_with(&ancestor));
+                    continue;
+                }
+                AncestorDisposition::NonDirectory => {
+                    return Self::scan(&canonical, policy);
+                }
+                AncestorDisposition::Missing(ancestor) => {
+                    let had_other_tracked = entries
+                        .keys()
+                        .any(|existing| existing != &relative && existing.starts_with(&ancestor));
+                    if had_other_tracked {
+                        return Self::scan(&canonical, policy);
+                    }
+                    entries.remove(&relative);
+                    continue;
+                }
             }
             let normalized_full = canonical.join(&relative);
             match fs::symlink_metadata(&normalized_full) {
@@ -186,12 +203,24 @@ impl WorkspaceSnapshot {
                     if !entries.contains_key(&relative) && entries.len() >= policy.max_files {
                         return Self::scan(&canonical, policy);
                     }
-                    let digest = hash_file(&normalized_full, meta.len(), policy.max_file_bytes)?;
+                    let digest =
+                        match hash_file(&normalized_full, meta.len(), policy.max_file_bytes) {
+                            Ok(digest) => digest,
+                            Err(WatchError::Io(error))
+                                if error.kind() == io::ErrorKind::NotADirectory =>
+                            {
+                                return Self::scan(&canonical, policy);
+                            }
+                            Err(error) => return Err(error),
+                        };
                     entries.insert(relative, digest);
                 }
                 Ok(_) => {
                     entries.remove(&relative);
                     entries.retain(|existing, _| !existing.starts_with(&relative));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                    return Self::scan(&canonical, policy);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let had_nested = entries
@@ -240,22 +269,42 @@ fn normalize_relative(relative: &Path) -> Option<PathBuf> {
     Some(normalized)
 }
 
-fn has_symlink_ancestor(canonical_root: &Path, relative: &Path) -> Result<bool, WatchError> {
+enum AncestorDisposition {
+    Clear,
+    Symlink(PathBuf),
+    NonDirectory,
+    Missing(PathBuf),
+}
+
+fn inspect_ancestors(
+    canonical_root: &Path,
+    relative: &Path,
+) -> Result<AncestorDisposition, WatchError> {
     let mut current = canonical_root.to_path_buf();
+    let mut ancestor_rel = PathBuf::new();
     let components: Vec<_> = relative.components().collect();
     if components.len() <= 1 {
-        return Ok(false);
+        return Ok(AncestorDisposition::Clear);
     }
     for component in &components[..components.len() - 1] {
         current.push(component.as_os_str());
+        ancestor_rel.push(component.as_os_str());
         match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Ok(AncestorDisposition::Symlink(ancestor_rel));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(AncestorDisposition::NonDirectory),
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                return Ok(AncestorDisposition::NonDirectory);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(AncestorDisposition::Missing(ancestor_rel));
+            }
             Err(error) => return Err(WatchError::Io(error)),
         }
     }
-    Ok(false)
+    Ok(AncestorDisposition::Clear)
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, WatchError> {

@@ -1402,3 +1402,93 @@ fn rename_z_to_a_at_max_files_one_restarts_and_preserves_notification_order() {
         );
     }
 }
+
+#[test]
+fn dir_to_file_batch_with_nested_children_rescans_without_ending_session_and_preserves_errors() {
+    let ws = TempDir::new("dir-to-file-session");
+    ws.write("src/version.txt", "v1\n");
+    ws.write("sub/child.rs", "pub fn child() {}\n");
+    ws.write("sub/mid/deep.rs", "pub fn deep() {}\n");
+    let state_dir = TempDir::new("dir-to-file-session-state");
+    let port_file = state_dir.path.join("port.txt");
+
+    let runner = FixtureWatchRunner::new(ws.path.join("src/version.txt"), port_file.clone());
+    let fp_policy = FingerprintPolicy::new().with_max_file_bytes(64);
+    let policy = WatchPolicy::new()
+        .with_debounce(Duration::from_millis(30))
+        .with_fingerprint_policy(fp_policy.clone())
+        .with_run_policy(
+            ProcessPolicy::new()
+                .with_grace_period(Duration::from_millis(120))
+                .with_reap_grace(Duration::from_millis(300)),
+        );
+    let notes: Arc<Mutex<Vec<WatchNotification>>> = Arc::new(Mutex::new(Vec::new()));
+    let notes_obs = Arc::clone(&notes);
+    let (sender, session) = WatchSession::new(&ws.path, policy, runner).expect("create session");
+    let session = session.with_observer(move |note| {
+        notes_obs.lock().expect("lock").push(note);
+    });
+    let handle = thread::spawn(move || session.run());
+
+    let (pid1, port1) = wait_for_port_file(&port_file, None, Duration::from_secs(10));
+    assert_eq!(query_server(port1), format!("PID={pid1};TAG=v1"));
+
+    // Replace `sub` directory with a regular file and notify parent + direct/intermediate
+    // children in the same coalesced batch; session must rescan and restart, not exit.
+    fs::remove_dir_all(ws.path.join("sub")).expect("remove sub directory");
+    ws.write("sub", "regular-file-v2\n");
+    ws.write("src/version.txt", "v2-dir-to-file\n");
+    let expected_fp = WorkspaceSnapshot::scan(&ws.path, &fp_policy)
+        .expect("full scan after dir-to-file")
+        .fingerprint();
+    assert_eq!(
+        sender.notify_changed("sub/mid/deep.rs"),
+        SendOutcome::Accepted
+    );
+    assert_eq!(sender.notify_changed("sub/child.rs"), SendOutcome::Accepted);
+    assert_eq!(sender.notify_changed("sub"), SendOutcome::Accepted);
+    assert_eq!(
+        sender.notify_changed("src/version.txt"),
+        SendOutcome::Accepted
+    );
+
+    let (pid2, port2) = wait_for_port_file(&port_file, Some(pid1), Duration::from_secs(10));
+    assert_ne!(pid1, pid2);
+    assert!(!pid_is_alive(pid1));
+    assert_eq!(
+        query_server(port2),
+        format!("PID={pid2};TAG=v2-dir-to-file")
+    );
+    assert!(
+        notes.lock().expect("lock").iter().any(|note| matches!(
+            note,
+            WatchNotification::GenerationStarted {
+                generation: 2,
+                trigger: RestartTrigger::SourceChange,
+                fingerprint,
+            } if *fingerprint == expected_fp
+        )),
+        "generation 2 must launch with full-scan fingerprint after dir-to-file batch"
+    );
+
+    // Now replace `sub2/nested.rs` -> `sub2` file exceeding max_file_bytes (64)
+    // to confirm independent scan errors still fail closed and reap the active process tree.
+    ws.write("sub2/nested.rs", "ok\n");
+    fs::remove_dir_all(ws.path.join("sub2")).expect("remove sub2");
+    ws.write("sub2", &"X".repeat(128));
+    assert_eq!(sender.notify_changed("sub2"), SendOutcome::Accepted);
+    assert_eq!(
+        sender.notify_changed("sub2/nested.rs"),
+        SendOutcome::Accepted
+    );
+
+    let err = handle
+        .join()
+        .expect("join watch thread")
+        .expect_err("independent max_file_bytes error must not be masked");
+    assert!(matches!(err, WatchError::FingerprintLimit(_)));
+    assert!(
+        !pid_is_alive(pid2),
+        "active child {pid2} must be reaped when independent scan error terminates session"
+    );
+}

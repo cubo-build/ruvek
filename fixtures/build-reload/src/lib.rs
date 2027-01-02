@@ -61,6 +61,7 @@ pub fn format_metrics_row(metrics: &RunMetrics) -> String {
         metrics.lost_requests(),
         metrics.inconsistent_outputs(),
         metrics.stale_served_as_current(),
+        metrics.total_transition_cost_ms(),
         metrics.retention_accepted(),
     )
 }

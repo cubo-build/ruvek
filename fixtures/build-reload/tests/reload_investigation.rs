@@ -424,6 +424,80 @@ fn regression_rejects_process_retention_on_lost_inconsistent_or_stale_output() {
     );
 }
 
+#[test]
+fn regression_incompatible_edit_rejects_retention_without_post_apply_traffic() {
+    let pre_activation_only = vec![
+        SyntheticRequest::new(1, 0, 40),
+        SyntheticRequest::new(2, 80, 120),
+    ];
+
+    for (name, requests) in [
+        (
+            "incompatible-stale-adapter-pre-apply-only",
+            pre_activation_only,
+        ),
+        ("incompatible-stale-adapter-empty-stream", Vec::new()),
+    ] {
+        let input = scenario_with_kind(
+            name,
+            EditKind::Incompatible {
+                reason: IncompatibilityReason::SignatureChange,
+            },
+            requests,
+        );
+        let mut stale = StaleServingAdapter;
+        let cmp = PairedComparison::run(&input, Some(&mut stale));
+
+        assert!(!cmp.candidate().retention_accepted(), "{name}");
+        assert!(!cmp.candidate().process_preserved(), "{name}");
+        assert_eq!(cmp.candidate().initial_process_id(), 1, "{name}");
+        assert_eq!(cmp.candidate().final_process_id(), 2, "{name}");
+        assert_eq!(cmp.candidate().process_restarts(), 1, "{name}");
+        assert_eq!(cmp.candidate().stale_served_as_current(), 0, "{name}");
+        assert_eq!(
+            cmp.candidate().decisions(),
+            &[AdapterDecision::RejectedRetention {
+                from_generation: 1,
+                to_generation: 2,
+                old_process_id: 1,
+                new_process_id: 2,
+                reason: RetentionRejection::IncompatibleEditNotReloadable,
+            }],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn first_correct_response_selects_earliest_completion_over_input_order() {
+    // Earlier-issued post-apply/post-restart requests take longer than later-issued ones.
+    // Candidate apply_ready_ms = 120: req #1 finishes at 330, req #2 finishes at 160 -> earliest is 160.
+    // Control restart_ready_ms = 450: req #3 finishes at 700, req #4 finishes at 500 -> earliest is 500.
+    let out_of_order_finishes = vec![
+        SyntheticRequest::new(1, 130, 200),
+        SyntheticRequest::new(2, 140, 20),
+        SyntheticRequest::new(3, 460, 240),
+        SyntheticRequest::new(4, 480, 20),
+    ];
+    let input = scenario_with_kind(
+        "earliest-completion-order",
+        EditKind::Compatible,
+        out_of_order_finishes,
+    );
+    let mut adapter = CoherentOptInAdapter;
+    let cmp = PairedComparison::run(&input, Some(&mut adapter));
+
+    assert_eq!(cmp.candidate().first_correct_response_ms(), Some(160));
+    assert_eq!(cmp.candidate().edit_to_first_correct_ms(), Some(60));
+    assert_eq!(cmp.control().first_correct_response_ms(), Some(500));
+    assert_eq!(cmp.control().edit_to_first_correct_ms(), Some(400));
+
+    let row = format_metrics_row(cmp.candidate());
+    // 13 Markdown columns => 14 pipe delimiters.
+    assert_eq!(row.matches('|').count(), 14);
+    assert!(row.contains("| 20 | `true` |"));
+}
+
 struct TempWorkspace {
     path: PathBuf,
 }
@@ -659,9 +733,11 @@ fn observed_comparison_summary() {
     ];
 
     println!(
-        "| Scenario | Strategy | PID | Restarts | Edit_ms | FirstOk_ms | Delta_ms | Coherent | Lost | Inconsistent | Stale | RetentionAccepted |"
+        "| Scenario | Strategy | PID | Restarts | Edit_ms | FirstOk_ms | Delta_ms | Coherent | Lost | Inconsistent | Stale | Cost_ms | RetentionAccepted |"
     );
-    println!("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |");
+    println!(
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
+    );
     for (input, mut adapter) in scenarios {
         let cmp = PairedComparison::run(&input, adapter.as_deref_mut());
         println!("{}", format_metrics_row(cmp.control()));

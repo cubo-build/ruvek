@@ -231,18 +231,22 @@ fn evaluate_in_process_reload(
                 completed_at_ms: finish,
             });
             completed_coherent += 1;
-            if first_correct_response_ms.is_none() {
-                first_correct_response_ms = Some(finish);
-            }
+            first_correct_response_ms =
+                Some(first_correct_response_ms.map_or(finish, |earliest| earliest.min(finish)));
         }
     }
 
-    // Fail-closed retention guard: reject process retention on lost requests, inconsistent output,
-    // or stale results served as current, and trigger a recovery restart to a fresh process.
+    // Fail-closed retention guard: reject process retention on incompatible edits (regardless of
+    // traffic), lost requests, inconsistent output, or stale results served as current, and
+    // trigger a recovery restart to a fresh process.
     let rejection = if stale_served_as_current > 0 {
         Some(RetentionRejection::StaleResultServedAsCurrent {
             stale_count: stale_served_as_current,
         })
+    } else if edit_is_incompatible
+        || coherence_behavior == CoherenceBehavior::ServeStaleAfterIncompatible
+    {
+        Some(RetentionRejection::IncompatibleEditNotReloadable)
     } else if lost_requests > 0 {
         Some(RetentionRejection::LostInFlightRequest {
             lost_count: lost_requests,
@@ -377,9 +381,8 @@ where
                 completed_at_ms: finish,
             });
             completed_coherent += 1;
-            if first_correct_response_ms.is_none() {
-                first_correct_response_ms = Some(finish);
-            }
+            first_correct_response_ms =
+                Some(first_correct_response_ms.map_or(finish, |earliest| earliest.min(finish)));
         }
     }
 

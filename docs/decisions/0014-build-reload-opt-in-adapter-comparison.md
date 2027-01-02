@@ -37,8 +37,9 @@ Production code under `crates/ruvek/src/` is untouched. The investigation lives 
   - `DroppingAdapter`, `MidFlightMutatingAdapter`, and `StaleServingAdapter`: faulty-adapter regression controls exercising `DropInFlightOnSwap`, `MutateInPlaceWithoutPinning`, and `ServeStaleAfterIncompatible`.
 - **Paired execution engine (`src/engine.rs`)**: deterministic single-threaded discrete-event harness running `run_control_cargo_restart` and `run_candidate_with_adapter` on identical `ScenarioInput` values.
   - When `adapter` is `None` (adapter removed), Candidate executes the exact same ordinary restart path and records `FallbackReason::AdapterRemoved`.
-  - When an adapter attempts in-process reload, a fail-closed post-apply retention guard inspects the observed stream and **rejects process retention** (`retention_accepted = false`, `AdapterDecision::RejectedRetention`, forced process restart `pid 1 -> 2`) if any request is lost (`lost_requests > 0`), mixes generations (`inconsistent_outputs > 0`), or serves stale output as current (`stale_served_as_current > 0`).
-- **Facade and table formatter (`src/lib.rs`)**: `PairedComparison::run` and `format_metrics_row` producing reproducible raw Markdown rows.
+  - First correct response timestamps (`first_correct_response_ms`) are selected by the minimum completion timestamp (`completed_at_ms`) across coherent target-generation responses rather than input stream order.
+  - When an adapter attempts in-process reload, a fail-closed post-apply retention guard inspects the edit compatibility and observed stream and **rejects process retention** (`retention_accepted = false`, `AdapterDecision::RejectedRetention`, forced process restart `pid 1 -> 2`) on any incompatible edit (regardless of whether post-apply traffic is present), lost request (`lost_requests > 0`), mixed-generation output (`inconsistent_outputs > 0`), or stale-as-current reply (`stale_served_as_current > 0`).
+- **Facade and table formatter (`src/lib.rs`)**: `PairedComparison::run` and `format_metrics_row` producing reproducible 13-column raw Markdown rows (including `Cost_ms`).
 
 ## Fixture Inputs and Controls
 

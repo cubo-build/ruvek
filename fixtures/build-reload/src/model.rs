@@ -280,6 +280,8 @@ pub enum RetentionRejection {
     InconsistentGenerationOutput { inconsistent_count: usize },
     /// A stale generation was served as current after an edit.
     StaleResultServedAsCurrent { stale_count: usize },
+    /// Adapter attempted in-process reload on an incompatible edit; restart is required regardless of traffic.
+    IncompatibleEditNotReloadable,
 }
 
 /// Retained decision recorded for each edit transition.

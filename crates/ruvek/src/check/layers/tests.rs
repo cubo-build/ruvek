@@ -158,10 +158,8 @@ fn reverse_import_behind_reexport_and_alias_blocks_with_edge_locations() {
                 report.diagnostics()
             );
         };
-        let rule: &'static str = finding.rule();
-        let id: &'static str = finding.id();
-        assert_eq!(rule, RULE_ID);
-        assert_eq!(id, RULE_ID);
+        assert_eq!(finding.rule(), RULE_ID);
+        assert_eq!(finding.id(), RULE_ID);
         assert_eq!(finding.location().path(), Path::new("src/domain.rs"));
         assert_eq!(finding.location().position(), Some((1, 1)));
         assert!(finding.message().contains("src/domain.rs:1:1"));

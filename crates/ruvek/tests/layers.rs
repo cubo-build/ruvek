@@ -15,7 +15,6 @@ use ruvek::check::layers::{
 use ruvek::check::profiles::{
     AnalysisSnapshot, InvocationOverrides as RuleInvocationOverrides, PlanCache, ProjectProfile,
     RuleEvaluation, RuleRegistry, RuleState, TEST_CONDITIONAL_ASSERTION_ID, check_project,
-    check_roots_with_profile,
 };
 use ruvek::check::{CheckErrorKind, CheckOutcome};
 use ruvek::sdk::init::InvocationOverrides as ConfigInvocationOverrides;
@@ -218,8 +217,7 @@ fn sdk_supports_module_registration_project_config_and_reexport_verification() {
     let [finding] = report.diagnostics() else {
         panic!("expected one finding, got {:?}", report.diagnostics());
     };
-    let rule: &'static str = finding.rule();
-    assert_eq!(rule, RULE_ID);
+    assert_eq!(finding.rule(), RULE_ID);
     assert_eq!(finding.location().path(), Path::new("src/domain.rs"));
     assert!(finding.message().contains("src/domain.rs:1:1"));
     assert!(finding.message().contains("src/facade.rs:1:5"));
@@ -377,6 +375,8 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
 fn two_roots_detect_escaping_include_symlink_without_reading_external_content() {
     use std::os::unix::fs::symlink;
 
+    use ruvek::check::profiles::check_roots_with_profile;
+
     let root_a = TempProject::new("two-roots-a");
     let root_b = TempProject::new("two-roots-b");
     let outside = TempProject::new("two-roots-outside");
@@ -406,4 +406,106 @@ fn two_roots_detect_escaping_include_symlink_without_reading_external_content() 
                 .message()
                 .contains("source symlink escapes the scan root")
     }));
+}
+
+#[test]
+fn selective_plan_invalidation_covers_arch_layer_direction_active_and_off() {
+    let project = TempProject::new("selective-layers");
+    project.write("src/lib.rs", "pub mod domain;\npub mod infra;\n");
+    project.write("src/domain.rs", "pub struct Order;\n");
+    project.write(
+        "src/infra.rs",
+        "use crate::domain::Order;\npub fn persist(_: Order) {}\n",
+    );
+
+    let snapshot = AnalysisSnapshot::from_rust_sources(&project.0)
+        .unwrap()
+        .with_rule_input_files(RULE_ID, ["src/lib.rs", "src/domain.rs", "src/infra.rs"])
+        .unwrap();
+    let registry = RuleRegistry::builtin();
+    let mut cache = PlanCache::new();
+    let mut assertion_runs = 0usize;
+    let mut layer_runs = 0usize;
+
+    // 1. arch-layer-direction starts Off; only test-conditional-assertion executes and caches.
+    let off_profile = ProjectProfile::new().with_rule(RULE_ID, RuleState::Off);
+    let (off_run, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &off_profile,
+            &RuleInvocationOverrides::new(),
+            |rule, snap| {
+                if rule.id() == RULE_ID {
+                    layer_runs += 1;
+                    evaluate_effective_snapshot(rule, snap).unwrap().1
+                } else {
+                    assertion_runs += 1;
+                    snap.verify_rust_outcome().unwrap()
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(off_run.outcome(), CheckOutcome::Passed);
+    assert_eq!(off_run.executed_rules(), &[TEST_CONDITIONAL_ASSERTION_ID]);
+    assert_eq!(assertion_runs, 1);
+    assert_eq!(layer_runs, 0);
+
+    // 2. Enabling arch-layer-direction invalidates only arch-layer-direction; assertion stays cached.
+    let blocking_profile = standard_policy()
+        .apply_to_profile(ProjectProfile::new().with_rule(RULE_ID, RuleState::Blocking));
+    let (active_run, active_diff) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &blocking_profile,
+            &RuleInvocationOverrides::new(),
+            |rule, snap| {
+                if rule.id() == RULE_ID {
+                    layer_runs += 1;
+                    evaluate_effective_snapshot(rule, snap).unwrap().1
+                } else {
+                    assertion_runs += 1;
+                    snap.verify_rust_outcome().unwrap()
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(active_diff.changed_rules(), &[RULE_ID]);
+    assert_eq!(
+        active_diff.unchanged_rules(),
+        &[TEST_CONDITIONAL_ASSERTION_ID]
+    );
+    assert_eq!(active_run.executed_rules(), &[RULE_ID]);
+    assert_eq!(active_run.outcome(), CheckOutcome::Passed);
+    assert_eq!(assertion_runs, 1);
+    assert_eq!(layer_runs, 1);
+
+    // 3. Turning arch-layer-direction back Off invalidates only arch-layer-direction and skips it.
+    let (back_off_run, back_off_diff) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &off_profile,
+            &RuleInvocationOverrides::new(),
+            |rule, snap| {
+                if rule.id() == RULE_ID {
+                    layer_runs += 1;
+                    evaluate_effective_snapshot(rule, snap).unwrap().1
+                } else {
+                    assertion_runs += 1;
+                    snap.verify_rust_outcome().unwrap()
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(back_off_diff.changed_rules(), &[RULE_ID]);
+    assert_eq!(
+        back_off_diff.unchanged_rules(),
+        &[TEST_CONDITIONAL_ASSERTION_ID]
+    );
+    assert!(back_off_run.executed_rules().is_empty());
+    assert_eq!(back_off_run.outcome(), CheckOutcome::Passed);
+    assert_eq!(assertion_runs, 1);
+    assert_eq!(layer_runs, 1);
 }

@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "ruvek-baseline-fixture"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[dependencies]
+proc-macro2 = { version = "1.0.113", default-features = false, features = ["span-locations"] }
+syn = { version = "3.0.14", default-features = false, features = ["full", "parsing", "visit"] }

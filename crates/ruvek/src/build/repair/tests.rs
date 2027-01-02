@@ -1,0 +1,494 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::atomic::WriteFault;
+use super::{
+    ApplyOutcome, Confirmation, DiffKind, Error, RepairRequest, RestoreOutcome, TargetDirRepair,
+};
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+/// Disposable synthetic workspace + isolated `CARGO_HOME` root.
+/// Never reads or modifies real user configuration or global environment.
+struct SyntheticEnv {
+    root: PathBuf,
+    workspace: PathBuf,
+    cargo_home: PathBuf,
+}
+
+impl SyntheticEnv {
+    fn new(label: &str) -> Self {
+        let base = env::temp_dir().canonicalize().expect("canonical temp dir");
+        let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let root = base.join(format!(
+            "ruvek-repair-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let workspace = root.join("workspace");
+        let cargo_home = root.join("cargo-home");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&cargo_home).expect("create cargo_home");
+        Self {
+            root,
+            workspace,
+            cargo_home,
+        }
+    }
+
+    fn write_local_config(&self, name: &str, content: &[u8]) -> PathBuf {
+        let dir = self.workspace.join(".cargo");
+        fs::create_dir_all(&dir).expect("create .cargo");
+        let path = dir.join(name);
+        fs::write(&path, content).expect("write local config");
+        path
+    }
+
+    fn write_global_config(&self, content: &[u8]) -> PathBuf {
+        let path = self.cargo_home.join("config.toml");
+        fs::write(&path, content).expect("write global config");
+        path
+    }
+
+    fn request(&self, action: TargetDirRepair) -> RepairRequest {
+        RepairRequest::new(&self.workspace, action)
+            .with_environment(Vec::<(&str, &str)>::new())
+            .with_cargo_home(&self.cargo_home)
+            .with_ancestor_stop(&self.root)
+    }
+}
+
+impl Drop for SyntheticEnv {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dot_cargo = self.workspace.join(".cargo");
+            if dot_cargo.exists() {
+                let _ = fs::set_permissions(&dot_cargo, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn preview_leaves_files_untouched_and_apply_twice_is_idempotent() {
+    let fx = SyntheticEnv::new("control");
+    let original = concat!(
+        "# Local workspace Cargo config\n",
+        "[build]\n",
+        "jobs = 2\n",
+        "target-dir = \"custom-target\"\n",
+        "\n",
+        "[net]\n",
+        "offline = true\n",
+        "\n",
+        "[env]\n",
+        "DEMO_FLAG = \"1\"\n",
+    );
+    let config_path = fx.write_local_config("config.toml", original.as_bytes());
+    let global_bytes = b"[net]\nretry = 2\n";
+    let global_path = fx.write_global_config(global_bytes);
+
+    let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    assert_eq!(plan.config_path(), config_path);
+    assert!(!plan.is_empty());
+    assert_eq!(plan.rollback_bytes(), original.as_bytes());
+
+    // Preview must leave files untouched.
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+    assert_eq!(dir_entries(&fx.workspace.join(".cargo")), ["config.toml"]);
+
+    // Default confirmation is Preview and refuses mutation.
+    assert_eq!(Confirmation::default(), Confirmation::Preview);
+    assert!(matches!(
+        plan.apply(Confirmation::default()),
+        Err(Error::ConfirmationRequired)
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+
+    // Minimal diff touches only the target-dir line.
+    let removed: Vec<&str> = plan
+        .diff()
+        .lines()
+        .iter()
+        .filter(|l| l.kind() == DiffKind::Removed)
+        .map(|l| l.text())
+        .collect();
+    let added: Vec<&str> = plan
+        .diff()
+        .lines()
+        .iter()
+        .filter(|l| l.kind() == DiffKind::Added)
+        .map(|l| l.text())
+        .collect();
+    assert_eq!(removed, ["target-dir = \"custom-target\""]);
+    assert!(added.is_empty());
+
+    let mut preview_buf = Vec::new();
+    plan.write_preview(&mut preview_buf).unwrap();
+    let preview_text = String::from_utf8(preview_buf).unwrap();
+    assert!(preview_text.contains("-target-dir = \"custom-target\""));
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+
+    // Explicit apply updates atomically and preserves unrelated settings.
+    let outcome = plan.apply(Confirmation::Apply).unwrap();
+    assert_eq!(
+        outcome,
+        ApplyOutcome::Applied {
+            path: config_path.clone(),
+            rollback_bytes: original.as_bytes().to_vec(),
+        }
+    );
+    let expected_after = concat!(
+        "# Local workspace Cargo config\n",
+        "[build]\n",
+        "jobs = 2\n",
+        "\n",
+        "[net]\n",
+        "offline = true\n",
+        "\n",
+        "[env]\n",
+        "DEMO_FLAG = \"1\"\n",
+    );
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), expected_after);
+    assert_eq!(dir_entries(&fx.workspace.join(".cargo")), ["config.toml"]);
+    assert_eq!(fs::read(&global_path).unwrap(), global_bytes);
+
+    // Second preview and apply yield an empty diff and Unchanged outcome.
+    let second = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    assert!(second.is_empty());
+    assert!(second.diff().is_empty());
+    assert_eq!(
+        second.apply(Confirmation::Apply).unwrap(),
+        ApplyOutcome::Unchanged
+    );
+
+    // Rollback restores exact original bytes.
+    assert_eq!(
+        plan.restore_rollback(Confirmation::Apply).unwrap(),
+        RestoreOutcome::Restored {
+            path: config_path.clone()
+        }
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+}
+
+#[test]
+fn set_target_dir_preserves_bom_crlf_comments_and_is_idempotent() {
+    let fx = SyntheticEnv::new("set-crlf");
+    let original = "\u{feff}[build]\r\ntarget-dir = \"old\" # keep comment\r\njobs = 1\r\n";
+    let config_path = fx.write_local_config("config.toml", original.as_bytes());
+
+    let plan = fx
+        .request(TargetDirRepair::Set("target/isolated".to_owned()))
+        .preview()
+        .unwrap();
+    assert!(!plan.is_empty());
+    assert!(matches!(
+        plan.apply(Confirmation::Apply).unwrap(),
+        ApplyOutcome::Applied { .. }
+    ));
+
+    let expected =
+        "\u{feff}[build]\r\ntarget-dir = \"target/isolated\" # keep comment\r\njobs = 1\r\n";
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), expected);
+
+    let second = fx
+        .request(TargetDirRepair::Set("target/isolated".to_owned()))
+        .preview()
+        .unwrap();
+    assert!(second.is_empty());
+    assert!(second.diff().is_empty());
+}
+
+#[test]
+fn inline_table_and_dotted_key_repairs_preserve_unrelated_entries() {
+    let fx = SyntheticEnv::new("inline-and-dotted");
+    let inline = "build = { jobs = 4, target-dir = \"alt\" }\n[term]\ncolor = \"never\"\n";
+    let path = fx.write_local_config("config.toml", inline.as_bytes());
+
+    let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    plan.apply(Confirmation::Apply).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "build = { jobs = 4 }\n[term]\ncolor = \"never\"\n"
+    );
+
+    let dotted = "build.target-dir = \"alt\"\n[net]\noffline = true\n";
+    fs::write(&path, dotted).unwrap();
+    let plan2 = fx
+        .request(TargetDirRepair::Set("target/shared".to_owned()))
+        .preview()
+        .unwrap();
+    plan2.apply(Confirmation::Apply).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "build.target-dir = \"target/shared\"\n[net]\noffline = true\n"
+    );
+}
+
+#[test]
+fn concurrent_edit_between_preview_and_apply_refuses_application() {
+    let fx = SyntheticEnv::new("concurrent");
+    let original = "[build]\ntarget-dir = \"alt\"\n";
+    let path = fx.write_local_config("config.toml", original.as_bytes());
+
+    let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+
+    // Simulate a concurrent local edit after preview.
+    let concurrent = "[build]\ntarget-dir = \"alt\"\njobs = 8\n";
+    fs::write(&path, concurrent).unwrap();
+
+    let err = plan.apply(Confirmation::Apply).unwrap_err();
+    assert!(matches!(err, Error::ConcurrentModification { .. }));
+    assert_eq!(fs::read_to_string(&path).unwrap(), concurrent);
+    assert_eq!(dir_entries(&fx.workspace.join(".cargo")), ["config.toml"]);
+}
+
+#[test]
+fn ambiguous_inherited_settings_refuse_and_never_edit_global_config() {
+    // 1. Environment variable overrides refuse planning.
+    for var in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+        let fx = SyntheticEnv::new("env-conflict");
+        let original = "[build]\ntarget-dir = \"alt\"\n";
+        let local = fx.write_local_config("config.toml", original.as_bytes());
+
+        let req = RepairRequest::new(&fx.workspace, TargetDirRepair::Remove)
+            .with_environment([(var, "env-target")])
+            .with_cargo_home(&fx.cargo_home)
+            .with_ancestor_stop(&fx.root);
+        let err = req.preview().unwrap_err();
+        assert!(matches!(err, Error::AmbiguousInherited { .. }));
+        assert_eq!(fs::read_to_string(&local).unwrap(), original);
+    }
+
+    // 2. Ancestor `.cargo/config.toml` setting `build.target-dir` refuses planning.
+    {
+        let fx = SyntheticEnv::new("ancestor-conflict");
+        let ancestor_dir = fx.root.join(".cargo");
+        fs::create_dir_all(&ancestor_dir).unwrap();
+        let ancestor_cfg = ancestor_dir.join("config.toml");
+        let ancestor_bytes = b"[build]\ntarget-dir = \"parent-target\"\n";
+        fs::write(&ancestor_cfg, ancestor_bytes).unwrap();
+        let local_bytes = b"[build]\ntarget-dir = \"local-target\"\n";
+        let local = fx.write_local_config("config.toml", local_bytes);
+
+        let err = fx.request(TargetDirRepair::Remove).preview().unwrap_err();
+        assert!(matches!(err, Error::AmbiguousInherited { .. }));
+        assert_eq!(fs::read(&ancestor_cfg).unwrap(), ancestor_bytes);
+        assert_eq!(fs::read(&local).unwrap(), local_bytes);
+    }
+
+    // 3. Global CARGO_HOME setting `build.target-dir` refuses and never edits global config.
+    {
+        let fx = SyntheticEnv::new("global-conflict");
+        let global_bytes = b"[build]\ntarget-dir = \"global-target\"\n";
+        let global = fx.write_global_config(global_bytes);
+        let local_bytes = b"[build]\ntarget-dir = \"local-target\"\n";
+        let local = fx.write_local_config("config.toml", local_bytes);
+
+        let err = fx.request(TargetDirRepair::Remove).preview().unwrap_err();
+        assert!(matches!(err, Error::AmbiguousInherited { .. }));
+        assert_eq!(fs::read(&global).unwrap(), global_bytes);
+        assert_eq!(fs::read(&local).unwrap(), local_bytes);
+    }
+
+    // 4. Ambiguous local config: both `config` and `config.toml`, `include`, duplicate keys.
+    {
+        let fx = SyntheticEnv::new("local-ambiguous");
+        fx.write_local_config("config", b"[build]\ntarget-dir = \"a\"\n");
+        fx.write_local_config("config.toml", b"[build]\ntarget-dir = \"b\"\n");
+        let err = fx.request(TargetDirRepair::Remove).preview().unwrap_err();
+        assert!(matches!(err, Error::AmbiguousLocalConfig { .. }));
+    }
+    {
+        let fx = SyntheticEnv::new("local-include");
+        fx.write_local_config(
+            "config.toml",
+            b"include = [\"extra.toml\"]\n[build]\ntarget-dir = \"a\"\n",
+        );
+        let err = fx.request(TargetDirRepair::Remove).preview().unwrap_err();
+        assert!(matches!(err, Error::AmbiguousLocalConfig { .. }));
+    }
+    {
+        let fx = SyntheticEnv::new("local-duplicate");
+        fx.write_local_config(
+            "config.toml",
+            b"[build]\ntarget-dir = \"a\"\ntarget-dir = \"b\"\n",
+        );
+        let err = fx.request(TargetDirRepair::Remove).preview().unwrap_err();
+        assert!(matches!(err, Error::AmbiguousLocalConfig { .. }));
+    }
+}
+
+#[test]
+fn injected_write_failures_preserve_bytes_permissions_and_repeat_control_cleanly() {
+    let fx = SyntheticEnv::new("write-fault");
+    let original = b"[build]\njobs = 3\ntarget-dir = \"stale-target\"\n";
+    let config_path = fx.write_local_config("config.toml", original);
+    let global_bytes = b"[net]\noffline = true\n";
+    let global_path = fx.write_global_config(global_bytes);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let original_perms = fs::metadata(&config_path).unwrap().permissions();
+
+    let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+
+    for fault in [
+        WriteFault::CreateTemp,
+        WriteFault::SetPermissions,
+        WriteFault::WriteTempPartial,
+        WriteFault::SyncTemp,
+        WriteFault::Rename,
+    ] {
+        let err = plan
+            .apply_with_fault(Confirmation::Apply, Some(fault))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Write { .. }),
+            "expected write error for {fault:?}, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&config_path).unwrap(),
+            original,
+            "original bytes must remain intact after {fault:?}"
+        );
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions(),
+            original_perms,
+            "permissions must remain intact after {fault:?}"
+        );
+        assert_eq!(
+            dir_entries(&fx.workspace.join(".cargo")),
+            ["config.toml"],
+            "no temp files may leak after {fault:?}"
+        );
+        assert_eq!(
+            fs::read(&global_path).unwrap(),
+            global_bytes,
+            "global config must never be modified"
+        );
+    }
+
+    // Repeat the control after injected failures to prove zero leaked state.
+    let retry_plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    assert!(!retry_plan.is_empty());
+    assert!(matches!(
+        retry_plan.apply(Confirmation::Apply).unwrap(),
+        ApplyOutcome::Applied { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        "[build]\njobs = 3\n"
+    );
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+    assert_eq!(dir_entries(&fx.workspace.join(".cargo")), ["config.toml"]);
+    assert_eq!(fs::read(&global_path).unwrap(), global_bytes);
+
+    let post = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    assert!(post.is_empty());
+    assert!(post.diff().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_config_is_refused_without_modifying_target() {
+    use std::os::unix::fs::symlink;
+
+    let fx = SyntheticEnv::new("symlink");
+    let external = fx.root.join("outside.toml");
+    let external_bytes = b"[build]\ntarget-dir = \"outside\"\n";
+    fs::write(&external, external_bytes).unwrap();
+
+    let dot_cargo = fx.workspace.join(".cargo");
+    fs::create_dir_all(&dot_cargo).unwrap();
+    symlink(&external, dot_cargo.join("config.toml")).unwrap();
+
+    let err = fx.request(TargetDirRepair::Remove).preview().unwrap_err();
+    assert!(matches!(err, Error::UnsafePath { .. }));
+    assert_eq!(fs::read(&external).unwrap(), external_bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_dot_cargo_dir_preserves_original_and_recovers_on_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = SyntheticEnv::new("readonly-dir");
+    let original = b"[build]\ntarget-dir = \"alt\"\njobs = 2\n";
+    let config_path = fx.write_local_config("config.toml", original);
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+    let original_perms = fs::metadata(&config_path).unwrap().permissions();
+
+    let dot_cargo = fx.workspace.join(".cargo");
+    let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+
+    fs::set_permissions(&dot_cargo, fs::Permissions::from_mode(0o500)).unwrap();
+    // Skip only if current user bypasses directory mode bits (e.g., root).
+    let probe = dot_cargo.join(".write-probe");
+    if fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok()
+    {
+        let _ = fs::remove_file(&probe);
+        fs::set_permissions(&dot_cargo, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    let err = plan.apply(Confirmation::Apply).unwrap_err();
+    assert!(matches!(err, Error::Write { .. }));
+    assert_eq!(fs::read(&config_path).unwrap(), original);
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+    assert_eq!(dir_entries(&dot_cargo), ["config.toml"]);
+
+    // Restore directory permissions and repeat the control cleanly.
+    fs::set_permissions(&dot_cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let retry = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    assert!(!retry.is_empty());
+    retry.apply(Confirmation::Apply).unwrap();
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        "[build]\njobs = 2\n"
+    );
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+    assert_eq!(dir_entries(&dot_cargo), ["config.toml"]);
+
+    let after = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    assert!(after.is_empty());
+}

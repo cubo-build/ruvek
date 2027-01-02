@@ -129,25 +129,28 @@ impl Drop for SignalCancelGuard {
 
 #[cfg(unix)]
 fn install_os_handler() -> io::Result<()> {
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
+    use std::ffi::c_int;
+
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
     const SIG_ERR: usize = usize::MAX;
 
-    extern "C" fn handle_signal(_sig: i32) {
+    extern "C" fn handle_signal(_sig: c_int) {
         INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
     }
 
     unsafe extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        fn signal(sig: c_int, handler: usize) -> usize;
     }
 
+    let handler_addr = handle_signal as *const () as usize;
     // SAFETY: `handle_signal` only performs an async-signal-safe atomic store.
-    let int_res = unsafe { signal(SIGINT, handle_signal) };
+    let int_res = unsafe { signal(SIGINT, handler_addr) };
     if int_res == SIG_ERR {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `handle_signal` only performs an async-signal-safe atomic store.
-    let term_res = unsafe { signal(SIGTERM, handle_signal) };
+    let term_res = unsafe { signal(SIGTERM, handler_addr) };
     if term_res == SIG_ERR {
         return Err(io::Error::last_os_error());
     }

@@ -167,6 +167,7 @@ pub async fn case() {
 use std::sync::Mutex;
 pub async fn case(m: &Mutex<i32>) {
     let item = m.lock().unwrap();
+    let _ = *item;
     let item = String::new();
     drop(item);
     yield_now().await;

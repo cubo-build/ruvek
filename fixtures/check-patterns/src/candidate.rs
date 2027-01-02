@@ -99,16 +99,11 @@ impl ScopeEnv {
         }
     }
 
-    fn resolve_path(&self, path: &Path) -> String {
-        let segments: Vec<String> = path
-            .segments
-            .iter()
-            .map(|seg| seg.ident.to_string())
-            .collect();
+    fn resolve_segments(&self, leading_colon: bool, segments: &[String]) -> String {
         let Some((first, rest)) = segments.split_first() else {
             return String::new();
         };
-        if path.leading_colon.is_none()
+        if !leading_colon
             && let Some((_, target)) = self
                 .imports
                 .iter()
@@ -122,15 +117,12 @@ impl ScopeEnv {
         segments.join("::")
     }
 
-    fn classify_type_path(&self, path: &Path) -> LockOrigin {
-        let resolved = self.resolve_path(path);
+    fn classify_segments(&self, leading_colon: bool, segments: &[String]) -> LockOrigin {
+        let resolved = self.resolve_segments(leading_colon, segments);
         if KNOWN_STD_LOCKS.contains(&resolved.as_str()) {
             return LockOrigin::KnownStd(resolved);
         }
-        if path.segments.len() == 1
-            && let Some(ident) = path.get_ident()
-            && self.local_structs.contains(&ident.to_string())
-        {
+        if segments.len() == 1 && self.local_structs.contains(&segments[0]) {
             return LockOrigin::LocalNonLock;
         }
         if matches!(
@@ -161,6 +153,15 @@ impl ScopeEnv {
             return LockOrigin::LocalNonLock;
         }
         LockOrigin::UnknownExternal(resolved)
+    }
+
+    fn classify_type_path(&self, path: &Path) -> LockOrigin {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|seg| seg.ident.to_string())
+            .collect();
+        self.classify_segments(path.leading_colon.is_some(), &segments)
     }
 
     fn classify_type(&self, ty: &Type) -> Option<LockOrigin> {
@@ -305,13 +306,17 @@ impl<'a> FunctionAnalyzer<'a> {
         }
 
         // Associated function call: `Type::method(args...)`, e.g., `Gate::lock(m)` or `Mutex::lock(m)`.
-        let segs: Vec<&syn::PathSegment> = func.path.segments.iter().collect();
+        let segs: Vec<String> = func
+            .path
+            .segments
+            .iter()
+            .map(|seg| seg.ident.to_string())
+            .collect();
         if segs.len() >= 2 {
-            let method = segs[segs.len() - 1].ident.to_string();
-            let mut owner_path = func.path.clone();
-            owner_path.segments.pop();
-            owner_path.segments.pop_punct();
-            let owner_origin = self.env.classify_type_path(&owner_path);
+            let method = &segs[segs.len() - 1];
+            let owner_origin = self
+                .env
+                .classify_segments(func.path.leading_colon.is_some(), &segs[..segs.len() - 1]);
             if KNOWN_LOCK_METHODS.contains(&method.as_str()) {
                 return match owner_origin {
                     LockOrigin::KnownStd(path) => {

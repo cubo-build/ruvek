@@ -26,15 +26,32 @@ fn controls_dropped_guard_and_tuple_constructors_stay_clean() {
             "expected TokenMatcher false positive on {id}, got {:?}",
             tok.verdict
         );
-        // Legacy, Candidate, and Clippy keep controls clean.
+        // Legacy and Candidate keep all four controls clean.
         assert_eq!(leg.verdict, Verdict::Clean, "legacy on {id}");
         assert_eq!(cand.verdict, Verdict::Clean, "candidate on {id}");
-        assert_eq!(clp.verdict, Verdict::Clean, "clippy on {id}");
-        assert_eq!(
-            clp.default_severity, None,
-            "clippy default severity on {id}"
-        );
-        assert_eq!(clp.deny_exit_code, 0, "clippy deny exit code on {id}");
+
+        // Stable Clippy 0.1.100 stays clean on scope-exit and tuple constructors,
+        // but still flags same-block explicit `drop(guard)` (`03-direct-guard-dropped`)
+        // because the guard remains in the coroutine state even after explicit drop.
+        if id == "03-direct-guard-dropped" {
+            assert_eq!(
+                clp.default_severity.as_deref(),
+                Some("warning"),
+                "observed clippy explicit-drop false positive on {id}"
+            );
+            assert_eq!(
+                clp.deny_severity.as_deref(),
+                Some("error"),
+                "observed clippy explicit-drop false positive under -D on {id}"
+            );
+        } else {
+            assert_eq!(clp.verdict, Verdict::Clean, "clippy on {id}");
+            assert_eq!(
+                clp.default_severity, None,
+                "clippy default severity on {id}"
+            );
+            assert_eq!(clp.deny_exit_code, 0, "clippy deny exit code on {id}");
+        }
     }
 }
 
@@ -215,11 +232,22 @@ fn post_failure_control_repetition_has_no_state_leakage() {
         let clp = clippy
             .evaluate(s.id, s.source, s.needs_external_crate)
             .expect("clippy run succeeds");
-        assert_eq!(
-            clp.verdict,
-            Verdict::Clean,
-            "post-failure clippy control {ctrl_id}"
-        );
+        if matches!(
+            ctrl_id,
+            "03-direct-guard-dropped" | "14-renamed-std-mutex-dropped"
+        ) {
+            assert_eq!(
+                clp.default_severity.as_deref(),
+                Some("warning"),
+                "post-failure clippy explicit-drop false positive {ctrl_id}"
+            );
+        } else {
+            assert_eq!(
+                clp.verdict,
+                Verdict::Clean,
+                "post-failure clippy control {ctrl_id}"
+            );
+        }
     }
 }
 

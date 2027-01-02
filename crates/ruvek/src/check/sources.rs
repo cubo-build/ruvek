@@ -16,9 +16,14 @@ use super::{CheckErrorKind, CheckReport};
 const EXCLUDED: &[&str] = &[".git", "target", "fixtures", "testdata", "test-data"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DiscoveredFile {
-    pub(super) disk_path: PathBuf,
-    pub(super) display_path: PathBuf,
+pub(crate) struct DiscoveredFile {
+    pub(crate) disk_path: PathBuf,
+    pub(crate) display_path: PathBuf,
+}
+
+pub(crate) struct VerifiedRustSources {
+    pub(crate) canonical_roots: Vec<PathBuf>,
+    pub(crate) files: Vec<DiscoveredFile>,
 }
 
 #[derive(Debug, Default)]
@@ -441,6 +446,58 @@ impl<F: FsOps> WalkState<'_, F> {
             }
         }
     }
+}
+
+pub(crate) fn validate_requested_root(root: &Path) -> io::Result<PathBuf> {
+    let normalized: PathBuf = root.components().collect();
+    let mut io = RealFs;
+    validate_root(&normalized, None, &mut io).map(|valid| valid.canonical)
+}
+
+pub(crate) fn collect_verifiable_single_root(root: &Path) -> Option<VerifiedRustSources> {
+    let normalized: PathBuf = root.components().collect();
+    collect_verifiable_in_mode(std::slice::from_ref(&normalized), ScopeMode::SingleRoot)
+}
+
+pub(crate) fn collect_verifiable_roots<I, P>(roots: I) -> Option<VerifiedRustSources>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let normalized: Vec<PathBuf> = roots
+        .into_iter()
+        .map(|root| root.as_ref().components().collect())
+        .collect();
+    collect_verifiable_in_mode(&normalized, ScopeMode::MultiRoot)
+}
+
+fn collect_verifiable_in_mode(
+    normalized_roots: &[PathBuf],
+    mode: ScopeMode,
+) -> Option<VerifiedRustSources> {
+    if normalized_roots.is_empty() {
+        return None;
+    }
+    let mut io = RealFs;
+    let mut canonical_roots = Vec::with_capacity(normalized_roots.len());
+    for root in normalized_roots {
+        let valid = validate_root(root, None, &mut io).ok()?;
+        canonical_roots.push(valid.canonical);
+    }
+
+    let mut probe_report = CheckReport::new();
+    let discovery =
+        discover_roots_in_workspace_with(None, normalized_roots, mode, &mut io, &mut probe_report);
+    if !probe_report.diagnostics().is_empty() {
+        return None;
+    }
+
+    canonical_roots.sort();
+    canonical_roots.dedup();
+    Some(VerifiedRustSources {
+        canonical_roots,
+        files: discovery.files,
+    })
 }
 
 fn validate_root<'a, F: FsOps>(

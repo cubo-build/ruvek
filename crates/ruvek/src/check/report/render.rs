@@ -37,6 +37,22 @@ impl CheckReport {
             coverage.discovery_errors(),
         )?;
         array(out, self.diagnostics(), write_json_diagnostic)?;
+        if let Some(policy) = self.policy() {
+            write!(
+                out,
+                ",\"policy\":{{\"preset\":{},\"check_module\":{},\"blocking\":",
+                Quoted(policy.preset()),
+                policy.check_module_enabled(),
+            )?;
+            array(out, policy.blocking_rules(), |out, &rule| {
+                write!(out, "{}", Quoted(rule))
+            })?;
+            out.write_all(b",\"off\":")?;
+            array(out, policy.off_rules(), |out, &rule| {
+                write!(out, "{}", Quoted(rule))
+            })?;
+            out.write_all(b"}")?;
+        }
         writeln!(out, "}}")
     }
 
@@ -69,6 +85,21 @@ impl CheckReport {
             coverage.parse_errors(),
             coverage.discovery_errors(),
         )?;
+        if let Some(policy) = self.policy() {
+            let module_state = if policy.check_module_enabled() {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            writeln!(
+                out,
+                "Policy: preset={}, check_module={}, blocking=[{}], off=[{}]",
+                policy.preset(),
+                module_state,
+                policy.blocking_rules().join(", "),
+                policy.off_rules().join(", "),
+            )?;
+        }
         for item in self.diagnostics() {
             let location = item.location();
             let path = wire_path(location.path());
@@ -131,11 +162,22 @@ impl CheckReport {
             writeln!(errors, "  action: {}", item.action())?;
         }
         if self.outcome() == CheckOutcome::Passed {
-            writeln!(
-                out,
-                "passed [{RULE_ID}] — examined {} Rust source file(s)",
-                self.coverage().examined()
-            )?;
+            if self
+                .policy()
+                .is_some_and(|policy| policy.blocking_rules().is_empty())
+            {
+                writeln!(
+                    out,
+                    "passed [check] — all rules disabled ({} Rust source file(s) examined)",
+                    self.coverage().examined()
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "passed [{RULE_ID}] — examined {} Rust source file(s)",
+                    self.coverage().examined()
+                )?;
+            }
         }
         Ok(())
     }

@@ -482,11 +482,18 @@ fn patch_existing(
 
     if !pending.is_empty() {
         let mut modules_header_idx = None;
+        let mut last_table_module_idx = None;
         let mut last_dotted_idx = None;
+        let mut next_table_after_modules_idx = None;
 
         for (idx, line) in lines.iter_mut().enumerate() {
             match line.kind {
                 ParsedLineKind::ModulesHeader => modules_header_idx = Some(idx),
+                ParsedLineKind::OtherTableHeader
+                    if modules_header_idx.is_some() && next_table_after_modules_idx.is_none() =>
+                {
+                    next_table_after_modules_idx = Some(idx);
+                }
                 ParsedLineKind::Module {
                     module,
                     dotted,
@@ -495,6 +502,8 @@ fn patch_existing(
                 } => {
                     if dotted {
                         last_dotted_idx = Some(idx);
+                    } else {
+                        last_table_module_idx = Some(idx);
                     }
                     if let Some(enabled) = pending.remove(&module) {
                         line.body
@@ -507,10 +516,16 @@ fn patch_existing(
 
         if !pending.is_empty() {
             if let Some(header_idx) = modules_header_idx {
-                let mut insert_at = lines.len();
-                while insert_at > header_idx + 1 && lines[insert_at - 1].body.trim().is_empty() {
-                    insert_at -= 1;
-                }
+                let insert_at = if let Some(last_mod_idx) = last_table_module_idx {
+                    last_mod_idx + 1
+                } else {
+                    let section_end = next_table_after_modules_idx.unwrap_or(lines.len());
+                    let mut pos = section_end;
+                    while pos > header_idx + 1 && lines[pos - 1].body.trim().is_empty() {
+                        pos -= 1;
+                    }
+                    pos
+                };
                 if lines[insert_at - 1].eol.is_empty() {
                     lines[insert_at - 1].eol = eol.to_owned();
                 }
@@ -748,5 +763,51 @@ mod tests {
             .disable_module(Module::Check)
             .unwrap_err();
         assert!(matches!(err, InitError::ConflictingOverride { .. }));
+    }
+
+    #[test]
+    fn inserts_module_before_following_rules_table_and_preserves_rules_entries() {
+        let root = TempRoot::new("modules-before-rules");
+        let original = concat!(
+            "version = 1\n\n",
+            "[modules]\n",
+            "check = true\n\n",
+            "[rules]\n",
+            "test-conditional-assertion = \"off\"\n",
+        );
+        fs::write(root.0.join(CONFIG_FILE_NAME), original).unwrap();
+
+        let request = InitRequest::new().enable_module(Module::Bench).unwrap();
+        let plan = plan_init(&root.0, &request).unwrap();
+        assert_eq!(
+            plan.proposed_text(),
+            concat!(
+                "version = 1\n\n",
+                "[modules]\n",
+                "check = true\n",
+                "bench = true\n\n",
+                "[rules]\n",
+                "test-conditional-assertion = \"off\"\n",
+            )
+        );
+        assert_eq!(plan.proposed_project().module(Module::Check), Some(true));
+        assert_eq!(plan.proposed_project().module(Module::Bench), Some(true));
+        assert_eq!(
+            plan.proposed_project()
+                .rules()
+                .get("test-conditional-assertion")
+                .map(String::as_str),
+            Some("off")
+        );
+
+        // Also handles an empty `[modules]` header followed immediately by `[rules]`.
+        let empty_modules =
+            "version = 1\n\n[modules]\n\n[rules]\ntest-conditional-assertion = \"off\"\n";
+        fs::write(root.0.join(CONFIG_FILE_NAME), empty_modules).unwrap();
+        let empty_plan = plan_init(&root.0, &request).unwrap();
+        assert_eq!(
+            empty_plan.proposed_text(),
+            "version = 1\n\n[modules]\nbench = true\n\n[rules]\ntest-conditional-assertion = \"off\"\n"
+        );
     }
 }

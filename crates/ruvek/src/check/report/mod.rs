@@ -199,11 +199,61 @@ impl Coverage {
     }
 }
 
+/// Optional effective policy metadata attached to a [`CheckReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicySummary {
+    preset: &'static str,
+    check_module_enabled: bool,
+    blocking_rules: Vec<&'static str>,
+    off_rules: Vec<&'static str>,
+}
+
+impl PolicySummary {
+    pub(in crate::check) fn new(
+        preset: &'static str,
+        check_module_enabled: bool,
+        blocking_rules: Vec<&'static str>,
+        off_rules: Vec<&'static str>,
+    ) -> Self {
+        Self {
+            preset,
+            check_module_enabled,
+            blocking_rules,
+            off_rules,
+        }
+    }
+
+    /// Effective preset name.
+    #[must_use]
+    pub const fn preset(&self) -> &'static str {
+        self.preset
+    }
+
+    /// Whether the check module was enabled by project configuration.
+    #[must_use]
+    pub const fn check_module_enabled(&self) -> bool {
+        self.check_module_enabled
+    }
+
+    /// Canonical IDs of blocking rules in effective scope.
+    #[must_use]
+    pub fn blocking_rules(&self) -> &[&'static str] {
+        &self.blocking_rules
+    }
+
+    /// Canonical IDs of disabled rules.
+    #[must_use]
+    pub fn off_rules(&self) -> &[&'static str] {
+        &self.off_rules
+    }
+}
+
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
+    policy: Option<PolicySummary>,
 }
 
 impl CheckReport {
@@ -211,6 +261,20 @@ impl CheckReport {
         Self {
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
+            policy: None,
+        }
+    }
+
+    pub(in crate::check) fn with_policy(mut self, policy: PolicySummary) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    pub(in crate::check) fn disabled(policy: PolicySummary) -> Self {
+        Self {
+            coverage: Coverage::default(),
+            diagnostics: Vec::new(),
+            policy: Some(policy),
         }
     }
 
@@ -281,6 +345,12 @@ impl CheckReport {
 
     pub fn diagnostics(&self) -> &[CheckDiagnostic] {
         &self.diagnostics
+    }
+
+    /// Effective rule policy attached to this report, when resolved through `check::profiles`.
+    #[must_use]
+    pub const fn policy(&self) -> Option<&PolicySummary> {
+        self.policy.as_ref()
     }
 
     /// Whether all required inputs were discovered, read and examined.

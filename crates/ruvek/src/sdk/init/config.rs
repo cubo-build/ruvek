@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -24,6 +24,9 @@ pub struct ProjectConfig {
     version: u32,
     preset: Option<Preset>,
     modules: BTreeMap<Module, bool>,
+    rules: BTreeMap<String, String>,
+    rule_tables: BTreeSet<String>,
+    rule_settings: BTreeMap<(String, String), String>,
 }
 
 impl Default for ProjectConfig {
@@ -32,6 +35,9 @@ impl Default for ProjectConfig {
             version: CONFIG_VERSION,
             preset: None,
             modules: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            rule_tables: BTreeSet::new(),
+            rule_settings: BTreeMap::new(),
         }
     }
 }
@@ -59,6 +65,24 @@ impl ProjectConfig {
     #[must_use]
     pub const fn modules(&self) -> &BTreeMap<Module, bool> {
         &self.modules
+    }
+
+    /// Explicit per-rule state overrides declared under `[rules]` or `[rules.<id>]` in the project file.
+    #[must_use]
+    pub const fn rules(&self) -> &BTreeMap<String, String> {
+        &self.rules
+    }
+
+    /// Explicit `[rules.<id>]` subtables declared in the project file, including empty tables.
+    #[must_use]
+    pub const fn rule_tables(&self) -> &BTreeSet<String> {
+        &self.rule_tables
+    }
+
+    /// Explicit per-rule settings declared under `[rules.<id>]` in the project file.
+    #[must_use]
+    pub const fn rule_settings(&self) -> &BTreeMap<(String, String), String> {
+        &self.rule_settings
     }
 
     pub(crate) fn set_preset(&mut self, preset: Preset) {
@@ -93,6 +117,36 @@ impl ProjectConfig {
                 out.push_str(&format!("{module} = {enabled}\n"));
             }
         }
+
+        let mut subtable_rules: BTreeSet<&str> =
+            self.rule_tables.iter().map(String::as_str).collect();
+        for (rule, _) in self.rule_settings.keys() {
+            subtable_rules.insert(rule.as_str());
+        }
+
+        let mut wrote_rules_header = false;
+        for (rule, state) in &self.rules {
+            if subtable_rules.contains(rule.as_str()) {
+                continue;
+            }
+            if !wrote_rules_header {
+                out.push_str("\n[rules]\n");
+                wrote_rules_header = true;
+            }
+            out.push_str(&format!("{rule} = {}\n", format_toml_string(state)));
+        }
+
+        for rule in subtable_rules {
+            out.push_str(&format!("\n[rules.{rule}]\n"));
+            if let Some(state) = self.rules.get(rule) {
+                out.push_str(&format!("state = {}\n", format_toml_string(state)));
+            }
+            for ((setting_rule, key), value) in &self.rule_settings {
+                if setting_rule == rule {
+                    out.push_str(&format!("{key} = {}\n", format_toml_string(value)));
+                }
+            }
+        }
         out
     }
 }
@@ -105,10 +159,12 @@ impl FromStr for ProjectConfig {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Section {
     Root,
     Modules,
+    Rules,
+    RuleTable(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +178,7 @@ pub(crate) struct ParsedLine {
 pub(crate) enum ParsedLineKind {
     BlankOrComment,
     ModulesHeader,
+    OtherTableHeader,
     Version,
     Preset {
         value_start: usize,
@@ -141,6 +198,9 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
     let mut seen_preset = false;
     let mut seen_modules_table = false;
     let mut seen_dotted_modules = false;
+    let mut seen_rules_table = false;
+    let mut seen_dotted_rules = false;
+    let mut seen_scalar_rules = BTreeSet::<String>::new();
     let mut section = Section::Root;
     let mut parsed_lines = Vec::new();
 
@@ -195,6 +255,37 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
                 });
                 continue;
             }
+            if table == "rules" {
+                if seen_rules_table || seen_dotted_rules {
+                    return Err(InitError::DuplicateKey {
+                        key: "rules".to_owned(),
+                    });
+                }
+                seen_rules_table = true;
+                section = Section::Rules;
+                parsed_lines.push(ParsedLine {
+                    body: line_body.to_owned(),
+                    eol: eol.to_owned(),
+                    kind: ParsedLineKind::OtherTableHeader,
+                });
+                continue;
+            }
+            if let Some(rule_id) = parse_rule_table_header(table, line_no)? {
+                if seen_scalar_rules.contains(rule_id)
+                    || !config.rule_tables.insert(rule_id.to_owned())
+                {
+                    return Err(InitError::DuplicateKey {
+                        key: format!("rules.{rule_id}"),
+                    });
+                }
+                section = Section::RuleTable(rule_id.to_owned());
+                parsed_lines.push(ParsedLine {
+                    body: line_body.to_owned(),
+                    eol: eol.to_owned(),
+                    kind: ParsedLineKind::OtherTableHeader,
+                });
+                continue;
+            }
             return Err(InitError::UnknownSetting {
                 key: table.to_owned(),
             });
@@ -219,7 +310,7 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
         let value_start = eq_pos + 1 + leading_ws;
         let value_end = value_start + value.len();
 
-        let kind = match section {
+        let kind = match &section {
             Section::Root => {
                 if let Some(module_key) = parse_dotted_module_key(key, line_no)? {
                     seen_dotted_modules = true;
@@ -230,6 +321,16 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
                         value_start,
                         value_end,
                     }
+                } else if let Some(rule_key) = parse_dotted_rule_key(key, line_no)? {
+                    seen_dotted_rules = true;
+                    parse_scalar_rule_state_entry(
+                        &mut config,
+                        &mut seen_scalar_rules,
+                        rule_key,
+                        value,
+                        line_no,
+                    )?;
+                    ParsedLineKind::BlankOrComment
                 } else if key == "version" {
                     if seen_version {
                         return Err(InitError::DuplicateKey {
@@ -274,6 +375,20 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
                     value_start,
                     value_end,
                 }
+            }
+            Section::Rules => {
+                parse_scalar_rule_state_entry(
+                    &mut config,
+                    &mut seen_scalar_rules,
+                    key,
+                    value,
+                    line_no,
+                )?;
+                ParsedLineKind::BlankOrComment
+            }
+            Section::RuleTable(rule_id) => {
+                parse_rule_table_entry(&mut config, rule_id, key, value, line_no)?;
+                ParsedLineKind::BlankOrComment
             }
         };
 
@@ -341,6 +456,143 @@ fn parse_module_entry(
         });
     }
     Ok(module)
+}
+
+fn is_toml_bare_key(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn format_toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if control.is_control() => {
+                out.push_str(&format!("\\u{:04X}", u32::from(control)));
+            }
+            plain => out.push(plain),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn parse_rule_table_header(table: &str, line_no: usize) -> Result<Option<&str>, InitError> {
+    if !table.contains('.') {
+        return Ok(None);
+    }
+    let mut parts = table.split('.');
+    let first = parts.next().unwrap_or("").trim();
+    if first != "rules" {
+        return Ok(None);
+    }
+    let second = parts.next().map_or("", str::trim);
+    if parts.next().is_some() {
+        return Err(InitError::UnknownSetting {
+            key: table.to_owned(),
+        });
+    }
+    if !is_toml_bare_key(second) {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected rule id".to_owned(),
+        });
+    }
+    Ok(Some(second))
+}
+
+fn parse_dotted_rule_key(key: &str, line_no: usize) -> Result<Option<&str>, InitError> {
+    if !key.contains('.') {
+        return Ok(None);
+    }
+    let mut parts = key.split('.');
+    let first = parts.next().unwrap_or("").trim();
+    if first != "rules" {
+        return Ok(None);
+    }
+    let second = parts.next().map_or("", str::trim);
+    if parts.next().is_some() {
+        return Err(InitError::UnknownSetting {
+            key: key.to_owned(),
+        });
+    }
+    if !is_toml_bare_key(second) {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected rule id".to_owned(),
+        });
+    }
+    Ok(Some(second))
+}
+
+fn parse_scalar_rule_state_entry(
+    config: &mut ProjectConfig,
+    seen_scalar_rules: &mut BTreeSet<String>,
+    rule_id: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), InitError> {
+    if !is_toml_bare_key(rule_id) {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected rule id".to_owned(),
+        });
+    }
+    let state = parse_string(&format!("rules.{rule_id}"), value, line_no)?;
+    if config.rule_tables.contains(rule_id)
+        || !seen_scalar_rules.insert(rule_id.to_owned())
+        || config.rules.insert(rule_id.to_owned(), state).is_some()
+    {
+        return Err(InitError::DuplicateKey {
+            key: format!("rules.{rule_id}"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_rule_table_entry(
+    config: &mut ProjectConfig,
+    rule_id: &str,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), InitError> {
+    if !is_toml_bare_key(key) {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected rule setting key".to_owned(),
+        });
+    }
+    if key == "state" {
+        let state = parse_string(&format!("rules.{rule_id}.state"), value, line_no)?;
+        if config.rules.insert(rule_id.to_owned(), state).is_some() {
+            return Err(InitError::DuplicateKey {
+                key: format!("rules.{rule_id}.state"),
+            });
+        }
+        return Ok(());
+    }
+    let setting = parse_string(&format!("rules.{rule_id}.{key}"), value, line_no)?;
+    if config
+        .rule_settings
+        .insert((rule_id.to_owned(), key.to_owned()), setting)
+        .is_some()
+    {
+        return Err(InitError::DuplicateKey {
+            key: format!("rules.{rule_id}.{key}"),
+        });
+    }
+    Ok(())
 }
 
 fn parse_version(raw: &str, line_no: usize) -> Result<u64, InitError> {
@@ -416,9 +668,13 @@ fn parse_string(key: &str, raw: &str, line_no: usize) -> Result<String, InitErro
                 match chars.next() {
                     Some('"') => out.push('"'),
                     Some('\\') => out.push('\\'),
+                    Some('b') => out.push('\u{0008}'),
+                    Some('f') => out.push('\u{000c}'),
                     Some('n') => out.push('\n'),
                     Some('r') => out.push('\r'),
                     Some('t') => out.push('\t'),
+                    Some('u') => out.push(parse_unicode_escape(&mut chars, 4, line_no)?),
+                    Some('U') => out.push(parse_unicode_escape(&mut chars, 8, line_no)?),
                     _ => {
                         return Err(InitError::Syntax {
                             line: line_no,
@@ -426,6 +682,16 @@ fn parse_string(key: &str, raw: &str, line_no: usize) -> Result<String, InitErro
                         });
                     }
                 }
+            } else if ch == '"' {
+                return Err(InitError::Syntax {
+                    line: line_no,
+                    message: "unexpected trailing characters after string literal".to_owned(),
+                });
+            } else if ch != '\t' && ch.is_control() {
+                return Err(InitError::Syntax {
+                    line: line_no,
+                    message: "unescaped control character in string literal".to_owned(),
+                });
             } else {
                 out.push(ch);
             }
@@ -439,11 +705,44 @@ fn parse_string(key: &str, raw: &str, line_no: usize) -> Result<String, InitErro
                 message: "unterminated literal string".to_owned(),
             });
         };
+        if inner.contains('\'') {
+            return Err(InitError::Syntax {
+                line: line_no,
+                message: "unexpected trailing characters after literal string".to_owned(),
+            });
+        }
+        if inner.chars().any(|ch| ch != '\t' && ch.is_control()) {
+            return Err(InitError::Syntax {
+                line: line_no,
+                message: "control character in literal string".to_owned(),
+            });
+        }
         return Ok(inner.to_owned());
     }
     Err(InitError::WrongType {
         key: key.to_owned(),
         expected: "a string",
+    })
+}
+
+fn parse_unicode_escape(
+    chars: &mut std::str::Chars<'_>,
+    digits: usize,
+    line_no: usize,
+) -> Result<char, InitError> {
+    let mut code: u32 = 0;
+    for _ in 0..digits {
+        let Some(digit) = chars.next().and_then(|ch| ch.to_digit(16)) else {
+            return Err(InitError::Syntax {
+                line: line_no,
+                message: "invalid unicode escape sequence".to_owned(),
+            });
+        };
+        code = (code << 4) | digit;
+    }
+    char::from_u32(code).ok_or_else(|| InitError::Syntax {
+        line: line_no,
+        message: "invalid unicode scalar value".to_owned(),
     })
 }
 
@@ -886,8 +1185,18 @@ mod tests {
             Err(InitError::UnknownSetting { key }) if key == "modules.lint"
         ));
         assert!(matches!(
-            ProjectConfig::parse("version = 1\n[rules]\ncheck = \"deny\"\n"),
-            Err(InitError::UnknownSetting { key }) if key == "rules"
+            ProjectConfig::parse("version = 1\n[unknown_section]\ncheck = \"deny\"\n"),
+            Err(InitError::UnknownSetting { key }) if key == "unknown_section"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse(
+                "version = 1\n[rules]\nfoo = \"off\"\nfoo = \"blocking\"\n"
+            ),
+            Err(InitError::DuplicateKey { key }) if key == "rules.foo"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\nrules.foo = \"off\"\n[rules]\nbar = \"blocking\"\n"),
+            Err(InitError::DuplicateKey { key }) if key == "rules"
         ));
         assert!(matches!(
             ProjectConfig::parse("version = 1\nversion = 1\n"),
@@ -957,5 +1266,118 @@ mod tests {
             .with_preset(Preset::Strict)
             .unwrap_err();
         assert!(matches!(preset_err, InitError::ConflictingOverride { .. }));
+    }
+
+    #[test]
+    fn render_canonical_round_trips_rule_subtable_state_and_preserves_escapes() {
+        let source = concat!(
+            "version = 1\n",
+            "preset = \"strict\"\n\n",
+            "[modules]\n",
+            "check = true\n\n",
+            "[rules]\n",
+            "test-conditional-assertion = \"off\"\n\n",
+            "[rules.arch-layer-boundaries]\n",
+            "state = \"blocking\"\n",
+            "layers_map = \"domain -> \\\"app\\\"\\ncore -> infra\\\\db\\t\\r\\b\\f\\u0007\"\n",
+            "windows_path = 'C:\\repo\\layers.toml'\n",
+        );
+        let parsed = ProjectConfig::parse(source).unwrap();
+        assert_eq!(
+            parsed
+                .rules()
+                .get("arch-layer-boundaries")
+                .map(String::as_str),
+            Some("blocking")
+        );
+        assert_eq!(
+            parsed
+                .rule_settings()
+                .get(&("arch-layer-boundaries".to_owned(), "layers_map".to_owned()))
+                .map(String::as_str),
+            Some("domain -> \"app\"\ncore -> infra\\db\t\r\u{0008}\u{000c}\u{0007}")
+        );
+        assert_eq!(
+            parsed
+                .rule_settings()
+                .get(&(
+                    "arch-layer-boundaries".to_owned(),
+                    "windows_path".to_owned()
+                ))
+                .map(String::as_str),
+            Some("C:\\repo\\layers.toml")
+        );
+
+        let canonical = parsed.render_canonical();
+        assert!(!canonical.contains("\narch-layer-boundaries = \"blocking\"\n"));
+        assert!(canonical.contains(
+            "\n[rules]\ntest-conditional-assertion = \"off\"\n\n[rules.arch-layer-boundaries]\nstate = \"blocking\"\n"
+        ));
+        assert!(canonical.contains(
+            "layers_map = \"domain -> \\\"app\\\"\\ncore -> infra\\\\db\\t\\r\\b\\f\\u0007\"\n"
+        ));
+        assert!(canonical.contains("windows_path = \"C:\\\\repo\\\\layers.toml\"\n"));
+
+        let reparsed = ProjectConfig::parse(&canonical).unwrap();
+        assert_eq!(reparsed, parsed);
+        assert_eq!(reparsed.render_canonical(), canonical);
+
+        // A config with only a subtable rule omits the `[rules]` header completely.
+        let subtable_only = ProjectConfig::parse(
+            "version = 1\n\n[rules.arch-layer-boundaries]\nstate = \"blocking\"\nlayers_map = \"domain -> app\"\n",
+        )
+        .unwrap();
+        let subtable_rendered = subtable_only.render_canonical();
+        assert_eq!(
+            subtable_rendered,
+            "version = 1\n\n[rules.arch-layer-boundaries]\nstate = \"blocking\"\nlayers_map = \"domain -> app\"\n"
+        );
+        assert_eq!(
+            ProjectConfig::parse(&subtable_rendered).unwrap(),
+            subtable_only
+        );
+    }
+
+    #[test]
+    fn rejects_scalar_and_subtable_rule_conflicts_and_retains_empty_rule_tables() {
+        for conflict in [
+            "version = 1\n[rules]\narch-layer-boundaries = \"blocking\"\n[rules.arch-layer-boundaries]\nlayers_map = \"domain -> app\"\n",
+            "version = 1\n[rules.arch-layer-boundaries]\nlayers_map = \"domain -> app\"\n[rules]\narch-layer-boundaries = \"blocking\"\n",
+            "version = 1\n[rules.arch-layer-boundaries]\n[rules]\narch-layer-boundaries = \"off\"\n",
+            "version = 1\n[rules]\narch-layer-boundaries = \"off\"\n[rules.arch-layer-boundaries]\n",
+            "version = 1\nrules.arch-layer-boundaries = \"blocking\"\n[rules.arch-layer-boundaries]\nlayers_map = \"domain -> app\"\n",
+        ] {
+            assert!(
+                matches!(
+                    ProjectConfig::parse(conflict),
+                    Err(InitError::DuplicateKey { key }) if key == "rules.arch-layer-boundaries"
+                ),
+                "expected duplicate/conflict error for:\n{conflict}"
+            );
+        }
+
+        assert!(matches!(
+            ProjectConfig::parse(
+                "version = 1\n[rules.arch-layer-boundaries]\nstate = \"off\"\nstate = \"blocking\"\n"
+            ),
+            Err(InitError::DuplicateKey { key }) if key == "rules.arch-layer-boundaries.state"
+        ));
+
+        for malformed_string in [
+            "version = 1\n[rules]\nfoo = \"off\" \"blocking\"\n",
+            "version = 1\n[rules]\nfoo = 'off' 'blocking'\n",
+        ] {
+            assert!(matches!(
+                ProjectConfig::parse(malformed_string),
+                Err(InitError::Syntax { .. })
+            ));
+        }
+
+        let empty_subtable = ProjectConfig::parse("version = 1\n\n[rules.typo]\n").unwrap();
+        assert!(empty_subtable.rule_tables().contains("typo"));
+        assert_eq!(
+            ProjectConfig::parse(&empty_subtable.render_canonical()).unwrap(),
+            empty_subtable
+        );
     }
 }

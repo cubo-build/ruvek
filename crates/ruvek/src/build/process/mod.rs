@@ -456,33 +456,30 @@ impl ProcessOutcome {
         self.terminal_record().is_complete_success()
     }
 
-    pub(crate) fn into_complete_parts(
-        self,
-    ) -> Result<
-        (
-            ExitStatus,
-            Vec<u8>,
-            Vec<u8>,
-            TerminalRecord,
-            Vec<Transition>,
-        ),
-        Self,
-    > {
+    pub(crate) fn into_complete_exit(self) -> Result<CompleteExit, Box<Self>> {
         if !self.is_complete_exit() {
-            return Err(self);
+            return Err(Box::new(self));
         }
         let Some(status) = self.exit_status else {
-            return Err(self);
+            return Err(Box::new(self));
         };
-        let record = self.terminal_record();
-        Ok((
+        let terminal = self.terminal_record();
+        Ok(CompleteExit {
             status,
-            self.stdout.bytes,
-            self.stderr.bytes,
-            record,
-            self.transitions,
-        ))
+            stdout: self.stdout.bytes,
+            stderr: self.stderr.bytes,
+            terminal,
+            transitions: self.transitions,
+        })
     }
+}
+
+pub(crate) struct CompleteExit {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) terminal: TerminalRecord,
+    pub(crate) transitions: Vec<Transition>,
 }
 
 pub(super) struct CleanupReport {

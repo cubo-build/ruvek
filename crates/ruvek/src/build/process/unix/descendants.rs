@@ -147,7 +147,18 @@ fn process_row(line: &str) -> Option<(Pid, Member)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Descendants, Member, process_row};
+    use super::{Descendants, Member, StartTime, process_row};
+
+    fn sample_start() -> StartTime {
+        #[cfg(target_os = "linux")]
+        {
+            100_u64
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "Thu Jan 1 12:00:00 2027".to_owned()
+        }
+    }
 
     #[test]
     fn parses_bsd_ps_row_with_full_lstart() {
@@ -167,18 +178,13 @@ mod tests {
 
     #[test]
     fn extends_transitive_descendants_and_group_members() {
-        #[cfg(target_os = "linux")]
-        let started = 100_u64;
-        #[cfg(not(target_os = "linux"))]
-        let started = "Thu Jan 1 12:00:00 2027".to_owned();
-
         let table = vec![
             (
                 100,
                 Member {
                     pid: 101,
                     group: 100,
-                    started: started.clone(),
+                    started: sample_start(),
                 },
             ),
             (
@@ -186,7 +192,7 @@ mod tests {
                 Member {
                     pid: 102,
                     group: 101,
-                    started: started.clone(),
+                    started: sample_start(),
                 },
             ),
             (
@@ -194,7 +200,7 @@ mod tests {
                 Member {
                     pid: 103,
                     group: 100,
-                    started: started.clone(),
+                    started: sample_start(),
                 },
             ),
             (
@@ -202,7 +208,7 @@ mod tests {
                 Member {
                     pid: 999,
                     group: 999,
-                    started,
+                    started: sample_start(),
                 },
             ),
         ];

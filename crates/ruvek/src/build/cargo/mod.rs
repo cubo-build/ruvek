@@ -324,15 +324,15 @@ impl Plan {
         let mut command = cargo_command(&self.launcher, &self.directory, &self.environment);
         command.args(&self.arguments);
         let supervised = run_supervised(command, policy, cancel)?;
-        match supervised.into_complete_parts() {
-            Ok((status, stdout, stderr, terminal, transitions)) => Ok(Outcome {
-                status,
-                stdout,
-                stderr,
-                terminal,
-                transitions,
+        match supervised.into_complete_exit() {
+            Ok(complete) => Ok(Outcome {
+                status: complete.status,
+                stdout: complete.stdout,
+                stderr: complete.stderr,
+                terminal: complete.terminal,
+                transitions: complete.transitions,
             }),
-            Err(incomplete) => Err(Error::Supervision(Box::new(incomplete))),
+            Err(incomplete) => Err(Error::Supervision(incomplete)),
         }
     }
 }

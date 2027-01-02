@@ -45,6 +45,8 @@ struct UseRef {
 struct BlockScope {
     aliases: BTreeMap<String, Vec<String>>,
     local_modules: BTreeMap<String, String>,
+    local_enums: BTreeMap<String, BTreeSet<String>>,
+    globs: Vec<Vec<String>>,
     shadowed_non_aliases: BTreeSet<String>,
 }
 
@@ -52,6 +54,8 @@ impl BlockScope {
     fn is_empty(&self) -> bool {
         self.aliases.is_empty()
             && self.local_modules.is_empty()
+            && self.local_enums.is_empty()
+            && self.globs.is_empty()
             && self.shadowed_non_aliases.is_empty()
     }
 }
@@ -62,12 +66,16 @@ struct PathRef {
     site: EdgeSite,
     lexical_scopes: Vec<Arc<BlockScope>>,
     self_binding: Option<(usize, String)>,
+    self_glob: Option<(usize, Vec<String>)>,
 }
 
 #[derive(Default)]
 struct ModuleData {
     declared: BTreeSet<String>,
+    pub_declared: BTreeSet<String>,
+    declared_enums: BTreeMap<String, BTreeSet<String>>,
     local_aliases: BTreeMap<String, UseRef>,
+    local_globs: Vec<UseRef>,
     reexports: BTreeMap<String, Vec<UseRef>>,
     glob_reexports: Vec<UseRef>,
     references: Vec<PathRef>,
@@ -587,12 +595,15 @@ fn collect_module_items(
         if is_test_only(item_attrs(item)) {
             continue;
         }
-        if let Some(name) = declared_item_name(item) {
-            modules
-                .entry(module_name.to_owned())
-                .or_default()
-                .declared
-                .insert(name);
+        if let Some((name, is_pub, enum_variants)) = declared_item_info(item) {
+            let entry = modules.entry(module_name.to_owned()).or_default();
+            entry.declared.insert(name.clone());
+            if is_pub {
+                entry.pub_declared.insert(name.clone());
+            }
+            if let Some(variants) = enum_variants {
+                entry.declared_enums.insert(name, variants);
+            }
         }
         match item {
             Item::Mod(item_mod) => {
@@ -695,9 +706,7 @@ fn record_use_item(
     lexical_scopes: &[Arc<BlockScope>],
     data: &mut ModuleData,
 ) {
-    if item_use.leading_colon.is_some() {
-        return;
-    }
+    let leading_colon = item_use.leading_colon.is_some();
     let mut leaves = Vec::new();
     leaves_of(&item_use.tree, &[], &mut leaves);
     let site = EdgeSite {
@@ -705,9 +714,12 @@ fn record_use_item(
         bytes: original_bytes(item_use.use_token.span, prefix),
     };
     let is_reexport = module_level && !matches!(item_use.vis, Visibility::Inherited);
-    for (alias, segments) in leaves {
+    for (alias, mut segments) in leaves {
         if segments.is_empty() {
             continue;
+        }
+        if leading_colon && let Some(first) = segments.first_mut() {
+            *first = format!("::{first}");
         }
         if is_reexport {
             let use_ref = UseRef {
@@ -727,21 +739,36 @@ fn record_use_item(
                 .as_ref()
                 .map(|name| (lexical_scopes.len(), name.clone()))
         };
-        if module_level && let Some(name) = alias {
-            data.local_aliases.insert(
-                name,
-                UseRef {
-                    segments: segments.clone(),
-                    site: site.clone(),
-                },
-            );
+        if module_level {
+            let use_ref = UseRef {
+                segments: segments.clone(),
+                site: site.clone(),
+            };
+            if let Some(name) = alias.clone() {
+                data.local_aliases.insert(name, use_ref);
+            } else {
+                data.local_globs.push(use_ref);
+            }
         }
-        data.references.push(PathRef {
-            segments,
-            site: site.clone(),
-            lexical_scopes: lexical_scopes.to_vec(),
-            self_binding,
-        });
+        if !leading_colon {
+            let self_glob = if alias.is_none() {
+                let level = if module_level {
+                    0
+                } else {
+                    lexical_scopes.len()
+                };
+                Some((level, segments.clone()))
+            } else {
+                None
+            };
+            data.references.push(PathRef {
+                segments,
+                site: site.clone(),
+                lexical_scopes: lexical_scopes.to_vec(),
+                self_binding,
+                self_glob,
+            });
+        }
     }
 }
 
@@ -760,16 +787,24 @@ fn collect_block_scope<'ast>(
             continue;
         };
         match item {
-            Item::Use(item_use) if item_use.leading_colon.is_none() => {
+            Item::Use(item_use) => {
+                let leading_colon = item_use.leading_colon.is_some();
                 let mut leaves = Vec::new();
                 leaves_of(&item_use.tree, &[], &mut leaves);
-                for (alias, segments) in leaves {
-                    if !segments.is_empty()
-                        && let Some(name) = alias
-                    {
+                for (alias, mut segments) in leaves {
+                    if segments.is_empty() {
+                        continue;
+                    }
+                    if leading_colon && let Some(first) = segments.first_mut() {
+                        *first = format!("::{first}");
+                    }
+                    if let Some(name) = alias {
                         scope.shadowed_non_aliases.remove(&name);
                         scope.local_modules.remove(&name);
+                        scope.local_enums.remove(&name);
                         scope.aliases.insert(name, segments);
+                    } else {
+                        scope.globs.push(segments);
                     }
                 }
             }
@@ -780,10 +815,22 @@ fn collect_block_scope<'ast>(
                 let child_module = format!("{module_name}::{ident}#{id}");
                 scope.shadowed_non_aliases.remove(&ident);
                 scope.aliases.remove(&ident);
+                scope.local_enums.remove(&ident);
                 scope.local_modules.insert(ident, child_module.clone());
                 block_mods.push((node, child_module));
             }
-            Item::Enum(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
+            Item::Enum(node) => {
+                let name = node.ident.to_string();
+                record_type_shadow(&mut scope, &name);
+                if !scope.aliases.contains_key(&name) && !scope.local_modules.contains_key(&name) {
+                    let variants = node
+                        .variants
+                        .iter()
+                        .map(|variant| variant.ident.to_string())
+                        .collect();
+                    scope.local_enums.insert(name, variants);
+                }
+            }
             Item::Struct(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
             Item::Trait(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
             Item::TraitAlias(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
@@ -914,25 +961,37 @@ impl<'ast> Visit<'ast> for PathCollector<'_> {
                     },
                     lexical_scopes: self.lexical_scopes.clone(),
                     self_binding: None,
+                    self_glob: None,
                 });
         }
         visit::visit_path(self, path);
     }
 }
 
-fn declared_item_name(item: &Item) -> Option<String> {
+fn declared_item_info(item: &Item) -> Option<(String, bool, Option<BTreeSet<String>>)> {
+    let is_pub = |vis: &Visibility| !matches!(vis, Visibility::Inherited);
     match item {
-        Item::Const(node) => Some(node.ident.to_string()),
-        Item::Enum(node) => Some(node.ident.to_string()),
-        Item::Fn(node) => Some(node.sig.ident.to_string()),
-        Item::Macro(node) => node.ident.as_ref().map(ToString::to_string),
-        Item::Mod(node) => Some(node.ident.to_string()),
-        Item::Static(node) => Some(node.ident.to_string()),
-        Item::Struct(node) => Some(node.ident.to_string()),
-        Item::Trait(node) => Some(node.ident.to_string()),
-        Item::TraitAlias(node) => Some(node.ident.to_string()),
-        Item::Type(node) => Some(node.ident.to_string()),
-        Item::Union(node) => Some(node.ident.to_string()),
+        Item::Const(node) => Some((node.ident.to_string(), is_pub(&node.vis), None)),
+        Item::Enum(node) => {
+            let variants = node
+                .variants
+                .iter()
+                .map(|variant| variant.ident.to_string())
+                .collect();
+            Some((node.ident.to_string(), is_pub(&node.vis), Some(variants)))
+        }
+        Item::Fn(node) => Some((node.sig.ident.to_string(), is_pub(&node.vis), None)),
+        Item::Macro(node) => node
+            .ident
+            .as_ref()
+            .map(|ident| (ident.to_string(), false, None)),
+        Item::Mod(node) => Some((node.ident.to_string(), is_pub(&node.vis), None)),
+        Item::Static(node) => Some((node.ident.to_string(), is_pub(&node.vis), None)),
+        Item::Struct(node) => Some((node.ident.to_string(), is_pub(&node.vis), None)),
+        Item::Trait(node) => Some((node.ident.to_string(), is_pub(&node.vis), None)),
+        Item::TraitAlias(node) => Some((node.ident.to_string(), is_pub(&node.vis), None)),
+        Item::Type(node) => Some((node.ident.to_string(), is_pub(&node.vis), None)),
+        Item::Union(node) => Some((node.ident.to_string(), is_pub(&node.vis), None)),
         _ => None,
     }
 }
@@ -1237,12 +1296,17 @@ fn resolve_reference(
     let mut expanded_aliases: BTreeSet<(String, String)> = BTreeSet::new();
     let mut expanded_globs: BTreeSet<(String, usize)> = BTreeSet::new();
 
-    match anchor_in_module(
+    let mut active_globs = Vec::new();
+    if let Some((lvl, segs)) = &reference.self_glob {
+        active_globs.push((origin_module.to_owned(), *lvl, segs.clone()));
+    }
+    match anchor_in_module_with_globs(
         origin_module,
         &reference.segments,
         &reference.lexical_scopes,
         reference.self_binding.as_ref(),
         modules,
+        &mut active_globs,
     ) {
         AnchorResult::Anchored(start_mod, tail) => {
             queue.push_back(ResolveStep {
@@ -1339,7 +1403,11 @@ fn resolve_reference(
                         });
                         followed_reexport = true;
                     }
-                    AnchorResult::External | AnchorResult::Unresolved => {
+                    AnchorResult::External => {
+                        any_resolved = true;
+                        followed_reexport = true;
+                    }
+                    AnchorResult::Unresolved => {
                         any_unresolved = true;
                     }
                 }
@@ -1350,7 +1418,7 @@ fn resolve_reference(
             continue;
         }
 
-        if cur == origin_module
+        if is_same_or_descendant(origin_module, &cur)
             && let Some(alias) = cur_data.local_aliases.get(next_seg)
         {
             if !expanded_aliases.insert((cur.clone(), next_seg.clone())) {
@@ -1393,13 +1461,18 @@ fn resolve_reference(
             continue;
         }
 
-        if !cur_data.glob_reexports.is_empty() {
+        let visible_globs = if is_same_or_descendant(origin_module, &cur) {
+            &cur_data.local_globs
+        } else {
+            &cur_data.glob_reexports
+        };
+        if !visible_globs.is_empty() {
             record_edge(adjacency, &edge_from, &cur, &edge_site);
             let mut next_hops = hops.clone();
             if edge_from != cur {
                 next_hops.push((edge_from.clone(), cur.clone(), edge_site.clone()));
             }
-            for (glob_idx, glob) in cur_data.glob_reexports.iter().enumerate() {
+            for (glob_idx, glob) in visible_globs.iter().enumerate() {
                 if !expanded_globs.insert((cur.clone(), glob_idx)) {
                     hit_cycle = true;
                     continue;
@@ -1487,146 +1560,37 @@ enum AnchorResult {
     Unresolved,
 }
 
-enum AliasExpansion {
-    Expanded(Vec<String>, usize),
-    Cycle,
+fn is_same_or_descendant(viewer_module: &str, owner_module: &str) -> bool {
+    viewer_module == owner_module
+        || viewer_module
+            .strip_prefix(owner_module)
+            .is_some_and(|tail| tail.starts_with("::"))
 }
 
-enum ScopedModule<'a> {
-    Found(&'a str),
-    Shadowed,
-    None,
+type ActiveGlobKey = (String, usize, Vec<String>);
+
+enum GlobMatch {
+    ExportedFromModule(String),
+    ExportedLocalEnumVariant,
+    AmbiguousOrUncertain,
+    NotExported,
 }
 
-fn lookup_scoped_module<'a>(
-    name: &str,
-    max_level: usize,
-    lexical_scopes: &'a [Arc<BlockScope>],
-) -> ScopedModule<'a> {
-    if max_level == 0 {
-        return ScopedModule::None;
-    }
-    for level in (1..=max_level).rev() {
-        let scope = &lexical_scopes[level - 1];
-        if let Some(mod_path) = scope.local_modules.get(name) {
-            return ScopedModule::Found(mod_path.as_str());
-        }
-        if scope.shadowed_non_aliases.contains(name) || scope.aliases.contains_key(name) {
-            return ScopedModule::Shadowed;
-        }
-    }
-    ScopedModule::None
+enum ResolvedGlobTarget {
+    Local {
+        modules: BTreeSet<String>,
+        enum_variants: BTreeSet<String>,
+        has_open_tail: bool,
+    },
+    Enum(BTreeSet<String>),
+    OpenExternal,
+    Uncertain,
 }
 
-fn lookup_scoped_alias<'a>(
-    name: &str,
-    max_level: usize,
-    lexical_scopes: &'a [Arc<BlockScope>],
-    module_data: Option<&'a ModuleData>,
-) -> Option<(usize, &'a [String])> {
-    for level in (0..=max_level).rev() {
-        if level >= 1 {
-            let scope = &lexical_scopes[level - 1];
-            if let Some(segments) = scope.aliases.get(name) {
-                return Some((level, segments.as_slice()));
-            }
-            if scope.local_modules.contains_key(name) || scope.shadowed_non_aliases.contains(name) {
-                return None;
-            }
-        } else if let Some(alias) = module_data.and_then(|data| data.local_aliases.get(name)) {
-            return Some((0, alias.segments.as_slice()));
-        }
-    }
-    None
-}
-
-fn expand_chained_aliases(
-    module: &str,
-    segments: &[String],
-    lexical_scopes: &[Arc<BlockScope>],
-    self_binding: Option<&(usize, String)>,
-    modules: &BTreeMap<String, ModuleData>,
-) -> AliasExpansion {
-    let module_data = modules.get(module);
-    if module_data.is_none() && lexical_scopes.is_empty() {
-        return AliasExpansion::Expanded(segments.to_vec(), 0);
-    }
-    let mut current = segments.to_vec();
-    let mut max_level = lexical_scopes.len();
-    let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
-    let mut last_expanded: Option<(usize, String)> = self_binding.cloned();
-    let mut anchored_self = false;
-
-    loop {
-        while current.first().is_some_and(|seg| seg == "self") {
-            if current.len() == 1 {
-                return AliasExpansion::Expanded(current, 0);
-            }
-            anchored_self = true;
-            max_level = 0;
-            current.remove(0);
-        }
-
-        let Some((first, rest)) = current.split_first() else {
-            break;
-        };
-        if matches!(first.as_str(), "crate" | "super") {
-            break;
-        }
-
-        let skip_self_binding = last_expanded
-            .as_ref()
-            .filter(|(lvl, prev_name)| *lvl >= 1 && prev_name == first)
-            .map(|(lvl, _)| *lvl);
-
-        let found = if let Some(skip_lvl) = skip_self_binding {
-            let outer_max = skip_lvl - 1;
-            if let Some(outer) = lookup_scoped_alias(first, outer_max, lexical_scopes, module_data)
-            {
-                Some(outer)
-            } else {
-                let is_outer_mod = match lookup_scoped_module(first, outer_max, lexical_scopes) {
-                    ScopedModule::Found(_) => true,
-                    ScopedModule::Shadowed => false,
-                    ScopedModule::None => modules.contains_key(&format!("{module}::{first}")),
-                };
-                if is_outer_mod {
-                    max_level = outer_max;
-                    None
-                } else {
-                    return AliasExpansion::Cycle;
-                }
-            }
-        } else {
-            lookup_scoped_alias(first, max_level, lexical_scopes, module_data)
-        };
-
-        let Some((found_level, alias_segments)) = found else {
-            break;
-        };
-        if !seen.insert((found_level, first.clone())) {
-            return AliasExpansion::Cycle;
-        }
-        max_level = found_level;
-        last_expanded = Some((found_level, first.clone()));
-        let mut next = alias_segments.to_vec();
-        next.extend_from_slice(rest);
-        current = next;
-    }
-
-    if anchored_self
-        && !matches!(
-            current.first().map(String::as_str),
-            Some("crate" | "self" | "super")
-        )
-    {
-        let mut restored = Vec::with_capacity(current.len() + 1);
-        restored.push("self".to_owned());
-        restored.extend(current);
-        current = restored;
-    }
-
-    AliasExpansion::Expanded(current, max_level)
+enum ModuleGlobExport {
+    Exported,
+    NotExported,
+    Uncertain,
 }
 
 fn anchor_in_module(
@@ -1636,35 +1600,541 @@ fn anchor_in_module(
     self_binding: Option<&(usize, String)>,
     modules: &BTreeMap<String, ModuleData>,
 ) -> AnchorResult {
-    let (expanded, max_level) =
-        match expand_chained_aliases(module, segments, lexical_scopes, self_binding, modules) {
-            AliasExpansion::Expanded(segs, level) => (segs, level),
-            AliasExpansion::Cycle => return AnchorResult::Unresolved,
-        };
-    let Some((first, rest)) = expanded.split_first() else {
-        return AnchorResult::External;
-    };
-    match first.as_str() {
-        "crate" => AnchorResult::Anchored("crate".to_owned(), rest.to_vec()),
-        "self" => AnchorResult::Anchored(module.to_owned(), rest.to_vec()),
-        "super" => match climb_super(module, &expanded) {
-            Some((parent, tail)) => AnchorResult::Anchored(parent, tail),
-            None => AnchorResult::Unresolved,
-        },
-        _ => match lookup_scoped_module(first, max_level, lexical_scopes) {
-            ScopedModule::Found(local_mod) => {
-                AnchorResult::Anchored(local_mod.to_owned(), rest.to_vec())
+    let mut active_globs = Vec::new();
+    anchor_in_module_with_globs(
+        module,
+        segments,
+        lexical_scopes,
+        self_binding,
+        modules,
+        &mut active_globs,
+    )
+}
+
+fn anchor_in_module_with_globs(
+    module: &str,
+    segments: &[String],
+    lexical_scopes: &[Arc<BlockScope>],
+    self_binding: Option<&(usize, String)>,
+    modules: &BTreeMap<String, ModuleData>,
+    active_globs: &mut Vec<ActiveGlobKey>,
+) -> AnchorResult {
+    let module_data = modules.get(module);
+    let mut current = segments.to_vec();
+    let mut max_level = lexical_scopes.len();
+    let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut last_expanded: Option<(usize, String)> = self_binding.cloned();
+    let mut anchored_self = false;
+
+    'expand: loop {
+        while current.first().is_some_and(|seg| seg == "self") {
+            if current.len() == 1 {
+                return AnchorResult::Anchored(module.to_owned(), Vec::new());
             }
-            ScopedModule::Shadowed => AnchorResult::External,
-            ScopedModule::None => {
+            anchored_self = true;
+            max_level = 0;
+            current.remove(0);
+        }
+
+        let Some((first, rest)) = current.split_first() else {
+            return AnchorResult::External;
+        };
+        if first.starts_with("::") {
+            return AnchorResult::External;
+        }
+        if first == "crate" {
+            return AnchorResult::Anchored("crate".to_owned(), rest.to_vec());
+        }
+        if first == "super" {
+            return match climb_super(module, &current) {
+                Some((parent, tail)) => AnchorResult::Anchored(parent, tail),
+                None => AnchorResult::Unresolved,
+            };
+        }
+
+        let is_self_binding = last_expanded
+            .as_ref()
+            .is_some_and(|(lvl, prev_name)| *lvl >= 1 && prev_name == first);
+        let search_top = if is_self_binding {
+            last_expanded.as_ref().map_or(0, |(lvl, _)| lvl - 1)
+        } else {
+            max_level
+        };
+
+        for level in (0..=search_top).rev() {
+            if level >= 1 {
+                let scope = &lexical_scopes[level - 1];
+                if let Some(alias_segments) = scope.aliases.get(first) {
+                    if !seen.insert((level, first.clone())) {
+                        return AnchorResult::Unresolved;
+                    }
+                    max_level = level;
+                    last_expanded = Some((level, first.clone()));
+                    let mut next = alias_segments.clone();
+                    next.extend_from_slice(rest);
+                    current = next;
+                    continue 'expand;
+                }
+                if let Some(local_mod) = scope.local_modules.get(first) {
+                    return AnchorResult::Anchored(local_mod.clone(), rest.to_vec());
+                }
+                if scope.shadowed_non_aliases.contains(first) {
+                    return AnchorResult::External;
+                }
+                if !anchored_self && !scope.globs.is_empty() {
+                    match lookup_globs_at_level(
+                        first,
+                        module,
+                        level,
+                        &scope.globs,
+                        lexical_scopes,
+                        modules,
+                        active_globs,
+                    ) {
+                        GlobMatch::ExportedFromModule(target_mod) => {
+                            return AnchorResult::Anchored(target_mod, current);
+                        }
+                        GlobMatch::ExportedLocalEnumVariant => {
+                            return AnchorResult::External;
+                        }
+                        GlobMatch::AmbiguousOrUncertain => {
+                            return AnchorResult::Unresolved;
+                        }
+                        GlobMatch::NotExported => {}
+                    }
+                }
+            } else {
+                if let Some(alias) = module_data.and_then(|data| data.local_aliases.get(first)) {
+                    if !seen.insert((0, first.clone())) {
+                        return AnchorResult::Unresolved;
+                    }
+                    max_level = 0;
+                    last_expanded = Some((0, first.clone()));
+                    let mut next = alias.segments.clone();
+                    next.extend_from_slice(rest);
+                    current = next;
+                    continue 'expand;
+                }
+                if anchored_self {
+                    return AnchorResult::Anchored(module.to_owned(), current);
+                }
                 let child = format!("{module}::{first}");
                 if modules.contains_key(&child) {
-                    AnchorResult::Anchored(child, rest.to_vec())
-                } else {
-                    AnchorResult::External
+                    return AnchorResult::Anchored(child, rest.to_vec());
+                }
+                if module_data.is_some_and(|data| data.declared.contains(first)) {
+                    return AnchorResult::External;
+                }
+                if let Some(local_globs) = module_data
+                    .map(|data| data.local_globs.as_slice())
+                    .filter(|globs| !globs.is_empty())
+                {
+                    let glob_vecs: Vec<Vec<String>> = local_globs
+                        .iter()
+                        .map(|use_ref| use_ref.segments.clone())
+                        .collect();
+                    match lookup_globs_at_level(
+                        first,
+                        module,
+                        0,
+                        &glob_vecs,
+                        lexical_scopes,
+                        modules,
+                        active_globs,
+                    ) {
+                        GlobMatch::ExportedFromModule(target_mod) => {
+                            return AnchorResult::Anchored(target_mod, current);
+                        }
+                        GlobMatch::ExportedLocalEnumVariant => {
+                            return AnchorResult::External;
+                        }
+                        GlobMatch::AmbiguousOrUncertain => {
+                            return AnchorResult::Unresolved;
+                        }
+                        GlobMatch::NotExported => {}
+                    }
                 }
             }
-        },
+        }
+
+        if is_self_binding {
+            return AnchorResult::Unresolved;
+        }
+        return AnchorResult::External;
+    }
+}
+
+fn lookup_globs_at_level(
+    query_name: &str,
+    origin_module: &str,
+    level: usize,
+    globs: &[Vec<String>],
+    lexical_scopes: &[Arc<BlockScope>],
+    modules: &BTreeMap<String, ModuleData>,
+    active_globs: &mut Vec<ActiveGlobKey>,
+) -> GlobMatch {
+    let mut matched_modules: BTreeSet<String> = BTreeSet::new();
+    let mut matched_enum_variant = false;
+    let mut saw_uncertain = false;
+
+    for glob_segs in globs {
+        let key = (origin_module.to_owned(), level, glob_segs.clone());
+        if active_globs.last() == Some(&key) {
+            continue;
+        }
+        if active_globs.contains(&key) {
+            return GlobMatch::AmbiguousOrUncertain;
+        }
+        active_globs.push(key);
+        let resolved = resolve_glob_target(
+            origin_module,
+            level,
+            glob_segs,
+            lexical_scopes,
+            modules,
+            active_globs,
+        );
+        active_globs.pop();
+
+        match resolved {
+            ResolvedGlobTarget::Enum(variants) => {
+                if variants.contains(query_name) {
+                    matched_enum_variant = true;
+                }
+            }
+            ResolvedGlobTarget::OpenExternal | ResolvedGlobTarget::Uncertain => {
+                saw_uncertain = true;
+            }
+            ResolvedGlobTarget::Local {
+                modules: target_mods,
+                enum_variants,
+                has_open_tail,
+            } => {
+                if enum_variants.contains(query_name) {
+                    matched_enum_variant = true;
+                }
+                if has_open_tail {
+                    saw_uncertain = true;
+                }
+                for target_mod in target_mods {
+                    let mut visited_mods = BTreeSet::new();
+                    match module_glob_exports(
+                        &target_mod,
+                        origin_module,
+                        query_name,
+                        modules,
+                        active_globs,
+                        &mut visited_mods,
+                    ) {
+                        ModuleGlobExport::Exported => {
+                            matched_modules.insert(target_mod);
+                        }
+                        ModuleGlobExport::Uncertain => {
+                            saw_uncertain = true;
+                        }
+                        ModuleGlobExport::NotExported => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if matched_modules.len() > 1 || (!matched_modules.is_empty() && matched_enum_variant) {
+        GlobMatch::AmbiguousOrUncertain
+    } else if let Some(only_mod) = matched_modules.into_iter().next() {
+        GlobMatch::ExportedFromModule(only_mod)
+    } else if matched_enum_variant {
+        GlobMatch::ExportedLocalEnumVariant
+    } else if saw_uncertain {
+        GlobMatch::AmbiguousOrUncertain
+    } else {
+        GlobMatch::NotExported
+    }
+}
+
+fn resolve_glob_target(
+    origin_module: &str,
+    level: usize,
+    glob_segments: &[String],
+    lexical_scopes: &[Arc<BlockScope>],
+    modules: &BTreeMap<String, ModuleData>,
+    active_globs: &mut Vec<ActiveGlobKey>,
+) -> ResolvedGlobTarget {
+    if let [single] = glob_segments
+        && level >= 1
+    {
+        for lvl in (1..=level).rev() {
+            let scope = &lexical_scopes[lvl - 1];
+            if scope.aliases.contains_key(single) || scope.local_modules.contains_key(single) {
+                break;
+            }
+            if let Some(variants) = scope.local_enums.get(single) {
+                return ResolvedGlobTarget::Enum(variants.clone());
+            }
+            if scope.shadowed_non_aliases.contains(single) {
+                return ResolvedGlobTarget::Uncertain;
+            }
+        }
+    }
+
+    let scopes_at_glob = &lexical_scopes[..level];
+    let (start_mod, tail) = match anchor_in_module_with_globs(
+        origin_module,
+        glob_segments,
+        scopes_at_glob,
+        None,
+        modules,
+        active_globs,
+    ) {
+        AnchorResult::Anchored(start, rest) => (start, rest),
+        AnchorResult::External => return ResolvedGlobTarget::OpenExternal,
+        AnchorResult::Unresolved => return ResolvedGlobTarget::Uncertain,
+    };
+
+    let mut target_mods = BTreeSet::new();
+    let mut enum_variants = BTreeSet::new();
+    let mut queue: VecDeque<(String, Vec<String>, bool)> =
+        VecDeque::from([(start_mod, tail, true)]);
+    let mut visited: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+    let mut expanded_reexports: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut expanded_aliases: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut expanded_globs: BTreeSet<(String, usize)> = BTreeSet::new();
+    let mut any_resolved = false;
+    let mut any_unresolved = false;
+    let mut hit_cycle = false;
+    let mut saw_open_external = false;
+
+    while let Some((cur, remaining, mandatory)) = queue.pop_front() {
+        if !visited.insert((cur.clone(), remaining.clone())) {
+            hit_cycle = true;
+            continue;
+        }
+        if remaining.is_empty() {
+            target_mods.insert(cur);
+            any_resolved = true;
+            continue;
+        }
+        let next_seg = &remaining[0];
+        let rest_tail = &remaining[1..];
+        let child = format!("{cur}::{next_seg}");
+        if modules.contains_key(&child) {
+            queue.push_back((child, rest_tail.to_vec(), mandatory));
+            continue;
+        }
+        let Some(cur_data) = modules.get(&cur) else {
+            if mandatory {
+                any_unresolved = true;
+            }
+            continue;
+        };
+
+        let mut followed = false;
+        if let Some(reexports) = cur_data.reexports.get(next_seg) {
+            if !expanded_reexports.insert((cur.clone(), next_seg.clone())) {
+                hit_cycle = true;
+                continue;
+            }
+            for reexp in reexports {
+                let mut combined = reexp.segments.clone();
+                combined.extend_from_slice(rest_tail);
+                match anchor_in_module_with_globs(&cur, &combined, &[], None, modules, active_globs)
+                {
+                    AnchorResult::Anchored(next_mod, next_tail) => {
+                        queue.push_back((next_mod, next_tail, true));
+                        followed = true;
+                    }
+                    AnchorResult::External => {
+                        saw_open_external = true;
+                        followed = true;
+                    }
+                    AnchorResult::Unresolved => {
+                        any_unresolved = true;
+                    }
+                }
+            }
+        }
+        if followed {
+            continue;
+        }
+
+        if is_same_or_descendant(origin_module, &cur)
+            && let Some(alias) = cur_data.local_aliases.get(next_seg)
+        {
+            if !expanded_aliases.insert((cur.clone(), next_seg.clone())) {
+                hit_cycle = true;
+                continue;
+            }
+            let mut combined = alias.segments.clone();
+            combined.extend_from_slice(rest_tail);
+            match anchor_in_module_with_globs(&cur, &combined, &[], None, modules, active_globs) {
+                AnchorResult::Anchored(next_mod, next_tail) => {
+                    queue.push_back((next_mod, next_tail, mandatory));
+                    continue;
+                }
+                AnchorResult::External => {
+                    saw_open_external = true;
+                    continue;
+                }
+                AnchorResult::Unresolved => {
+                    any_unresolved = true;
+                    continue;
+                }
+            }
+        }
+
+        if rest_tail.is_empty()
+            && let Some(variants) = cur_data.declared_enums.get(next_seg)
+        {
+            enum_variants.extend(variants.iter().cloned());
+            any_resolved = true;
+            continue;
+        }
+
+        let visible_globs = if is_same_or_descendant(origin_module, &cur) {
+            &cur_data.local_globs
+        } else {
+            &cur_data.glob_reexports
+        };
+        if !visible_globs.is_empty() {
+            for (glob_idx, glob) in visible_globs.iter().enumerate() {
+                if !expanded_globs.insert((cur.clone(), glob_idx)) {
+                    hit_cycle = true;
+                    continue;
+                }
+                let mut combined = glob.segments.clone();
+                combined.extend_from_slice(&remaining);
+                match anchor_in_module_with_globs(&cur, &combined, &[], None, modules, active_globs)
+                {
+                    AnchorResult::Anchored(next_mod, next_tail) => {
+                        queue.push_back((next_mod, next_tail, false));
+                    }
+                    AnchorResult::External => {
+                        saw_open_external = true;
+                    }
+                    AnchorResult::Unresolved => {
+                        hit_cycle = true;
+                    }
+                }
+            }
+            if mandatory {
+                any_unresolved = true;
+            }
+            continue;
+        }
+
+        if mandatory {
+            any_unresolved = true;
+        }
+    }
+
+    if !any_resolved {
+        if saw_open_external && !any_unresolved && !hit_cycle {
+            ResolvedGlobTarget::OpenExternal
+        } else {
+            ResolvedGlobTarget::Uncertain
+        }
+    } else {
+        ResolvedGlobTarget::Local {
+            modules: target_mods,
+            enum_variants,
+            has_open_tail: saw_open_external || hit_cycle,
+        }
+    }
+}
+
+fn module_glob_exports(
+    target_mod: &str,
+    viewer_mod: &str,
+    query_name: &str,
+    modules: &BTreeMap<String, ModuleData>,
+    active_globs: &mut Vec<ActiveGlobKey>,
+    visited_mods: &mut BTreeSet<String>,
+) -> ModuleGlobExport {
+    if !visited_mods.insert(target_mod.to_owned()) {
+        return ModuleGlobExport::Uncertain;
+    }
+    let Some(m_data) = modules.get(target_mod) else {
+        return ModuleGlobExport::Uncertain;
+    };
+    let can_see_private = is_same_or_descendant(viewer_mod, target_mod);
+
+    let child = format!("{target_mod}::{query_name}");
+    let child_visible = modules.contains_key(&child)
+        && (can_see_private
+            || m_data.pub_declared.contains(query_name)
+            || !m_data.declared.contains(query_name));
+    let declared_visible = m_data.pub_declared.contains(query_name)
+        || (can_see_private && m_data.declared.contains(query_name));
+    let alias_visible = m_data.reexports.contains_key(query_name)
+        || (can_see_private && m_data.local_aliases.contains_key(query_name));
+
+    if child_visible || declared_visible || alias_visible {
+        return ModuleGlobExport::Exported;
+    }
+
+    let transitive_globs = if can_see_private {
+        &m_data.local_globs
+    } else {
+        &m_data.glob_reexports
+    };
+    let mut found_export = false;
+    let mut saw_uncertain = false;
+    for glob in transitive_globs {
+        let key = (target_mod.to_owned(), 0, glob.segments.clone());
+        if active_globs.contains(&key) {
+            saw_uncertain = true;
+            continue;
+        }
+        active_globs.push(key);
+        let sub_target =
+            resolve_glob_target(target_mod, 0, &glob.segments, &[], modules, active_globs);
+        active_globs.pop();
+
+        match sub_target {
+            ResolvedGlobTarget::Enum(variants) => {
+                if variants.contains(query_name) {
+                    found_export = true;
+                }
+            }
+            ResolvedGlobTarget::OpenExternal | ResolvedGlobTarget::Uncertain => {
+                saw_uncertain = true;
+            }
+            ResolvedGlobTarget::Local {
+                modules: sub_mods,
+                enum_variants,
+                has_open_tail,
+            } => {
+                if enum_variants.contains(query_name) {
+                    found_export = true;
+                }
+                if has_open_tail {
+                    saw_uncertain = true;
+                }
+                for sub_mod in sub_mods {
+                    let mut branch_visited = visited_mods.clone();
+                    match module_glob_exports(
+                        &sub_mod,
+                        target_mod,
+                        query_name,
+                        modules,
+                        active_globs,
+                        &mut branch_visited,
+                    ) {
+                        ModuleGlobExport::Exported => found_export = true,
+                        ModuleGlobExport::Uncertain => saw_uncertain = true,
+                        ModuleGlobExport::NotExported => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if found_export {
+        ModuleGlobExport::Exported
+    } else if saw_uncertain {
+        ModuleGlobExport::Uncertain
+    } else {
+        ModuleGlobExport::NotExported
     }
 }
 

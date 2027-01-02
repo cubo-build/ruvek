@@ -2082,3 +2082,233 @@ fn absolute_symlink_destination_verifies_missing_or_external_components_before_p
     assert_eq!(viol_rep.outcome(), CheckOutcome::Violation);
     assert_eq!(viol_rep.diagnostics().len(), 1);
 }
+
+#[test]
+fn local_glob_and_explicit_alias_imports_compare_forbidden_allowed_incomplete_and_external_cases() {
+    let profile = ProjectProfile::new()
+        .with_rule(RULE_ID, RuleState::Blocking)
+        .with_setting(RULE_ID, "layers", "domain=domain;infra=outer::infra");
+    let registry = RuleRegistry::builtin();
+    let plan =
+        crate::check::profiles::resolve(&registry, &profile, &InvocationOverrides::new()).unwrap();
+    let policy =
+        LayerPolicy::from_effective_rule(plan.rule(RULE_ID).expect("rule present")).unwrap();
+
+    // 1. Compare `use local::*;` and explicit `use local::o;` side-by-side on the forbidden target
+    //    `o::infra::Db` when `infra` only covers `outer::infra` (both block-scoped and module-level).
+    for import_stmt in ["use local::*;", "use local::o;"] {
+        let forbidden_src = format!(
+            concat!(
+                "pub mod outer {{ pub mod infra {{ pub struct Db; }} pub mod allowed {{ pub struct Order; }} }}\n",
+                "mod domain {{\n",
+                "    fn run() {{\n",
+                "        mod local {{ pub use crate::outer as o; }}\n",
+                "        {import_stmt}\n",
+                "        let _ = o::infra::Db;\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            import_stmt = import_stmt
+        );
+        let forbidden_rep = check_sources(&sources(&[("src/lib.rs", &forbidden_src)]), &policy);
+        assert_eq!(
+            forbidden_rep.outcome(),
+            CheckOutcome::Violation,
+            "expected Violation for `{import_stmt}`, got {:?}",
+            forbidden_rep.diagnostics()
+        );
+        assert!(forbidden_rep.diagnostics().iter().any(|item| {
+            item.message().contains("`domain` -> `infra`")
+                && item.message().contains("crate::outer::infra")
+        }));
+
+        // Same alias `o` pointing to permitted target `o::allowed::Order` passes for both forms.
+        let allowed_src = format!(
+            concat!(
+                "pub mod outer {{ pub mod infra {{ pub struct Db; }} pub mod allowed {{ pub struct Order; }} }}\n",
+                "mod domain {{\n",
+                "    fn run() {{\n",
+                "        mod local {{ pub use crate::outer as o; }}\n",
+                "        {import_stmt}\n",
+                "        let _ = o::allowed::Order;\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            import_stmt = import_stmt
+        );
+        let allowed_rep = check_sources(&sources(&[("src/lib.rs", &allowed_src)]), &policy);
+        assert_eq!(
+            allowed_rep.outcome(),
+            CheckOutcome::Passed,
+            "expected Passed for `{import_stmt}`, got {:?}",
+            allowed_rep.diagnostics()
+        );
+
+        // Mandatory missing target under `o` (`o::missing::Db`) reports Incomplete for both forms.
+        let missing_src = format!(
+            concat!(
+                "pub mod outer {{ pub mod infra {{ pub struct Db; }} }}\n",
+                "mod domain {{\n",
+                "    fn run() {{\n",
+                "        mod local {{ pub use crate::outer as o; }}\n",
+                "        {import_stmt}\n",
+                "        let _ = o::missing::Db;\n",
+                "    }}\n",
+                "}}\n",
+            ),
+            import_stmt = import_stmt
+        );
+        let missing_rep = check_sources(&sources(&[("src/lib.rs", &missing_src)]), &policy);
+        assert_eq!(
+            missing_rep.outcome(),
+            CheckOutcome::Incomplete,
+            "expected Incomplete for `{import_stmt}`, got {:?}",
+            missing_rep.diagnostics()
+        );
+        assert!(missing_rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item.message().contains("unresolved module reference")
+        }));
+    }
+
+    // Chained alias after local glob (`use local::*; use o::infra as inf; let _ = inf::Db;`)
+    // and inner glob shadowing an outer allowed explicit `use crate::safe_outer as o;` also block.
+    for extra_violation in [
+        concat!(
+            "pub mod outer { pub mod infra { pub struct Db; } }\n",
+            "mod domain {\n",
+            "    fn run() {\n",
+            "        mod local { pub use crate::outer as o; }\n",
+            "        use local::*;\n",
+            "        use o::infra as inf;\n",
+            "        let _ = inf::Db;\n",
+            "    }\n",
+            "}\n",
+        ),
+        concat!(
+            "pub mod safe_outer { pub mod infra { pub struct Safe; } }\n",
+            "pub mod outer { pub mod infra { pub struct Db; } }\n",
+            "mod domain {\n",
+            "    use crate::safe_outer as o;\n",
+            "    fn run() {\n",
+            "        mod local { pub use crate::outer as o; }\n",
+            "        use local::*;\n",
+            "        let _ = o::infra::Db;\n",
+            "    }\n",
+            "}\n",
+        ),
+    ] {
+        let rep = check_sources(&sources(&[("src/lib.rs", extra_violation)]), &policy);
+        assert_eq!(
+            rep.outcome(),
+            CheckOutcome::Violation,
+            "expected Violation for `{extra_violation}`, got {:?}",
+            rep.diagnostics()
+        );
+    }
+
+    // 2. Proven external names pass cleanly alongside closed local globs, `::`-qualified external
+    //    re-exports, and `::`-anchored external paths even when an open external glob is in scope.
+    let proven_external_controls = sources(&[(
+        "src/lib.rs",
+        concat!(
+            "pub mod outer { pub mod infra { pub struct Db; } pub mod allowed { pub struct Order; } }\n",
+            "mod domain {\n",
+            "    fn closed_glob_with_external() {\n",
+            "        mod local { pub use crate::outer as o; }\n",
+            "        enum Mode { Fast, Safe }\n",
+            "        use local::*;\n",
+            "        use Mode::*;\n",
+            "        let _ = Fast;\n",
+            "        let _ = Safe;\n",
+            "        let _ = o::allowed::Order;\n",
+            "        let _ = serde::de::IgnoredAny;\n",
+            "        let _ = ::o::infra::ExternalDb;\n",
+            "    }\n",
+            "    fn proven_external_reexport_glob_and_explicit() {\n",
+            "        mod ext_wrap { pub use ::serde::de as o; }\n",
+            "        {\n",
+            "            use ext_wrap::*;\n",
+            "            let _ = o::IgnoredAny;\n",
+            "        }\n",
+            "        {\n",
+            "            use ext_wrap::o;\n",
+            "            let _ = o::IgnoredAny;\n",
+            "        }\n",
+            "    }\n",
+            "    fn open_glob_with_proven_leading_colon_externals() {\n",
+            "        use ext_prelude::*;\n",
+            "        use ::serde as s;\n",
+            "        let _ = ::ext_crate::infra::Db;\n",
+            "        let _ = s::de::IgnoredAny;\n",
+            "    }\n",
+            "}\n",
+        ),
+    )]);
+    let proven_rep = check_sources(&proven_external_controls, &policy);
+    assert_eq!(
+        proven_rep.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        proven_rep.diagnostics()
+    );
+
+    // 3. Uncertain unqualified names under an open/external glob, ambiguous local globs, or cyclic
+    //    globs cannot be proven external and fail closed as Incomplete.
+    for uncertain_src in [
+        concat!(
+            "pub mod outer { pub mod infra { pub struct Db; } }\n",
+            "mod domain {\n",
+            "    fn run() {\n",
+            "        use ext_prelude::*;\n",
+            "        let _ = o::infra::Db;\n",
+            "    }\n",
+            "}\n",
+        ),
+        concat!(
+            "pub mod outer { pub mod infra { pub struct Db; } }\n",
+            "mod domain {\n",
+            "    fn run() {\n",
+            "        mod local { pub use ext_prelude::*; }\n",
+            "        use local::*;\n",
+            "        let _ = o::infra::Db;\n",
+            "    }\n",
+            "}\n",
+        ),
+        concat!(
+            "pub mod outer_a { pub mod allowed { pub struct Order; } }\n",
+            "pub mod outer_b { pub mod allowed { pub struct Order; } }\n",
+            "mod domain {\n",
+            "    fn run() {\n",
+            "        mod l1 { pub use crate::outer_a as o; }\n",
+            "        mod l2 { pub use crate::outer_b as o; }\n",
+            "        use l1::*;\n",
+            "        use l2::*;\n",
+            "        let _ = o::allowed::Order;\n",
+            "    }\n",
+            "}\n",
+        ),
+        concat!(
+            "pub mod g1 { pub use crate::g2::*; }\n",
+            "pub mod g2 { pub use crate::g1::*; }\n",
+            "mod domain {\n",
+            "    use crate::g1::*;\n",
+            "    fn run() {\n",
+            "        let _ = o::infra::Db;\n",
+            "    }\n",
+            "}\n",
+        ),
+    ] {
+        let uncertain_rep = check_sources(&sources(&[("src/lib.rs", uncertain_src)]), &policy);
+        assert_eq!(
+            uncertain_rep.outcome(),
+            CheckOutcome::Incomplete,
+            "expected Incomplete for `{uncertain_src}`, got {:?}",
+            uncertain_rep.diagnostics()
+        );
+        assert!(uncertain_rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item.message().contains("unresolved module reference")
+        }));
+    }
+}

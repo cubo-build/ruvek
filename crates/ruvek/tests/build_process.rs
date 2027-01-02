@@ -184,7 +184,20 @@ fn run_fixture(mode: &str) -> i32 {
                 return 3;
             }
             let mut buf = [0_u8; 1];
-            let _ = stream.read_exact(&mut buf);
+            if stream.read_exact(&mut buf).is_ok() && buf[0] == b'h' {
+                #[cfg(unix)]
+                {
+                    unsafe extern "C" {
+                        fn setpgid(pid: std::ffi::c_int, pgid: std::ffi::c_int) -> std::ffi::c_int;
+                    }
+                    // SAFETY: Moving the isolated fixture grandchild into its own process group.
+                    unsafe {
+                        let _ = setpgid(0, 0);
+                    }
+                }
+                let _ = stream.write_all(b"!");
+                let _ = stream.read_exact(&mut buf);
+            }
             0
         }
         #[cfg(unix)]
@@ -523,7 +536,7 @@ impl Drop for LeftoverGuard {
 }
 
 #[test]
-fn grace_period_preserved_for_descendants_when_leader_exits_early() {
+fn coincident_cancel_and_leader_exit_preserves_descendant_grace_window() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -548,9 +561,11 @@ fn grace_period_preserved_for_descendants_when_leader_exits_early() {
         pid: Some(u32::from_be_bytes(pid_bytes)),
     };
 
+    // Trigger cancellation and immediate leader exit simultaneously without an artificial
+    // delay so both the `verify_after_exit` and `terminate_and_reap` paths must preserve
+    // the surviving grandchild's full grace window.
     let cancel_started = Instant::now();
     cancel_trigger.cancel();
-    thread::sleep(Duration::from_millis(25));
     let _ = child_stream.write_all(b"q");
 
     let outcome = worker.join().unwrap().unwrap();
@@ -558,12 +573,60 @@ fn grace_period_preserved_for_descendants_when_leader_exits_early() {
 
     assert!(
         elapsed >= Duration::from_millis(180),
-        "descendant grace window cut short after early leader exit: {elapsed:?}"
+        "descendant grace window cut short on coincident cancel and leader exit: {elapsed:?}"
     );
     assert!(
         elapsed < Duration::from_secs(5),
         "monotonic cancellation/reap budget exceeded: {elapsed:?}"
     );
+    assert!(!outcome.is_success());
+    assert_eq!(outcome.reason(), TerminationReason::Cancelled);
+    assert_eq!(outcome.descendant_state(), DescendantState::AccountedFor);
+    assert_eq!(outcome.proof(), TerminationProof::Complete);
+    assert_disconnected(grandchild_stream);
+    leftover_guard.pid = None;
+
+    assert_control_passes();
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_reaps_grandchild_that_mutates_group_orphans_and_closes_streams() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let mut command = fixture_command("spawn-term-resistant-grandchild");
+    command.env(FIXTURE_ADDR_ENV, &address);
+
+    let policy = ProcessPolicy::new()
+        .with_total_deadline(Duration::from_secs(20))
+        .with_grace_period(Duration::from_millis(350))
+        .with_reap_grace(Duration::from_millis(500));
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+
+    let worker = thread::spawn(move || run_supervised(command, &policy, &cancel));
+
+    let (child_stream, mut grandchild_stream) = accept_pair(&listener).unwrap();
+    let mut pid_bytes = [0_u8; 4];
+    grandchild_stream.read_exact(&mut pid_bytes).unwrap();
+    let mut leftover_guard = LeftoverGuard {
+        pid: Some(u32::from_be_bytes(pid_bytes)),
+    };
+
+    // Request cancellation: `terminate_and_reap` captures the grandchild in the leader's
+    // group first and then sends `SIGTERM`, killing the leader (`child_stream` closes)
+    // while the `SIGTERM`-ignoring pipe-free grandchild becomes orphaned (`ppid = 1`) and
+    // mutates its process group via `setpgid(0, 0)` during the grace window.
+    cancel_trigger.cancel();
+    assert_disconnected(child_stream);
+    grandchild_stream.write_all(b"h").unwrap();
+    let mut ack = [0_u8; 1];
+    grandchild_stream.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"!");
+
+    let outcome = worker.join().unwrap().unwrap();
     assert!(!outcome.is_success());
     assert_eq!(outcome.reason(), TerminationReason::Cancelled);
     assert_eq!(outcome.descendant_state(), DescendantState::AccountedFor);

@@ -771,7 +771,7 @@ where
 
     let supervisor = guard.disarm();
     let cleanup = if exit_status.is_some() {
-        supervisor.verify_after_exit(exit_status, policy.reap_grace())
+        supervisor.verify_after_exit(exit_status, policy.grace_period(), policy.reap_grace())
     } else {
         supervisor.terminate_and_reap(policy.grace_period(), policy.reap_grace())
     };
@@ -936,6 +936,7 @@ impl PlatformSupervisor {
     fn verify_after_exit(
         &mut self,
         status: Option<ExitStatus>,
+        _grace_period: Duration,
         _reap_grace: Duration,
     ) -> CleanupReport {
         CleanupReport {

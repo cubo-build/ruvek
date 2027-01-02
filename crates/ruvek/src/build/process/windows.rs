@@ -257,6 +257,7 @@ impl WindowsSupervisor {
     pub(super) fn verify_after_exit(
         &mut self,
         status: Option<ExitStatus>,
+        grace_period: Duration,
         reap_grace: Duration,
     ) -> CleanupReport {
         match &self.containment {
@@ -281,6 +282,14 @@ impl WindowsSupervisor {
                     proof: TerminationProof::Complete,
                 },
                 Ok(_) => {
+                    let grace_deadline = Deadline::after(grace_period);
+                    if wait_job_empty_until(job, grace_deadline) == Some(true) {
+                        return CleanupReport {
+                            status,
+                            descendants: DescendantState::AccountedFor,
+                            proof: TerminationProof::Complete,
+                        };
+                    }
                     let reap_deadline = Deadline::after(reap_grace);
                     let _ = job.terminate();
                     verify_job_empty_until(job, status, reap_deadline)
@@ -424,6 +433,26 @@ fn wait_child_and_job_until(
             return (status, final_empty);
         }
         thread::sleep(REAP_POLL_INTERVAL.min(remaining));
+    }
+}
+
+fn wait_job_empty_until(job: &JobHandle, deadline: Deadline) -> Option<bool> {
+    loop {
+        match job.assigned_process_count() {
+            Ok(0) => return Some(true),
+            Ok(_) => {
+                let remaining = deadline.remaining();
+                if remaining.is_zero() {
+                    return match job.assigned_process_count() {
+                        Ok(0) => Some(true),
+                        Ok(_) => Some(false),
+                        Err(_) => None,
+                    };
+                }
+                thread::sleep(REAP_POLL_INTERVAL.min(remaining));
+            }
+            Err(_) => return None,
+        }
     }
 }
 

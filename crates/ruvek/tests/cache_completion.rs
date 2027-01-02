@@ -78,7 +78,7 @@ fn artifact_for(target: &TargetId) -> ArtifactRecord {
     )
 }
 
-fn run_clean_bound(invocation: &InvocationId, target: &TargetId) -> BoundProcessOutcome {
+fn run_bound_without_sentinel(invocation: &InvocationId, target: &TargetId) -> BoundProcessOutcome {
     let exe = env::current_exe().expect("current test binary path");
     let mut cmd = Command::new(exe);
     cmd.args(["--exact", "synthetic_fixture_alpha", "--test-threads=1"])
@@ -97,39 +97,83 @@ fn run_clean_bound(invocation: &InvocationId, target: &TargetId) -> BoundProcess
     bound
 }
 
-fn passing_libtest_signal(
+fn run_verified_bound_test(
     invocation: &InvocationId,
     target: &TargetId,
-    test_names: &[&str],
-    final_sentinel_seen: bool,
-) -> HarnessSignal {
-    let mut parser = Libtest::new(Verification::Corroborate);
-    parser.enter_target(LibtestTarget::Test(target.to_string()));
-    let count = test_names.len();
-    let noun = if count == 1 { "test" } else { "tests" };
-    parser.line(&format!("running {count} {noun}"));
-    for name in test_names {
-        parser.line(&format!("test {name} ... ok"));
-    }
-    parser.line(&format!(
-        "test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
-    ));
-    let (tally, completion) = parser.finish();
-    HarnessSignal::from_libtest(
+    test_name: &str,
+) -> (BoundProcessOutcome, HarnessSignal) {
+    let dir = TempDir::new("verified-bound");
+    let sentinel_path = dir.path().join("done.sentinel");
+    let exe = env::current_exe().expect("current test binary path");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", test_name, "--test-threads=1"])
+        .env_remove(OBSERVER_LOG_ENV)
+        .env_remove(EARLY_EXIT_TEST_ENV)
+        .env(SENTINEL_FILE_ENV, &sentinel_path);
+    let bound = run_bound_target(
         invocation.clone(),
         target.clone(),
-        &tally,
-        completion,
-        final_sentinel_seen,
-        false,
+        cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
     )
+    .expect("supervised child executes");
+    assert!(bound.outcome().is_success());
+    let sentinel_seen = fs::read_to_string(&sentinel_path)
+        .map(|text| text.trim() == format!("DONE:{test_name}"))
+        .unwrap_or(false);
+    assert!(
+        sentinel_seen,
+        "expected independent sentinel for {test_name}"
+    );
+    let signal = HarnessSignal::from_bound_libtest(&bound, sentinel_seen);
+    assert_eq!(signal.run_id(), bound.run_id());
+    (bound, signal)
+}
+
+fn run_verified_terse_two_tests(
+    invocation: &InvocationId,
+    target: &TargetId,
+) -> (BoundProcessOutcome, HarnessSignal) {
+    let dir = TempDir::new("verified-terse");
+    let sentinel_path = dir.path().join("terse.sentinel");
+    let exe = env::current_exe().expect("current test binary path");
+    let mut cmd = Command::new(exe);
+    cmd.args(["synthetic_fixture_", "--quiet", "--test-threads=1"])
+        .env_remove(OBSERVER_LOG_ENV)
+        .env_remove(EARLY_EXIT_TEST_ENV)
+        .env(SENTINEL_FILE_ENV, &sentinel_path);
+    let bound = run_bound_target(
+        invocation.clone(),
+        target.clone(),
+        cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect("supervised terse child executes");
+    assert!(bound.outcome().is_success());
+    let expected_sentinels = BTreeSet::from([
+        "DONE:synthetic_fixture_alpha".to_owned(),
+        "DONE:synthetic_fixture_beta".to_owned(),
+    ]);
+    let observed_sentinels: BTreeSet<String> = fs::read_to_string(&sentinel_path)
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let sentinel_seen = observed_sentinels == expected_sentinels;
+    assert!(
+        sentinel_seen,
+        "expected sentinels for both terse fixture tests, got {observed_sentinels:?}"
+    );
+    let signal = HarnessSignal::from_bound_libtest(&bound, sentinel_seen);
+    assert_eq!(signal.run_id(), bound.run_id());
+    (bound, signal)
 }
 
 fn complete_target(
     tracker: &mut CompletionTracker,
     invocation: &InvocationId,
     target: &TargetId,
-    tests: &[&str],
+    test_name: &str,
 ) {
     tracker
         .record_artifact(invocation, artifact_for(target))
@@ -137,10 +181,10 @@ fn complete_target(
     tracker
         .record_supervisor_start(invocation, target)
         .expect("start succeeds");
+    let (bound, signal) = run_verified_bound_test(invocation, target, test_name);
     tracker
-        .record_harness_signal(passing_libtest_signal(invocation, target, tests, true))
+        .record_harness_signal(signal)
         .expect("harness signal succeeds");
-    let bound = run_clean_bound(invocation, target);
     tracker
         .record_supervisor_outcome(target, &bound)
         .expect("supervisor outcome succeeds");
@@ -167,7 +211,13 @@ fn run_synthetic_fixture_body(name: &str) {
         std::process::exit(0);
     }
     if let Ok(sentinel_path) = env::var(SENTINEL_FILE_ENV) {
-        fs::write(sentinel_path, format!("DONE:{name}\n")).expect("write sentinel");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sentinel_path)
+            .expect("open sentinel file");
+        writeln!(file, "DONE:{name}").expect("write sentinel");
+        file.sync_all().expect("sync sentinel file");
     }
     record_observer_event(&format!("FINISH:{name}"));
 }
@@ -193,14 +243,14 @@ fn control_all_expected_targets_complete_and_fresh_reader_sees_receipt() {
     let mut tracker = CompletionTracker::new(
         invocation.clone(),
         [
-            ExpectedTarget::test(lib.clone()).with_expected_tests(["unit::a"]),
-            ExpectedTarget::test(it.clone()).with_expected_tests(["integ::b"]),
+            ExpectedTarget::test(lib.clone()).with_expected_tests(["synthetic_fixture_alpha"]),
+            ExpectedTarget::test(it.clone()).with_expected_tests(["synthetic_fixture_beta"]),
         ],
     )
     .expect("tracker initializes");
 
-    complete_target(&mut tracker, &invocation, &lib, &["unit::a"]);
-    complete_target(&mut tracker, &invocation, &it, &["integ::b"]);
+    complete_target(&mut tracker, &invocation, &lib, "synthetic_fixture_alpha");
+    complete_target(&mut tracker, &invocation, &it, "synthetic_fixture_beta");
 
     let published = tracker.commit(&store).expect("commit succeeds");
     assert_eq!(published.targets().len(), 2);
@@ -239,21 +289,38 @@ fn forged_success_line_without_individual_results_is_rejected() {
         .record_supervisor_start(&invocation, &target)
         .expect("start succeeds");
 
-    let mut parser = Libtest::new(Verification::Corroborate);
-    parser.enter_target(LibtestTarget::Test(target.to_string()));
-    parser.line("running 1 test");
-    parser.line("test result: ok. 1 passed; 0 failed; 0 ignored");
-    let (tally, completion) = parser.finish();
-    assert!(matches!(completion, LibtestCompletion::Incomplete(_)));
-
-    let signal = HarnessSignal::from_libtest(
+    #[cfg(unix)]
+    let cmd = {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'running 1 test\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'",
+        ]);
+        command
+    };
+    #[cfg(windows)]
+    let cmd = {
+        let mut command = Command::new("cmd");
+        command.args([
+            "/C",
+            "echo running 1 test&& echo test result: ok. 1 passed; 0 failed; 0 ignored",
+        ]);
+        command
+    };
+    let bound = run_bound_target(
         invocation.clone(),
         target.clone(),
-        &tally,
-        completion,
-        true,
-        false,
-    );
+        cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect("supervised forged stream executes");
+    let signal = HarnessSignal::from_bound_libtest(&bound, true);
+    assert!(matches!(
+        signal.libtest_completion(),
+        LibtestCompletion::Incomplete(_)
+    ));
+
     let err = tracker
         .record_harness_signal(signal)
         .expect_err("forged summary without results must fail");
@@ -267,44 +334,73 @@ fn forged_success_line_without_individual_results_is_rejected() {
 
 #[test]
 fn rejects_reused_libtest_results_with_wrong_target_label() {
-    let invocation = inv("inv-label-mismatch");
+    let inv1 = inv("inv-label-mismatch-1");
+    let inv2 = inv("inv-label-mismatch-2");
     let alpha = target_it("demo", "alpha");
     let beta = target_it("demo", "beta");
 
-    let mut parser = Libtest::new(Verification::Corroborate);
-    parser.enter_target(LibtestTarget::Test(alpha.to_string()));
-    parser.line("running 1 test");
-    parser.line("test shared ... ok");
-    parser.line("test result: ok. 1 passed; 0 failed; 0 ignored");
-    let (alpha_tally, completion) = parser.finish();
-    assert_eq!(completion, LibtestCompletion::Complete);
-
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(beta.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_artifact(&invocation, artifact_for(&beta))
-        .expect("artifact binds");
-    tracker
-        .record_supervisor_start(&invocation, &beta)
-        .expect("start");
-    let reused_signal = HarnessSignal::from_libtest(
-        invocation.clone(),
-        beta.clone(),
-        &alpha_tally,
-        completion,
-        true,
-        false,
-    );
+    let (bound_alpha, alpha_signal) =
+        run_verified_bound_test(&inv1, &alpha, "synthetic_fixture_alpha");
+    assert_eq!(alpha_signal.run_id(), bound_alpha.run_id());
     assert_eq!(
-        reused_signal.completed_cases(),
+        alpha_signal.completed_cases(),
         &BTreeSet::from([TestCaseId {
             target: alpha.to_string(),
-            name: "shared".to_owned(),
+            name: "synthetic_fixture_alpha".to_owned(),
         }])
     );
-    let err = tracker
-        .record_harness_signal(reused_signal)
+
+    // 1. Signal derived from `alpha` cannot certify a tracker expecting `beta`.
+    let mut beta_only = CompletionTracker::new(inv1.clone(), [ExpectedTarget::test(beta.clone())])
+        .expect("tracker initializes");
+    beta_only
+        .record_artifact(&inv1, artifact_for(&beta))
+        .expect("artifact binds");
+    beta_only
+        .record_supervisor_start(&inv1, &beta)
+        .expect("start");
+    let err = beta_only
+        .record_harness_signal(alpha_signal.clone())
+        .expect_err("alpha signal must not certify beta");
+    assert!(matches!(
+        err,
+        RejectionReason::UnexpectedTarget { ref target } if target == &alpha
+    ));
+
+    // 2. Signal derived from `(inv1, alpha)` cannot be reused for `(inv2, alpha)`.
+    let mut next_inv = CompletionTracker::new(inv2.clone(), [ExpectedTarget::test(alpha.clone())])
+        .expect("tracker initializes");
+    next_inv
+        .record_artifact(&inv2, artifact_for(&alpha))
+        .expect("artifact binds");
+    next_inv
+        .record_supervisor_start(&inv2, &alpha)
+        .expect("start");
+    let err = next_inv
+        .record_harness_signal(alpha_signal)
+        .expect_err("inv1 signal must not certify inv2");
+    assert!(matches!(
+        err,
+        RejectionReason::StaleInvocation {
+            ref expected,
+            ref observed,
+        } if expected == &inv2 && observed == &inv1
+    ));
+
+    // 3. Bound outcome for `alpha` cannot certify `beta` in a multi-target invocation.
+    let mut both = CompletionTracker::new(
+        inv1.clone(),
+        [
+            ExpectedTarget::test(alpha.clone()),
+            ExpectedTarget::test(beta.clone()),
+        ],
+    )
+    .expect("tracker initializes");
+    both.record_artifact(&inv1, artifact_for(&beta))
+        .expect("artifact binds");
+    both.record_supervisor_start(&inv1, &beta).expect("start");
+    let err = both
+        .record_supervisor_outcome(&beta, &bound_alpha)
         .expect_err("cross-target label reuse must be rejected");
     assert!(matches!(
         err,
@@ -329,10 +425,8 @@ fn validates_artifact_presence_uniqueness_and_identity() {
     tracker
         .record_supervisor_start(&invocation, &target)
         .expect("start");
-    tracker
-        .record_harness_signal(passing_libtest_signal(&invocation, &target, &["a"], true))
-        .expect("signal");
-    let bound = run_clean_bound(&invocation, &target);
+    let (bound, signal) = run_verified_bound_test(&invocation, &target, "synthetic_fixture_alpha");
+    tracker.record_harness_signal(signal).expect("signal");
     tracker
         .record_supervisor_outcome(&target, &bound)
         .expect("terminal");
@@ -382,14 +476,15 @@ fn expected_tests_always_require_harness_signal() {
     let invocation = inv("inv-expected-tests-signal");
     let target = target_it("demo", "strict");
 
-    let expected = ExpectedTarget::supervisor_only(target.clone()).with_expected_tests(["t1"]);
+    let expected = ExpectedTarget::supervisor_only(target.clone())
+        .with_expected_tests(["synthetic_fixture_alpha"]);
     assert!(expected.requires_harness_signal());
     let mut tracker =
         CompletionTracker::new(invocation.clone(), [expected]).expect("tracker initializes");
     tracker
         .record_supervisor_start(&invocation, &target)
         .expect("start");
-    let bound = run_clean_bound(&invocation, &target);
+    let (bound, _signal) = run_verified_bound_test(&invocation, &target, "synthetic_fixture_alpha");
     tracker
         .record_supervisor_outcome(&target, &bound)
         .expect("outcome accepted pending harness signal");
@@ -442,7 +537,7 @@ fn rejects_duplicate_events_and_duplicate_expected_targets() {
     tracker
         .record_supervisor_start(&invocation, &target)
         .expect("start");
-    let bound = run_clean_bound(&invocation, &target);
+    let (bound, signal) = run_verified_bound_test(&invocation, &target, "synthetic_fixture_alpha");
     tracker
         .record_supervisor_outcome(&target, &bound)
         .expect("first outcome");
@@ -461,10 +556,10 @@ fn rejects_duplicate_events_and_duplicate_expected_targets() {
         .record_supervisor_start(&invocation, &target)
         .expect("start");
     tracker
-        .record_harness_signal(passing_libtest_signal(&invocation, &target, &["a"], true))
+        .record_harness_signal(signal.clone())
         .expect("first signal");
     let dup_sig = tracker
-        .record_harness_signal(passing_libtest_signal(&invocation, &target, &["a"], true))
+        .record_harness_signal(signal)
         .expect_err("duplicate signal must fail");
     assert!(matches!(dup_sig, RejectionReason::DuplicateSignal { .. }));
 }
@@ -510,7 +605,12 @@ fn rejects_stale_invocation_and_missing_or_unexpected_targets() {
         RejectionReason::UnexpectedTarget { target } if target == unexpected
     ));
 
-    complete_target(&mut tracker, &invocation, &expected, &["ok"]);
+    complete_target(
+        &mut tracker,
+        &invocation,
+        &expected,
+        "synthetic_fixture_alpha",
+    );
     let rejection = tracker.finalize().expect_err("missing target must fail");
     assert!(
         rejection
@@ -528,7 +628,7 @@ fn rejects_missing_start_and_missing_supervisor_outcome() {
     let mut tracker =
         CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(target.clone())])
             .expect("tracker initializes");
-    let bound = run_clean_bound(&invocation, &target);
+    let (bound, signal) = run_verified_bound_test(&invocation, &target, "synthetic_fixture_alpha");
     let err = tracker
         .record_supervisor_outcome(&target, &bound)
         .expect_err("outcome before start must fail");
@@ -549,9 +649,7 @@ fn rejects_missing_start_and_missing_supervisor_outcome() {
     tracker
         .record_supervisor_start(&invocation, &target)
         .expect("start");
-    tracker
-        .record_harness_signal(passing_libtest_signal(&invocation, &target, &["a"], true))
-        .expect("signal");
+    tracker.record_harness_signal(signal).expect("signal");
     let rejection = tracker
         .finalize()
         .expect_err("missing supervisor outcome must fail");
@@ -570,51 +668,43 @@ fn valid_event_reordering_and_catalog_contract_work_together() {
     let mut tracker = CompletionTracker::new(
         invocation.clone(),
         [
-            ExpectedTarget::test(lib.clone()).with_expected_tests(["shared_name"]),
-            ExpectedTarget::test(it.clone()).with_expected_tests(["shared_name"]),
+            ExpectedTarget::test(lib.clone()).with_expected_tests(["synthetic_fixture_alpha"]),
+            ExpectedTarget::test(it.clone()).with_expected_tests(["synthetic_fixture_alpha"]),
         ],
     )
     .expect("tracker initializes");
 
-    // Target `it` finishes with SupervisorTerminated before HarnessSignaled.
+    // Target `it` finishes with SupervisorTerminated before HarnessSignaled (same run_id).
     tracker
         .record_artifact(&invocation, artifact_for(&it))
         .expect("it artifact binds");
     tracker
         .record_supervisor_start(&invocation, &it)
         .expect("it starts");
-    let bound_it = run_clean_bound(&invocation, &it);
+    let (bound_it, signal_it) =
+        run_verified_bound_test(&invocation, &it, "synthetic_fixture_alpha");
     tracker
         .record_supervisor_outcome(&it, &bound_it)
         .expect("it supervisor ends first");
     assert_eq!(tracker.phase(&it), Some(TargetPhase::SupervisorFinished));
     tracker
-        .record_harness_signal(passing_libtest_signal(
-            &invocation,
-            &it,
-            &["shared_name"],
-            true,
-        ))
+        .record_harness_signal(signal_it)
         .expect("it harness signal completes target");
     assert_eq!(tracker.phase(&it), Some(TargetPhase::Completed));
 
-    // Target `lib` finishes with HarnessSignaled before SupervisorTerminated.
+    // Target `lib` finishes with HarnessSignaled before SupervisorTerminated (same run_id).
     tracker
         .record_artifact(&invocation, artifact_for(&lib))
         .expect("lib artifact binds");
     tracker
         .record_supervisor_start(&invocation, &lib)
         .expect("lib starts");
+    let (bound_lib, signal_lib) =
+        run_verified_bound_test(&invocation, &lib, "synthetic_fixture_alpha");
     tracker
-        .record_harness_signal(passing_libtest_signal(
-            &invocation,
-            &lib,
-            &["shared_name"],
-            true,
-        ))
+        .record_harness_signal(signal_lib)
         .expect("lib harness ends first");
     assert_eq!(tracker.phase(&lib), Some(TargetPhase::HarnessFinished));
-    let bound_lib = run_clean_bound(&invocation, &lib);
     tracker
         .record_supervisor_outcome(&lib, &bound_lib)
         .expect("lib supervisor completes target");
@@ -624,11 +714,11 @@ fn valid_event_reordering_and_catalog_contract_work_together() {
     assert_eq!(receipt.targets().len(), 2);
     assert_eq!(
         receipt.targets()[&lib].completed_tests(),
-        &BTreeSet::from(["shared_name".to_owned()])
+        &BTreeSet::from(["synthetic_fixture_alpha".to_owned()])
     );
     assert_eq!(
         receipt.targets()[&it].completed_tests(),
-        &BTreeSet::from(["shared_name".to_owned()])
+        &BTreeSet::from(["synthetic_fixture_alpha".to_owned()])
     );
 }
 
@@ -638,7 +728,8 @@ fn catalog_contract_rejects_filtered_out_expected_test_on_zero_exit() {
     let target = target_it("demo", "it");
     let mut tracker = CompletionTracker::new(
         invocation.clone(),
-        [ExpectedTarget::test(target.clone()).with_expected_tests(["keep", "filtered_away"])],
+        [ExpectedTarget::test(target.clone())
+            .with_expected_tests(["synthetic_fixture_alpha", "synthetic_fixture_beta"])],
     )
     .expect("tracker initializes");
 
@@ -648,18 +739,14 @@ fn catalog_contract_rejects_filtered_out_expected_test_on_zero_exit() {
     tracker
         .record_supervisor_start(&invocation, &target)
         .expect("start");
+    let (_bound, signal) = run_verified_bound_test(&invocation, &target, "synthetic_fixture_alpha");
     let err = tracker
-        .record_harness_signal(passing_libtest_signal(
-            &invocation,
-            &target,
-            &["keep"],
-            true,
-        ))
+        .record_harness_signal(signal)
         .expect_err("missing catalog test must be rejected");
     assert!(matches!(
         err,
         RejectionReason::MissingExpectedTests { missing, .. }
-            if missing == BTreeSet::from(["filtered_away".to_owned()])
+            if missing == BTreeSet::from(["synthetic_fixture_beta".to_owned()])
     ));
 }
 
@@ -673,7 +760,12 @@ fn store_rejects_truncated_duplicate_and_divergent_receipts_on_reread() {
     let mut tracker =
         CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(target.clone())])
             .expect("tracker initializes");
-    complete_target(&mut tracker, &invocation, &target, &["ok"]);
+    complete_target(
+        &mut tracker,
+        &invocation,
+        &target,
+        "synthetic_fixture_alpha",
+    );
     tracker.commit(&store).expect("commit succeeds");
 
     let path = store.receipt_path(&invocation);
@@ -687,10 +779,11 @@ fn store_rejects_truncated_duplicate_and_divergent_receipts_on_reread() {
     ));
 
     // 2. Divergent summary totals.
-    let divergent = valid.replace(
-        "summary\t1\t1\t1\t1\t0\t0\t0",
-        "summary\t2\t2\t2\t2\t0\t0\t0",
-    );
+    let summary_line = valid
+        .lines()
+        .find(|line| line.starts_with("summary\t"))
+        .expect("summary line");
+    let divergent = valid.replace(summary_line, "summary\t99\t99\t99\t99\t0\t0\t0");
     fs::write(&path, &divergent).expect("write divergent summary");
     assert!(matches!(
         store.read(&invocation),
@@ -782,12 +875,18 @@ fn consumes_live_supervisor_process_outcome_and_rejects_truncation() {
 
 #[test]
 fn bound_outcome_from_target_a_cannot_prove_target_b_or_another_invocation() {
+    let dir = TempDir::new("bound-identity-and-cross-run");
+    let store = ReceiptStore::new(dir.path());
     let inv1 = inv("inv-bound-1");
     let inv2 = inv("inv-bound-2");
     let alpha = target_it("ruvek", "synthetic_fixture_alpha");
     let beta = target_it("ruvek", "synthetic_fixture_beta");
 
-    let bound_alpha = run_clean_bound(&inv1, &alpha);
+    let (bound_alpha_1, signal_alpha_1) =
+        run_verified_bound_test(&inv1, &alpha, "synthetic_fixture_alpha");
+    let (bound_alpha_2, signal_alpha_2) =
+        run_verified_bound_test(&inv1, &alpha, "synthetic_fixture_alpha");
+    assert_ne!(bound_alpha_1.run_id(), bound_alpha_2.run_id());
 
     // 1. Same bound outcome for `alpha` cannot prove `beta` in the same invocation.
     let mut tracker = CompletionTracker::new(
@@ -805,7 +904,7 @@ fn bound_outcome_from_target_a_cannot_prove_target_b_or_another_invocation() {
         .record_supervisor_start(&inv1, &beta)
         .expect("beta starts");
     let err = tracker
-        .record_supervisor_outcome(&beta, &bound_alpha)
+        .record_supervisor_outcome(&beta, &bound_alpha_1)
         .expect_err("outcome bound to alpha must not prove beta");
     assert!(matches!(
         err,
@@ -816,7 +915,7 @@ fn bound_outcome_from_target_a_cannot_prove_target_b_or_another_invocation() {
         } if target == &beta && observed_label == &alpha.to_string()
     ));
 
-    // 2. Same bound outcome for `inv1` cannot prove `alpha` in `inv2`.
+    // 2. Same bound outcome and signal for `inv1` cannot prove `alpha` in `inv2`.
     let mut tracker2 = CompletionTracker::new(inv2.clone(), [ExpectedTarget::test(alpha.clone())])
         .expect("tracker2 initializes");
     tracker2
@@ -826,15 +925,104 @@ fn bound_outcome_from_target_a_cannot_prove_target_b_or_another_invocation() {
         .record_supervisor_start(&inv2, &alpha)
         .expect("alpha starts");
     let err = tracker2
-        .record_supervisor_outcome(&alpha, &bound_alpha)
+        .record_supervisor_outcome(&alpha, &bound_alpha_1)
         .expect_err("outcome bound to inv1 must not prove inv2");
     assert!(matches!(
         err,
-        RejectionReason::StaleInvocation { expected, observed }
-            if expected == inv2 && observed == inv1
+        RejectionReason::StaleInvocation { ref expected, ref observed }
+            if expected == &inv2 && observed == &inv1
+    ));
+    let sig_err = tracker2
+        .record_harness_signal(signal_alpha_1.clone())
+        .expect_err("signal bound to inv1 must not prove inv2");
+    assert!(matches!(
+        sig_err,
+        RejectionReason::StaleInvocation { ref expected, ref observed }
+            if expected == &inv2 && observed == &inv1
     ));
 
-    // 3. Inverse control: `bound_alpha` succeeds for its original `(inv1, alpha)`.
+    // 3. Cross-execution mixing under the SAME `(inv1, alpha)` is rejected in BOTH arrival orders.
+    let inv_cross_ts = inv("inv-cross-term-then-sig");
+    let (cross_b1, _cross_s1) =
+        run_verified_bound_test(&inv_cross_ts, &alpha, "synthetic_fixture_alpha");
+    let (_cross_b2, cross_s2) =
+        run_verified_bound_test(&inv_cross_ts, &alpha, "synthetic_fixture_alpha");
+    let mut cross_ts =
+        CompletionTracker::new(inv_cross_ts.clone(), [ExpectedTarget::test(alpha.clone())])
+            .expect("cross_ts initializes");
+    cross_ts
+        .record_artifact(&inv_cross_ts, artifact_for(&alpha))
+        .expect("artifact");
+    cross_ts
+        .record_supervisor_start(&inv_cross_ts, &alpha)
+        .expect("start");
+    cross_ts
+        .record_supervisor_outcome(&alpha, &cross_b1)
+        .expect("terminal from run 1 accepted");
+    let err = cross_ts
+        .record_harness_signal(cross_s2.clone())
+        .expect_err("signal from run 2 must not pair with terminal from run 1");
+    assert_eq!(
+        err,
+        RejectionReason::RunIdMismatch {
+            target: alpha.clone(),
+            expected_run_id: cross_b1.run_id(),
+            observed_run_id: cross_s2.run_id(),
+        }
+    );
+    let CommitError::Rejected(rej_ts) = cross_ts
+        .commit(&store)
+        .expect_err("cross-run mix must not publish")
+    else {
+        panic!("expected rejection");
+    };
+    assert!(matches!(
+        rej_ts.primary(),
+        RejectionReason::RunIdMismatch { target, .. } if target == &alpha
+    ));
+    assert_eq!(store.read(&inv_cross_ts).expect("read"), None);
+
+    let inv_cross_st = inv("inv-cross-sig-then-term");
+    let (_cross_b3, cross_s3) =
+        run_verified_bound_test(&inv_cross_st, &alpha, "synthetic_fixture_alpha");
+    let (cross_b4, _cross_s4) =
+        run_verified_bound_test(&inv_cross_st, &alpha, "synthetic_fixture_alpha");
+    let mut cross_st =
+        CompletionTracker::new(inv_cross_st.clone(), [ExpectedTarget::test(alpha.clone())])
+            .expect("cross_st initializes");
+    cross_st
+        .record_artifact(&inv_cross_st, artifact_for(&alpha))
+        .expect("artifact");
+    cross_st
+        .record_supervisor_start(&inv_cross_st, &alpha)
+        .expect("start");
+    cross_st
+        .record_harness_signal(cross_s3.clone())
+        .expect("signal from run 3 accepted");
+    let err = cross_st
+        .record_supervisor_outcome(&alpha, &cross_b4)
+        .expect_err("terminal from run 4 must not pair with signal from run 3");
+    assert_eq!(
+        err,
+        RejectionReason::RunIdMismatch {
+            target: alpha.clone(),
+            expected_run_id: cross_s3.run_id(),
+            observed_run_id: cross_b4.run_id(),
+        }
+    );
+    let CommitError::Rejected(rej_st) = cross_st
+        .commit(&store)
+        .expect_err("cross-run mix must not publish")
+    else {
+        panic!("expected rejection");
+    };
+    assert!(matches!(
+        rej_st.primary(),
+        RejectionReason::RunIdMismatch { target, .. } if target == &alpha
+    ));
+    assert_eq!(store.read(&inv_cross_st).expect("read"), None);
+
+    // 4. Inverse control: matching `signal_alpha_1` and `bound_alpha_1` (same run_id) commits cleanly.
     let mut control = CompletionTracker::new(inv1.clone(), [ExpectedTarget::test(alpha.clone())])
         .expect("control initializes");
     control
@@ -844,16 +1032,33 @@ fn bound_outcome_from_target_a_cannot_prove_target_b_or_another_invocation() {
         .record_supervisor_start(&inv1, &alpha)
         .expect("start");
     control
-        .record_supervisor_outcome(&alpha, &bound_alpha)
-        .expect("bound outcome succeeds for its original invocation and target");
+        .record_harness_signal(signal_alpha_1)
+        .expect("matching bound signal succeeds");
+    control
+        .record_supervisor_outcome(&alpha, &bound_alpha_1)
+        .expect("bound outcome succeeds for its original invocation, target, and run_id");
+    let published = control.commit(&store).expect("matching bound run commits");
+    assert_eq!(published.summary().passed, 1);
+    assert_eq!(
+        ReceiptStore::new(dir.path())
+            .read(&inv1)
+            .expect("fresh read"),
+        Some(published)
+    );
+    // Keep second run referenced so compiler verifies distinct run_id values.
+    assert_eq!(signal_alpha_2.run_id(), bound_alpha_2.run_id());
 }
 
 #[test]
 fn terse_batch_preserves_immutable_target_identity_without_names_or_catalog() {
+    let dir = TempDir::new("terse-control");
+    let store = ReceiptStore::new(dir.path());
     let invocation = inv("inv-terse-identity");
+    let other_inv = inv("inv-terse-other");
     let alpha = target_it("demo", "alpha");
     let beta = target_it("demo", "beta");
 
+    // 1. Parser corroborates terse `..` batches and preserves immutable batch_targets without names.
     let mut parser = Libtest::new(Verification::Corroborate);
     parser.enter_target(LibtestTarget::Test(alpha.to_string()));
     parser.line("running 2 tests");
@@ -864,27 +1069,44 @@ fn terse_batch_preserves_immutable_target_identity_without_names_or_catalog() {
     assert!(alpha_terse_tally.passed_tests().is_empty());
     assert_eq!(alpha_terse_tally.batch_targets(), [alpha.to_string()]);
 
-    // 1. Terse batch from `alpha` cannot certify `beta` even without names or catalog.
-    let mut tracker =
+    let mut unnamed_parser = Libtest::new(Verification::Corroborate);
+    unnamed_parser.line("running 2 tests");
+    unnamed_parser.line("..");
+    unnamed_parser.line("test result: ok. 2 passed; 0 failed; 0 ignored");
+    let (unnamed_tally, unnamed_comp) = unnamed_parser.finish();
+    assert_eq!(unnamed_comp, LibtestCompletion::Complete);
+    assert_eq!(unnamed_tally.batch_targets(), [""]);
+
+    // 2. Real supervised terse `..` batch from `alpha` preserves target, invocation, and run_id.
+    let (bound_terse, signal_terse) = run_verified_terse_two_tests(&invocation, &alpha);
+    assert!(signal_terse.completed_cases().is_empty());
+    assert_eq!(
+        signal_terse.batch_targets(),
+        &BTreeSet::from([alpha.to_string()])
+    );
+    assert_eq!(signal_terse.receipt().passed, 2);
+    assert_eq!(signal_terse.run_id(), bound_terse.run_id());
+
+    // Terse signal/outcome from `alpha` cannot certify `beta` or `other_inv`.
+    let mut beta_tracker =
         CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(beta.clone())])
-            .expect("tracker initializes");
-    tracker
+            .expect("beta tracker initializes");
+    beta_tracker
         .record_artifact(&invocation, artifact_for(&beta))
         .expect("artifact");
-    tracker
+    beta_tracker
         .record_supervisor_start(&invocation, &beta)
         .expect("start");
-    let reused = HarnessSignal::from_libtest(
-        invocation.clone(),
-        beta.clone(),
-        &alpha_terse_tally,
-        completion.clone(),
-        true,
-        false,
-    );
-    let err = tracker
-        .record_harness_signal(reused)
+    let err = beta_tracker
+        .record_harness_signal(signal_terse.clone())
         .expect_err("terse batch from alpha must not certify beta");
+    assert!(matches!(
+        err,
+        RejectionReason::UnexpectedTarget { ref target } if target == &alpha
+    ));
+    let err = beta_tracker
+        .record_supervisor_outcome(&beta, &bound_terse)
+        .expect_err("terse bound outcome from alpha must not certify beta");
     assert!(matches!(
         err,
         RejectionReason::TargetLabelMismatch {
@@ -894,43 +1116,113 @@ fn terse_batch_preserves_immutable_target_identity_without_names_or_catalog() {
         } if target == &beta && observed_label == &alpha.to_string()
     ));
 
-    // 2. Unnamed terse batch cannot certify a named target.
-    let mut unnamed_parser = Libtest::new(Verification::Corroborate);
-    unnamed_parser.line("running 2 tests");
-    unnamed_parser.line("..");
-    unnamed_parser.line("test result: ok. 2 passed; 0 failed; 0 ignored");
-    let (unnamed_tally, unnamed_comp) = unnamed_parser.finish();
-    let mut tracker =
-        CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(alpha.clone())])
-            .expect("tracker initializes");
-    tracker
-        .record_artifact(&invocation, artifact_for(&alpha))
+    let mut other_inv_tracker =
+        CompletionTracker::new(other_inv.clone(), [ExpectedTarget::test(alpha.clone())])
+            .expect("other_inv tracker initializes");
+    other_inv_tracker
+        .record_artifact(&other_inv, artifact_for(&alpha))
         .expect("artifact");
-    tracker
-        .record_supervisor_start(&invocation, &alpha)
+    other_inv_tracker
+        .record_supervisor_start(&other_inv, &alpha)
         .expect("start");
-    let unnamed_signal = HarnessSignal::from_libtest(
-        invocation.clone(),
-        alpha.clone(),
-        &unnamed_tally,
-        unnamed_comp,
-        true,
-        false,
-    );
-    let err = tracker
-        .record_harness_signal(unnamed_signal)
-        .expect_err("unnamed terse batch must be rejected");
-    assert!(matches!(
-        err,
-        RejectionReason::TargetLabelMismatch {
-            ref observed_label,
-            ..
-        } if observed_label.is_empty()
-    ));
+    let err = other_inv_tracker
+        .record_harness_signal(signal_terse.clone())
+        .expect_err("terse signal from invocation must not certify other_inv");
+    assert!(matches!(err, RejectionReason::StaleInvocation { .. }));
 
-    // 3. Inverse control: terse batch from `alpha` succeeds for `alpha` and persists batch_target.
-    let dir = TempDir::new("terse-control");
-    let store = ReceiptStore::new(dir.path());
+    // 3. Single test without sentinel cannot publish (neither 1 pass nor 2 passes via cross-run mix).
+    let inv_no_sentinel = inv("inv-single-without-sentinel");
+    let bound_single_no_sentinel = run_bound_without_sentinel(&inv_no_sentinel, &alpha);
+    let signal_single_no_sentinel =
+        HarnessSignal::from_bound_libtest(&bound_single_no_sentinel, false);
+    assert_eq!(signal_single_no_sentinel.receipt().passed, 1);
+    assert!(!signal_single_no_sentinel.final_sentinel_seen());
+
+    let mut direct_no_sentinel = CompletionTracker::new(
+        inv_no_sentinel.clone(),
+        [ExpectedTarget::test(alpha.clone())],
+    )
+    .expect("direct_no_sentinel initializes");
+    direct_no_sentinel
+        .record_artifact(&inv_no_sentinel, artifact_for(&alpha))
+        .expect("artifact");
+    direct_no_sentinel
+        .record_supervisor_start(&inv_no_sentinel, &alpha)
+        .expect("start");
+    let err = direct_no_sentinel
+        .record_harness_signal(signal_single_no_sentinel)
+        .expect_err("single test without sentinel must be rejected");
+    assert!(matches!(err, RejectionReason::PrematureExit { .. }));
+    direct_no_sentinel
+        .record_supervisor_outcome(&alpha, &bound_single_no_sentinel)
+        .expect("terminal recorded on rejected slot");
+    assert!(direct_no_sentinel.commit(&store).is_err());
+    assert_eq!(store.read(&inv_no_sentinel).expect("read"), None);
+
+    // Even if a separate 2-pass terse run executes under the same invocation, pairing its
+    // 2-pass signal with `bound_single_no_sentinel` is rejected in BOTH arrival orders.
+    let (_bound_two, signal_two) = run_verified_terse_two_tests(&inv_no_sentinel, &alpha);
+    assert_eq!(signal_two.receipt().passed, 2);
+    assert_ne!(signal_two.run_id(), bound_single_no_sentinel.run_id());
+
+    for signal_first in [true, false] {
+        let mix_inv = inv(&format!("inv-terse-mix-{signal_first}"));
+        let bound_one = run_bound_without_sentinel(&mix_inv, &alpha);
+        let (_bound_terse_mix, sig_two_mix) = run_verified_terse_two_tests(&mix_inv, &alpha);
+        let mut mix_tracker =
+            CompletionTracker::new(mix_inv.clone(), [ExpectedTarget::test(alpha.clone())])
+                .expect("mix tracker initializes");
+        mix_tracker
+            .record_artifact(&mix_inv, artifact_for(&alpha))
+            .expect("artifact");
+        mix_tracker
+            .record_supervisor_start(&mix_inv, &alpha)
+            .expect("start");
+        if signal_first {
+            mix_tracker
+                .record_harness_signal(sig_two_mix.clone())
+                .expect("terse signal accepted first");
+            let err = mix_tracker
+                .record_supervisor_outcome(&alpha, &bound_one)
+                .expect_err("single-test terminal without sentinel must be rejected on run_id");
+            assert_eq!(
+                err,
+                RejectionReason::RunIdMismatch {
+                    target: alpha.clone(),
+                    expected_run_id: sig_two_mix.run_id(),
+                    observed_run_id: bound_one.run_id(),
+                }
+            );
+        } else {
+            mix_tracker
+                .record_supervisor_outcome(&alpha, &bound_one)
+                .expect("single-test terminal accepted first");
+            let err = mix_tracker
+                .record_harness_signal(sig_two_mix.clone())
+                .expect_err("2-pass terse signal from another run must be rejected on run_id");
+            assert_eq!(
+                err,
+                RejectionReason::RunIdMismatch {
+                    target: alpha.clone(),
+                    expected_run_id: bound_one.run_id(),
+                    observed_run_id: sig_two_mix.run_id(),
+                }
+            );
+        }
+        let CommitError::Rejected(rej) = mix_tracker
+            .commit(&store)
+            .expect_err("two passes must never publish for single test without sentinel")
+        else {
+            panic!("expected rejection");
+        };
+        assert!(matches!(
+            rej.primary(),
+            RejectionReason::RunIdMismatch { target, .. } if target == &alpha
+        ));
+        assert_eq!(store.read(&mix_inv).expect("read"), None);
+    }
+
+    // 4. Inverse control: terse 2-test batch with verified sentinels and matching run_id commits.
     let mut control =
         CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(alpha.clone())])
             .expect("control initializes");
@@ -940,23 +1232,15 @@ fn terse_batch_preserves_immutable_target_identity_without_names_or_catalog() {
     control
         .record_supervisor_start(&invocation, &alpha)
         .expect("start");
-    let valid = HarnessSignal::from_libtest(
-        invocation.clone(),
-        alpha.clone(),
-        &alpha_terse_tally,
-        completion,
-        true,
-        false,
-    );
     control
-        .record_harness_signal(valid)
-        .expect("terse batch for matching target succeeds");
-    let bound = run_clean_bound(&invocation, &alpha);
+        .record_harness_signal(signal_terse)
+        .expect("terse batch for matching target and run_id succeeds");
     control
-        .record_supervisor_outcome(&alpha, &bound)
-        .expect("bound outcome succeeds");
+        .record_supervisor_outcome(&alpha, &bound_terse)
+        .expect("bound outcome with matching run_id succeeds");
     let published = control.commit(&store).expect("terse control commits");
     assert_eq!(published.summary().passed, 2);
+    assert!(published.targets()[&alpha].completed_tests().is_empty());
     assert_eq!(
         published.targets()[&alpha].batch_targets(),
         &BTreeSet::from([alpha.to_string()])
@@ -977,10 +1261,15 @@ fn store_rejects_missing_required_artifact_passed_or_batch_target_lines_with_int
 
     let mut tracker = CompletionTracker::new(
         invocation.clone(),
-        [ExpectedTarget::test(target.clone()).with_expected_tests(["ok"])],
+        [ExpectedTarget::test(target.clone()).with_expected_tests(["synthetic_fixture_alpha"])],
     )
     .expect("tracker initializes");
-    complete_target(&mut tracker, &invocation, &target, &["ok"]);
+    complete_target(
+        &mut tracker,
+        &invocation,
+        &target,
+        "synthetic_fixture_alpha",
+    );
     tracker.commit(&store).expect("commit succeeds");
 
     let path = store.receipt_path(&invocation);
@@ -1194,7 +1483,11 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         let err = tracker
             .record_harness_signal(signal_first)
             .expect_err("early exit without sentinel must be rejected");
-        assert!(matches!(err, RejectionReason::PrematureExit { .. }));
+        assert!(matches!(
+            err,
+            RejectionReason::PrematureExit { ref target, .. } if target == first.0
+        ));
+        assert_eq!(tracker.phase(first.0), Some(TargetPhase::Rejected));
         tracker
             .record_supervisor_outcome(first.0, &bound_first)
             .expect("supervisor outcome recorded after rejection");
@@ -1246,7 +1539,13 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         let commit_err = tracker
             .commit(&store)
             .expect_err("interrupted ordering must not publish receipt");
-        assert!(matches!(commit_err, CommitError::Rejected(_)));
+        let CommitError::Rejected(rejection) = commit_err else {
+            panic!("expected completion rejection, got store error");
+        };
+        assert!(matches!(
+            rejection.primary(),
+            RejectionReason::PrematureExit { target, .. } if target == first.0
+        ));
         assert_eq!(
             ReceiptStore::new(dir.path().join("store"))
                 .read(&invocation)

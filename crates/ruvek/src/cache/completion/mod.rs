@@ -40,9 +40,11 @@
 //! - [`ExpectedTarget`]: declares each expected target, whether an independent
 //!   harness signal is required, and an optional set of expected test names
 //!   (`with_expected_tests`) that must all be accounted for before completion.
-//! - [`HarnessSignal`]: carries normalized per-target counts ([`Receipt`]),
-//!   completed/ignored/failed test names, libtest corroboration
-//!   ([`LibtestCompletion`]), and an explicit `final_sentinel_seen` bit.
+//! - [`HarnessSignal`]: derived from [`BoundProcessOutcome`], carries the
+//!   immutable execution `run_id` shared with [`SupervisorTerminal`],
+//!   normalized per-target counts ([`Receipt`]), completed/ignored/failed test
+//!   names, libtest corroboration ([`LibtestCompletion`]), and an explicit
+//!   `final_sentinel_seen` bit.
 //! - [`TargetReceipt`] and [`CompletionReceipt`]: immutable, atomically
 //!   published proof records binding invocation identity, Cargo artifacts,
 //!   supervisor termination proof, and normalized per-target test outcomes.
@@ -595,15 +597,21 @@ impl SupervisorTerminal {
     }
 }
 
-/// Independent harness completion signal bound to an invocation and target.
+/// Independent harness completion signal bound to an invocation, target, and
+/// immutable execution `run_id`.
 ///
-/// Printing a success-looking line on stdout is never sufficient on its own:
-/// `final_sentinel_seen` must be `true`, `truncated` must be `false`, and
-/// `libtest_completion` must be [`LibtestCompletion::Complete`]. Each recorded
-/// [`TestCaseId`] preserves its originating target label so results from one
-/// target cannot be reused under another.
+/// Constructed publicly from a [`BoundProcessOutcome`] via
+/// [`HarnessSignal::from_bound_libtest`] so a signal always shares the exact
+/// `run_id`, [`InvocationId`], and [`TargetId`] of the supervised execution
+/// that produced its [`SupervisorTerminal`]. Printing a success-looking line on
+/// stdout is never sufficient on its own: `final_sentinel_seen` must be `true`,
+/// `truncated` must be `false`, and `libtest_completion` must be
+/// [`LibtestCompletion::Complete`]. Each recorded [`TestCaseId`] preserves its
+/// originating target label so results from one target cannot be reused under
+/// another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessSignal {
+    run_id: u64,
     invocation: InvocationId,
     target: TargetId,
     receipt: Receipt,
@@ -617,12 +625,50 @@ pub struct HarnessSignal {
 }
 
 impl HarnessSignal {
-    /// Builds a harness signal from a corroborated [`Tally`] and
-    /// [`LibtestCompletion`], preserving every [`TestCaseId::target`] label and
-    /// every completed batch target label (including terse batches without test
-    /// names), paired with independent sentinel and truncation flags.
+    /// Builds a harness signal directly from a [`BoundProcessOutcome`] by
+    /// corroborating its captured libtest stdout under the bound execution's
+    /// immutable `run_id`, `invocation`, and `target`.
     #[must_use]
-    pub fn from_libtest(
+    pub fn from_bound_libtest(bound: &BoundProcessOutcome, final_sentinel_seen: bool) -> Self {
+        let stdout = String::from_utf8_lossy(bound.outcome().stdout().bytes());
+        let mut parser = Libtest::new(Verification::Corroborate);
+        let label = bound.target().to_string();
+        let libtest_target = match bound.target().kind() {
+            TargetKind::Doctest => LibtestTarget::Doctest(label),
+            _ => LibtestTarget::Test(label),
+        };
+        parser.enter_target(libtest_target);
+        for line in stdout.lines() {
+            parser.line(line);
+        }
+        let (tally, completion) = parser.finish();
+        let record = bound.outcome().terminal_record();
+        let truncated = bound.outcome().stdout().truncated()
+            || record.stdout_truncated()
+            || !record.stdout_eof_reached();
+        Self::from_bound_tally(bound, &tally, completion, final_sentinel_seen, truncated)
+    }
+
+    fn from_bound_tally(
+        bound: &BoundProcessOutcome,
+        tally: &Tally,
+        libtest_completion: LibtestCompletion,
+        final_sentinel_seen: bool,
+        truncated: bool,
+    ) -> Self {
+        Self::from_tally_with_identity(
+            bound.run_id(),
+            bound.invocation().clone(),
+            bound.target().clone(),
+            tally,
+            libtest_completion,
+            final_sentinel_seen,
+            truncated,
+        )
+    }
+
+    fn from_tally_with_identity(
+        run_id: u64,
         invocation: InvocationId,
         target: TargetId,
         tally: &Tally,
@@ -635,6 +681,7 @@ impl HarnessSignal {
         let ignored_cases = tally.ignored_tests.iter().cloned().collect();
         let failed_cases = tally.failed_tests.iter().cloned().collect();
         Self {
+            run_id,
             invocation,
             target,
             receipt: tally.receipt(),
@@ -648,34 +695,13 @@ impl HarnessSignal {
         }
     }
 
-    /// Builds a harness signal directly from a [`BoundProcessOutcome`] by
-    /// corroborating its captured libtest stdout under the bound target's
-    /// immutable identity.
-    #[must_use]
-    pub fn from_bound_libtest(bound: &BoundProcessOutcome, final_sentinel_seen: bool) -> Self {
-        let stdout = String::from_utf8_lossy(bound.outcome().stdout().bytes());
-        let mut parser = Libtest::new(Verification::Corroborate);
-        parser.enter_target(LibtestTarget::Test(bound.target().to_string()));
-        for line in stdout.lines() {
-            parser.line(line);
-        }
-        let (tally, completion) = parser.finish();
-        Self::from_libtest(
-            bound.invocation().clone(),
-            bound.target().clone(),
-            &tally,
-            completion,
-            final_sentinel_seen,
-            bound.outcome().stdout().truncated(),
-        )
-    }
-
     /// Builds a synthetic harness signal for internal unit tests.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new(invocation: InvocationId, target: TargetId, receipt: Receipt) -> Self {
         let batch_targets = BTreeSet::from([target.to_string()]);
         Self {
+            run_id: next_run_id(),
             invocation,
             target,
             receipt,
@@ -687,6 +713,21 @@ impl HarnessSignal {
             final_sentinel_seen: false,
             truncated: false,
         }
+    }
+
+    /// Overrides the execution `run_id` in internal unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_run_id(mut self, run_id: u64) -> Self {
+        self.run_id = run_id;
+        self
+    }
+
+    /// Unique execution run identifier shared with the originating
+    /// [`BoundProcessOutcome`] and [`SupervisorTerminal`].
+    #[must_use]
+    pub fn run_id(&self) -> u64 {
+        self.run_id
     }
 
     /// Originating batch target labels recorded for this signal (including terse batches).
@@ -907,6 +948,12 @@ pub enum RejectionReason {
         observed_label: String,
         test_name: String,
     },
+    /// Supervisor terminal record and harness signal came from different target executions.
+    RunIdMismatch {
+        target: TargetId,
+        expected_run_id: u64,
+        observed_run_id: u64,
+    },
     /// Harness receipt counts were internally inconsistent or mismatched named tests.
     InconsistentCounts { target: TargetId, detail: String },
 }
@@ -995,6 +1042,14 @@ impl fmt::Display for RejectionReason {
             } => write!(
                 f,
                 "target '{target}' rejected result '{test_name}' labeled '{observed_label}' (expected '{target}')"
+            ),
+            Self::RunIdMismatch {
+                target,
+                expected_run_id,
+                observed_run_id,
+            } => write!(
+                f,
+                "target '{target}' mismatched execution run_id {observed_run_id} (expected {expected_run_id})"
             ),
             Self::InconsistentCounts { target, detail } => {
                 write!(f, "target '{target}' inconsistent counts: {detail}")
@@ -1252,6 +1307,7 @@ struct TargetSlot {
     expected: ExpectedTarget,
     phase: TargetPhase,
     artifact: Option<ArtifactRecord>,
+    run_id: Option<u64>,
     supervisor: Option<SupervisorTerminal>,
     harness: Option<HarnessSignal>,
     rejection: Option<RejectionReason>,
@@ -1263,6 +1319,7 @@ impl TargetSlot {
             expected,
             phase: TargetPhase::Expected,
             artifact: None,
+            run_id: None,
             supervisor: None,
             harness: None,
             rejection: None,
@@ -1274,7 +1331,7 @@ impl TargetSlot {
 pub struct CompletionTracker {
     invocation: InvocationId,
     slots: BTreeMap<TargetId, TargetSlot>,
-    consumed_run_ids: BTreeSet<u64>,
+    run_id_owners: BTreeMap<u64, TargetId>,
     transitions: Vec<TargetTransition>,
     rejections: Vec<RejectionReason>,
 }
@@ -1311,7 +1368,7 @@ impl CompletionTracker {
         Ok(Self {
             invocation,
             slots,
-            consumed_run_ids: BTreeSet::new(),
+            run_id_owners: BTreeMap::new(),
             transitions: Vec::new(),
             rejections: Vec::new(),
         })
@@ -1489,19 +1546,23 @@ impl CompletionTracker {
             };
             return Err(self.reject_target(target, TargetEventKind::SupervisorTerminated, reason));
         }
-        if slot.supervisor.is_some() || self.consumed_run_ids.contains(&terminal.run_id()) {
+        if slot.supervisor.is_some() {
             let reason = RejectionReason::DuplicateCompletion {
                 target: target.clone(),
             };
             return Err(self.reject_target(target, TargetEventKind::SupervisorTerminated, reason));
         }
 
+        self.bind_or_verify_run_id(
+            target,
+            TargetEventKind::SupervisorTerminated,
+            terminal.run_id(),
+        )?;
+
         if let Err(reason) = validate_supervisor_terminal(target, &terminal) {
             return Err(self.reject_target(target, TargetEventKind::SupervisorTerminated, reason));
         }
 
-        let run_id = terminal.run_id();
-        self.consumed_run_ids.insert(run_id);
         let slot = self
             .slots
             .get_mut(target)
@@ -1532,7 +1593,8 @@ impl CompletionTracker {
     ///
     /// # Errors
     /// Returns the specific [`RejectionReason`] if the signal is stale,
-    /// unexpected, unstarted, duplicate, truncated, missing its final sentinel,
+    /// unexpected, unstarted, duplicate, mismatched against the target's
+    /// supervisor `run_id`, truncated, missing its final sentinel,
     /// inconsistent with libtest corroboration, failed, deceptive-zero, or
     /// missing expected catalog tests.
     pub fn record_harness_signal(
@@ -1560,6 +1622,12 @@ impl CompletionTracker {
             return Err(self.reject_target(&target, TargetEventKind::HarnessSignaled, reason));
         }
 
+        self.bind_or_verify_run_id(&target, TargetEventKind::HarnessSignaled, signal.run_id())?;
+
+        let slot = self
+            .slots
+            .get(&target)
+            .expect("target presence already verified");
         if let Err(reason) = validate_harness_signal(&slot.expected, &signal) {
             return Err(self.reject_target(&target, TargetEventKind::HarnessSignaled, reason));
         }
@@ -1741,6 +1809,39 @@ impl CompletionTracker {
             self.rejections.push(reason.clone());
             return Err(reason);
         }
+        Ok(())
+    }
+
+    fn bind_or_verify_run_id(
+        &mut self,
+        target: &TargetId,
+        event: TargetEventKind,
+        observed_run_id: u64,
+    ) -> Result<(), RejectionReason> {
+        if let Some(owner) = self.run_id_owners.get(&observed_run_id)
+            && owner != target
+        {
+            let reason = RejectionReason::DuplicateCompletion {
+                target: target.clone(),
+            };
+            return Err(self.reject_target(target, event, reason));
+        }
+        let existing = self.slots.get(target).and_then(|slot| slot.run_id);
+        if let Some(expected_run_id) = existing {
+            if expected_run_id != observed_run_id {
+                let reason = RejectionReason::RunIdMismatch {
+                    target: target.clone(),
+                    expected_run_id,
+                    observed_run_id,
+                };
+                return Err(self.reject_target(target, event, reason));
+            }
+            return Ok(());
+        }
+        if let Some(slot) = self.slots.get_mut(target) {
+            slot.run_id = Some(observed_run_id);
+        }
+        self.run_id_owners.insert(observed_run_id, target.clone());
         Ok(())
     }
 
@@ -2103,5 +2204,179 @@ mod tests {
             .record_harness_signal(zero_signal)
             .expect_err("zero executed must fail");
         assert!(matches!(err, RejectionReason::DeceptiveZeroExit { .. }));
+    }
+
+    #[test]
+    fn internal_defense_in_depth_rejects_mismatched_labels_and_enforces_common_run_id() {
+        let invocation = inv("inv-internal-run-id");
+        let alpha = target_it("demo", "alpha");
+        let beta = target_it("demo", "beta");
+
+        // 1. Named tally from alpha applied to beta is rejected by validate_harness_signal.
+        let mut parser = Libtest::new(Verification::Corroborate);
+        parser.enter_target(LibtestTarget::Test(alpha.to_string()));
+        parser.line("running 1 test");
+        parser.line("test case_a ... ok");
+        parser.line("test result: ok. 1 passed; 0 failed; 0 ignored");
+        let (alpha_tally, completion) = parser.finish();
+        let mut tracker =
+            CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(beta.clone())])
+                .expect("tracker initializes");
+        tracker
+            .record_supervisor_start(&invocation, &beta)
+            .expect("start");
+        let wrong_label = HarnessSignal::from_tally_with_identity(
+            next_run_id(),
+            invocation.clone(),
+            beta.clone(),
+            &alpha_tally,
+            completion,
+            true,
+            false,
+        );
+        let err = tracker
+            .record_harness_signal(wrong_label)
+            .expect_err("wrong tally target label must fail");
+        assert!(matches!(
+            err,
+            RejectionReason::TargetLabelMismatch {
+                ref target,
+                ref observed_label,
+                ..
+            } if target == &beta && observed_label == &alpha.to_string()
+        ));
+
+        // 2. Unnamed terse tally applied to alpha is rejected by validate_harness_signal.
+        let mut unnamed_parser = Libtest::new(Verification::Corroborate);
+        unnamed_parser.line("running 2 tests");
+        unnamed_parser.line("..");
+        unnamed_parser.line("test result: ok. 2 passed; 0 failed; 0 ignored");
+        let (unnamed_tally, unnamed_comp) = unnamed_parser.finish();
+        let mut tracker =
+            CompletionTracker::new(invocation.clone(), [ExpectedTarget::test(alpha.clone())])
+                .expect("tracker initializes");
+        tracker
+            .record_supervisor_start(&invocation, &alpha)
+            .expect("start");
+        let unnamed_sig = HarnessSignal::from_tally_with_identity(
+            next_run_id(),
+            invocation.clone(),
+            alpha.clone(),
+            &unnamed_tally,
+            unnamed_comp,
+            true,
+            false,
+        );
+        let err = tracker
+            .record_harness_signal(unnamed_sig)
+            .expect_err("unnamed terse tally must fail");
+        assert!(matches!(
+            err,
+            RejectionReason::TargetLabelMismatch {
+                ref observed_label,
+                ..
+            } if observed_label.is_empty()
+        ));
+
+        // 3. Common run_id required in BOTH arrival orders.
+        let pass_receipt = Receipt {
+            listed: 1,
+            picked: 1,
+            executed: 1,
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+            cached: 0,
+        };
+
+        // Order A: terminal (run 101) then signal (run 202) -> RunIdMismatch.
+        let mut tracker = CompletionTracker::new(
+            invocation.clone(),
+            [ExpectedTarget::test(alpha.clone()).with_require_artifact(false)],
+        )
+        .expect("tracker initializes");
+        tracker
+            .record_supervisor_start(&invocation, &alpha)
+            .expect("start");
+        let mut term_101 = SupervisorTerminal::clean_exit(invocation.clone(), alpha.clone(), 0);
+        term_101.run_id = 101;
+        tracker
+            .record_supervisor_terminal(&alpha, term_101)
+            .expect("terminal 101 accepted");
+        let sig_202 = HarnessSignal::new(invocation.clone(), alpha.clone(), pass_receipt)
+            .with_completed_tests(["t1"])
+            .with_final_sentinel(true)
+            .with_run_id(202);
+        let err = tracker
+            .record_harness_signal(sig_202)
+            .expect_err("mismatched signal run_id must fail");
+        assert_eq!(
+            err,
+            RejectionReason::RunIdMismatch {
+                target: alpha.clone(),
+                expected_run_id: 101,
+                observed_run_id: 202,
+            }
+        );
+
+        // Order B: signal (run 101) then terminal (run 202) -> RunIdMismatch.
+        let mut tracker = CompletionTracker::new(
+            invocation.clone(),
+            [ExpectedTarget::test(alpha.clone()).with_require_artifact(false)],
+        )
+        .expect("tracker initializes");
+        tracker
+            .record_supervisor_start(&invocation, &alpha)
+            .expect("start");
+        let sig_101 = HarnessSignal::new(invocation.clone(), alpha.clone(), pass_receipt)
+            .with_completed_tests(["t1"])
+            .with_final_sentinel(true)
+            .with_run_id(101);
+        tracker
+            .record_harness_signal(sig_101)
+            .expect("signal 101 accepted");
+        let mut term_202 = SupervisorTerminal::clean_exit(invocation.clone(), alpha.clone(), 0);
+        term_202.run_id = 202;
+        let err = tracker
+            .record_supervisor_terminal(&alpha, term_202)
+            .expect_err("mismatched terminal run_id must fail");
+        assert_eq!(
+            err,
+            RejectionReason::RunIdMismatch {
+                target: alpha.clone(),
+                expected_run_id: 101,
+                observed_run_id: 202,
+            }
+        );
+
+        // Inverse control in BOTH orders when run_id == 303 matches.
+        for signal_first in [false, true] {
+            let mut tracker = CompletionTracker::new(
+                invocation.clone(),
+                [ExpectedTarget::test(alpha.clone()).with_require_artifact(false)],
+            )
+            .expect("tracker initializes");
+            tracker
+                .record_supervisor_start(&invocation, &alpha)
+                .expect("start");
+            let mut term = SupervisorTerminal::clean_exit(invocation.clone(), alpha.clone(), 0);
+            term.run_id = 303;
+            let sig = HarnessSignal::new(invocation.clone(), alpha.clone(), pass_receipt)
+                .with_completed_tests(["t1"])
+                .with_final_sentinel(true)
+                .with_run_id(303);
+            if signal_first {
+                tracker.record_harness_signal(sig).expect("signal 303");
+                tracker
+                    .record_supervisor_terminal(&alpha, term)
+                    .expect("terminal 303");
+            } else {
+                tracker
+                    .record_supervisor_terminal(&alpha, term)
+                    .expect("terminal 303");
+                tracker.record_harness_signal(sig).expect("signal 303");
+            }
+            assert!(tracker.finalize().is_ok());
+        }
     }
 }

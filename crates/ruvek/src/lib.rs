@@ -12,3 +12,5 @@ pub mod project;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
 pub mod sdk;
+#[cfg(feature = "build")]
+pub mod test;

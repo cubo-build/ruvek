@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 mod clippy;
 mod format;
-mod json;
+pub(in crate::check) mod json;
 mod runner;
 mod workspace;
 

@@ -227,6 +227,7 @@ pub struct RuleDescriptor {
     default_state: RuleState,
     framework_state: RuleState,
     required_settings: &'static [SetupRequirement],
+    optional_settings: &'static [&'static str],
     availability: RuleAvailability,
 }
 
@@ -251,6 +252,7 @@ impl RuleDescriptor {
             default_state,
             framework_state,
             required_settings: &[],
+            optional_settings: &[],
             availability: RuleAvailability::Available,
         }
     }
@@ -259,6 +261,13 @@ impl RuleDescriptor {
     #[must_use]
     pub const fn with_required_settings(mut self, settings: &'static [SetupRequirement]) -> Self {
         self.required_settings = settings;
+        self
+    }
+
+    /// Declares optional setting keys accepted by this rule without requiring them when blocking.
+    #[must_use]
+    pub const fn with_optional_settings(mut self, settings: &'static [&'static str]) -> Self {
+        self.optional_settings = settings;
         self
     }
 
@@ -331,6 +340,12 @@ impl RuleDescriptor {
         self.required_settings
             .iter()
             .find(|requirement| requirement.key == key)
+    }
+
+    /// Whether `key` is declared as either a required or optional setting on this rule.
+    #[must_use]
+    pub fn accepts_setting(&self, key: &str) -> bool {
+        self.requirement(key).is_some() || self.optional_settings.contains(&key)
     }
 }
 

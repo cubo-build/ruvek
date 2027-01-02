@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ruvek::check::layers::{
     LayerPolicy, LayersRuleModule, RULE_DESCRIPTOR, RULE_ID, check, check_with_profile,
-    evaluate_snapshot,
+    evaluate_effective_snapshot, evaluate_snapshot,
 };
 use ruvek::check::profiles::{
     AnalysisSnapshot, InvocationOverrides as RuleInvocationOverrides, PlanCache, ProjectProfile,
@@ -69,22 +69,89 @@ fn standard_policy() -> LayerPolicy {
 }
 
 #[test]
-fn cli_recognizes_arch_layer_direction_off_and_blocks_missing_policy_with_exit_2() {
-    let project = TempProject::new("cli");
-    project.write("src/lib.rs", "pub fn clean() {}\n");
+fn cli_and_sdk_enforce_declared_ruvek_toml_layer_policy_and_controls() {
+    let project = TempProject::new("cli-toml");
+    project.write(
+        "src/lib.rs",
+        "pub mod domain;\npub mod facade;\npub mod infra;\n",
+    );
+    project.write("src/infra.rs", "pub struct Db;\n");
+    project.write("src/facade.rs", "pub use crate::infra::Db as SharedDb;\n");
+    project.write(
+        "src/domain.rs",
+        "use crate::facade::SharedDb;\npub fn load(_: SharedDb) {}\n",
+    );
 
-    let off = project.run_cli(&["--rule", "arch-layer-direction=off", "--json"]);
-    assert_eq!(off.status.code(), Some(0), "{off:?}");
-    let off_stdout = std::str::from_utf8(&off.stdout).unwrap();
-    assert!(off_stdout.contains("\"outcome\":\"passed\""));
-    assert!(off_stdout.contains("\"arch-layer-direction\""));
+    // 1. Without configured layers, --rule arch-layer-direction=blocking exits 2 without reading sources.
+    let missing_policy = project.run_cli(&["--rule", "arch-layer-direction=blocking", "--json"]);
+    assert_eq!(missing_policy.status.code(), Some(2), "{missing_policy:?}");
+    let missing_stdout = std::str::from_utf8(&missing_policy.stdout).unwrap();
+    assert!(missing_stdout.contains("\"outcome\":\"incomplete\""));
+    assert!(missing_stdout.contains("layer policy is required"));
+    assert!(missing_stdout.contains("\"selected\":0"));
 
-    let blocking = project.run_cli(&["--rule", "arch-layer-direction=blocking", "--json"]);
-    assert_eq!(blocking.status.code(), Some(2), "{blocking:?}");
-    let blocking_stdout = std::str::from_utf8(&blocking.stdout).unwrap();
-    assert!(blocking_stdout.contains("\"outcome\":\"incomplete\""));
-    assert!(blocking_stdout.contains("layer policy is required"));
+    // 2. Declare [rules.arch-layer-direction] in ruvek.toml: both CLI and SDK catch the re-export violation.
+    project.write(
+        "ruvek.toml",
+        r#"version = 1
+preset = "recommended"
 
+[rules.arch-layer-direction]
+state = "blocking"
+layers = "domain=domain;infra=infra->domain;app=app->domain,infra"
+"#,
+    );
+
+    let cli_violation = project.run_cli(&["--json"]);
+    assert_eq!(cli_violation.status.code(), Some(1), "{cli_violation:?}");
+    let cli_json = std::str::from_utf8(&cli_violation.stdout).unwrap();
+    assert!(cli_json.contains("\"outcome\":\"violation\""));
+    assert!(cli_json.contains("\"rule\":\"arch-layer-direction\""));
+    assert!(cli_json.contains("src/domain.rs:1:1"));
+    assert!(cli_json.contains("src/facade.rs:1:5"));
+
+    let sdk_violation = check_project(
+        &project.0,
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    assert_eq!(sdk_violation.exit_code(), 1);
+    assert_eq!(sdk_violation.report().outcome(), CheckOutcome::Violation);
+    assert_eq!(sdk_violation.report().coverage().examined(), 4);
+
+    // 3. Control: adding an exact scoped exception passes in both CLI (with accurate summary) and SDK.
+    project.write(
+        "ruvek.toml",
+        r#"version = 1
+preset = "recommended"
+
+[rules.arch-layer-direction]
+state = "blocking"
+layers = "domain=domain;infra=infra->domain;app=app->domain,infra"
+exceptions = "domain->infra|approved migration"
+"#,
+    );
+
+    let cli_exempt = project.run_cli(&["--rule", "test-conditional-assertion=off"]);
+    assert_eq!(cli_exempt.status.code(), Some(0), "{cli_exempt:?}");
+    assert_eq!(
+        std::str::from_utf8(&cli_exempt.stdout).unwrap(),
+        "passed [arch-layer-direction] — examined 4 Rust source file(s)\n"
+    );
+
+    let sdk_exempt = check_project(
+        &project.0,
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    assert_eq!(sdk_exempt.exit_code(), 0);
+    assert_eq!(sdk_exempt.report().outcome(), CheckOutcome::Passed);
+
+    // 4. Disabling all rules skips discovery even when a malformed file is present.
     project.write("src/broken.rs", "fn broken(\n");
     let all_off = project.run_cli(&[
         "--rule",
@@ -150,14 +217,15 @@ fn sdk_supports_module_registration_project_config_and_reexport_verification() {
     let [finding] = report.diagnostics() else {
         panic!("expected one finding, got {:?}", report.diagnostics());
     };
-    assert_eq!(finding.rule(), RULE_ID);
+    let rule: &'static str = finding.rule();
+    assert_eq!(rule, RULE_ID);
     assert_eq!(finding.location().path(), Path::new("src/domain.rs"));
     assert!(finding.message().contains("src/domain.rs:1:1"));
     assert!(finding.message().contains("src/facade.rs:1:5"));
 }
 
 #[test]
-fn sdk_plan_cache_verifies_captured_layer_bytes_and_refuses_unverified_external_reads() {
+fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_external_reads() {
     let project = TempProject::new("sdk-cache");
     project.write("src/lib.rs", "pub mod domain;\npub mod infra;\n");
     project.write("src/infra.rs", "pub struct Db;\n");
@@ -166,11 +234,15 @@ fn sdk_plan_cache_verifies_captured_layer_bytes_and_refuses_unverified_external_
         "use crate::infra::Db;\npub fn f(_: Db) {}\n",
     );
 
-    let policy = standard_policy();
+    let policy_with_exemption =
+        standard_policy().with_exception("domain", "infra", "temporary exemption");
+    let policy_without_exemption = standard_policy();
     let registry = RuleRegistry::builtin();
-    let profile = ProjectProfile::new()
+    let base_profile = ProjectProfile::new()
         .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
         .with_rule(RULE_ID, RuleState::Blocking);
+    let profile_with_exemption = policy_with_exemption.apply_to_profile(base_profile.clone());
+    let profile_without_exemption = policy_without_exemption.apply_to_profile(base_profile.clone());
     let invocation = RuleInvocationOverrides::new();
 
     let snapshot = AnalysisSnapshot::from_input_files(
@@ -182,59 +254,119 @@ fn sdk_plan_cache_verifies_captured_layer_bytes_and_refuses_unverified_external_
     // Mutate disk after snapshot capture.
     project.write("src/domain.rs", "pub struct Order;\n");
 
+    // 1. Same snapshot with exception -> Passed (verified & cached); removing exception -> Violation.
     let mut cache = PlanCache::new();
     let mut verified_runs = 0usize;
     let (res1, _) = cache
         .run_with_snapshot(
             &registry,
             Some(&snapshot),
-            &profile,
+            &profile_with_exemption,
             &invocation,
-            |_, snap| {
+            |rule, snap| {
                 verified_runs += 1;
-                let (report, eval) = evaluate_snapshot(snap, &policy).unwrap();
+                let (report, eval) = evaluate_effective_snapshot(rule, snap).unwrap();
+                assert_eq!(report.outcome(), CheckOutcome::Passed);
+                assert!(eval.is_verified());
+                eval
+            },
+        )
+        .unwrap();
+    assert_eq!(res1.outcome(), CheckOutcome::Passed);
+    assert_eq!(verified_runs, 1);
+
+    // Identical snapshot + bound policy reuses verified outcome.
+    let (res2, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &profile_with_exemption,
+            &invocation,
+            |rule, snap| {
+                verified_runs += 1;
+                evaluate_effective_snapshot(rule, snap).unwrap().1
+            },
+        )
+        .unwrap();
+    assert_eq!(res2.outcome(), CheckOutcome::Passed);
+    assert_eq!(verified_runs, 1);
+
+    // Removing the exception on the exact same snapshot must NOT reuse Passed.
+    let (res3, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &profile_without_exemption,
+            &invocation,
+            |rule, snap| {
+                verified_runs += 1;
+                let (report, eval) = evaluate_effective_snapshot(rule, snap).unwrap();
                 assert_eq!(report.outcome(), CheckOutcome::Violation);
                 assert!(eval.is_verified());
                 eval
             },
         )
         .unwrap();
-    assert_eq!(res1.outcome(), CheckOutcome::Violation);
-    assert_eq!(verified_runs, 1);
+    assert_eq!(res3.outcome(), CheckOutcome::Violation);
+    assert_eq!(verified_runs, 2);
 
-    // Identical snapshot reuses verified outcome.
-    let (res2, _) = cache
+    // 2. Out-of-band external policy is never cached across runs on the same snapshot.
+    let mut unbound_cache = PlanCache::new();
+    let (u1, _) = unbound_cache
         .run_with_snapshot(
             &registry,
             Some(&snapshot),
-            &profile,
+            &base_profile,
             &invocation,
-            |_, snap| {
-                verified_runs += 1;
-                evaluate_snapshot(snap, &policy).unwrap().1
+            |rule, snap| {
+                let (report, eval) = evaluate_snapshot(rule, snap, &policy_with_exemption).unwrap();
+                assert_eq!(report.outcome(), CheckOutcome::Passed);
+                assert!(!eval.is_verified());
+                eval
             },
         )
         .unwrap();
-    assert_eq!(res2.outcome(), CheckOutcome::Violation);
-    assert_eq!(verified_runs, 1);
+    assert_eq!(u1.outcome(), CheckOutcome::Passed);
+    let (u2, _) = unbound_cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &base_profile,
+            &invocation,
+            |rule, snap| {
+                let (report, eval) =
+                    evaluate_snapshot(rule, snap, &policy_without_exemption).unwrap();
+                assert_eq!(report.outcome(), CheckOutcome::Violation);
+                assert!(!eval.is_verified());
+                eval
+            },
+        )
+        .unwrap();
+    assert_eq!(u2.outcome(), CheckOutcome::Violation);
 
-    // Unverified external read is never cached.
+    // 3. Unverified external filesystem read is never cached.
     let mut external_cache = PlanCache::new();
     let mut external_runs = 0usize;
     for _ in 0..2 {
         let (res, _) = external_cache
-            .run_with_snapshot(&registry, Some(&snapshot), &profile, &invocation, |_, _| {
-                external_runs += 1;
-                let report = check(&project.0, &policy);
-                RuleEvaluation::unverified(report.outcome())
-            })
+            .run_with_snapshot(
+                &registry,
+                Some(&snapshot),
+                &profile_without_exemption,
+                &invocation,
+                |_, _| {
+                    external_runs += 1;
+                    let report = check(&project.0, &policy_without_exemption);
+                    RuleEvaluation::unverified(report.outcome())
+                },
+            )
             .unwrap();
         assert_eq!(res.outcome(), CheckOutcome::Passed);
         assert_eq!(external_cache.cached_outcome(), None);
     }
     assert_eq!(external_runs, 2);
 
-    // Non-UTF-8 captured file produces Incomplete and is never verified/cached.
+    // 4. Non-UTF-8 captured file produces Incomplete and is never verified/cached.
     project.write("src/bad.rs", [0xff_u8, 0xfe]);
     let bad_snapshot =
         AnalysisSnapshot::from_input_files(&project.0, ["src/lib.rs", "src/bad.rs"]).unwrap();
@@ -243,10 +375,10 @@ fn sdk_plan_cache_verifies_captured_layer_bytes_and_refuses_unverified_external_
         .run_with_snapshot(
             &registry,
             Some(&bad_snapshot),
-            &profile,
+            &profile_without_exemption,
             &invocation,
-            |_, snap| {
-                let (report, eval) = evaluate_snapshot(snap, &policy).unwrap();
+            |rule, snap| {
+                let (report, eval) = evaluate_effective_snapshot(rule, snap).unwrap();
                 assert_eq!(report.outcome(), CheckOutcome::Incomplete);
                 assert!(
                     report

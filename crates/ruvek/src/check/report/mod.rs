@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -113,21 +112,21 @@ impl Excerpt {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CheckDiagnostic {
     location: Location,
-    rule: Cow<'static, str>,
+    rule: &'static str,
     error_kind: Option<CheckErrorKind>,
     message: String,
     excerpt: Option<Excerpt>,
 }
 
 impl CheckDiagnostic {
-    pub fn rule(&self) -> &str {
-        &self.rule
+    pub fn rule(&self) -> &'static str {
+        self.rule
     }
 
     /// Stable diagnostic code. Violations use their rule ID.
-    pub fn id(&self) -> &str {
+    pub fn id(&self) -> &'static str {
         match self.error_kind {
-            None => &self.rule,
+            None => self.rule,
             Some(CheckErrorKind::Discovery) => "check-discovery-error",
             Some(CheckErrorKind::Read) => "check-read-error",
             Some(CheckErrorKind::Parse) => "check-parse-error",
@@ -256,6 +255,7 @@ impl PolicySummary {
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
+    summary_rule: &'static str,
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
     policy: Option<PolicySummary>,
@@ -263,11 +263,20 @@ pub struct CheckReport {
 
 impl CheckReport {
     pub(in crate::check) fn new() -> Self {
+        Self::for_rule(RULE_ID)
+    }
+
+    pub(in crate::check) fn for_rule(summary_rule: &'static str) -> Self {
         Self {
+            summary_rule,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: None,
         }
+    }
+
+    pub(super) fn summary_rule(&self) -> &'static str {
+        self.summary_rule
     }
 
     pub(in crate::check) fn with_policy(mut self, policy: PolicySummary) -> Self {
@@ -277,6 +286,7 @@ impl CheckReport {
 
     pub(in crate::check) fn disabled(policy: PolicySummary) -> Self {
         Self {
+            summary_rule: RULE_ID,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: Some(policy),
@@ -318,7 +328,7 @@ impl CheckReport {
                 start,
                 bytes,
             },
-            rule: Cow::Borrowed(rule),
+            rule,
             error_kind,
             message: message.into(),
             excerpt,

@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::json_support::{Quoted, array};
-use super::{CheckDiagnostic, CheckOutcome, CheckReport, RULE_ID};
+use super::{CheckDiagnostic, CheckOutcome, CheckReport};
 
 impl CheckReport {
     /// Write the versioned machine report as one JSON document.
@@ -162,19 +162,26 @@ impl CheckReport {
             writeln!(errors, "  action: {}", item.action())?;
         }
         if self.outcome() == CheckOutcome::Passed {
-            if self
-                .policy()
-                .is_some_and(|policy| policy.blocking_rules().is_empty())
-            {
-                writeln!(
-                    out,
-                    "passed [check] — all rules disabled ({} Rust source file(s) examined)",
-                    self.coverage().examined()
-                )?;
+            if let Some(policy) = self.policy() {
+                if policy.blocking_rules().is_empty() {
+                    writeln!(
+                        out,
+                        "passed [check] — all rules disabled ({} Rust source file(s) examined)",
+                        self.coverage().examined()
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "passed [{}] — examined {} Rust source file(s)",
+                        policy.blocking_rules().join(", "),
+                        self.coverage().examined()
+                    )?;
+                }
             } else {
                 writeln!(
                     out,
-                    "passed [{RULE_ID}] — examined {} Rust source file(s)",
+                    "passed [{}] — examined {} Rust source file(s)",
+                    self.summary_rule(),
                     self.coverage().examined()
                 )?;
             }

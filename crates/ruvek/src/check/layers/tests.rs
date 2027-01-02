@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     LayerPolicy, LayersRuleModule, RULE_DESCRIPTOR, RULE_ID, check, check_sources,
-    check_with_profile, evaluate_snapshot, register,
+    check_with_profile, evaluate_effective_snapshot, evaluate_snapshot, register,
 };
 use crate::check::profiles::{
     AnalysisSnapshot, InvocationOverrides, PlanCache, ProjectProfile, RuleEvaluation, RuleRegistry,
@@ -127,38 +127,153 @@ fn permitted_dependency_and_exact_exemption_pass_while_unexempted_siblings_block
 #[test]
 fn reverse_import_behind_reexport_and_alias_blocks_with_edge_locations() {
     let policy = standard_policy();
+    for (facade_source, expected_facade_loc) in [
+        (
+            "pub use crate::infra as backend;\npub use crate::infra::Db as SharedDb;\n",
+            "src/facade.rs:2:5",
+        ),
+        (
+            "pub use crate::infra::Db as SharedDb;\npub use crate::infra as backend;\n",
+            "src/facade.rs:1:5",
+        ),
+    ] {
+        let files = sources(&[
+            (
+                "src/lib.rs",
+                "pub mod domain;\npub mod facade;\npub mod infra;\n",
+            ),
+            ("src/facade.rs", facade_source),
+            ("src/infra.rs", "pub struct Db;\n"),
+            (
+                "src/domain.rs",
+                "use crate::facade::SharedDb as LocalDb;\npub fn load(_: LocalDb) {}\n",
+            ),
+        ]);
+
+        let report = check_sources(&files, &policy);
+        assert_eq!(report.outcome(), CheckOutcome::Violation);
+        let [finding] = report.diagnostics() else {
+            panic!(
+                "expected one shortest offending path, got {:?}",
+                report.diagnostics()
+            );
+        };
+        let rule: &'static str = finding.rule();
+        let id: &'static str = finding.id();
+        assert_eq!(rule, RULE_ID);
+        assert_eq!(id, RULE_ID);
+        assert_eq!(finding.location().path(), Path::new("src/domain.rs"));
+        assert_eq!(finding.location().position(), Some((1, 1)));
+        assert!(finding.message().contains("src/domain.rs:1:1"));
+        assert!(
+            finding.message().contains(expected_facade_loc),
+            "expected `{expected_facade_loc}` in `{}`",
+            finding.message()
+        );
+        assert!(finding.message().contains("crate::domain"));
+        assert!(finding.message().contains("crate::facade"));
+        assert!(finding.message().contains("crate::infra"));
+    }
+}
+
+#[test]
+fn glob_reexport_to_empty_module_marks_missing_item_incomplete() {
+    let policy = standard_policy();
     let files = sources(&[
         (
             "src/lib.rs",
             "pub mod domain;\npub mod facade;\npub mod infra;\n",
         ),
-        (
-            "src/facade.rs",
-            "pub use crate::infra as backend;\npub use crate::infra::Db as SharedDb;\n",
-        ),
-        ("src/infra.rs", "pub struct Db;\n"),
-        (
-            "src/domain.rs",
-            "use crate::facade::SharedDb as LocalDb;\npub fn load(_: LocalDb) {}\n",
-        ),
+        ("src/facade.rs", "pub use crate::infra::*;\n"),
+        ("src/infra.rs", ""),
+        ("src/domain.rs", "use crate::facade::Missing;\n"),
     ]);
 
     let report = check_sources(&files, &policy);
-    assert_eq!(report.outcome(), CheckOutcome::Violation);
-    let [finding] = report.diagnostics() else {
-        panic!(
-            "expected one shortest offending path, got {:?}",
-            report.diagnostics()
-        );
-    };
-    assert_eq!(finding.rule(), RULE_ID);
-    assert_eq!(finding.location().path(), Path::new("src/domain.rs"));
-    assert_eq!(finding.location().position(), Some((1, 1)));
-    assert!(finding.message().contains("src/domain.rs:1:1"));
-    assert!(finding.message().contains("src/facade.rs:2:5"));
-    assert!(finding.message().contains("crate::domain"));
-    assert!(finding.message().contains("crate::facade"));
-    assert!(finding.message().contains("crate::infra"));
+    assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+    assert!(report.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("unresolved module reference `crate::facade::Missing`")
+    }));
+}
+
+#[test]
+fn self_growing_cyclic_reexport_terminates_without_unbounded_expansion() {
+    let policy = standard_policy();
+    let files = sources(&[(
+        "src/lib.rs",
+        "pub mod a { pub use crate::a::X::Y as X; }\npub mod b { use crate::a::X; }\n",
+    )]);
+
+    let report = check_sources(&files, &policy);
+    assert_eq!(report.outcome(), CheckOutcome::Passed);
+}
+
+#[test]
+fn inline_module_child_declaration_requires_nested_directory_not_root_sibling() {
+    let policy = standard_policy();
+    let files = sources(&[
+        ("src/lib.rs", "pub mod domain { pub mod child; }\n"),
+        ("src/child.rs", "pub struct WrongLocation;\n"),
+    ]);
+
+    let report = check_sources(&files, &policy);
+    assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+    assert!(report.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("missing required module `crate::domain::child`")
+    }));
+}
+
+#[test]
+fn cfg_test_external_module_file_is_excluded_from_production_layer_checks() {
+    let policy = standard_policy();
+    let files = sources(&[
+        ("src/lib.rs", "pub mod domain;\npub mod infra;\n"),
+        (
+            "src/domain/mod.rs",
+            "#[cfg(test)]\nmod tests;\npub struct Order;\n",
+        ),
+        (
+            "src/domain/tests.rs",
+            "use crate::infra::Db;\n#[test]\nfn check_db() { let _ = Db; }\n",
+        ),
+        ("src/infra.rs", "pub struct Db;\n"),
+    ]);
+
+    let report = check_sources(&files, &policy);
+    assert_eq!(report.outcome(), CheckOutcome::Passed);
+    assert!(report.diagnostics().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn include_macro_to_escaping_symlink_is_incomplete_without_reading_external_content() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempWorkspace::new("include-symlink");
+    let outside = TempWorkspace::new("include-outside");
+    outside.write("secret.rs", "this is not valid rust syntax ((((\n");
+    workspace.write("src/lib.rs", "pub mod domain;\n");
+    workspace.write("src/domain.rs", "include!(\"link.rs\");\n");
+    symlink(
+        outside.path().join("secret.rs"),
+        workspace.path().join("src/link.rs"),
+    )
+    .unwrap();
+
+    let report = check(workspace.path(), &standard_policy());
+    assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+    assert!(report.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("source symlink escapes the scan root")
+    }));
 }
 
 #[test]
@@ -343,6 +458,16 @@ fn directory_scan_reuses_source_discovery_for_layer_checks() {
     let report = check(workspace.path(), &standard_policy());
     assert_eq!(report.outcome(), CheckOutcome::Passed);
     assert_eq!(report.coverage().examined(), 3);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    report
+        .write_summary(workspace.path(), &mut out, &mut err)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "passed [arch-layer-direction] — examined 3 Rust source file(s)\n"
+    );
+    assert!(err.is_empty());
 }
 
 #[test]
@@ -465,15 +590,35 @@ fn disabled_rules_skip_source_discovery_and_blocking_without_policy_is_incomplet
     .unwrap();
     let incomplete = incomplete.expect("missing policy produces an incomplete report");
     assert_eq!(incomplete.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(incomplete.coverage().selected(), 0);
     assert!(incomplete.diagnostics().iter().any(|item| {
         item.rule() == RULE_ID
             && item.error_kind() == Some(CheckErrorKind::Discovery)
             && item.message().contains("layer policy is required")
     }));
+
+    // Invalid explicit policy must also stop before reading malformed sources.
+    let invalid_policy = LayerPolicy::new().with_layer("domain", ["domain"], ["missing_layer"]);
+    let (_, invalid_report) = check_with_profile(
+        workspace.path(),
+        &registry,
+        &missing_policy,
+        &InvocationOverrides::new(),
+        Some(&invalid_policy),
+    )
+    .unwrap();
+    let invalid_report = invalid_report.expect("invalid policy produces an incomplete report");
+    assert_eq!(invalid_report.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(invalid_report.coverage().selected(), 0);
+    assert!(invalid_report.diagnostics().iter().any(|item| {
+        item.rule() == RULE_ID
+            && item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item.message().contains("unknown target layer")
+    }));
 }
 
 #[test]
-fn snapshot_evaluation_reads_only_captured_bytes_and_external_reads_prevent_cache_reuse() {
+fn snapshot_evaluation_reads_only_captured_bytes_and_binds_cache_to_effective_policy() {
     let workspace = TempWorkspace::new("snapshot-purity");
     workspace.write(
         "src/lib.rs",
@@ -486,11 +631,15 @@ fn snapshot_evaluation_reads_only_captured_bytes_and_external_reads_prevent_cach
         "use crate::facade::SharedDb;\npub fn load(_: SharedDb) {}\n",
     );
 
-    let policy = standard_policy();
+    let policy_with_exemption =
+        standard_policy().with_exception("domain", "infra", "temporary migration");
+    let policy_without_exemption = standard_policy();
     let registry = RuleRegistry::builtin();
-    let project = ProjectProfile::new()
+    let base_profile = ProjectProfile::new()
         .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
         .with_rule(RULE_ID, RuleState::Blocking);
+    let profile_with_exemption = policy_with_exemption.apply_to_profile(base_profile.clone());
+    let profile_without_exemption = policy_without_exemption.apply_to_profile(base_profile.clone());
     let invocation = InvocationOverrides::new();
 
     // Capture immutable bytes before mutating disk.
@@ -508,66 +657,128 @@ fn snapshot_evaluation_reads_only_captured_bytes_and_external_reads_prevent_cach
     // Mutate disk to a clean state AFTER the snapshot was captured.
     workspace.write("src/domain.rs", "pub struct Clean;\n");
 
+    // 1. Policy bound into EffectiveRule: verified cache hit on identical policy + snapshot,
+    //    and immediate cache invalidation when the domain->infra exception is removed.
     let mut cache = PlanCache::new();
     let mut snapshot_calls = 0usize;
     let (first, _) = cache
         .run_with_snapshot(
             &registry,
             Some(&snapshot),
-            &project,
+            &profile_with_exemption,
             &invocation,
-            |_, snap| {
+            |rule, snap| {
                 snapshot_calls += 1;
-                let (report, evaluation) = evaluate_snapshot(snap, &policy).unwrap();
+                let (report, evaluation) = evaluate_effective_snapshot(rule, snap).unwrap();
+                assert_eq!(report.outcome(), CheckOutcome::Passed);
+                assert!(evaluation.is_verified());
+                evaluation
+            },
+        )
+        .unwrap();
+    assert_eq!(first.outcome(), CheckOutcome::Passed);
+    assert_eq!(snapshot_calls, 1);
+    assert_eq!(cache.cached_outcome(), Some(CheckOutcome::Passed));
+
+    // Identical snapshot + identical bound policy reuses verified outcome without re-running.
+    let (reused, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &profile_with_exemption,
+            &invocation,
+            |rule, snap| {
+                snapshot_calls += 1;
+                evaluate_effective_snapshot(rule, snap).unwrap().1
+            },
+        )
+        .unwrap();
+    assert_eq!(reused.outcome(), CheckOutcome::Passed);
+    assert_eq!(snapshot_calls, 1);
+
+    // Same snapshot with the domain->infra exception removed must invalidate and block.
+    let (after_removal, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &profile_without_exemption,
+            &invocation,
+            |rule, snap| {
+                snapshot_calls += 1;
+                let (report, evaluation) = evaluate_effective_snapshot(rule, snap).unwrap();
+                // Proves it still analyzed the captured violating bytes, ignoring disk mutation.
                 assert_eq!(report.outcome(), CheckOutcome::Violation);
                 assert!(evaluation.is_verified());
                 evaluation
             },
         )
         .unwrap();
-    // Analyzed the captured violating bytes, ignoring the post-snapshot disk edit.
-    assert_eq!(first.outcome(), CheckOutcome::Violation);
-    assert_eq!(snapshot_calls, 1);
+    assert_eq!(after_removal.outcome(), CheckOutcome::Violation);
+    assert_eq!(snapshot_calls, 2);
     assert_eq!(cache.cached_outcome(), Some(CheckOutcome::Violation));
 
-    // Repeat run with identical immutable snapshot reuses the verified outcome without re-running.
-    let (reused, _) = cache
+    // 2. Out-of-band policy not proven in EffectiveRule is returned unverified so PlanCache
+    //    never reuses Passed when the exception is removed on the same snapshot.
+    let mut unbound_cache = PlanCache::new();
+    let mut unbound_calls = 0usize;
+    let (unbound_pass, _) = unbound_cache
         .run_with_snapshot(
             &registry,
             Some(&snapshot),
-            &project,
+            &base_profile,
             &invocation,
-            |_, snap| {
-                snapshot_calls += 1;
-                evaluate_snapshot(snap, &policy).unwrap().1
+            |rule, snap| {
+                unbound_calls += 1;
+                let (report, evaluation) =
+                    evaluate_snapshot(rule, snap, &policy_with_exemption).unwrap();
+                assert_eq!(report.outcome(), CheckOutcome::Passed);
+                assert!(!evaluation.is_verified());
+                evaluation
             },
         )
         .unwrap();
-    assert_eq!(reused.outcome(), CheckOutcome::Violation);
-    assert_eq!(snapshot_calls, 1);
+    assert_eq!(unbound_pass.outcome(), CheckOutcome::Passed);
+    assert_eq!(unbound_cache.cached_outcome(), None);
 
-    // External filesystem read (unverified evaluation) must NOT be cached or reused by PlanCache.
+    let (unbound_violation, _) = unbound_cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &base_profile,
+            &invocation,
+            |rule, snap| {
+                unbound_calls += 1;
+                let (report, evaluation) =
+                    evaluate_snapshot(rule, snap, &policy_without_exemption).unwrap();
+                assert_eq!(report.outcome(), CheckOutcome::Violation);
+                assert!(!evaluation.is_verified());
+                evaluation
+            },
+        )
+        .unwrap();
+    assert_eq!(unbound_violation.outcome(), CheckOutcome::Violation);
+    assert_eq!(unbound_calls, 2);
+    assert_eq!(unbound_cache.cached_outcome(), None);
+
+    // 3. External filesystem read (unverified evaluation) must NOT be cached or reused.
     let mut unverified_cache = PlanCache::new();
     let mut external_calls = 0usize;
-    let (first_ext, _) = unverified_cache
-        .run_with_snapshot(&registry, Some(&snapshot), &project, &invocation, |_, _| {
-            external_calls += 1;
-            let report = check(workspace.path(), &policy);
-            RuleEvaluation::unverified(report.outcome())
-        })
-        .unwrap();
-    assert_eq!(first_ext.outcome(), CheckOutcome::Passed);
-    assert_eq!(external_calls, 1);
-    assert_eq!(unverified_cache.cached_outcome(), None);
-
-    let (second_ext, _) = unverified_cache
-        .run_with_snapshot(&registry, Some(&snapshot), &project, &invocation, |_, _| {
-            external_calls += 1;
-            let report = check(workspace.path(), &policy);
-            RuleEvaluation::unverified(report.outcome())
-        })
-        .unwrap();
-    assert_eq!(second_ext.outcome(), CheckOutcome::Passed);
-    assert_eq!(external_calls, 2);
-    assert_eq!(unverified_cache.cached_outcome(), None);
+    for expected in [1usize, 2usize] {
+        let (ext, _) = unverified_cache
+            .run_with_snapshot(
+                &registry,
+                Some(&snapshot),
+                &profile_without_exemption,
+                &invocation,
+                |_, _| {
+                    external_calls += 1;
+                    let report = check(workspace.path(), &policy_without_exemption);
+                    RuleEvaluation::unverified(report.outcome())
+                },
+            )
+            .unwrap();
+        assert_eq!(ext.outcome(), CheckOutcome::Passed);
+        assert_eq!(external_calls, expected);
+        assert_eq!(unverified_cache.cached_outcome(), None);
+    }
 }

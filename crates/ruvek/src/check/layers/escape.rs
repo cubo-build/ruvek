@@ -220,14 +220,29 @@ pub(super) fn collect_escape_findings(
     let mut scan = EscapeScan {
         depth,
         findings: Vec::new(),
+        includes: Vec::new(),
     };
     scan.visit_file(file);
     scan.findings
 }
 
+pub(super) fn collect_include_paths(file: &File) -> Vec<(proc_macro2::Span, String)> {
+    if is_test_only(&file.attrs) {
+        return Vec::new();
+    }
+    let mut scan = EscapeScan {
+        depth: 0,
+        findings: Vec::new(),
+        includes: Vec::new(),
+    };
+    scan.visit_file(file);
+    scan.includes
+}
+
 struct EscapeScan {
     depth: usize,
     findings: Vec<(proc_macro2::Span, String)>,
+    includes: Vec<(proc_macro2::Span, String)>,
 }
 
 impl EscapeScan {
@@ -297,7 +312,9 @@ impl<'ast> Visit<'ast> for EscapeScan {
                 Err(input.error("expected a single path literal"))
             }
         }) {
-            self.check_literal(&lit.value(), lit.span());
+            let value = lit.value();
+            self.includes.push((lit.span(), value.clone()));
+            self.check_literal(&value, lit.span());
         }
     }
 }

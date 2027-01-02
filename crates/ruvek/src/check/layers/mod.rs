@@ -5,17 +5,18 @@
 //!
 //! # Snapshot Purity and Cache Verification
 //!
-//! When invoked through [`evaluate_snapshot`] or [`check_captured_files`], this rule analyzes
-//! **only** the immutable in-memory bytes captured inside [`CapturedFiles`] and performs no
-//! external filesystem reads (no disk re-reads or symlink probes). Complete outcomes (`Passed` or
-//! `Violation`) produced through [`evaluate_snapshot`] return a verified [`RuleEvaluation`] that
-//! [`super::profiles::PlanCache`] can safely reuse when canonical roots and input digests match.
+//! When invoked through [`evaluate_effective_snapshot`], [`evaluate_snapshot`], or
+//! [`check_captured_files`], this rule analyzes **only** the immutable in-memory bytes captured
+//! inside [`CapturedFiles`] and performs no external filesystem reads (no disk re-reads or symlink
+//! probes).
 //!
-//! Callers that invoke [`check`] or [`check_with_profile`] read from the filesystem (including
-//! symlink boundary checks). Because external filesystem reads are not proven against an immutable
-//! [`RuleSnapshot`], any [`super::profiles::PlanCache`] callback that performs external reads must
-//! return [`RuleEvaluation::unverified`] (or a bare [`super::CheckOutcome`]) so the cache refuses
-//! to reuse unverified outcomes.
+//! Complete outcomes (`Passed` or `Violation`) return a verified [`RuleEvaluation`] eligible for
+//! [`super::profiles::PlanCache`] reuse **only** when the full effective [`LayerPolicy`] (layers,
+//! prefixes, allowed edges, exceptions, and required modules) is bound into the resolved
+//! [`EffectiveRule`] settings tracked by `PlanCache`. If an out-of-band [`LayerPolicy`] is passed
+//! to [`evaluate_snapshot`] without matching the resolved [`EffectiveRule`], or if a caller falls
+//! back to external filesystem reads (such as [`check`] for symlink verification), the evaluation
+//! is marked [`RuleEvaluation::unverified`] so `PlanCache` refuses to reuse stale results.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -27,7 +28,10 @@ mod policy;
 mod tests;
 mod uses;
 
-pub use policy::{LayerException, LayerPolicy, LayerRule};
+pub use policy::{
+    EXCEPTIONS_SETTING_KEY, LAYERS_SETTING_KEY, LayerException, LayerPolicy, LayerRule,
+    REQUIRED_MODULES_SETTING_KEY,
+};
 
 use super::profiles::{
     CapturedFiles, DuplicateRuleError, EffectivePlan, EffectiveRule, InvocationOverrides,
@@ -44,10 +48,17 @@ use graph::ParsedFile;
 /// Stable rule identifier registered with [`RuleRegistry`].
 pub const RULE_ID: &str = "arch-layer-direction";
 
+const LAYER_OPTIONAL_SETTINGS: &[&str] = &[
+    LAYERS_SETTING_KEY,
+    EXCEPTIONS_SETTING_KEY,
+    REQUIRED_MODULES_SETTING_KEY,
+];
+
 /// Admission metadata for [`RULE_ID`].
 ///
-/// The rule defaults to [`RuleState::Off`] until a consumer supplies a [`LayerPolicy`] and
-/// enables it via profile or invocation overrides.
+/// The rule defaults to [`RuleState::Off`] until a consumer supplies a [`LayerPolicy`] (via
+/// `[rules.arch-layer-direction]` settings or the SDK) and enables it via profile or invocation
+/// overrides.
 pub const RULE_DESCRIPTOR: RuleDescriptor = RuleDescriptor::new(
     RULE_ID,
     "Keep Rust module dependencies within declared layer boundaries.",
@@ -59,7 +70,8 @@ pub const RULE_DESCRIPTOR: RuleDescriptor = RuleDescriptor::new(
     },
     RuleState::Off,
     RuleState::Off,
-);
+)
+.with_optional_settings(LAYER_OPTIONAL_SETTINGS);
 
 /// [`RuleModule`] adapter registering [`RULE_DESCRIPTOR`] into a [`RuleRegistry`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,21 +91,56 @@ pub fn register(registry: &mut RuleRegistry) -> Result<(), DuplicateRuleError> {
     registry.register(RULE_DESCRIPTOR)
 }
 
-/// Evaluate [`RULE_ID`] directly over the immutable bytes captured in `snapshot`.
+/// Evaluate [`RULE_ID`] directly over the immutable bytes captured in `snapshot`, deriving the
+/// effective [`LayerPolicy`] from `rule` settings.
+///
+/// Because both the captured bytes (via `snapshot` digest) and the full effective policy (via
+/// `rule` settings in [`super::profiles::PlanCache`]) are proven, complete outcomes (`Passed` or
+/// `Violation`) produce a verified [`RuleEvaluation`] eligible for cache reuse. Invalid or missing
+/// policy settings and `Incomplete` outcomes are never cached.
+#[must_use]
+pub fn evaluate_effective_snapshot(
+    rule: &EffectiveRule,
+    snapshot: &RuleSnapshot<'_>,
+) -> Option<(CheckReport, RuleEvaluation)> {
+    let policy = match LayerPolicy::from_effective_rule(rule) {
+        Ok(policy) => policy,
+        Err(error) => {
+            let mut report = CheckReport::for_rule(RULE_ID);
+            report.record_for_rule(
+                RULE_ID,
+                Path::new("."),
+                None,
+                Some(CheckErrorKind::Discovery),
+                error,
+            );
+            let outcome = report.outcome();
+            return Some((report, RuleEvaluation::unverified(outcome)));
+        }
+    };
+    evaluate_snapshot(rule, snapshot, &policy)
+}
+
+/// Evaluate [`RULE_ID`] directly over the immutable bytes captured in `snapshot` using `policy`.
 ///
 /// Analysis reads only the captured bytes inside [`CapturedFiles`] via [`check_captured_files`]
 /// and never touches the filesystem. Returns `None` if `snapshot` is not bound to [`RULE_ID`] or
 /// does not contain a captured file set.
 ///
 /// Complete outcomes (`Passed` or `Violation`) produce a verified [`RuleEvaluation`] eligible for
-/// [`super::profiles::PlanCache`] reuse; `Incomplete` outcomes are never cached. Callers that
-/// fall back to disk reads (such as [`check`]) must wrap the outcome in
-/// [`RuleEvaluation::unverified`] so unverified results are never reused from cache.
+/// [`super::profiles::PlanCache`] reuse **only** when `policy` matches the effective policy bound
+/// into `rule` (via [`LayerPolicy::from_effective_rule`]). If `policy` was supplied out-of-band
+/// without matching `rule`, the evaluation is returned as [`RuleEvaluation::unverified`] so
+/// `PlanCache` refuses to reuse stale outcomes when policy settings (such as exceptions) change.
 #[must_use]
 pub fn evaluate_snapshot(
+    rule: &EffectiveRule,
     snapshot: &RuleSnapshot<'_>,
     policy: &LayerPolicy,
 ) -> Option<(CheckReport, RuleEvaluation)> {
+    let policy_bound_to_rule = LayerPolicy::from_effective_rule(rule)
+        .ok()
+        .is_some_and(|bound| &bound == policy);
     let mut captured_report = None;
     let evaluation = snapshot.evaluate_files(|files| {
         let report = check_captured_files(files, policy);
@@ -102,6 +149,11 @@ pub fn evaluate_snapshot(
         outcome
     })?;
     let report = captured_report?;
+    let evaluation = if policy_bound_to_rule {
+        evaluation
+    } else {
+        RuleEvaluation::unverified(evaluation.outcome())
+    };
     Some((report, evaluation))
 }
 
@@ -111,7 +163,7 @@ pub fn evaluate_snapshot(
 /// Non-UTF-8 `.rs` files are reported as [`CheckErrorKind::Read`] (`Incomplete`).
 #[must_use]
 pub fn check_captured_files(files: &CapturedFiles, policy: &LayerPolicy) -> CheckReport {
-    let mut report = CheckReport::new();
+    let mut report = CheckReport::for_rule(RULE_ID);
     if let Err(error) = policy.validate() {
         report.record_for_rule(
             RULE_ID,
@@ -190,6 +242,10 @@ pub fn check_captured_files(files: &CapturedFiles, policy: &LayerPolicy) -> Chec
 /// Resolve the profile against `registry` before source discovery and execute only blocking rules
 /// in a single source discovery and parse pass via the shared discovery engine.
 ///
+/// When `policy` is `None` and [`RULE_ID`] is blocking, the effective [`LayerPolicy`] is derived
+/// from the resolved rule settings on `plan`. If the layer policy is missing or invalid, returns
+/// an `Incomplete` report immediately without discovering or reading any source files.
+///
 /// When no supported rule is blocking, returns `Ok((plan, None))` without discovering or reading
 /// any files.
 ///
@@ -206,18 +262,17 @@ pub fn check_with_profile(
     let run_assertions = plan
         .rule(TEST_CONDITIONAL_ASSERTION_ID)
         .is_some_and(EffectiveRule::is_blocking);
-    let run_layers = plan.rule(RULE_ID).is_some_and(EffectiveRule::is_blocking);
-    if !run_assertions && !run_layers {
+    let layer_rule = plan.rule(RULE_ID).filter(|rule| rule.is_blocking());
+    if !run_assertions && layer_rule.is_none() {
         return Ok((plan, None));
     }
 
-    let root: PathBuf = root.components().collect();
-    let mut report = CheckReport::new();
-    let valid_policy = if run_layers {
+    let resolved_policy = if let Some(rule) = layer_rule {
         match policy {
-            Some(policy) => match policy.validate() {
-                Ok(()) => Some(policy),
+            Some(explicit) => match explicit.validate() {
+                Ok(()) => Some(explicit.clone()),
                 Err(error) => {
+                    let mut report = CheckReport::for_rule(RULE_ID);
                     report.record_for_rule(
                         RULE_ID,
                         Path::new("."),
@@ -225,51 +280,98 @@ pub fn check_with_profile(
                         Some(CheckErrorKind::Discovery),
                         error,
                     );
-                    None
+                    return Ok((plan, Some(report)));
                 }
             },
-            None => {
-                report.record_for_rule(
-                    RULE_ID,
-                    Path::new("."),
-                    None,
-                    Some(CheckErrorKind::Discovery),
-                    format!("layer policy is required when `{RULE_ID}` is blocking"),
-                );
-                None
-            }
+            None => match LayerPolicy::from_effective_rule(rule) {
+                Ok(parsed) => Some(parsed),
+                Err(error) => {
+                    let mut report = CheckReport::for_rule(RULE_ID);
+                    report.record_for_rule(
+                        RULE_ID,
+                        Path::new("."),
+                        None,
+                        Some(CheckErrorKind::Discovery),
+                        error,
+                    );
+                    return Ok((plan, Some(report)));
+                }
+            },
         }
     } else {
         None
     };
 
-    let discovery = sources::discover_single_root(&root, &mut report);
-    let error_rule = if run_assertions {
+    let report = run_single_pass(root, run_assertions, resolved_policy.as_ref());
+    Ok((plan, Some(report)))
+}
+
+pub(in crate::check) fn run_single_pass(
+    root: &Path,
+    run_assertions: bool,
+    layer_policy: Option<&LayerPolicy>,
+) -> CheckReport {
+    let root: PathBuf = root.components().collect();
+    let summary_rule = if run_assertions {
         TEST_CONDITIONAL_ASSERTION_ID
     } else {
         RULE_ID
     };
+    let mut report = CheckReport::for_rule(summary_rule);
+    let discovery = sources::discover_single_root(&root, &mut report);
     let parsed = parse_discovered_files(
         discovery.files,
         &mut report,
-        error_rule,
+        summary_rule,
         run_assertions,
-        valid_policy.is_some(),
+        layer_policy.is_some(),
         |path| fs::read_to_string(path),
         syn::parse_file,
     );
-    if let Some(policy) = valid_policy {
+    if let Some(policy) = layer_policy {
         graph::analyze(Some(&root), &parsed, policy, &mut report);
     }
     report.sort_diagnostics();
-    Ok((plan, Some(report)))
+    report
+}
+
+pub(in crate::check) fn run_roots_single_pass(
+    roots: &[PathBuf],
+    run_assertions: bool,
+    layer_policy: Option<&LayerPolicy>,
+) -> CheckReport {
+    let roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| root.components().collect())
+        .collect();
+    let summary_rule = if run_assertions {
+        TEST_CONDITIONAL_ASSERTION_ID
+    } else {
+        RULE_ID
+    };
+    let mut report = CheckReport::for_rule(summary_rule);
+    let discovery = sources::discover_roots(&roots, &mut report);
+    let parsed = parse_discovered_files(
+        discovery.files,
+        &mut report,
+        summary_rule,
+        run_assertions,
+        layer_policy.is_some(),
+        |path| fs::read_to_string(path),
+        syn::parse_file,
+    );
+    if let Some(policy) = layer_policy {
+        let single_root = (roots.len() == 1).then(|| roots[0].as_path());
+        graph::analyze(single_root, &parsed, policy, &mut report);
+    }
+    report.sort_diagnostics();
+    report
 }
 
 /// Scan a directory against a consumer-supplied layer policy using the shared discovery engine.
 #[must_use]
 pub fn check(root: &Path, policy: &LayerPolicy) -> CheckReport {
-    let root: PathBuf = root.components().collect();
-    let mut report = CheckReport::new();
+    let mut report = CheckReport::for_rule(RULE_ID);
     if let Err(error) = policy.validate() {
         report.record_for_rule(
             RULE_ID,
@@ -281,25 +383,13 @@ pub fn check(root: &Path, policy: &LayerPolicy) -> CheckReport {
         return report;
     }
 
-    let discovery = sources::discover_single_root(&root, &mut report);
-    let parsed = parse_discovered_files(
-        discovery.files,
-        &mut report,
-        RULE_ID,
-        false,
-        true,
-        |path| fs::read_to_string(path),
-        syn::parse_file,
-    );
-    graph::analyze(Some(&root), &parsed, policy, &mut report);
-    report.sort_diagnostics();
-    report
+    run_single_pass(root, false, Some(policy))
 }
 
 /// Analyze pre-loaded relative Rust sources against a consumer-supplied layer policy.
 #[must_use]
 pub fn check_sources(sources: &[(PathBuf, String)], policy: &LayerPolicy) -> CheckReport {
-    let mut report = CheckReport::new();
+    let mut report = CheckReport::for_rule(RULE_ID);
     if let Err(error) = policy.validate() {
         report.record_for_rule(
             RULE_ID,

@@ -3,6 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::RULE_ID;
+use crate::check::profiles::{EffectiveRule, ProjectProfile};
+
+/// Setting key for declared layers (`name=prefix1,prefix2->allowed1,allowed2;...`).
+pub const LAYERS_SETTING_KEY: &str = "layers";
+/// Setting key for exact scoped exceptions (`from_module->to_module:reason;...`).
+pub const EXCEPTIONS_SETTING_KEY: &str = "exceptions";
+/// Setting key for required local modules (`module1,module2`).
+pub const REQUIRED_MODULES_SETTING_KEY: &str = "required_modules";
+
 /// Consumer-supplied layer rules and exact scoped exceptions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayerPolicy {
@@ -119,6 +129,172 @@ impl LayerPolicy {
     /// Local modules required to be present for a complete scan.
     pub fn required_modules(&self) -> &BTreeSet<String> {
         &self.required_modules
+    }
+
+    /// Encode this policy into canonical `(key, value)` rule settings for [`ProjectProfile`] or
+    /// `ruvek.toml` `[rules.arch-layer-direction]`.
+    #[must_use]
+    pub fn to_rule_settings(&self) -> Vec<(&'static str, String)> {
+        let mut settings = Vec::new();
+        if !self.layers.is_empty() {
+            let layers = self
+                .layers
+                .iter()
+                .map(|(name, rule)| {
+                    let prefixes = rule.prefixes.join(",");
+                    if rule.allowed.is_empty() {
+                        format!("{name}={prefixes}")
+                    } else {
+                        let allowed: Vec<&str> = rule.allowed.iter().map(String::as_str).collect();
+                        format!("{name}={prefixes}->{}", allowed.join(","))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            settings.push((LAYERS_SETTING_KEY, layers));
+        }
+        if !self.exceptions.is_empty() {
+            let exceptions = self
+                .exceptions
+                .iter()
+                .map(|exc| {
+                    if exc.reason.is_empty() {
+                        format!("{}->{}", exc.from_module, exc.to_module)
+                    } else {
+                        format!("{}->{}|{}", exc.from_module, exc.to_module, exc.reason)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            settings.push((EXCEPTIONS_SETTING_KEY, exceptions));
+        }
+        if !self.required_modules.is_empty() {
+            let required = self
+                .required_modules
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            settings.push((REQUIRED_MODULES_SETTING_KEY, required));
+        }
+        settings
+    }
+
+    /// Apply this policy's canonical settings onto `profile` for [`RULE_ID`].
+    #[must_use]
+    pub fn apply_to_profile(&self, mut profile: ProjectProfile) -> ProjectProfile {
+        for (key, value) in self.to_rule_settings() {
+            profile = profile.with_setting(RULE_ID, key, value);
+        }
+        profile
+    }
+
+    /// Build a validated [`LayerPolicy`] from the resolved settings on `rule`.
+    ///
+    /// Supported setting keys under `[rules.arch-layer-direction]`:
+    /// - `layers` (required): semicolon-separated `layer=prefix1,prefix2->allowed1,allowed2`
+    /// - `exceptions` (optional): semicolon-separated `from_module->to_module[:reason]`
+    /// - `required_modules` (optional): comma- or semicolon-separated module paths
+    ///
+    /// # Errors
+    /// Returns a human-readable error if `layers` is missing, any setting key is unknown,
+    /// any entry is malformed, or the resulting policy fails validation.
+    pub fn from_effective_rule(rule: &EffectiveRule) -> Result<Self, String> {
+        for key in rule.settings().keys() {
+            if !matches!(
+                key.as_str(),
+                LAYERS_SETTING_KEY | EXCEPTIONS_SETTING_KEY | REQUIRED_MODULES_SETTING_KEY
+            ) {
+                return Err(format!("unknown setting `{key}` for `{}`", rule.id()));
+            }
+        }
+        let Some(layers_setting) = rule.setting(LAYERS_SETTING_KEY) else {
+            return Err(format!(
+                "layer policy is required when `{RULE_ID}` is blocking (configure `{LAYERS_SETTING_KEY}` under `[rules.{RULE_ID}]`)"
+            ));
+        };
+        let mut policy = Self::new();
+        let raw_layers = layers_setting.value().trim();
+        if raw_layers.is_empty() {
+            return Err(format!(
+                "`{LAYERS_SETTING_KEY}` setting for `{RULE_ID}` must not be empty"
+            ));
+        }
+        for entry in raw_layers.split(';') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((raw_name, rhs)) = entry.split_once('=') else {
+                return Err(format!(
+                    "invalid layer entry `{entry}`: expected `name=prefixes[->allowed]`"
+                ));
+            };
+            let name = raw_name.trim();
+            if name.is_empty() {
+                return Err(format!("layer name must not be empty in `{entry}`"));
+            }
+            let (raw_prefixes, raw_allowed) = match rhs.split_once("->") {
+                Some((prefixes, allowed)) => (prefixes, Some(allowed)),
+                None => (rhs, None),
+            };
+            let prefixes: Vec<String> = raw_prefixes
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if prefixes.is_empty() {
+                return Err(format!(
+                    "layer `{name}` must declare at least one module prefix"
+                ));
+            }
+            let allowed: Vec<String> = raw_allowed
+                .into_iter()
+                .flat_map(|list| list.split(','))
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            policy = policy.with_layer(name, prefixes, allowed);
+        }
+
+        if let Some(exceptions_setting) = rule.setting(EXCEPTIONS_SETTING_KEY) {
+            for entry in exceptions_setting.value().split(';') {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let Some((raw_from, rhs)) = entry.split_once("->") else {
+                    return Err(format!(
+                        "invalid exception entry `{entry}`: expected `from_module->to_module[|reason]`"
+                    ));
+                };
+                let (raw_to, reason) = match rhs.split_once('|') {
+                    Some((to, reason)) => (to.trim(), reason.trim()),
+                    None => (rhs.trim(), ""),
+                };
+                let from = raw_from.trim();
+                if from.is_empty() || raw_to.is_empty() {
+                    return Err(format!(
+                        "invalid exception entry `{entry}`: source and target modules must not be empty"
+                    ));
+                }
+                policy = policy.with_exception(from, raw_to, reason);
+            }
+        }
+
+        if let Some(required_setting) = rule.setting(REQUIRED_MODULES_SETTING_KEY) {
+            for entry in required_setting.value().split([',', ';']) {
+                let entry = entry.trim();
+                if !entry.is_empty() {
+                    policy = policy.with_required_module(entry);
+                }
+            }
+        }
+
+        policy.validate()?;
+        Ok(policy)
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {

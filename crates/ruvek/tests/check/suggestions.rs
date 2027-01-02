@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use ruvek::check::suggestions::ScopedCargoRunner;
 use ruvek::check::suggestions::{
     Selection, SourceSnapshot, SuggestionError, SuggestionOrigin, ValidationPolicy, apply_selected,
@@ -22,7 +22,7 @@ pub fn compute() -> i32 {
 }
 ";
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 const EXPECTED_FIXED_SOURCE: &str = "\
 pub fn compute() -> i32 {
     let counter = 41;
@@ -108,7 +108,7 @@ impl CommandRunner for InterruptingRunner {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn assert_clean_cargo_check(
     root: &Path,
     target_dir: &Path,
@@ -208,7 +208,7 @@ fn control_captures_real_unused_mut_previews_validates_and_removes_diagnostic() 
         &Selection::exact(candidate.id().clone()),
         &policy,
     );
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     {
         let outcome = result.unwrap();
         assert_eq!(outcome.path(), Path::new("src/lib.rs"));
@@ -234,7 +234,7 @@ fn control_captures_real_unused_mut_previews_validates_and_removes_diagnostic() 
         );
         assert!(second_catalog.rejected().is_empty());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
         assert_eq!(fixture.read_lib(), UNUSED_MUT_SOURCE);
@@ -302,7 +302,7 @@ fn negative_cases_refuse_edits_preserve_source_and_post_failure_control_passes()
         &Selection::exact(control_id),
         &policy,
     );
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     {
         control_result.unwrap();
         assert_eq!(fixture.read_lib(), EXPECTED_FIXED_SOURCE);
@@ -316,7 +316,7 @@ fn negative_cases_refuse_edits_preserve_source_and_post_failure_control_passes()
         let post_check = capture(&fixture.root, &policy).unwrap();
         assert!(post_check.candidates().is_empty());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         assert!(matches!(
             control_result.unwrap_err(),
@@ -369,7 +369,7 @@ fn regression_interrupt_validation_and_retry_after_apply_preserves_exact_bytes()
         &Selection::exact(id.clone()),
         &policy,
     );
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     {
         let outcome = apply_result.unwrap();
         let bytes_after_first_apply = fs::read(fixture.root.join("src/lib.rs")).unwrap();
@@ -389,7 +389,7 @@ fn regression_interrupt_validation_and_retry_after_apply_preserves_exact_bytes()
             "retry after apply must preserve exact bytes with no duplicate replacement"
         );
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         assert!(matches!(
             apply_result.unwrap_err(),
@@ -444,7 +444,7 @@ fn refuses_when_lib_path_switches_to_another_file_in_same_package_and_recovers()
     )
     .unwrap();
     let recovered = apply_selected(&fixture.root, &catalog, &Selection::exact(id), &policy);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     {
         let outcome = recovered.unwrap();
         assert_eq!(fixture.read_lib(), EXPECTED_FIXED_SOURCE);
@@ -460,7 +460,7 @@ fn refuses_when_lib_path_switches_to_another_file_in_same_package_and_recovers()
             "unused_mut",
         );
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = diff_preview;
         assert!(matches!(recovered.unwrap_err(), SuggestionError::Io { .. }));

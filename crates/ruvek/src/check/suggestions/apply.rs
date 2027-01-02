@@ -5,8 +5,11 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+use std::io::Write;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -300,60 +303,94 @@ fn push_diff_line(buf: &mut String, marker: char, line: &str) {
     }
 }
 
+/// Policy for proving exclusive inode ownership before any `unlink` (`fs::remove_file`).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ExclusivityMode {
+    /// Production mode: requires an active OS kernel write lease (`fcntl(F_SETLEASE, F_WRLCK)`).
+    KernelLease,
+    /// Deterministic unit-test mode for exercising post-probe swap and unlink windows across Unix.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    Simulated {
+        allow_probe: bool,
+        allow_displaced_unlink: bool,
+        allow_guard_unlink: bool,
+    },
+}
+
 /// Guard for our owned sibling temporary file.
 ///
-/// Only unlinks `path` on [`Drop`] when `armed` is `true` and `path` is still a regular
-/// non-symlink file matching both `owned` fingerprint and SHA-256 digest, so divergent or
-/// concurrent content (including same-inode truncation edits) is never deleted.
-struct TempFileGuard {
+/// Never unlinks `path` on [`Drop`] when `owned` is `None` (before initial ownership is bound),
+/// when disarmed, or when exclusive kernel-lease ownership and matching `(FileFingerprint, SHA-256)`
+/// cannot be proven.
+#[cfg(any(target_os = "linux", test))]
+pub(super) struct TempFileGuard {
     path: PathBuf,
     owned: Option<(FileFingerprint, [u8; 32])>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    exclusivity: ExclusivityMode,
     armed: bool,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf, exclusivity: ExclusivityMode) -> Self {
         Self {
             path,
             owned: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            exclusivity,
             armed: true,
         }
     }
 
-    fn bind_owned(&mut self, fp: FileFingerprint, sha256: [u8; 32]) {
+    pub(super) fn bind_owned(&mut self, fp: FileFingerprint, sha256: [u8; 32]) {
         self.owned = Some((fp, sha256));
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// Attempt to remove `self.path` only if `self.owned` is bound and exclusive ownership plus
+    /// matching `(FileFingerprint, SHA-256)` are proven; always disarms `Drop` afterwards.
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+    fn try_cleanup_owned(&mut self) -> bool {
+        if !self.armed {
+            return false;
+        }
+        self.armed = false;
+        let Some((expected_fp, expected_sha256)) = self.owned else {
+            return false;
+        };
+        remove_path_if_proven_exclusively_owned(
+            &self.path,
+            expected_fp,
+            &expected_sha256,
+            self.exclusivity,
+        )
+    }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !self.armed {
             return;
         }
-        if let Some((expected_fp, expected_sha256)) = self.owned
-            && !path_matches_fingerprint_and_digest(
-                &self.path,
-                &self.path,
-                expected_fp,
-                &expected_sha256,
-            )
-        {
+        let Some((expected_fp, expected_sha256)) = self.owned else {
             return;
-        }
-        let _ = fs::remove_file(&self.path);
+        };
+        let _ = remove_path_if_proven_exclusively_owned(
+            &self.path,
+            expected_fp,
+            &expected_sha256,
+            self.exclusivity,
+        );
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileFingerprint {
+pub(super) struct FileFingerprint {
     len: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -362,7 +399,7 @@ struct FileFingerprint {
     ino: u64,
 }
 
-fn fingerprint_from_metadata(
+pub(super) fn fingerprint_from_metadata(
     meta: &fs::Metadata,
     rel_path: &Path,
 ) -> Result<FileFingerprint, SuggestionError> {
@@ -470,8 +507,8 @@ fn read_and_verify_digest(
 }
 
 /// Atomically exchange two paths in the same directory so the displaced target inode
-/// can be verified post-commit and rolled back if a concurrent rename occurred.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// can be verified post-commit and rolled back if a concurrent modification occurred.
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 pub(super) fn atomic_exchange_paths(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::{CString, c_char, c_int};
     use std::os::unix::ffi::OsStrExt;
@@ -523,6 +560,126 @@ pub(super) fn atomic_exchange_paths(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Active kernel write lease (`fcntl(F_SETLEASE, F_WRLCK)`) proving that `file` is the sole open
+/// file description on its inode and blocking concurrent `open`/`truncate` until [`Drop`].
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+struct KernelWriteLease<'a> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    ))]
+    fd: std::os::fd::RawFd,
+    _marker: std::marker::PhantomData<&'a File>,
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+impl Drop for KernelWriteLease<'_> {
+    fn drop(&mut self) {
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        ))]
+        {
+            use std::ffi::c_int;
+            const F_SETLEASE: c_int = 1024;
+            const F_UNLCK: c_int = 2;
+            unsafe extern "C" {
+                fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            }
+            // SAFETY: `self.fd` remains open for `'a` (`PhantomData<&'a File>`).
+            let _ = unsafe { fcntl(self.fd, F_SETLEASE, F_UNLCK) };
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn acquire_kernel_write_lease(file: &File) -> io::Result<KernelWriteLease<'_>> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    ))]
+    {
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+        const F_SETLEASE: c_int = 1024;
+        const F_WRLCK: c_int = 1;
+        unsafe extern "C" {
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        }
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open descriptor borrowed from `file`.
+        let rc = unsafe { fcntl(fd, F_SETLEASE, F_WRLCK) };
+        if rc == 0 {
+            Ok(KernelWriteLease {
+                fd,
+                _marker: std::marker::PhantomData,
+            })
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    {
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+        const F_SETLEASE: c_int = 106;
+        const F_UNLCK: c_int = 2;
+        const F_WRLCK: c_int = 3;
+        unsafe extern "C" {
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        }
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open descriptor borrowed from `file`.
+        let rc = unsafe { fcntl(fd, F_SETLEASE, F_WRLCK) };
+        if rc == 0 {
+            let _ = unsafe { fcntl(fd, F_SETLEASE, F_UNLCK) };
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Darwin VFS lease semantics do not prove exclusive open-descriptor ownership",
+            ))
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        ))
+    ))]
+    {
+        let _ = file;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kernel write lease constants are not verified on this Linux architecture",
+        ))
+    }
+}
+
 pub(super) struct SwapTarget<'a> {
     pub(super) target_abs: &'a Path,
     pub(super) rel_path: &'a Path,
@@ -536,25 +693,34 @@ pub(super) struct SwapHooks<AfterSync, BeforeCommit, BeforeRollback> {
     pub(super) before_rollback: BeforeRollback,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) struct CommitExchangeHooks<AfterCommitSwap, BeforeRollback, BeforeRollbackSwap> {
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+pub(super) struct PrepareSwapHooks<BeforeBind, AfterSync, BeforeCommit> {
+    pub(super) before_temp_bind: BeforeBind,
+    pub(super) after_temp_sync: AfterSync,
+    pub(super) before_commit: BeforeCommit,
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+pub(super) struct CommitExchangeHooks<
+    AfterCommitSwap,
+    AfterInstalledCheck,
+    BeforeRollback,
+    BeforeRollbackSwap,
+> {
     pub(super) after_commit_swap: AfterCommitSwap,
+    pub(super) after_installed_check: AfterInstalledCheck,
     pub(super) before_rollback: BeforeRollback,
     pub(super) before_rollback_swap: BeforeRollbackSwap,
 }
 
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 struct PreparedSwap {
-    _locked_target: File,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    locked_target: File,
     initial_fp: FileFingerprint,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     tmp_path: PathBuf,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     proposed_fp: FileFingerprint,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    exclusivity: ExclusivityMode,
     guard: TempFileGuard,
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    _guard: TempFileGuard,
 }
 
 pub(super) fn refuse_unsupported_atomic_exchange(
@@ -563,10 +729,10 @@ pub(super) fn refuse_unsupported_atomic_exchange(
 ) -> SuggestionError {
     let message = match cause {
         Some(error) => format!(
-            "refusing atomic swap on filesystem or platform without verified atomic exchange support: {error}"
+            "refusing atomic swap on filesystem or platform without verified atomic exchange support and exclusive kernel file lease: {error}"
         ),
         None => {
-            "refusing atomic swap on platform without verified atomic exchange support".to_owned()
+            "refusing atomic swap on platform without verified atomic exchange support and exclusive kernel file lease".to_owned()
         }
     };
     SuggestionError::Io {
@@ -575,10 +741,47 @@ pub(super) fn refuse_unsupported_atomic_exchange(
     }
 }
 
+fn lock_and_verify_initial_target(
+    target: &SwapTarget<'_>,
+) -> Result<(File, FileFingerprint, fs::Permissions), SuggestionError> {
+    if target.target_abs.parent().is_none() {
+        return Err(SuggestionError::Io {
+            path: Some(target.rel_path.to_path_buf()),
+            message: "target file has no parent directory".to_owned(),
+        });
+    }
+
+    // Open and acquire a non-blocking exclusive lock on the live target file;
+    // refuse immediately if another cooperative writer holds the lock.
+    let mut locked_target = open_regular_no_follow(target.target_abs, target.rel_path)?;
+    if let Err(error) = locked_target.try_lock() {
+        return Err(SuggestionError::Io {
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!("refusing swap because target file is busy or lock failed: {error}"),
+        });
+    }
+
+    let initial_meta = locked_target
+        .metadata()
+        .map_err(|error| SuggestionError::Io {
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!("could not read locked target metadata: {error}"),
+        })?;
+    let initial_fp = fingerprint_from_metadata(&initial_meta, target.rel_path)?;
+    let permissions = initial_meta.permissions();
+    read_and_verify_digest(
+        &mut locked_target,
+        target.rel_path,
+        target.expected_sha256,
+        target.proposed_sha256,
+    )?;
+    Ok((locked_target, initial_fp, permissions))
+}
+
 /// Atomically replace `target_abs` with `new_bytes` only if the authorized file remains
-/// locked, regular, and byte-identical to `expected_sha256` through commit, preserving
-/// concurrent edits and atomic renames (failing closed on platforms without verified
-/// atomic exchange support).
+/// locked, regular, byte-identical to `expected_sha256`, and provably free of concurrent open
+/// descriptors through commit and cleanup (failing closed on platforms or filesystems without
+/// both verified atomic exchange and kernel write leases).
 pub(super) fn atomic_replace_if_unchanged(
     target_abs: &Path,
     rel_path: &Path,
@@ -610,7 +813,7 @@ where
     B: FnOnce(),
     C: FnOnce(),
 {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     {
         let SwapHooks {
             after_temp_sync,
@@ -620,10 +823,15 @@ where
         atomic_replace_with_exchange(
             target,
             new_bytes,
-            after_temp_sync,
-            before_commit,
+            ExclusivityMode::KernelLease,
+            PrepareSwapHooks {
+                before_temp_bind: |_| {},
+                after_temp_sync,
+                before_commit,
+            },
             CommitExchangeHooks {
                 after_commit_swap: || {},
+                after_installed_check: || {},
                 before_rollback,
                 before_rollback_swap: || {},
             },
@@ -631,47 +839,104 @@ where
         )
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "linux"))]
     {
         let SwapHooks {
             after_temp_sync,
             before_commit,
             before_rollback,
         } = hooks;
-        let prepared = prepare_locked_swap(target, new_bytes, after_temp_sync, before_commit)?;
-        let _ = (prepared, before_rollback);
+        let _ = (new_bytes, after_temp_sync, before_commit, before_rollback);
+        let _locked = lock_and_verify_initial_target(target)?;
         Err(refuse_unsupported_atomic_exchange(target.rel_path, None))
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn atomic_replace_with_exchange<A, B, C, D, F, E>(
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+pub(super) fn atomic_replace_with_exchange<B0, A, B, C, I, D, F, E>(
     target: &SwapTarget<'_>,
     new_bytes: &[u8],
-    after_temp_sync: A,
-    before_commit: B,
-    commit_hooks: CommitExchangeHooks<C, D, F>,
+    exclusivity: ExclusivityMode,
+    prepare_hooks: PrepareSwapHooks<B0, A, B>,
+    commit_hooks: CommitExchangeHooks<C, I, D, F>,
     exchange: E,
 ) -> Result<(), SuggestionError>
 where
+    B0: FnOnce(&Path),
     A: FnOnce(),
     B: FnOnce(),
     C: FnOnce(),
+    I: FnOnce(),
     D: FnOnce(),
     F: FnOnce(),
     E: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    let prepared = prepare_locked_swap(target, new_bytes, after_temp_sync, before_commit)?;
+    let prepared = prepare_locked_swap(target, new_bytes, exclusivity, prepare_hooks)?;
     prepared.commit_with_exchange(target, commit_hooks, exchange)
 }
 
-fn prepare_locked_swap(
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn probe_exclusivity_before_temp(
+    locked_target: &File,
+    rel_path: &Path,
+    exclusivity: ExclusivityMode,
+) -> Result<(), SuggestionError> {
+    match exclusivity {
+        ExclusivityMode::KernelLease => match acquire_kernel_write_lease(locked_target) {
+            Ok(lease) => {
+                drop(lease);
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(SuggestionError::Io {
+                path: Some(rel_path.to_path_buf()),
+                message: format!(
+                    "refusing swap because target file has concurrent open descriptors (kernel write lease busy: {error})"
+                ),
+            }),
+            Err(error) => Err(refuse_unsupported_atomic_exchange(rel_path, Some(&error))),
+        },
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        ExclusivityMode::Simulated { allow_probe, .. } => {
+            if allow_probe {
+                Ok(())
+            } else {
+                Err(refuse_unsupported_atomic_exchange(rel_path, None))
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn cleanup_or_report_preserved(
+    guard: &mut TempFileGuard,
+    error: SuggestionError,
+) -> SuggestionError {
+    if guard.try_cleanup_owned() {
+        error
+    } else {
+        attach_preserved_path(error, &guard.path)
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn prepare_locked_swap<B0, A, B>(
     target: &SwapTarget<'_>,
     new_bytes: &[u8],
-    after_temp_sync_hook: impl FnOnce(),
-    before_commit_hook: impl FnOnce(),
-) -> Result<PreparedSwap, SuggestionError> {
+    exclusivity: ExclusivityMode,
+    prepare_hooks: PrepareSwapHooks<B0, A, B>,
+) -> Result<PreparedSwap, SuggestionError>
+where
+    B0: FnOnce(&Path),
+    A: FnOnce(),
+    B: FnOnce(),
+{
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    let PrepareSwapHooks {
+        before_temp_bind,
+        after_temp_sync,
+        before_commit,
+    } = prepare_hooks;
 
     let parent = target
         .target_abs
@@ -681,30 +946,11 @@ fn prepare_locked_swap(
             message: "target file has no parent directory".to_owned(),
         })?;
 
-    // Open and acquire a non-blocking exclusive lock on the live target file;
-    // refuse immediately if another writer holds the lock.
-    let mut locked_target = open_regular_no_follow(target.target_abs, target.rel_path)?;
-    if let Err(error) = locked_target.try_lock() {
-        return Err(SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!("refusing swap because target file is busy or lock failed: {error}"),
-        });
-    }
+    let (mut locked_target, initial_fp, permissions) = lock_and_verify_initial_target(target)?;
 
-    let initial_meta = locked_target
-        .metadata()
-        .map_err(|error| SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!("could not read locked target metadata: {error}"),
-        })?;
-    let initial_fp = fingerprint_from_metadata(&initial_meta, target.rel_path)?;
-    let permissions = initial_meta.permissions();
-    read_and_verify_digest(
-        &mut locked_target,
-        target.rel_path,
-        target.expected_sha256,
-        target.proposed_sha256,
-    )?;
+    // Refuse before creating any sibling `.tmp` file if the platform/filesystem cannot prove
+    // kernel-level exclusive open-descriptor ownership or if another open descriptor already exists.
+    probe_exclusivity_before_temp(&locked_target, target.rel_path, exclusivity)?;
 
     let (mut tmp_file, tmp_path) = loop {
         let candidate = parent.join(format!(
@@ -721,7 +967,6 @@ fn prepare_locked_swap(
             const O_NOFOLLOW: i32 = 0x0100;
             #[cfg(target_os = "linux")]
             const O_NOFOLLOW: i32 = 0x20000;
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             tmp_opts.custom_flags(O_NOFOLLOW);
         }
         match tmp_opts.open(&candidate) {
@@ -736,88 +981,163 @@ fn prepare_locked_swap(
         }
     };
 
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-    tmp_file
+    // Until `bind_owned` succeeds, `guard.owned` is `None` and `Drop` will never unlink `tmp_path`.
+    let mut guard = TempFileGuard::new(tmp_path.clone(), exclusivity);
+    if let Err(error) = tmp_file
         .write_all(new_bytes)
         .and_then(|()| tmp_file.set_permissions(permissions))
         .and_then(|()| tmp_file.sync_all())
-        .map_err(|error| SuggestionError::Io {
-            path: Some(tmp_path.clone()),
-            message: format!("could not write temporary swap file: {error}"),
-        })?;
-
-    // Verify synced temporary file bytes and on-disk fingerprint before binding ownership.
-    tmp_file
-        .seek(SeekFrom::Start(0))
-        .map_err(|error| SuggestionError::Io {
-            path: Some(tmp_path.clone()),
-            message: format!("could not seek temporary swap file for verification: {error}"),
-        })?;
-    let mut synced_bytes = Vec::with_capacity(new_bytes.len());
-    tmp_file
-        .read_to_end(&mut synced_bytes)
-        .map_err(|error| SuggestionError::Io {
-            path: Some(tmp_path.clone()),
-            message: format!("could not read back temporary swap file: {error}"),
-        })?;
-    if sha256::digest(&synced_bytes) != *target.proposed_sha256 {
+    {
+        guard.disarm();
         return Err(SuggestionError::Io {
-            path: Some(tmp_path.clone()),
-            message: "temporary swap file digest mismatch after sync".to_owned(),
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!(
+                "could not write temporary swap file ({error}); recoverable file preserved at {}",
+                tmp_path.display()
+            ),
         });
     }
 
-    let proposed_meta = tmp_file.metadata().map_err(|error| SuggestionError::Io {
-        path: Some(tmp_path.clone()),
-        message: format!("could not inspect temporary swap file: {error}"),
-    })?;
-    let proposed_lstat = fs::symlink_metadata(&tmp_path).map_err(|error| SuggestionError::Io {
-        path: Some(tmp_path.clone()),
-        message: format!("could not inspect temporary swap path on disk: {error}"),
-    })?;
-    let proposed_fp = fingerprint_from_metadata(&proposed_meta, &tmp_path)?;
+    before_temp_bind(&tmp_path);
+
+    // Verify synced temporary file bytes and on-disk fingerprint before binding ownership.
+    // On any failure before `bind_owned`, preserve `tmp_path` on disk and report its path.
+    if let Err(error) = tmp_file.seek(SeekFrom::Start(0)) {
+        guard.disarm();
+        return Err(SuggestionError::Io {
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!(
+                "could not seek temporary swap file for verification ({error}); recoverable file preserved at {}",
+                tmp_path.display()
+            ),
+        });
+    }
+    let mut synced_bytes = Vec::with_capacity(new_bytes.len());
+    if let Err(error) = tmp_file.read_to_end(&mut synced_bytes) {
+        guard.disarm();
+        return Err(SuggestionError::Io {
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!(
+                "could not read back temporary swap file ({error}); recoverable file preserved at {}",
+                tmp_path.display()
+            ),
+        });
+    }
+    if sha256::digest(&synced_bytes) != *target.proposed_sha256 {
+        guard.disarm();
+        return Err(SuggestionError::Io {
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!(
+                "temporary swap file digest mismatch before ownership bind; recoverable file preserved at {}",
+                tmp_path.display()
+            ),
+        });
+    }
+
+    let proposed_meta = match tmp_file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            guard.disarm();
+            return Err(SuggestionError::Io {
+                path: Some(target.rel_path.to_path_buf()),
+                message: format!(
+                    "could not inspect temporary swap file ({error}); recoverable file preserved at {}",
+                    tmp_path.display()
+                ),
+            });
+        }
+    };
+    let proposed_lstat = match fs::symlink_metadata(&tmp_path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            guard.disarm();
+            return Err(SuggestionError::Io {
+                path: Some(target.rel_path.to_path_buf()),
+                message: format!(
+                    "could not inspect temporary swap path on disk ({error}); recoverable file preserved at {}",
+                    tmp_path.display()
+                ),
+            });
+        }
+    };
+    let proposed_fp = match fingerprint_from_metadata(&proposed_meta, &tmp_path) {
+        Ok(fp) => fp,
+        Err(error) => {
+            guard.disarm();
+            return Err(attach_preserved_path(error, &tmp_path));
+        }
+    };
+    let proposed_lstat_fp = match fingerprint_from_metadata(&proposed_lstat, &tmp_path) {
+        Ok(fp) => fp,
+        Err(error) => {
+            guard.disarm();
+            return Err(attach_preserved_path(error, &tmp_path));
+        }
+    };
     if proposed_lstat.file_type().is_symlink()
         || !proposed_lstat.file_type().is_file()
-        || fingerprint_from_metadata(&proposed_lstat, &tmp_path)? != proposed_fp
+        || proposed_lstat_fp != proposed_fp
     {
+        guard.disarm();
         return Err(SuggestionError::Io {
-            path: Some(tmp_path.clone()),
-            message: "temporary swap path changed during initialization".to_owned(),
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!(
+                "temporary swap path changed before ownership bind; recoverable file preserved at {}",
+                tmp_path.display()
+            ),
         });
     }
     guard.bind_owned(proposed_fp, *target.proposed_sha256);
     drop(tmp_file);
 
-    after_temp_sync_hook();
+    after_temp_sync();
 
     // Re-verify the live path's metadata AND locked handle bytes without opening a second handle.
-    let live_lstat =
-        fs::symlink_metadata(target.target_abs).map_err(|error| SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!("could not re-inspect target before commit: {error}"),
-        })?;
+    let live_lstat = match fs::symlink_metadata(target.target_abs) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Err(cleanup_or_report_preserved(
+                &mut guard,
+                SuggestionError::Io {
+                    path: Some(target.rel_path.to_path_buf()),
+                    message: format!("could not re-inspect target before commit: {error}"),
+                },
+            ));
+        }
+    };
     if live_lstat.file_type().is_symlink() || !live_lstat.file_type().is_file() {
-        return Err(SuggestionError::UnauthorizedSource {
-            path: target.rel_path.to_path_buf(),
-            reason: "target is no longer an authorized regular file".to_owned(),
-        });
+        return Err(cleanup_or_report_preserved(
+            &mut guard,
+            SuggestionError::UnauthorizedSource {
+                path: target.rel_path.to_path_buf(),
+                reason: "target is no longer an authorized regular file".to_owned(),
+            },
+        ));
     }
-    let live_fp = fingerprint_from_metadata(&live_lstat, target.rel_path)?;
+    let live_fp = match fingerprint_from_metadata(&live_lstat, target.rel_path) {
+        Ok(fp) => fp,
+        Err(error) => return Err(cleanup_or_report_preserved(&mut guard, error)),
+    };
     if live_fp != initial_fp {
-        return Err(SuggestionError::SourceChanged {
-            path: target.rel_path.to_path_buf(),
-            expected_sha256: sha256::to_hex(target.expected_sha256),
-            actual_sha256: "replaced-or-modified-before-commit".to_owned(),
-        });
+        return Err(cleanup_or_report_preserved(
+            &mut guard,
+            SuggestionError::SourceChanged {
+                path: target.rel_path.to_path_buf(),
+                expected_sha256: sha256::to_hex(target.expected_sha256),
+                actual_sha256: "replaced-or-modified-before-commit".to_owned(),
+            },
+        ));
     }
-    read_and_verify_digest(
+    if let Err(error) = read_and_verify_digest(
         &mut locked_target,
         target.rel_path,
         target.expected_sha256,
         target.proposed_sha256,
-    )?;
+    ) {
+        return Err(cleanup_or_report_preserved(&mut guard, error));
+    }
 
-    before_commit_hook();
+    before_commit();
 
     // Re-verify our temporary swap file immediately before exchange so a tampered, truncated, or
     // replaced temp path can never be installed onto `target_abs` and divergent bytes are never
@@ -828,7 +1148,6 @@ fn prepare_locked_swap(
         proposed_fp,
         target.proposed_sha256,
     ) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         guard.disarm();
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
@@ -839,48 +1158,50 @@ fn prepare_locked_swap(
         });
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        Ok(PreparedSwap {
-            _locked_target: locked_target,
-            initial_fp,
-            tmp_path,
-            proposed_fp,
-            guard,
-        })
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Ok(PreparedSwap {
-            _locked_target: locked_target,
-            _guard: guard,
-        })
-    }
+    Ok(PreparedSwap {
+        locked_target,
+        initial_fp,
+        tmp_path,
+        proposed_fp,
+        exclusivity,
+        guard,
+    })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+enum DisplacedUnlinkFailure {
+    /// Displaced original inode bytes or metadata changed after `verify_displaced_matches`.
+    DisplacedChanged(SuggestionError),
+    /// Exclusive open-descriptor ownership of the displaced original could not be proven.
+    ExclusivityUnproven(String),
+    /// `tmp_path` no longer refers to the displaced original inode or `unlink` itself failed.
+    TmpPathDiverged(String),
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 impl PreparedSwap {
-    fn commit_with_exchange<C, D, F>(
+    fn commit_with_exchange<C, I, D, F>(
         mut self,
         target: &SwapTarget<'_>,
-        commit_hooks: CommitExchangeHooks<C, D, F>,
+        commit_hooks: CommitExchangeHooks<C, I, D, F>,
         mut exchange: impl FnMut(&Path, &Path) -> io::Result<()>,
     ) -> Result<(), SuggestionError>
     where
         C: FnOnce(),
+        I: FnOnce(),
         D: FnOnce(),
         F: FnOnce(),
     {
         let CommitExchangeHooks {
             after_commit_swap,
+            after_installed_check,
             before_rollback,
             before_rollback_swap,
         } = commit_hooks;
 
         // 1st swap: atomically exchange `tmp_path` and `target_abs`.
-        exchange(&self.tmp_path, target.target_abs).map_err(|error| {
-            if error.kind() == io::ErrorKind::Unsupported {
+        if let Err(error) = exchange(&self.tmp_path, target.target_abs) {
+            let swap_err = if error.kind() == io::ErrorKind::Unsupported {
                 refuse_unsupported_atomic_exchange(target.rel_path, Some(&error))
             } else {
                 SuggestionError::Io {
@@ -889,13 +1210,14 @@ impl PreparedSwap {
                         "refusing swap because atomic exchange is unavailable or failed: {error}"
                     ),
                 }
-            }
-        })?;
+            };
+            return Err(cleanup_or_report_preserved(&mut self.guard, swap_err));
+        }
 
         after_commit_swap();
 
-        // Verify the displaced inode at `tmp_path` still matches `initial_fp` and
-        // `expected_sha256`.
+        // Verify the displaced inode at `tmp_path` matches `initial_fp` and `expected_sha256`
+        // (dropping the temporary inspection descriptor before returning).
         let displaced_ok = verify_displaced_matches(
             &self.tmp_path,
             target.rel_path,
@@ -906,7 +1228,7 @@ impl PreparedSwap {
         match displaced_ok {
             Ok(()) => {
                 // Verify the exact validated proposal (`self.proposed_fp` and `proposed_sha256`)
-                // is effectively installed at `target_abs` before deleting the displaced original.
+                // is effectively installed at `target_abs` before attempting displaced cleanup.
                 if !path_matches_fingerprint_and_digest(
                     target.target_abs,
                     target.rel_path,
@@ -928,78 +1250,140 @@ impl PreparedSwap {
                     });
                 }
 
-                // Confirmed: displaced file was original AND our verified proposal is installed.
-                let _ = fs::remove_file(&self.tmp_path);
-                self.guard.disarm();
-                Ok(())
-            }
-            Err(conflict_err) => {
-                // `tmp_path` holds a concurrent edit (`concurrent_1`), NEVER delete it blindly.
-                before_rollback();
+                after_installed_check();
 
-                // Check whether `target_abs` still holds our exact unmodified proposal
-                // (`proposed_fp` and `proposed_sha256`). If a second concurrent edit
-                // (`concurrent_2`, via rename or same-inode truncation) already altered
-                // `target_abs`, keep `concurrent_2` live at `target_abs`, preserve
-                // `concurrent_1` at `tmp_path`, and report where `concurrent_1` was saved.
-                let target_still_ours = path_matches_fingerprint_and_digest(
-                    target.target_abs,
-                    target.rel_path,
-                    self.proposed_fp,
-                    target.proposed_sha256,
-                );
-                if !target_still_ours {
-                    self.guard.disarm();
-                    return Err(attach_preserved_path(conflict_err, &self.tmp_path));
-                }
-
-                before_rollback_swap();
-
-                // 2nd swap: attempt to swap `concurrent_1` back onto `target_abs`.
-                if let Err(rollback_err) = exchange(&self.tmp_path, target.target_abs) {
-                    self.guard.disarm();
-                    return Err(SuggestionError::Io {
-                        path: Some(target.rel_path.to_path_buf()),
-                        message: format!(
-                            "concurrent edit detected at commit and rollback failed ({rollback_err}); divergent bytes preserved at {}",
-                            self.tmp_path.display()
-                        ),
-                    });
-                }
-
-                // Verify what landed in `tmp_path` after the rollback exchange:
-                // - If it matches `(proposed_fp, proposed_sha256)`, `TempFileGuard` safely
-                //   removes our unmodified proposal on drop.
-                // - If a second concurrent edit (`concurrent_2`, via rename or same-inode
-                //   truncation) raced into `target_abs` right before rollback, `tmp_path` now
-                //   holds `concurrent_2`; disarm `guard`, 3rd-swap `concurrent_2` back onto
-                //   `target_abs` (leaving `concurrent_1` preserved at `tmp_path`), and report
-                //   the preserved `tmp_path` on both success and 3rd-swap failure.
-                if !path_matches_fingerprint_and_digest(
+                // Remove the displaced original ONLY while holding proven exclusive open-descriptor
+                // ownership (`F_SETLEASE` `F_WRLCK`) AND re-verifying `(initial_fp, expected_sha256)`
+                // under that active lease so an open-descriptor writer can never lose edits.
+                match remove_open_file_if_proven_exclusively_owned(
+                    &mut self.locked_target,
                     &self.tmp_path,
-                    target.rel_path,
-                    self.proposed_fp,
-                    target.proposed_sha256,
+                    self.initial_fp,
+                    target,
+                    self.exclusivity,
                 ) {
-                    self.guard.disarm();
-                    if let Err(recovery_err) = exchange(&self.tmp_path, target.target_abs) {
-                        return Err(SuggestionError::Io {
+                    Ok(()) => {
+                        self.guard.disarm();
+                        Ok(())
+                    }
+                    Err(DisplacedUnlinkFailure::TmpPathDiverged(reason)) => {
+                        self.guard.disarm();
+                        Err(SuggestionError::Io {
                             path: Some(target.rel_path.to_path_buf()),
                             message: format!(
-                                "concurrent edit detected during rollback and third-swap recovery failed ({recovery_err}); divergent bytes preserved at {}",
+                                "{reason}; recoverable file preserved at {}",
                                 self.tmp_path.display()
                             ),
-                        });
+                        })
                     }
-                    return Err(attach_preserved_path(conflict_err, &self.tmp_path));
+                    Err(DisplacedUnlinkFailure::DisplacedChanged(conflict_err)) => self
+                        .rollback_or_preserve_displaced(
+                            target,
+                            conflict_err,
+                            before_rollback,
+                            before_rollback_swap,
+                            &mut exchange,
+                        ),
+                    Err(DisplacedUnlinkFailure::ExclusivityUnproven(reason)) => {
+                        let conflict_err = SuggestionError::Io {
+                            path: Some(target.rel_path.to_path_buf()),
+                            message: format!(
+                                "{reason}; recoverable source restored at {}",
+                                target.rel_path.display()
+                            ),
+                        };
+                        self.rollback_or_preserve_displaced(
+                            target,
+                            conflict_err,
+                            before_rollback,
+                            before_rollback_swap,
+                            &mut exchange,
+                        )
+                    }
                 }
-                Err(conflict_err)
             }
+            Err(conflict_err) => self.rollback_or_preserve_displaced(
+                target,
+                conflict_err,
+                before_rollback,
+                before_rollback_swap,
+                &mut exchange,
+            ),
         }
+    }
+
+    fn rollback_or_preserve_displaced(
+        &mut self,
+        target: &SwapTarget<'_>,
+        conflict_err: SuggestionError,
+        before_rollback: impl FnOnce(),
+        before_rollback_swap: impl FnOnce(),
+        exchange: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), SuggestionError> {
+        // `tmp_path` holds a concurrent or unprovably-owned version; NEVER delete it blindly.
+        before_rollback();
+
+        // Check whether `target_abs` still holds our exact unmodified proposal
+        // (`proposed_fp` and `proposed_sha256`). If a second concurrent edit
+        // (`concurrent_2`, via rename or same-inode truncation) already altered
+        // `target_abs`, keep `concurrent_2` live at `target_abs`, preserve
+        // `tmp_path`, and report where the displaced bytes were saved.
+        let target_still_ours = path_matches_fingerprint_and_digest(
+            target.target_abs,
+            target.rel_path,
+            self.proposed_fp,
+            target.proposed_sha256,
+        );
+        if !target_still_ours {
+            self.guard.disarm();
+            return Err(attach_preserved_path(conflict_err, &self.tmp_path));
+        }
+
+        before_rollback_swap();
+
+        // 2nd swap: attempt to restore the displaced version back onto `target_abs`.
+        if let Err(rollback_err) = exchange(&self.tmp_path, target.target_abs) {
+            self.guard.disarm();
+            return Err(SuggestionError::Io {
+                path: Some(target.rel_path.to_path_buf()),
+                message: format!(
+                    "concurrent edit or open descriptor detected at commit and rollback failed ({rollback_err}); divergent bytes preserved at {}",
+                    self.tmp_path.display()
+                ),
+            });
+        }
+
+        // Verify what landed in `tmp_path` after the rollback exchange:
+        // - If a second concurrent edit (`concurrent_2`, via rename or same-inode truncation)
+        //   raced into `target_abs` right before rollback, `tmp_path` now holds `concurrent_2`;
+        //   disarm `guard`, 3rd-swap `concurrent_2` back onto `target_abs` (leaving the first
+        //   version preserved at `tmp_path`), and report `tmp_path`.
+        // - Otherwise, remove our unused `proposed` file ONLY if exclusive ownership and digest
+        //   are proven; if exclusive ownership cannot be proven, preserve `tmp_path` and report it.
+        if !path_matches_fingerprint_and_digest(
+            &self.tmp_path,
+            target.rel_path,
+            self.proposed_fp,
+            target.proposed_sha256,
+        ) {
+            self.guard.disarm();
+            if let Err(recovery_err) = exchange(&self.tmp_path, target.target_abs) {
+                return Err(SuggestionError::Io {
+                    path: Some(target.rel_path.to_path_buf()),
+                    message: format!(
+                        "concurrent edit detected during rollback and third-swap recovery failed ({recovery_err}); divergent bytes preserved at {}",
+                        self.tmp_path.display()
+                    ),
+                });
+            }
+            return Err(attach_preserved_path(conflict_err, &self.tmp_path));
+        }
+
+        Err(cleanup_or_report_preserved(&mut self.guard, conflict_err))
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn attach_preserved_path(error: SuggestionError, preserved_path: &Path) -> SuggestionError {
     let location = preserved_path.display();
     match error {
@@ -1024,6 +1408,192 @@ fn attach_preserved_path(error: SuggestionError, preserved_path: &Path) -> Sugge
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn remove_path_if_proven_exclusively_owned(
+    path: &Path,
+    expected_fp: FileFingerprint,
+    expected_sha256: &[u8; 32],
+    exclusivity: ExclusivityMode,
+) -> bool {
+    #[cfg(not(any(target_os = "linux", all(test, target_os = "macos"))))]
+    {
+        let _ = (path, expected_fp, expected_sha256, exclusivity);
+        false
+    }
+
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(mut file) = open_regular_no_follow(path, path) else {
+            return false;
+        };
+        let _lease = match exclusivity {
+            ExclusivityMode::KernelLease => match acquire_kernel_write_lease(&file) {
+                Ok(lease) => Some(lease),
+                Err(_) => return false,
+            },
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            ExclusivityMode::Simulated {
+                allow_guard_unlink, ..
+            } => {
+                if !allow_guard_unlink {
+                    return false;
+                }
+                None
+            }
+        };
+
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.file_type().is_file()
+            || meta.nlink() != 1
+            || fingerprint_from_metadata(&meta, path).ok() != Some(expected_fp)
+        {
+            return false;
+        }
+        let Ok(lstat) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if lstat.file_type().is_symlink()
+            || !lstat.file_type().is_file()
+            || lstat.dev() != expected_fp.dev
+            || lstat.ino() != expected_fp.ino
+            || lstat.nlink() != 1
+        {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() || sha256::digest(&bytes) != *expected_sha256 {
+            return false;
+        }
+        fs::remove_file(path).is_ok()
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+fn remove_open_file_if_proven_exclusively_owned(
+    file: &mut File,
+    path: &Path,
+    initial_fp: FileFingerprint,
+    target: &SwapTarget<'_>,
+    exclusivity: ExclusivityMode,
+) -> Result<(), DisplacedUnlinkFailure> {
+    use std::os::unix::fs::MetadataExt;
+
+    let pre_lstat = fs::symlink_metadata(path).map_err(|error| {
+        DisplacedUnlinkFailure::TmpPathDiverged(format!(
+            "could not inspect displaced temporary swap path before removal: {error}"
+        ))
+    })?;
+    if pre_lstat.file_type().is_symlink()
+        || !pre_lstat.file_type().is_file()
+        || pre_lstat.dev() != initial_fp.dev
+        || pre_lstat.ino() != initial_fp.ino
+    {
+        return Err(DisplacedUnlinkFailure::TmpPathDiverged(
+            "displaced temporary swap path changed before removal".to_owned(),
+        ));
+    }
+
+    let _lease = match exclusivity {
+        ExclusivityMode::KernelLease => match acquire_kernel_write_lease(file) {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                if let Err(change_err) = read_and_verify_digest(
+                    file,
+                    target.rel_path,
+                    target.expected_sha256,
+                    target.proposed_sha256,
+                ) {
+                    return Err(DisplacedUnlinkFailure::DisplacedChanged(change_err));
+                }
+                return Err(DisplacedUnlinkFailure::ExclusivityUnproven(format!(
+                    "refusing displaced source removal without proven exclusive kernel lease: {error}"
+                )));
+            }
+        },
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        ExclusivityMode::Simulated {
+            allow_displaced_unlink,
+            ..
+        } => {
+            if !allow_displaced_unlink {
+                if let Err(change_err) = read_and_verify_digest(
+                    file,
+                    target.rel_path,
+                    target.expected_sha256,
+                    target.proposed_sha256,
+                ) {
+                    return Err(DisplacedUnlinkFailure::DisplacedChanged(change_err));
+                }
+                return Err(DisplacedUnlinkFailure::ExclusivityUnproven(
+                    "refusing displaced source removal without proven exclusive ownership"
+                        .to_owned(),
+                ));
+            }
+            None
+        }
+    };
+
+    if let Err(change_err) = read_and_verify_digest(
+        file,
+        target.rel_path,
+        target.expected_sha256,
+        target.proposed_sha256,
+    ) {
+        return Err(DisplacedUnlinkFailure::DisplacedChanged(change_err));
+    }
+
+    let meta = file.metadata().map_err(|error| {
+        DisplacedUnlinkFailure::ExclusivityUnproven(format!(
+            "could not inspect leased displaced source metadata: {error}"
+        ))
+    })?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 {
+        return Err(DisplacedUnlinkFailure::ExclusivityUnproven(format!(
+            "displaced source link count is {} (expected 1)",
+            meta.nlink()
+        )));
+    }
+    let current_fp = fingerprint_from_metadata(&meta, target.rel_path)
+        .map_err(DisplacedUnlinkFailure::DisplacedChanged)?;
+    if current_fp != initial_fp {
+        return Err(DisplacedUnlinkFailure::DisplacedChanged(
+            SuggestionError::SourceChanged {
+                path: target.rel_path.to_path_buf(),
+                expected_sha256: sha256::to_hex(target.expected_sha256),
+                actual_sha256: "metadata-changed-after-displaced-check".to_owned(),
+            },
+        ));
+    }
+
+    let post_lstat = fs::symlink_metadata(path).map_err(|error| {
+        DisplacedUnlinkFailure::TmpPathDiverged(format!(
+            "could not re-inspect displaced temporary swap path under lease: {error}"
+        ))
+    })?;
+    if post_lstat.file_type().is_symlink()
+        || !post_lstat.file_type().is_file()
+        || post_lstat.dev() != initial_fp.dev
+        || post_lstat.ino() != initial_fp.ino
+        || post_lstat.nlink() != 1
+    {
+        return Err(DisplacedUnlinkFailure::TmpPathDiverged(
+            "displaced temporary swap path changed or gained links under lease".to_owned(),
+        ));
+    }
+
+    fs::remove_file(path).map_err(|error| {
+        DisplacedUnlinkFailure::TmpPathDiverged(format!(
+            "could not remove verified displaced temporary swap path: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn path_matches_fingerprint_and_digest(
     path: &Path,
     rel_path: &Path,
@@ -1046,7 +1616,7 @@ fn path_matches_fingerprint_and_digest(
     sha256::digest(&bytes) == *expected_sha256
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn verify_displaced_matches(
     displaced_path: &Path,
     rel_path: &Path,

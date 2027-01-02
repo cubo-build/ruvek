@@ -1296,33 +1296,36 @@ fn resolve_reference(
     let mut expanded_aliases: BTreeSet<(String, String)> = BTreeSet::new();
     let mut expanded_globs: BTreeSet<(String, usize)> = BTreeSet::new();
 
-    let mut active_globs = Vec::new();
+    let mut ctx = GlobResolveCtx::new(modules);
     if let Some((lvl, segs)) = &reference.self_glob {
-        active_globs.push((origin_module.to_owned(), *lvl, segs.clone()));
+        ctx.active_globs
+            .push((origin_module.to_owned(), *lvl, segs.clone()));
     }
     match anchor_in_module_with_globs(
         origin_module,
         &reference.segments,
         &reference.lexical_scopes,
         reference.self_binding.as_ref(),
-        modules,
-        &mut active_globs,
+        &mut ctx,
     ) {
-        AnchorResult::Anchored(start_mod, tail) => {
-            queue.push_back(ResolveStep {
-                cur: start_mod,
-                remaining: tail,
-                edge_from: origin_module.to_owned(),
-                edge_site: reference.site.clone(),
-                hops: Vec::new(),
-                mandatory: true,
-            });
+        AnchorResult::Anchored(starts) => {
+            for (start_mod, tail) in starts {
+                queue.push_back(ResolveStep {
+                    cur: start_mod,
+                    remaining: tail,
+                    edge_from: origin_module.to_owned(),
+                    edge_site: reference.site.clone(),
+                    hops: Vec::new(),
+                    mandatory: true,
+                });
+            }
         }
         AnchorResult::Unresolved => return ResolveOutcome::Unresolved,
-        AnchorResult::External => return ResolveOutcome::External,
+        AnchorResult::External(_) => return ResolveOutcome::External,
     }
+    ctx.active_globs.clear();
 
-    let mut any_resolved = false;
+    let mut resolved_origins: BTreeSet<ExportOrigin> = BTreeSet::new();
     let mut any_unresolved = false;
     let mut hit_cycle = false;
 
@@ -1351,7 +1354,7 @@ fn resolve_reference(
                 &edge_site,
                 &hops,
             );
-            any_resolved = true;
+            resolved_origins.insert(ExportOrigin::Module(cur));
             continue;
         }
 
@@ -1391,20 +1394,24 @@ fn resolve_reference(
             for reexp in reexports {
                 let mut combined = reexp.segments.clone();
                 combined.extend_from_slice(tail);
-                match anchor_in_module(&cur, &combined, &[], None, modules) {
-                    AnchorResult::Anchored(start_mod, next_tail) => {
-                        queue.push_back(ResolveStep {
-                            cur: start_mod,
-                            remaining: next_tail,
-                            edge_from: cur.clone(),
-                            edge_site: reexp.site.clone(),
-                            hops: next_hops.clone(),
-                            mandatory: true,
-                        });
+                match anchor_in_module_with_globs(&cur, &combined, &[], None, &mut ctx) {
+                    AnchorResult::Anchored(starts) => {
+                        for (start_mod, next_tail) in starts {
+                            queue.push_back(ResolveStep {
+                                cur: start_mod,
+                                remaining: next_tail,
+                                edge_from: cur.clone(),
+                                edge_site: reexp.site.clone(),
+                                hops: next_hops.clone(),
+                                mandatory: true,
+                            });
+                        }
                         followed_reexport = true;
                     }
-                    AnchorResult::External => {
-                        any_resolved = true;
+                    AnchorResult::External(ext_segs) => {
+                        resolved_origins.insert(ExportOrigin::External(
+                            normalize_external_segments(&ext_segs),
+                        ));
                         followed_reexport = true;
                     }
                     AnchorResult::Unresolved => {
@@ -1427,23 +1434,30 @@ fn resolve_reference(
             }
             let mut combined = alias.segments.clone();
             combined.extend_from_slice(tail);
-            match anchor_in_module(&cur, &combined, &[], None, modules) {
-                AnchorResult::Anchored(start_mod, next_tail) => {
-                    queue.push_back(ResolveStep {
-                        cur: start_mod,
-                        remaining: next_tail,
-                        edge_from,
-                        edge_site,
-                        hops,
-                        mandatory,
-                    });
+            match anchor_in_module_with_globs(&cur, &combined, &[], None, &mut ctx) {
+                AnchorResult::Anchored(starts) => {
+                    for (start_mod, next_tail) in starts {
+                        queue.push_back(ResolveStep {
+                            cur: start_mod,
+                            remaining: next_tail,
+                            edge_from: edge_from.clone(),
+                            edge_site: edge_site.clone(),
+                            hops: hops.clone(),
+                            mandatory,
+                        });
+                    }
                     continue;
                 }
                 AnchorResult::Unresolved => {
                     any_unresolved = true;
                     continue;
                 }
-                AnchorResult::External => {}
+                AnchorResult::External(ext_segs) => {
+                    resolved_origins.insert(ExportOrigin::External(normalize_external_segments(
+                        &ext_segs,
+                    )));
+                    continue;
+                }
             }
         }
 
@@ -1457,7 +1471,7 @@ fn resolve_reference(
                 &edge_site,
                 &hops,
             );
-            any_resolved = true;
+            resolved_origins.insert(declared_origin_for_tail(&cur, cur_data, next_seg, tail));
             continue;
         }
 
@@ -1467,6 +1481,19 @@ fn resolve_reference(
             &cur_data.glob_reexports
         };
         if !visible_globs.is_empty() {
+            let mut visited_mods = BTreeSet::new();
+            let seg_export =
+                module_glob_exports(&cur, origin_module, next_seg, &mut ctx, &mut visited_mods);
+            if seg_export.origins.len() > 1 {
+                any_unresolved = true;
+                continue;
+            }
+            if seg_export.origins.is_empty() {
+                if mandatory || seg_export.uncertain {
+                    any_unresolved = true;
+                }
+                continue;
+            }
             record_edge(adjacency, &edge_from, &cur, &edge_site);
             let mut next_hops = hops.clone();
             if edge_from != cur {
@@ -1479,21 +1506,23 @@ fn resolve_reference(
                 }
                 let mut combined = glob.segments.clone();
                 combined.extend_from_slice(&remaining);
-                match anchor_in_module(&cur, &combined, &[], None, modules) {
-                    AnchorResult::Anchored(start_mod, next_tail) => {
-                        queue.push_back(ResolveStep {
-                            cur: start_mod,
-                            remaining: next_tail,
-                            edge_from: cur.clone(),
-                            edge_site: glob.site.clone(),
-                            hops: next_hops.clone(),
-                            mandatory: false,
-                        });
+                match anchor_in_module_with_globs(&cur, &combined, &[], None, &mut ctx) {
+                    AnchorResult::Anchored(starts) => {
+                        for (start_mod, next_tail) in starts {
+                            queue.push_back(ResolveStep {
+                                cur: start_mod,
+                                remaining: next_tail,
+                                edge_from: cur.clone(),
+                                edge_site: glob.site.clone(),
+                                hops: next_hops.clone(),
+                                mandatory: false,
+                            });
+                        }
                     }
                     AnchorResult::Unresolved => {
                         hit_cycle = true;
                     }
-                    AnchorResult::External => {}
+                    AnchorResult::External(_) => {}
                 }
             }
             if mandatory {
@@ -1507,7 +1536,9 @@ fn resolve_reference(
         }
     }
 
-    if any_resolved {
+    if resolved_origins.len() > 1 {
+        ResolveOutcome::Unresolved
+    } else if resolved_origins.len() == 1 {
         ResolveOutcome::Resolved
     } else if any_unresolved || hit_cycle {
         ResolveOutcome::Unresolved
@@ -1554,10 +1585,66 @@ fn record_chain(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ExportOrigin {
+    Module(String),
+    DeclaredItem { module: String, name: String },
+    EnumVariant { enum_id: String, variant: String },
+    External(Vec<String>),
+}
+
+#[derive(Default)]
+struct OriginSet {
+    origins: BTreeSet<ExportOrigin>,
+    uncertain: bool,
+}
+
+fn normalize_external_segments(segments: &[String]) -> Vec<String> {
+    let mut out = segments.to_vec();
+    if let Some(first) = out.first_mut()
+        && let Some(stripped) = first.strip_prefix("::")
+    {
+        *first = stripped.to_owned();
+    }
+    out
+}
+
+fn declared_origin_for_tail(
+    cur: &str,
+    cur_data: &ModuleData,
+    next_seg: &str,
+    tail: &[String],
+) -> ExportOrigin {
+    if let [variant] = tail
+        && let Some(variants) = cur_data.declared_enums.get(next_seg)
+        && variants.contains(variant)
+    {
+        return ExportOrigin::EnumVariant {
+            enum_id: format!("{cur}::{next_seg}"),
+            variant: variant.clone(),
+        };
+    }
+    let name = if tail.is_empty() {
+        next_seg.to_owned()
+    } else {
+        format!("{next_seg}::{}", tail.join("::"))
+    };
+    ExportOrigin::DeclaredItem {
+        module: cur.to_owned(),
+        name,
+    }
+}
+
 enum AnchorResult {
-    Anchored(String, Vec<String>),
-    External,
+    Anchored(Vec<(String, Vec<String>)>),
+    External(Vec<String>),
     Unresolved,
+}
+
+impl AnchorResult {
+    fn anchored_one(module: String, tail: Vec<String>) -> Self {
+        Self::Anchored(vec![(module, tail)])
+    }
 }
 
 fn is_same_or_descendant(viewer_module: &str, owner_module: &str) -> bool {
@@ -1569,8 +1656,24 @@ fn is_same_or_descendant(viewer_module: &str, owner_module: &str) -> bool {
 
 type ActiveGlobKey = (String, usize, Vec<String>);
 
+struct GlobResolveCtx<'a> {
+    modules: &'a BTreeMap<String, ModuleData>,
+    active_globs: Vec<ActiveGlobKey>,
+    active_origin_queries: BTreeSet<(String, Vec<String>)>,
+}
+
+impl<'a> GlobResolveCtx<'a> {
+    fn new(modules: &'a BTreeMap<String, ModuleData>) -> Self {
+        Self {
+            modules,
+            active_globs: Vec::new(),
+            active_origin_queries: BTreeSet::new(),
+        }
+    }
+}
+
 enum GlobMatch {
-    ExportedFromModule(String),
+    ExportedFromModules(BTreeSet<String>),
     ExportedLocalEnumVariant,
     AmbiguousOrUncertain,
     NotExported,
@@ -1579,36 +1682,15 @@ enum GlobMatch {
 enum ResolvedGlobTarget {
     Local {
         modules: BTreeSet<String>,
-        enum_variants: BTreeSet<String>,
+        enum_variants: BTreeMap<String, BTreeSet<String>>,
         has_open_tail: bool,
     },
-    Enum(BTreeSet<String>),
+    Enum {
+        enum_id: String,
+        variants: BTreeSet<String>,
+    },
     OpenExternal,
     Uncertain,
-}
-
-enum ModuleGlobExport {
-    Exported,
-    NotExported,
-    Uncertain,
-}
-
-fn anchor_in_module(
-    module: &str,
-    segments: &[String],
-    lexical_scopes: &[Arc<BlockScope>],
-    self_binding: Option<&(usize, String)>,
-    modules: &BTreeMap<String, ModuleData>,
-) -> AnchorResult {
-    let mut active_globs = Vec::new();
-    anchor_in_module_with_globs(
-        module,
-        segments,
-        lexical_scopes,
-        self_binding,
-        modules,
-        &mut active_globs,
-    )
 }
 
 fn anchor_in_module_with_globs(
@@ -1616,9 +1698,9 @@ fn anchor_in_module_with_globs(
     segments: &[String],
     lexical_scopes: &[Arc<BlockScope>],
     self_binding: Option<&(usize, String)>,
-    modules: &BTreeMap<String, ModuleData>,
-    active_globs: &mut Vec<ActiveGlobKey>,
+    ctx: &mut GlobResolveCtx<'_>,
 ) -> AnchorResult {
+    let modules = ctx.modules;
     let module_data = modules.get(module);
     let mut current = segments.to_vec();
     let mut max_level = lexical_scopes.len();
@@ -1629,7 +1711,7 @@ fn anchor_in_module_with_globs(
     'expand: loop {
         while current.first().is_some_and(|seg| seg == "self") {
             if current.len() == 1 {
-                return AnchorResult::Anchored(module.to_owned(), Vec::new());
+                return AnchorResult::anchored_one(module.to_owned(), Vec::new());
             }
             anchored_self = true;
             max_level = 0;
@@ -1637,17 +1719,17 @@ fn anchor_in_module_with_globs(
         }
 
         let Some((first, rest)) = current.split_first() else {
-            return AnchorResult::External;
+            return AnchorResult::External(Vec::new());
         };
         if first.starts_with("::") {
-            return AnchorResult::External;
+            return AnchorResult::External(current);
         }
         if first == "crate" {
-            return AnchorResult::Anchored("crate".to_owned(), rest.to_vec());
+            return AnchorResult::anchored_one("crate".to_owned(), rest.to_vec());
         }
         if first == "super" {
             return match climb_super(module, &current) {
-                Some((parent, tail)) => AnchorResult::Anchored(parent, tail),
+                Some((parent, tail)) => AnchorResult::anchored_one(parent, tail),
                 None => AnchorResult::Unresolved,
             };
         }
@@ -1676,10 +1758,10 @@ fn anchor_in_module_with_globs(
                     continue 'expand;
                 }
                 if let Some(local_mod) = scope.local_modules.get(first) {
-                    return AnchorResult::Anchored(local_mod.clone(), rest.to_vec());
+                    return AnchorResult::anchored_one(local_mod.clone(), rest.to_vec());
                 }
                 if scope.shadowed_non_aliases.contains(first) {
-                    return AnchorResult::External;
+                    return AnchorResult::External(current);
                 }
                 if !anchored_self && !scope.globs.is_empty() {
                     match lookup_globs_at_level(
@@ -1688,14 +1770,17 @@ fn anchor_in_module_with_globs(
                         level,
                         &scope.globs,
                         lexical_scopes,
-                        modules,
-                        active_globs,
+                        ctx,
                     ) {
-                        GlobMatch::ExportedFromModule(target_mod) => {
-                            return AnchorResult::Anchored(target_mod, current);
+                        GlobMatch::ExportedFromModules(target_mods) => {
+                            let starts = target_mods
+                                .into_iter()
+                                .map(|target_mod| (target_mod, current.clone()))
+                                .collect();
+                            return AnchorResult::Anchored(starts);
                         }
                         GlobMatch::ExportedLocalEnumVariant => {
-                            return AnchorResult::External;
+                            return AnchorResult::External(current);
                         }
                         GlobMatch::AmbiguousOrUncertain => {
                             return AnchorResult::Unresolved;
@@ -1716,14 +1801,14 @@ fn anchor_in_module_with_globs(
                     continue 'expand;
                 }
                 if anchored_self {
-                    return AnchorResult::Anchored(module.to_owned(), current);
+                    return AnchorResult::anchored_one(module.to_owned(), current);
                 }
                 let child = format!("{module}::{first}");
                 if modules.contains_key(&child) {
-                    return AnchorResult::Anchored(child, rest.to_vec());
+                    return AnchorResult::anchored_one(child, rest.to_vec());
                 }
                 if module_data.is_some_and(|data| data.declared.contains(first)) {
-                    return AnchorResult::External;
+                    return AnchorResult::External(current);
                 }
                 if let Some(local_globs) = module_data
                     .map(|data| data.local_globs.as_slice())
@@ -1733,20 +1818,16 @@ fn anchor_in_module_with_globs(
                         .iter()
                         .map(|use_ref| use_ref.segments.clone())
                         .collect();
-                    match lookup_globs_at_level(
-                        first,
-                        module,
-                        0,
-                        &glob_vecs,
-                        lexical_scopes,
-                        modules,
-                        active_globs,
-                    ) {
-                        GlobMatch::ExportedFromModule(target_mod) => {
-                            return AnchorResult::Anchored(target_mod, current);
+                    match lookup_globs_at_level(first, module, 0, &glob_vecs, lexical_scopes, ctx) {
+                        GlobMatch::ExportedFromModules(target_mods) => {
+                            let starts = target_mods
+                                .into_iter()
+                                .map(|target_mod| (target_mod, current.clone()))
+                                .collect();
+                            return AnchorResult::Anchored(starts);
                         }
                         GlobMatch::ExportedLocalEnumVariant => {
-                            return AnchorResult::External;
+                            return AnchorResult::External(current);
                         }
                         GlobMatch::AmbiguousOrUncertain => {
                             return AnchorResult::Unresolved;
@@ -1760,7 +1841,7 @@ fn anchor_in_module_with_globs(
         if is_self_binding {
             return AnchorResult::Unresolved;
         }
-        return AnchorResult::External;
+        return AnchorResult::External(current);
     }
 }
 
@@ -1770,36 +1851,31 @@ fn lookup_globs_at_level(
     level: usize,
     globs: &[Vec<String>],
     lexical_scopes: &[Arc<BlockScope>],
-    modules: &BTreeMap<String, ModuleData>,
-    active_globs: &mut Vec<ActiveGlobKey>,
+    ctx: &mut GlobResolveCtx<'_>,
 ) -> GlobMatch {
-    let mut matched_modules: BTreeSet<String> = BTreeSet::new();
-    let mut matched_enum_variant = false;
+    let mut matched_origins: BTreeSet<ExportOrigin> = BTreeSet::new();
+    let mut matched_containers: BTreeSet<String> = BTreeSet::new();
     let mut saw_uncertain = false;
 
     for glob_segs in globs {
         let key = (origin_module.to_owned(), level, glob_segs.clone());
-        if active_globs.last() == Some(&key) {
+        if ctx.active_globs.last() == Some(&key) {
             continue;
         }
-        if active_globs.contains(&key) {
+        if ctx.active_globs.contains(&key) {
             return GlobMatch::AmbiguousOrUncertain;
         }
-        active_globs.push(key);
-        let resolved = resolve_glob_target(
-            origin_module,
-            level,
-            glob_segs,
-            lexical_scopes,
-            modules,
-            active_globs,
-        );
-        active_globs.pop();
+        ctx.active_globs.push(key);
+        let resolved = resolve_glob_target(origin_module, level, glob_segs, lexical_scopes, ctx);
+        ctx.active_globs.pop();
 
         match resolved {
-            ResolvedGlobTarget::Enum(variants) => {
+            ResolvedGlobTarget::Enum { enum_id, variants } => {
                 if variants.contains(query_name) {
-                    matched_enum_variant = true;
+                    matched_origins.insert(ExportOrigin::EnumVariant {
+                        enum_id,
+                        variant: query_name.to_owned(),
+                    });
                 }
             }
             ResolvedGlobTarget::OpenExternal | ResolvedGlobTarget::Uncertain => {
@@ -1810,41 +1886,46 @@ fn lookup_globs_at_level(
                 enum_variants,
                 has_open_tail,
             } => {
-                if enum_variants.contains(query_name) {
-                    matched_enum_variant = true;
+                for (enum_id, variants) in enum_variants {
+                    if variants.contains(query_name) {
+                        matched_origins.insert(ExportOrigin::EnumVariant {
+                            enum_id,
+                            variant: query_name.to_owned(),
+                        });
+                    }
                 }
                 if has_open_tail {
                     saw_uncertain = true;
                 }
                 for target_mod in target_mods {
                     let mut visited_mods = BTreeSet::new();
-                    match module_glob_exports(
+                    let sub = module_glob_exports(
                         &target_mod,
                         origin_module,
                         query_name,
-                        modules,
-                        active_globs,
+                        ctx,
                         &mut visited_mods,
-                    ) {
-                        ModuleGlobExport::Exported => {
-                            matched_modules.insert(target_mod);
-                        }
-                        ModuleGlobExport::Uncertain => {
-                            saw_uncertain = true;
-                        }
-                        ModuleGlobExport::NotExported => {}
+                    );
+                    if !sub.origins.is_empty() {
+                        matched_containers.insert(target_mod);
+                        matched_origins.extend(sub.origins);
+                    }
+                    if sub.uncertain {
+                        saw_uncertain = true;
                     }
                 }
             }
         }
     }
 
-    if matched_modules.len() > 1 || (!matched_modules.is_empty() && matched_enum_variant) {
+    if matched_origins.len() > 1 {
         GlobMatch::AmbiguousOrUncertain
-    } else if let Some(only_mod) = matched_modules.into_iter().next() {
-        GlobMatch::ExportedFromModule(only_mod)
-    } else if matched_enum_variant {
-        GlobMatch::ExportedLocalEnumVariant
+    } else if matched_origins.len() == 1 {
+        if matched_containers.is_empty() {
+            GlobMatch::ExportedLocalEnumVariant
+        } else {
+            GlobMatch::ExportedFromModules(matched_containers)
+        }
     } else if saw_uncertain {
         GlobMatch::AmbiguousOrUncertain
     } else {
@@ -1857,8 +1938,7 @@ fn resolve_glob_target(
     level: usize,
     glob_segments: &[String],
     lexical_scopes: &[Arc<BlockScope>],
-    modules: &BTreeMap<String, ModuleData>,
-    active_globs: &mut Vec<ActiveGlobKey>,
+    ctx: &mut GlobResolveCtx<'_>,
 ) -> ResolvedGlobTarget {
     if let [single] = glob_segments
         && level >= 1
@@ -1869,7 +1949,10 @@ fn resolve_glob_target(
                 break;
             }
             if let Some(variants) = scope.local_enums.get(single) {
-                return ResolvedGlobTarget::Enum(variants.clone());
+                return ResolvedGlobTarget::Enum {
+                    enum_id: format!("{origin_module}::#block{lvl}::{single}"),
+                    variants: variants.clone(),
+                };
             }
             if scope.shadowed_non_aliases.contains(single) {
                 return ResolvedGlobTarget::Uncertain;
@@ -1877,24 +1960,26 @@ fn resolve_glob_target(
         }
     }
 
+    let modules = ctx.modules;
     let scopes_at_glob = &lexical_scopes[..level];
-    let (start_mod, tail) = match anchor_in_module_with_globs(
+    let starts = match anchor_in_module_with_globs(
         origin_module,
         glob_segments,
         scopes_at_glob,
         None,
-        modules,
-        active_globs,
+        ctx,
     ) {
-        AnchorResult::Anchored(start, rest) => (start, rest),
-        AnchorResult::External => return ResolvedGlobTarget::OpenExternal,
+        AnchorResult::Anchored(starts) => starts,
+        AnchorResult::External(_) => return ResolvedGlobTarget::OpenExternal,
         AnchorResult::Unresolved => return ResolvedGlobTarget::Uncertain,
     };
 
     let mut target_mods = BTreeSet::new();
-    let mut enum_variants = BTreeSet::new();
-    let mut queue: VecDeque<(String, Vec<String>, bool)> =
-        VecDeque::from([(start_mod, tail, true)]);
+    let mut enum_variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut queue: VecDeque<(String, Vec<String>, bool)> = starts
+        .into_iter()
+        .map(|(start, tail)| (start, tail, true))
+        .collect();
     let mut visited: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
     let mut expanded_reexports: BTreeSet<(String, String)> = BTreeSet::new();
     let mut expanded_aliases: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1937,13 +2022,14 @@ fn resolve_glob_target(
             for reexp in reexports {
                 let mut combined = reexp.segments.clone();
                 combined.extend_from_slice(rest_tail);
-                match anchor_in_module_with_globs(&cur, &combined, &[], None, modules, active_globs)
-                {
-                    AnchorResult::Anchored(next_mod, next_tail) => {
-                        queue.push_back((next_mod, next_tail, true));
+                match anchor_in_module_with_globs(&cur, &combined, &[], None, ctx) {
+                    AnchorResult::Anchored(next_starts) => {
+                        for (next_mod, next_tail) in next_starts {
+                            queue.push_back((next_mod, next_tail, true));
+                        }
                         followed = true;
                     }
-                    AnchorResult::External => {
+                    AnchorResult::External(_) => {
                         saw_open_external = true;
                         followed = true;
                     }
@@ -1966,12 +2052,14 @@ fn resolve_glob_target(
             }
             let mut combined = alias.segments.clone();
             combined.extend_from_slice(rest_tail);
-            match anchor_in_module_with_globs(&cur, &combined, &[], None, modules, active_globs) {
-                AnchorResult::Anchored(next_mod, next_tail) => {
-                    queue.push_back((next_mod, next_tail, mandatory));
+            match anchor_in_module_with_globs(&cur, &combined, &[], None, ctx) {
+                AnchorResult::Anchored(next_starts) => {
+                    for (next_mod, next_tail) in next_starts {
+                        queue.push_back((next_mod, next_tail, mandatory));
+                    }
                     continue;
                 }
-                AnchorResult::External => {
+                AnchorResult::External(_) => {
                     saw_open_external = true;
                     continue;
                 }
@@ -1985,7 +2073,7 @@ fn resolve_glob_target(
         if rest_tail.is_empty()
             && let Some(variants) = cur_data.declared_enums.get(next_seg)
         {
-            enum_variants.extend(variants.iter().cloned());
+            enum_variants.insert(format!("{cur}::{next_seg}"), variants.clone());
             any_resolved = true;
             continue;
         }
@@ -1996,6 +2084,19 @@ fn resolve_glob_target(
             &cur_data.glob_reexports
         };
         if !visible_globs.is_empty() {
+            let mut visited_mods = BTreeSet::new();
+            let seg_export =
+                module_glob_exports(&cur, origin_module, next_seg, ctx, &mut visited_mods);
+            if seg_export.origins.len() > 1 {
+                any_unresolved = true;
+                continue;
+            }
+            if seg_export.origins.is_empty() {
+                if mandatory || seg_export.uncertain {
+                    any_unresolved = true;
+                }
+                continue;
+            }
             for (glob_idx, glob) in visible_globs.iter().enumerate() {
                 if !expanded_globs.insert((cur.clone(), glob_idx)) {
                     hit_cycle = true;
@@ -2003,12 +2104,13 @@ fn resolve_glob_target(
                 }
                 let mut combined = glob.segments.clone();
                 combined.extend_from_slice(&remaining);
-                match anchor_in_module_with_globs(&cur, &combined, &[], None, modules, active_globs)
-                {
-                    AnchorResult::Anchored(next_mod, next_tail) => {
-                        queue.push_back((next_mod, next_tail, false));
+                match anchor_in_module_with_globs(&cur, &combined, &[], None, ctx) {
+                    AnchorResult::Anchored(next_starts) => {
+                        for (next_mod, next_tail) in next_starts {
+                            queue.push_back((next_mod, next_tail, false));
+                        }
                     }
-                    AnchorResult::External => {
+                    AnchorResult::External(_) => {
                         saw_open_external = true;
                     }
                     AnchorResult::Unresolved => {
@@ -2027,12 +2129,15 @@ fn resolve_glob_target(
         }
     }
 
+    let total_targets = target_mods.len() + enum_variants.len();
     if !any_resolved {
         if saw_open_external && !any_unresolved && !hit_cycle {
             ResolvedGlobTarget::OpenExternal
         } else {
             ResolvedGlobTarget::Uncertain
         }
+    } else if total_targets > 1 {
+        ResolvedGlobTarget::Uncertain
     } else {
         ResolvedGlobTarget::Local {
             modules: target_mods,
@@ -2042,34 +2147,224 @@ fn resolve_glob_target(
     }
 }
 
+fn resolve_path_origins_in_module(
+    owner_mod: &str,
+    segments: &[String],
+    ctx: &mut GlobResolveCtx<'_>,
+) -> OriginSet {
+    let query_key = (owner_mod.to_owned(), segments.to_vec());
+    if !ctx.active_origin_queries.insert(query_key.clone()) {
+        return OriginSet {
+            origins: BTreeSet::new(),
+            uncertain: true,
+        };
+    }
+
+    let modules = ctx.modules;
+    let mut origins = BTreeSet::new();
+    let starts = match anchor_in_module_with_globs(owner_mod, segments, &[], None, ctx) {
+        AnchorResult::Anchored(starts) => starts,
+        AnchorResult::External(ext_segs) => {
+            ctx.active_origin_queries.remove(&query_key);
+            origins.insert(ExportOrigin::External(normalize_external_segments(
+                &ext_segs,
+            )));
+            return OriginSet {
+                origins,
+                uncertain: false,
+            };
+        }
+        AnchorResult::Unresolved => {
+            ctx.active_origin_queries.remove(&query_key);
+            return OriginSet {
+                origins,
+                uncertain: true,
+            };
+        }
+    };
+
+    let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::from(starts);
+    let mut visited: BTreeSet<(String, Vec<String>)> = BTreeSet::new();
+    let mut expanded_reexports: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut expanded_aliases: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut expanded_globs: BTreeSet<(String, usize)> = BTreeSet::new();
+
+    while let Some((cur, remaining)) = queue.pop_front() {
+        if !visited.insert((cur.clone(), remaining.clone())) {
+            continue;
+        }
+        if remaining.is_empty() {
+            origins.insert(ExportOrigin::Module(cur));
+            continue;
+        }
+        let next_seg = &remaining[0];
+        let tail = &remaining[1..];
+        let child = format!("{cur}::{next_seg}");
+        if modules.contains_key(&child) {
+            queue.push_back((child, tail.to_vec()));
+            continue;
+        }
+        let Some(cur_data) = modules.get(&cur) else {
+            continue;
+        };
+
+        let mut followed = false;
+        if let Some(reexports) = cur_data.reexports.get(next_seg) {
+            if !expanded_reexports.insert((cur.clone(), next_seg.clone())) {
+                continue;
+            }
+            for reexp in reexports {
+                let mut combined = reexp.segments.clone();
+                combined.extend_from_slice(tail);
+                match anchor_in_module_with_globs(&cur, &combined, &[], None, ctx) {
+                    AnchorResult::Anchored(next_starts) => {
+                        for (next_mod, next_tail) in next_starts {
+                            queue.push_back((next_mod, next_tail));
+                        }
+                        followed = true;
+                    }
+                    AnchorResult::External(ext_segs) => {
+                        origins.insert(ExportOrigin::External(normalize_external_segments(
+                            &ext_segs,
+                        )));
+                        followed = true;
+                    }
+                    AnchorResult::Unresolved => {}
+                }
+            }
+        }
+        if followed {
+            continue;
+        }
+
+        if is_same_or_descendant(owner_mod, &cur)
+            && let Some(alias) = cur_data.local_aliases.get(next_seg)
+        {
+            if !expanded_aliases.insert((cur.clone(), next_seg.clone())) {
+                continue;
+            }
+            let mut combined = alias.segments.clone();
+            combined.extend_from_slice(tail);
+            match anchor_in_module_with_globs(&cur, &combined, &[], None, ctx) {
+                AnchorResult::Anchored(next_starts) => {
+                    for (next_mod, next_tail) in next_starts {
+                        queue.push_back((next_mod, next_tail));
+                    }
+                    continue;
+                }
+                AnchorResult::External(ext_segs) => {
+                    origins.insert(ExportOrigin::External(normalize_external_segments(
+                        &ext_segs,
+                    )));
+                    continue;
+                }
+                AnchorResult::Unresolved => continue,
+            }
+        }
+
+        if cur_data.declared.contains(next_seg) {
+            origins.insert(declared_origin_for_tail(&cur, cur_data, next_seg, tail));
+            continue;
+        }
+
+        let visible_globs = if is_same_or_descendant(owner_mod, &cur) {
+            &cur_data.local_globs
+        } else {
+            &cur_data.glob_reexports
+        };
+        if !visible_globs.is_empty() {
+            let mut visited_mods = BTreeSet::new();
+            let seg_export = module_glob_exports(&cur, owner_mod, next_seg, ctx, &mut visited_mods);
+            if seg_export.origins.len() != 1 {
+                origins.extend(seg_export.origins);
+                continue;
+            }
+            if tail.is_empty() {
+                origins.extend(seg_export.origins);
+                continue;
+            }
+            for (glob_idx, glob) in visible_globs.iter().enumerate() {
+                if !expanded_globs.insert((cur.clone(), glob_idx)) {
+                    continue;
+                }
+                let mut combined = glob.segments.clone();
+                combined.extend_from_slice(&remaining);
+                if let AnchorResult::Anchored(next_starts) =
+                    anchor_in_module_with_globs(&cur, &combined, &[], None, ctx)
+                {
+                    for (next_mod, next_tail) in next_starts {
+                        queue.push_back((next_mod, next_tail));
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.active_origin_queries.remove(&query_key);
+    let uncertain = origins.len() != 1;
+    OriginSet { origins, uncertain }
+}
+
 fn module_glob_exports(
     target_mod: &str,
     viewer_mod: &str,
     query_name: &str,
-    modules: &BTreeMap<String, ModuleData>,
-    active_globs: &mut Vec<ActiveGlobKey>,
+    ctx: &mut GlobResolveCtx<'_>,
     visited_mods: &mut BTreeSet<String>,
-) -> ModuleGlobExport {
+) -> OriginSet {
     if !visited_mods.insert(target_mod.to_owned()) {
-        return ModuleGlobExport::Uncertain;
+        return OriginSet {
+            origins: BTreeSet::new(),
+            uncertain: true,
+        };
     }
+    let modules = ctx.modules;
     let Some(m_data) = modules.get(target_mod) else {
-        return ModuleGlobExport::Uncertain;
+        return OriginSet {
+            origins: BTreeSet::new(),
+            uncertain: true,
+        };
     };
     let can_see_private = is_same_or_descendant(viewer_mod, target_mod);
 
+    let mut direct = OriginSet::default();
     let child = format!("{target_mod}::{query_name}");
     let child_visible = modules.contains_key(&child)
         && (can_see_private
             || m_data.pub_declared.contains(query_name)
             || !m_data.declared.contains(query_name));
-    let declared_visible = m_data.pub_declared.contains(query_name)
-        || (can_see_private && m_data.declared.contains(query_name));
-    let alias_visible = m_data.reexports.contains_key(query_name)
-        || (can_see_private && m_data.local_aliases.contains_key(query_name));
+    if child_visible {
+        direct.origins.insert(ExportOrigin::Module(child.clone()));
+    }
 
-    if child_visible || declared_visible || alias_visible {
-        return ModuleGlobExport::Exported;
+    let declared_visible = !modules.contains_key(&child)
+        && (m_data.pub_declared.contains(query_name)
+            || (can_see_private && m_data.declared.contains(query_name)));
+    if declared_visible {
+        direct.origins.insert(ExportOrigin::DeclaredItem {
+            module: target_mod.to_owned(),
+            name: query_name.to_owned(),
+        });
+    }
+
+    if let Some(reexports) = m_data.reexports.get(query_name) {
+        for reexp in reexports {
+            let sub = resolve_path_origins_in_module(target_mod, &reexp.segments, ctx);
+            direct.origins.extend(sub.origins);
+            if sub.uncertain {
+                direct.uncertain = true;
+            }
+        }
+    } else if can_see_private && let Some(alias) = m_data.local_aliases.get(query_name) {
+        let sub = resolve_path_origins_in_module(target_mod, &alias.segments, ctx);
+        direct.origins.extend(sub.origins);
+        if sub.uncertain {
+            direct.uncertain = true;
+        }
+    }
+
+    if !direct.origins.is_empty() || direct.uncertain {
+        return direct;
     }
 
     let transitive_globs = if can_see_private {
@@ -2077,65 +2372,64 @@ fn module_glob_exports(
     } else {
         &m_data.glob_reexports
     };
-    let mut found_export = false;
-    let mut saw_uncertain = false;
+    let mut out = OriginSet::default();
     for glob in transitive_globs {
         let key = (target_mod.to_owned(), 0, glob.segments.clone());
-        if active_globs.contains(&key) {
-            saw_uncertain = true;
+        if ctx.active_globs.contains(&key) {
+            out.uncertain = true;
             continue;
         }
-        active_globs.push(key);
-        let sub_target =
-            resolve_glob_target(target_mod, 0, &glob.segments, &[], modules, active_globs);
-        active_globs.pop();
+        ctx.active_globs.push(key);
+        let sub_target = resolve_glob_target(target_mod, 0, &glob.segments, &[], ctx);
+        ctx.active_globs.pop();
 
         match sub_target {
-            ResolvedGlobTarget::Enum(variants) => {
+            ResolvedGlobTarget::Enum { enum_id, variants } => {
                 if variants.contains(query_name) {
-                    found_export = true;
+                    out.origins.insert(ExportOrigin::EnumVariant {
+                        enum_id,
+                        variant: query_name.to_owned(),
+                    });
                 }
             }
             ResolvedGlobTarget::OpenExternal | ResolvedGlobTarget::Uncertain => {
-                saw_uncertain = true;
+                out.uncertain = true;
             }
             ResolvedGlobTarget::Local {
                 modules: sub_mods,
                 enum_variants,
                 has_open_tail,
             } => {
-                if enum_variants.contains(query_name) {
-                    found_export = true;
+                for (enum_id, variants) in enum_variants {
+                    if variants.contains(query_name) {
+                        out.origins.insert(ExportOrigin::EnumVariant {
+                            enum_id,
+                            variant: query_name.to_owned(),
+                        });
+                    }
                 }
                 if has_open_tail {
-                    saw_uncertain = true;
+                    out.uncertain = true;
                 }
                 for sub_mod in sub_mods {
                     let mut branch_visited = visited_mods.clone();
-                    match module_glob_exports(
+                    let sub_export = module_glob_exports(
                         &sub_mod,
                         target_mod,
                         query_name,
-                        modules,
-                        active_globs,
+                        ctx,
                         &mut branch_visited,
-                    ) {
-                        ModuleGlobExport::Exported => found_export = true,
-                        ModuleGlobExport::Uncertain => saw_uncertain = true,
-                        ModuleGlobExport::NotExported => {}
+                    );
+                    out.origins.extend(sub_export.origins);
+                    if sub_export.uncertain {
+                        out.uncertain = true;
                     }
                 }
             }
         }
     }
 
-    if found_export {
-        ModuleGlobExport::Exported
-    } else if saw_uncertain {
-        ModuleGlobExport::Uncertain
-    } else {
-        ModuleGlobExport::NotExported
-    }
+    out
 }
 
 fn climb_super(module: &str, segments: &[String]) -> Option<(String, Vec<String>)> {

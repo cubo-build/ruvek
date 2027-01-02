@@ -2312,3 +2312,145 @@ fn local_glob_and_explicit_alias_imports_compare_forbidden_allowed_incomplete_an
         }));
     }
 }
+
+#[test]
+fn local_multi_glob_reexport_preserves_distinct_origins_as_incomplete_and_allows_same_origin() {
+    let policy = LayerPolicy::new()
+        .with_layer("domain", ["domain"], Vec::<&str>::new())
+        .with_layer("infra", ["b::o", "forbidden_shared::o"], ["domain"]);
+
+    // 1. Distinct origins (`crate::a::o` vs `crate::b::o`) re-exported through `local` via
+    //    `pub use crate::a::*; pub use crate::b::*;` must report Incomplete for BOTH
+    //    `use local::*;` and `use local::o;` (as well as `local::o::Order` and distinct named
+    //    re-exports `pub use crate::x as o` vs `pub use crate::y as o`).
+    for import_stmt in ["use local::*;", "use local::o;"] {
+        let distinct_submods = format!(concat!(
+            "pub mod a {{ pub mod o {{ pub struct Order; }} }}\n",
+            "pub mod b {{ pub mod o {{ pub struct Order; }} }}\n",
+            "mod domain {{\n",
+            "    fn run() {{\n",
+            "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
+            "        {import_stmt}\n",
+            "        let _ = o::Order;\n",
+            "    }}\n",
+            "}}\n",
+        ));
+        let rep = check_sources(&sources(&[("src/lib.rs", &distinct_submods)]), &policy);
+        assert_eq!(
+            rep.outcome(),
+            CheckOutcome::Incomplete,
+            "expected Incomplete for distinct glob origins with `{import_stmt}`, got {:?}",
+            rep.diagnostics()
+        );
+        assert!(rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item.message().contains("unresolved module reference")
+        }));
+
+        let distinct_named_aliases = format!(concat!(
+            "pub mod x {{ pub struct Order; }}\n",
+            "pub mod y {{ pub struct Order; }}\n",
+            "pub mod a {{ pub use crate::x as o; }}\n",
+            "pub mod b {{ pub use crate::y as o; }}\n",
+            "mod domain {{\n",
+            "    fn run() {{\n",
+            "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
+            "        {import_stmt}\n",
+            "        let _ = o::Order;\n",
+            "    }}\n",
+            "}}\n",
+        ));
+        let alias_rep = check_sources(
+            &sources(&[("src/lib.rs", &distinct_named_aliases)]),
+            &policy,
+        );
+        assert_eq!(
+            alias_rep.outcome(),
+            CheckOutcome::Incomplete,
+            "expected Incomplete for distinct aliased origins with `{import_stmt}`, got {:?}",
+            alias_rep.diagnostics()
+        );
+    }
+
+    // 2. Same-origin permitted control: when `crate::a` and `crate::b` both re-export the exact
+    //    same permitted `crate::shared::o` (via glob or named re-export), BOTH `use local::*;` and
+    //    `use local::o;` (plus sibling `use l1::*; use l2::*;`) converge to one origin and Pass.
+    for (a_reexport, b_reexport) in [
+        ("pub use crate::shared::*;", "pub use crate::shared::*;"),
+        ("pub use crate::shared::o;", "pub use crate::shared::o;"),
+    ] {
+        for import_stmt in ["use local::*;", "use local::o;"] {
+            let same_origin_allowed = format!(concat!(
+                "pub mod shared {{ pub mod o {{ pub struct Order; }} }}\n",
+                "pub mod a {{ {a_reexport} }}\n",
+                "pub mod b {{ {b_reexport} }}\n",
+                "mod domain {{\n",
+                "    fn run() {{\n",
+                "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
+                "        {import_stmt}\n",
+                "        let _ = o::Order;\n",
+                "    }}\n",
+                "}}\n",
+            ));
+            let rep = check_sources(&sources(&[("src/lib.rs", &same_origin_allowed)]), &policy);
+            assert_eq!(
+                rep.outcome(),
+                CheckOutcome::Passed,
+                "expected Passed for same-origin `{import_stmt}` ({a_reexport}), got {:?}",
+                rep.diagnostics()
+            );
+        }
+    }
+
+    let two_globs_same_origin = sources(&[(
+        "src/lib.rs",
+        concat!(
+            "pub mod shared { pub mod o { pub struct Order; } }\n",
+            "mod domain {\n",
+            "    fn run() {\n",
+            "        mod l1 { pub use crate::shared::o; }\n",
+            "        mod l2 { pub use crate::shared::o; }\n",
+            "        use l1::*;\n",
+            "        use l2::*;\n",
+            "        let _ = o::Order;\n",
+            "    }\n",
+            "}\n",
+        ),
+    )]);
+    let two_globs_rep = check_sources(&two_globs_same_origin, &policy);
+    assert_eq!(
+        two_globs_rep.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        two_globs_rep.diagnostics()
+    );
+
+    // 3. Same-origin forbidden control: when `crate::a` and `crate::b` both re-export the same
+    //    forbidden `crate::forbidden_shared::o`, BOTH `use local::*;` and `use local::o;` block
+    //    with Violation (`domain -> infra`).
+    for import_stmt in ["use local::*;", "use local::o;"] {
+        let same_origin_forbidden = format!(concat!(
+            "pub mod forbidden_shared {{ pub mod o {{ pub struct Order; }} }}\n",
+            "pub mod a {{ pub use crate::forbidden_shared::*; }}\n",
+            "pub mod b {{ pub use crate::forbidden_shared::*; }}\n",
+            "mod domain {{\n",
+            "    fn run() {{\n",
+            "        mod local {{ pub use crate::a::*; pub use crate::b::*; }}\n",
+            "        {import_stmt}\n",
+            "        let _ = o::Order;\n",
+            "    }}\n",
+            "}}\n",
+        ));
+        let rep = check_sources(&sources(&[("src/lib.rs", &same_origin_forbidden)]), &policy);
+        assert_eq!(
+            rep.outcome(),
+            CheckOutcome::Violation,
+            "expected Violation for same-origin forbidden `{import_stmt}`, got {:?}",
+            rep.diagnostics()
+        );
+        assert!(rep.diagnostics().iter().any(|item| {
+            item.message().contains("`domain` -> `infra`")
+                && item.message().contains("crate::forbidden_shared::o")
+        }));
+    }
+}

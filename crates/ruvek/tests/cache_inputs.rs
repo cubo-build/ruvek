@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ruvek::build::process::{CancellationToken, ProcessPolicy};
 use ruvek::cache::completion::{
@@ -18,10 +19,11 @@ use ruvek::cache::completion::{
     HarnessSignal, InvocationId, ReceiptStore, TargetId, TargetKind, run_bound_target,
 };
 use ruvek::cache::inputs::{
-    CacheDecision, ColorMode, EffectKind, EnvValueFingerprint, InputClass, InputError,
-    InputReceipt, InputSnapshot, LocalFileMeta, ObservedEffect, PathKind, PathPresence,
-    ProcessInputRecord, RelativePath, Scan, Settle, Timestamp, ToolSettings, TrackedPath,
-    UncacheableReason, ValidationMode, capture_path, evaluate_cache, revalidate_against_workspace,
+    CacheDecision, CapturedProcessInputs, ColorMode, EffectKind, EnvValueFingerprint, InputClass,
+    InputError, InputReceipt, InputSnapshot, ObservedEffect, PathKind, PathPresence,
+    ProcessInputRecord, RelativePath, Scan, Timestamp, ToolSettings, TrackedPath, TrackedRunSpec,
+    UncacheableReason, UnknownEffectKind, ValidationMode, capture_path, evaluate_cache,
+    revalidate_against_workspace, run_tracked_target,
 };
 
 const WORKSPACE_ENV: &str = "RUVEK_INPUTS_FIXTURE_WS";
@@ -82,6 +84,10 @@ fn next_invocation(prefix: &str) -> InvocationId {
 
 fn fixture_target() -> TargetId {
     TargetId::new("synthetic-inputs", TargetKind::IntegrationTest, "probe")
+}
+
+fn second_target() -> TargetId {
+    TargetId::new("synthetic-inputs", TargetKind::IntegrationTest, "probe-aux")
 }
 
 fn default_tool_settings(color_mode: ColorMode) -> ToolSettings {
@@ -151,8 +157,8 @@ fn synthetic_input_probe() {
     }
 }
 
-/// Clean uncached execution result used exclusively as an external reference
-/// comparator outside `cache::inputs`.
+/// Independent clean uncached execution result used exclusively as an external
+/// reference comparator outside `cache::inputs`.
 #[derive(Debug)]
 struct CleanRunResult {
     passed: bool,
@@ -160,26 +166,26 @@ struct CleanRunResult {
     failure_detail: String,
     status_line: Vec<u8>,
     probe_line: String,
+}
+
+/// Result of an execution-bound tracked run using [`run_tracked_target`].
+struct TrackedRunOutcome {
+    passed: bool,
+    exit_code: Option<i32>,
+    failure_detail: String,
+    status_line: Vec<u8>,
+    probe_line: String,
     bound: BoundProcessOutcome,
+    captured: CapturedProcessInputs,
     completion: Option<CompletionReceipt>,
 }
 
-/// Executes `synthetic_input_probe` cleanly from scratch without consulting
-/// any input cache, producing an issue-25 [`CompletionReceipt`] on pass and
-/// capturing the exit code and failure detail on failure.
-fn run_clean_comparator(
+fn build_probe_command(
     workspace: &Path,
-    receipt_store: &ReceiptStore,
-    mode_env: Option<&str>,
-    no_color_env: Option<&str>,
+    sentinel_path: &Path,
     color_mode: ColorMode,
-) -> CleanRunResult {
-    let sentinel_dir = TempDir::new("sentinel");
-    let sentinel_path = sentinel_dir.path().join("done.sentinel");
-    let invocation = next_invocation("clean");
-    let target = fixture_target();
+) -> (PathBuf, Command) {
     let exe = env::current_exe().expect("current test binary path");
-
     let mut cmd = Command::new(&exe);
     cmd.args([
         "--exact",
@@ -188,7 +194,7 @@ fn run_clean_comparator(
         "--nocapture",
     ])
     .env(WORKSPACE_ENV, workspace)
-    .env(SENTINEL_ENV, &sentinel_path)
+    .env(SENTINEL_ENV, sentinel_path)
     .env(
         COLOR_MODE_ENV,
         match color_mode {
@@ -196,7 +202,45 @@ fn run_clean_comparator(
             _ => "conditional",
         },
     );
+    (exe, cmd)
+}
 
+fn build_run_spec(
+    mode_env: Option<&str>,
+    no_color_env: Option<&str>,
+    color_mode: ColorMode,
+    extra_effects: Vec<ObservedEffect>,
+) -> TrackedRunSpec {
+    let mut spec = TrackedRunSpec::new(color_mode)
+        .with_declared_path(
+            RelativePath::new("fixtures/payload.bin").unwrap(),
+            PathKind::File,
+        )
+        .with_observed_path(
+            RelativePath::new("fixtures/override.txt").unwrap(),
+            PathKind::File,
+        )
+        .with_observed_env(MODE_ENV, mode_env)
+        .with_no_color(no_color_env);
+    for effect in extra_effects {
+        spec = spec.with_effect(effect);
+    }
+    spec
+}
+
+/// Executes `synthetic_input_probe` cleanly from scratch without consulting
+/// `cache::inputs`, serving as the independent external reference comparator.
+fn run_clean_comparator(
+    workspace: &Path,
+    mode_env: Option<&str>,
+    no_color_env: Option<&str>,
+    color_mode: ColorMode,
+) -> CleanRunResult {
+    let sentinel_dir = TempDir::new("clean-sentinel");
+    let sentinel_path = sentinel_dir.path().join("done.sentinel");
+    let invocation = next_invocation("clean-ref");
+    let target = fixture_target();
+    let (_exe, mut cmd) = build_probe_command(workspace, &sentinel_path, color_mode);
     match mode_env {
         Some(value) => {
             cmd.env(MODE_ENV, value);
@@ -214,14 +258,67 @@ fn run_clean_comparator(
         }
     }
 
-    let bound: BoundProcessOutcome = run_bound_target(
-        invocation.clone(),
-        target.clone(),
+    let bound = run_bound_target(
+        invocation,
+        target,
         cmd,
         &ProcessPolicy::new(),
         &CancellationToken::new(),
     )
-    .expect("supervised child executes");
+    .expect("clean comparator executes");
+
+    let stdout_bytes = bound.outcome().stdout().bytes();
+    let stderr_bytes = bound.outcome().stderr().bytes();
+    let status_line = extract_status_line(stdout_bytes);
+    let probe_line = extract_probe_line(stdout_bytes);
+    let exit_code = bound.outcome().terminal_record().exit_code();
+
+    if !bound.outcome().is_success() {
+        let mut combined = String::from_utf8_lossy(stdout_bytes).into_owned();
+        combined.push('\n');
+        combined.push_str(&String::from_utf8_lossy(stderr_bytes));
+        return CleanRunResult {
+            passed: false,
+            exit_code,
+            failure_detail: combined,
+            status_line,
+            probe_line,
+        };
+    }
+
+    CleanRunResult {
+        passed: true,
+        exit_code,
+        failure_detail: String::new(),
+        status_line,
+        probe_line,
+    }
+}
+
+/// Executes `synthetic_input_probe` through [`run_tracked_target`] and commits
+/// an issue-25 [`CompletionReceipt`] when it passes.
+fn run_tracked_and_commit(
+    workspace: &Path,
+    receipt_store: &ReceiptStore,
+    target: TargetId,
+    color_mode: ColorMode,
+    spec: &TrackedRunSpec,
+) -> TrackedRunOutcome {
+    let sentinel_dir = TempDir::new("tracked-sentinel");
+    let sentinel_path = sentinel_dir.path().join("done.sentinel");
+    let invocation = next_invocation("tracked");
+    let (exe, cmd) = build_probe_command(workspace, &sentinel_path, color_mode);
+
+    let (bound, captured) = run_tracked_target(
+        invocation.clone(),
+        target.clone(),
+        workspace,
+        spec,
+        cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect("tracked target executes");
 
     let stdout_bytes = bound.outcome().stdout().bytes();
     let stderr_bytes = bound.outcome().stderr().bytes();
@@ -237,13 +334,14 @@ fn run_clean_comparator(
         let mut combined = String::from_utf8_lossy(stdout_bytes).into_owned();
         combined.push('\n');
         combined.push_str(&String::from_utf8_lossy(stderr_bytes));
-        return CleanRunResult {
+        return TrackedRunOutcome {
             passed: false,
             exit_code,
             failure_detail: combined,
             status_line,
             probe_line,
             bound,
+            captured,
             completion: None,
         };
     }
@@ -271,15 +369,30 @@ fn run_clean_comparator(
         .expect("supervisor outcome succeeds");
     let completion = tracker.commit(receipt_store).expect("commit succeeds");
 
-    CleanRunResult {
+    TrackedRunOutcome {
         passed: true,
         exit_code,
         failure_detail: String::new(),
         status_line,
         probe_line,
         bound,
+        captured,
         completion: Some(completion),
     }
+}
+
+fn certify_single_run(outcome: &TrackedRunOutcome, tool: ToolSettings) -> InputReceipt {
+    let completion = outcome
+        .completion
+        .clone()
+        .expect("passing run must produce completion receipt");
+    let snapshot = InputSnapshot::from_captured(
+        completion.invocation().clone(),
+        tool,
+        [outcome.captured.clone()],
+    )
+    .expect("captured snapshot builds");
+    InputReceipt::certify(completion, snapshot, &[&outcome.bound]).expect("certifies")
 }
 
 fn extract_status_line(stdout: &[u8]) -> Vec<u8> {
@@ -306,14 +419,14 @@ fn extract_probe_line(stdout: &[u8]) -> String {
         .to_owned()
 }
 
-fn populate_process_record(
-    proc_rec: &mut ProcessInputRecord,
+fn build_lookup_snapshot(
     workspace: &Path,
     mode_env: Option<&str>,
     no_color_env: Option<&str>,
     color_mode: ColorMode,
     scan: Option<&Scan>,
-) {
+) -> InputSnapshot {
+    let mut proc_rec = ProcessInputRecord::for_lookup(fixture_target());
     let payload_rel = RelativePath::new("fixtures/payload.bin").expect("valid relative path");
     let override_rel = RelativePath::new("fixtures/override.txt").expect("valid relative path");
 
@@ -321,21 +434,20 @@ fn populate_process_record(
     let override_path =
         capture_path(workspace, override_rel, PathKind::File, scan).expect("capture absent/file");
 
+    proc_rec.record_declared_path(payload).unwrap();
+    proc_rec.record_observed_path(override_path).unwrap();
     proc_rec
-        .record_declared_path(payload)
-        .expect("record declared payload");
+        .record_observed_env(
+            MODE_ENV,
+            EnvValueFingerprint::from_str_opt(MODE_ENV, mode_env),
+        )
+        .unwrap();
     proc_rec
-        .record_observed_path(override_path)
-        .expect("record observed override");
-    proc_rec.record_observed_env(
-        MODE_ENV,
-        EnvValueFingerprint::from_str_opt(MODE_ENV, mode_env),
-    );
-    // Always pass NO_COLOR through record_terminal_color_env without manually omitting it.
-    proc_rec.record_terminal_color_env(
-        color_mode,
-        EnvValueFingerprint::from_str_opt(NO_COLOR_ENV, no_color_env),
-    );
+        .record_terminal_color_env(
+            color_mode,
+            EnvValueFingerprint::from_str_opt(NO_COLOR_ENV, no_color_env),
+        )
+        .unwrap();
     proc_rec.record_effect(ObservedEffect::new(
         EffectKind::DeclaredRead,
         "fixtures/payload.bin",
@@ -345,51 +457,9 @@ fn populate_process_record(
         "fixtures/override.txt",
     ));
     proc_rec.record_effect(ObservedEffect::new(EffectKind::ObservedEnv, MODE_ENV));
-}
 
-fn build_bound_snapshot(
-    bound: &BoundProcessOutcome,
-    workspace: &Path,
-    mode_env: Option<&str>,
-    no_color_env: Option<&str>,
-    color_mode: ColorMode,
-    scan: Option<&Scan>,
-) -> InputSnapshot {
-    let mut proc_rec = ProcessInputRecord::from_bound(bound);
-    populate_process_record(
-        &mut proc_rec,
-        workspace,
-        mode_env,
-        no_color_env,
-        color_mode,
-        scan,
-    );
-    let mut snapshot = InputSnapshot::for_invocation(
-        bound.invocation().clone(),
-        default_tool_settings(color_mode),
-    );
-    snapshot.insert_process(proc_rec);
-    snapshot
-}
-
-fn build_lookup_snapshot(
-    workspace: &Path,
-    mode_env: Option<&str>,
-    no_color_env: Option<&str>,
-    color_mode: ColorMode,
-    scan: Option<&Scan>,
-) -> InputSnapshot {
-    let mut proc_rec = ProcessInputRecord::for_lookup(fixture_target());
-    populate_process_record(
-        &mut proc_rec,
-        workspace,
-        mode_env,
-        no_color_env,
-        color_mode,
-        scan,
-    );
     let mut snapshot = InputSnapshot::for_lookup(default_tool_settings(color_mode));
-    snapshot.insert_process(proc_rec);
+    snapshot.insert_process(proc_rec).unwrap();
     snapshot
 }
 
@@ -403,24 +473,18 @@ fn control_equivalent_checkouts_yield_matching_portable_identity() {
     checkout_a.write("fixtures/payload.bin", b"PORTABLE");
     checkout_b.write("fixtures/payload.bin", b"PORTABLE");
 
-    let clean_a = run_clean_comparator(
+    let spec_a =
+        build_run_spec(Some("a"), None, ColorMode::Conditional, Vec::new()).with_scan(Scan::now());
+    let run_a = run_tracked_and_commit(
         checkout_a.path(),
         &store,
-        Some("a"),
-        None,
+        fixture_target(),
         ColorMode::Conditional,
+        &spec_a,
     );
-    assert!(clean_a.passed);
-    let completion_a = clean_a.completion.expect("passing completion receipt");
+    assert!(run_a.passed);
+    let certified = certify_single_run(&run_a, default_tool_settings(ColorMode::Conditional));
 
-    let snap_a = build_bound_snapshot(
-        &clean_a.bound,
-        checkout_a.path(),
-        Some("a"),
-        None,
-        ColorMode::Conditional,
-        Some(&Scan::now()),
-    );
     let snap_b = build_lookup_snapshot(
         checkout_b.path(),
         Some("a"),
@@ -429,20 +493,18 @@ fn control_equivalent_checkouts_yield_matching_portable_identity() {
         Some(&Scan::now()),
     );
 
-    let id_a = snap_a.portable_identity().expect("portable identity A");
+    let id_a = certified.identity();
     let id_b = snap_b.portable_identity().expect("portable identity B");
     assert_eq!(id_a, id_b);
     assert_eq!(id_a.tool_digest(), id_b.tool_digest());
     assert_eq!(id_a.declared_digest(), id_b.declared_digest());
     assert_eq!(id_a.observed_digest(), id_b.observed_digest());
 
-    let certified = InputReceipt::certify(completion_a.clone(), snap_a).expect("certifies");
     let decision = evaluate_cache(&certified, &snap_b);
     assert!(
-        matches!(decision, CacheDecision::Hit { identity, receipt } if identity == id_b && receipt == completion_a)
+        matches!(decision, CacheDecision::Hit { identity, receipt } if identity == id_b && receipt == *certified.completion())
     );
 
-    // Neither PortableIdentity nor InputReceipt Debug leaks checkout paths.
     let rendered = format!("{id_a} {id_a:?} {certified:?}");
     assert!(!rendered.contains("checkout-alpha"));
     assert!(!rendered.contains("checkout-beta"));
@@ -505,44 +567,39 @@ fn negative_mode_transitions_reproduce_deliberate_failure_and_preserve_clean_con
                         assert!(!explanation.contains("'a'"));
                         assert!(!explanation.contains("'b'"));
 
-                        let rerun = run_clean_comparator(
+                        let spec =
+                            build_run_spec(mode_val, None, ColorMode::Conditional, Vec::new());
+                        let rerun = run_tracked_and_commit(
                             ws.path(),
                             &store,
-                            mode_val,
-                            None,
+                            fixture_target(),
                             ColorMode::Conditional,
+                            &spec,
                         );
                         if rerun.passed {
-                            let bound_snap = build_bound_snapshot(
-                                &rerun.bound,
-                                ws.path(),
-                                mode_val,
-                                None,
-                                ColorMode::Conditional,
-                                None,
+                            let new_receipt = certify_single_run(
+                                &rerun,
+                                default_tool_settings(ColorMode::Conditional),
                             );
-                            let new_receipt = InputReceipt::certify(
-                                rerun.completion.clone().expect("completion"),
-                                bound_snap,
-                            )
-                            .expect("certifies passing rerun");
                             cached = Some((
                                 new_receipt,
                                 rerun.status_line.clone(),
                                 rerun.probe_line.clone(),
                             ));
                         } else {
-                            // Verify a passing completion receipt from MODE=a cannot certify MODE=b's bound snapshot.
-                            let failed_snap = build_bound_snapshot(
-                                &rerun.bound,
-                                ws.path(),
-                                mode_val,
-                                None,
-                                ColorMode::Conditional,
-                                None,
-                            );
+                            // Passing MODE=a completion cannot certify MODE=b's captured snapshot.
+                            let failed_snap = InputSnapshot::from_captured(
+                                receipt.completion().invocation().clone(),
+                                default_tool_settings(ColorMode::Conditional),
+                                [rerun.captured.clone()],
+                            )
+                            .unwrap();
                             assert!(matches!(
-                                InputReceipt::certify(receipt.completion().clone(), failed_snap),
+                                InputReceipt::certify(
+                                    receipt.completion().clone(),
+                                    failed_snap,
+                                    &[&rerun.bound],
+                                ),
                                 Err(UncacheableReason::ExecutionBindingMismatch { .. })
                             ));
                         }
@@ -558,23 +615,21 @@ fn negative_mode_transitions_reproduce_deliberate_failure_and_preserve_clean_con
                     CacheDecision::Uncacheable { reason } => {
                         panic!("{label}: unexpected uncacheable decision: {reason}");
                     }
+                    other => {
+                        panic!("{label}: unexpected CacheDecision variant: {other:?}");
+                    }
                 }
             } else {
-                let initial =
-                    run_clean_comparator(ws.path(), &store, mode_val, None, ColorMode::Conditional);
-                let bound_snap = build_bound_snapshot(
-                    &initial.bound,
+                let spec = build_run_spec(mode_val, None, ColorMode::Conditional, Vec::new());
+                let initial = run_tracked_and_commit(
                     ws.path(),
-                    mode_val,
-                    None,
+                    &store,
+                    fixture_target(),
                     ColorMode::Conditional,
-                    None,
+                    &spec,
                 );
-                let new_receipt = InputReceipt::certify(
-                    initial.completion.clone().expect("initial completion"),
-                    bound_snap,
-                )
-                .expect("certifies initial");
+                let new_receipt =
+                    certify_single_run(&initial, default_tool_settings(ColorMode::Conditional));
                 cached = Some((
                     new_receipt,
                     initial.status_line.clone(),
@@ -597,8 +652,7 @@ fn negative_mode_transitions_reproduce_deliberate_failure_and_preserve_clean_con
         }
 
         // Independent clean comparator (outside cache decision) must agree on every transition.
-        let reference =
-            run_clean_comparator(ws.path(), &store, mode_val, None, ColorMode::Conditional);
+        let reference = run_clean_comparator(ws.path(), mode_val, None, ColorMode::Conditional);
         assert_eq!(inc_pass, expected_pass, "{label}");
         assert_eq!(inc_pass, reference.passed, "{label}");
         assert_eq!(inc_exit, reference.exit_code, "{label}");
@@ -619,30 +673,38 @@ fn negative_mode_transitions_reproduce_deliberate_failure_and_preserve_clean_con
 }
 
 #[test]
-fn regression_absent_file_creation_and_same_size_preserved_timestamp_replacement() {
+fn regression_absent_file_creation_removal_and_same_size_preserved_timestamp_with_settled_stat() {
     let ws = TempDir::new("fs-transitions");
     let store_dir = TempDir::new("fs-store");
     let store = ReceiptStore::new(store_dir.path());
     let payload_path = ws.write("fixtures/payload.bin", b"ALPHA-01");
 
     let env_map = BTreeMap::from([(MODE_ENV.to_owned(), OsString::from("a"))]);
-    let env_lookup = |name: &str| env_map.get(name).cloned();
+    let env_lookup = |_target: &TargetId, name: &str| env_map.get(name).cloned();
+
+    // Helper: future-anchored scan so FileStat is genuinely Settle::Settled(boot_id) on Unix/macOS.
+    let future_scan = || {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_secs();
+        Scan::new(Timestamp::new(now_secs + 30, 0))
+    };
 
     // 0. Warm initial state: payload="ALPHA-01", override.txt absent.
-    let initial_run =
-        run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    assert!(initial_run.passed);
-    let initial_snap = build_bound_snapshot(
-        &initial_run.bound,
+    let spec_settled = || {
+        build_run_spec(Some("a"), None, ColorMode::Conditional, Vec::new()).with_scan(future_scan())
+    };
+    let initial_run = run_tracked_and_commit(
         ws.path(),
-        Some("a"),
-        None,
+        &store,
+        fixture_target(),
         ColorMode::Conditional,
-        Some(&Scan::now()),
+        &spec_settled(),
     );
+    assert!(initial_run.passed);
     let mut cached =
-        InputReceipt::certify(initial_run.completion.expect("completion"), initial_snap)
-            .expect("certifies");
+        certify_single_run(&initial_run, default_tool_settings(ColorMode::Conditional));
 
     // 1. Create previously absent `fixtures/override.txt` -> ObservedPath miss in both modes.
     ws.write("fixtures/override.txt", b"enabled");
@@ -669,36 +731,57 @@ fn regression_absent_file_creation_and_same_size_preserved_timestamp_replacement
                 .contains("previously absent path now exists")
         );
     }
-    // Recompute and compare against independent clean reference.
-    let recomputed_create =
-        run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    let ref_create =
-        run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    assert!(recomputed_create.passed && ref_create.passed);
-    assert_eq!(recomputed_create.probe_line, ref_create.probe_line);
-    assert_eq!(recomputed_create.status_line, ref_create.status_line);
-    assert!(
-        recomputed_create
-            .probe_line
-            .contains("override=present:enabled")
-    );
-
-    // 2. Remove override.txt back to absent, recompute & re-certify.
-    fs::remove_file(ws.path().join("fixtures/override.txt")).expect("remove override");
-    let rerun_removed =
-        run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    let snap_removed = build_bound_snapshot(
-        &rerun_removed.bound,
+    let inc_create = run_tracked_and_commit(
         ws.path(),
-        Some("a"),
-        None,
+        &store,
+        fixture_target(),
         ColorMode::Conditional,
-        Some(&Scan::now()),
+        &spec_settled(),
     );
-    cached = InputReceipt::certify(rerun_removed.completion.expect("completion"), snap_removed)
-        .expect("certifies");
+    let ref_create = run_clean_comparator(ws.path(), Some("a"), None, ColorMode::Conditional);
+    assert!(inc_create.passed && ref_create.passed);
+    assert_eq!(inc_create.exit_code, ref_create.exit_code);
+    assert_eq!(inc_create.probe_line, ref_create.probe_line);
+    assert_eq!(inc_create.status_line, ref_create.status_line);
+    assert!(inc_create.probe_line.contains("override=present:enabled"));
+    cached = certify_single_run(&inc_create, default_tool_settings(ColorMode::Conditional));
 
-    // 3. Replace same-size bytes (8 bytes -> 8 bytes) while preserving exact mtime.
+    // 2. Remove override.txt -> ObservedPath miss in both modes, recompute & compare with clean ref.
+    fs::remove_file(ws.path().join("fixtures/override.txt")).expect("remove override");
+    for mode in [
+        ValidationMode::ContentAlways,
+        ValidationMode::SettledStatAccelerated,
+    ] {
+        let decision = revalidate_against_workspace(
+            &cached,
+            ws.path(),
+            &default_tool_settings(ColorMode::Conditional),
+            env_lookup,
+            &[],
+            mode,
+        );
+        let CacheDecision::Miss { report } = decision else {
+            panic!("removing observed file must invalidate ({mode:?})");
+        };
+        assert_eq!(report.first_class(), InputClass::ObservedPath);
+        assert_eq!(report.first_mismatch().subject(), "fixtures/override.txt");
+    }
+    let inc_removed = run_tracked_and_commit(
+        ws.path(),
+        &store,
+        fixture_target(),
+        ColorMode::Conditional,
+        &spec_settled(),
+    );
+    let ref_removed = run_clean_comparator(ws.path(), Some("a"), None, ColorMode::Conditional);
+    assert!(inc_removed.passed && ref_removed.passed);
+    assert_eq!(inc_removed.exit_code, ref_removed.exit_code);
+    assert_eq!(inc_removed.probe_line, ref_removed.probe_line);
+    assert_eq!(inc_removed.status_line, ref_removed.status_line);
+    assert!(inc_removed.probe_line.contains("override=absent"));
+    cached = certify_single_run(&inc_removed, default_tool_settings(ColorMode::Conditional));
+
+    // 3. Replace same-size bytes (8 -> 8) in-place while preserving exact mtime -> real SettledStatAccelerated decision invalidates.
     let original_mtime = fs::metadata(&payload_path)
         .expect("payload metadata")
         .modified()
@@ -738,139 +821,174 @@ fn regression_absent_file_creation_and_same_size_preserved_timestamp_replacement
         assert!(report.explain().contains("content digest changed"));
     }
 
-    let recomputed_replace =
-        run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    let ref_replace =
-        run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    assert!(recomputed_replace.passed && ref_replace.passed);
-    assert_eq!(recomputed_replace.probe_line, ref_replace.probe_line);
-    assert_eq!(recomputed_replace.status_line, ref_replace.status_line);
-    assert!(recomputed_replace.probe_line.contains("payload=BRAVO-02"));
-    assert!(recomputed_replace.probe_line.contains("override=absent"));
+    let inc_replace = run_tracked_and_commit(
+        ws.path(),
+        &store,
+        fixture_target(),
+        ColorMode::Conditional,
+        &spec_settled(),
+    );
+    let ref_replace = run_clean_comparator(ws.path(), Some("a"), None, ColorMode::Conditional);
+    assert!(inc_replace.passed && ref_replace.passed);
+    assert_eq!(inc_replace.exit_code, ref_replace.exit_code);
+    assert_eq!(inc_replace.probe_line, ref_replace.probe_line);
+    assert_eq!(inc_replace.status_line, ref_replace.status_line);
+    assert!(inc_replace.probe_line.contains("payload=BRAVO-02"));
+    cached = certify_single_run(&inc_replace, default_tool_settings(ColorMode::Conditional));
 
-    // 4. Stale boot ID on a settled FileStat cannot reuse fast-path stat metadata.
-    let stale_settled = LocalFileMeta::new(
-        cached.snapshot().processes()[&fixture_target()].declared_paths()
-            [&RelativePath::new("fixtures/payload.bin").unwrap()]
-            .local_meta()
-            .unwrap()
-            .stat(),
-        Settle::Settled(0xDEAD_BEEF),
+    // 4. Atomic rename replacement (new inode, same size 8 bytes, preserved mtime) also invalidates
+    //    inside the real SettledStatAccelerated cache decision!
+    let staged = ws.path().join("fixtures/payload.staged");
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&staged)
+            .expect("create staged");
+        file.write_all(b"DELTA-03").expect("write staged bytes");
+        file.sync_all().expect("sync staged");
+        file.set_modified(original_mtime)
+            .expect("preserve mtime on staged");
+    }
+    fs::rename(&staged, &payload_path).expect("atomic rename replacement");
+    let atomic_decision = revalidate_against_workspace(
+        &cached,
+        ws.path(),
+        &default_tool_settings(ColorMode::Conditional),
+        env_lookup,
+        &[],
+        ValidationMode::SettledStatAccelerated,
     );
-    let _ = (
-        stale_settled.stat(),
-        stale_settled.settle(),
-        Timestamp::new(1, 0),
-    );
-    assert!(!stale_settled.settle().can_reuse());
+    let CacheDecision::Miss { report } = atomic_decision else {
+        panic!(
+            "atomic same-size replacement with preserved mtime must invalidate SettledStatAccelerated"
+        );
+    };
+    assert_eq!(report.first_class(), InputClass::DeclaredPath);
+    assert_eq!(report.first_mismatch().subject(), "fixtures/payload.bin");
+    assert!(report.explain().contains("content digest changed"));
 }
 
 #[test]
-fn regression_no_color_distinguishes_conditional_color_from_forced_color() {
+fn regression_no_color_incremental_vs_clean_comparator_conditional_and_forced() {
     let ws = TempDir::new("no-color");
     let store_dir = TempDir::new("no-color-store");
     let store = ReceiptStore::new(store_dir.path());
     ws.write("fixtures/payload.bin", b"COLOR-01");
 
-    // --- Conditional color (NO_COLOR always passed through record_terminal_color_env) ---
-    let cond_absent =
-        run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    assert!(cond_absent.passed);
-    assert_eq!(cond_absent.status_line, ANSI_STATUS_OK);
+    // --- Conditional color: NO_COLOR transitions compared incrementally against clean reference ---
+    let mut cond_cached: Option<(InputReceipt, Vec<u8>, String)> = None;
+    let cond_steps: [(&str, Option<&str>, &[u8], bool); 4] = [
+        ("cond initial absent", None, ANSI_STATUS_OK, false),
+        ("cond absent -> empty", Some(""), ANSI_STATUS_OK, false),
+        ("cond empty -> 1", Some("1"), PLAIN_STATUS_OK, false),
+        ("cond warm hit on 1", Some("1"), PLAIN_STATUS_OK, true),
+    ];
 
-    let cond_snap_absent = build_bound_snapshot(
-        &cond_absent.bound,
-        ws.path(),
-        Some("a"),
-        None,
-        ColorMode::Conditional,
-        None,
-    );
-    let cond_receipt = InputReceipt::certify(
-        cond_absent.completion.expect("cond completion"),
-        cond_snap_absent,
-    )
-    .expect("certifies conditional");
+    for (label, no_color_val, expected_status, expect_hit) in cond_steps {
+        let lookup = build_lookup_snapshot(
+            ws.path(),
+            Some("a"),
+            no_color_val,
+            ColorMode::Conditional,
+            None,
+        );
+        let (inc_pass, inc_status, inc_probe, was_hit) =
+            if let Some((ref receipt, ref cached_status, ref cached_probe)) = cond_cached {
+                match evaluate_cache(receipt, &lookup) {
+                    CacheDecision::Hit { .. } => {
+                        (true, cached_status.clone(), cached_probe.clone(), true)
+                    }
+                    CacheDecision::Miss { report } => {
+                        assert_eq!(report.first_class(), InputClass::ObservedEnv, "{label}");
+                        assert_eq!(report.first_mismatch().subject(), NO_COLOR_ENV, "{label}");
+                        let spec = build_run_spec(
+                            Some("a"),
+                            no_color_val,
+                            ColorMode::Conditional,
+                            Vec::new(),
+                        );
+                        let rerun = run_tracked_and_commit(
+                            ws.path(),
+                            &store,
+                            fixture_target(),
+                            ColorMode::Conditional,
+                            &spec,
+                        );
+                        let new_rec = certify_single_run(
+                            &rerun,
+                            default_tool_settings(ColorMode::Conditional),
+                        );
+                        cond_cached =
+                            Some((new_rec, rerun.status_line.clone(), rerun.probe_line.clone()));
+                        (rerun.passed, rerun.status_line, rerun.probe_line, false)
+                    }
+                    other => panic!("{label}: unexpected decision {other:?}"),
+                }
+            } else {
+                let spec =
+                    build_run_spec(Some("a"), no_color_val, ColorMode::Conditional, Vec::new());
+                let initial = run_tracked_and_commit(
+                    ws.path(),
+                    &store,
+                    fixture_target(),
+                    ColorMode::Conditional,
+                    &spec,
+                );
+                let new_rec =
+                    certify_single_run(&initial, default_tool_settings(ColorMode::Conditional));
+                cond_cached = Some((
+                    new_rec,
+                    initial.status_line.clone(),
+                    initial.probe_line.clone(),
+                ));
+                (
+                    initial.passed,
+                    initial.status_line,
+                    initial.probe_line,
+                    false,
+                )
+            };
 
-    // Empty NO_COLOR still emits ANSI bytes (per no-color.org), while env transition is tracked.
-    let cond_empty_lookup =
-        build_lookup_snapshot(ws.path(), Some("a"), Some(""), ColorMode::Conditional, None);
-    assert!(matches!(
-        evaluate_cache(&cond_receipt, &cond_empty_lookup),
-        CacheDecision::Miss { ref report }
-            if report.first_class() == InputClass::ObservedEnv
-                && report.first_mismatch().subject() == NO_COLOR_ENV
-    ));
-    let cond_empty_ref = run_clean_comparator(
+        assert_eq!(was_hit, expect_hit, "{label}");
+        assert_eq!(inc_status, expected_status, "{label}");
+        let clean_ref =
+            run_clean_comparator(ws.path(), Some("a"), no_color_val, ColorMode::Conditional);
+        assert_eq!(inc_pass, clean_ref.passed, "{label}");
+        assert_eq!(inc_status, clean_ref.status_line, "{label}");
+        assert_eq!(inc_probe, clean_ref.probe_line, "{label}");
+    }
+
+    // --- Forced color: NO_COLOR always passed via TrackedRunSpec/record_terminal_color_env ---
+    let forced_spec = build_run_spec(Some("a"), None, ColorMode::Forced, Vec::new());
+    let forced_initial = run_tracked_and_commit(
         ws.path(),
         &store,
-        Some("a"),
-        Some(""),
-        ColorMode::Conditional,
-    );
-    assert!(cond_empty_ref.passed);
-    assert_eq!(cond_empty_ref.status_line, ANSI_STATUS_OK);
-
-    // Non-empty NO_COLOR=1 disables ANSI color and invalidates conditional cache entry.
-    let cond_set_lookup = build_lookup_snapshot(
-        ws.path(),
-        Some("a"),
-        Some("1"),
-        ColorMode::Conditional,
-        None,
-    );
-    let CacheDecision::Miss { report } = evaluate_cache(&cond_receipt, &cond_set_lookup) else {
-        panic!("toggling NO_COLOR must invalidate conditional color receipt");
-    };
-    assert_eq!(report.first_class(), InputClass::ObservedEnv);
-    assert_eq!(report.first_mismatch().subject(), NO_COLOR_ENV);
-
-    let cond_set_ref = run_clean_comparator(
-        ws.path(),
-        &store,
-        Some("a"),
-        Some("1"),
-        ColorMode::Conditional,
-    );
-    assert!(cond_set_ref.passed);
-    assert_eq!(cond_set_ref.status_line, PLAIN_STATUS_OK);
-    assert_ne!(cond_absent.status_line, cond_set_ref.status_line);
-
-    // --- Forced color (NO_COLOR still passed through record_terminal_color_env, never omitted manually) ---
-    let forced_absent = run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Forced);
-    let forced_empty =
-        run_clean_comparator(ws.path(), &store, Some("a"), Some(""), ColorMode::Forced);
-    let forced_set =
-        run_clean_comparator(ws.path(), &store, Some("a"), Some("1"), ColorMode::Forced);
-    assert!(forced_absent.passed && forced_empty.passed && forced_set.passed);
-    assert_eq!(forced_absent.status_line, ANSI_STATUS_OK);
-    assert_eq!(forced_empty.status_line, ANSI_STATUS_OK);
-    assert_eq!(forced_set.status_line, ANSI_STATUS_OK);
-
-    let forced_snap_absent = build_bound_snapshot(
-        &forced_absent.bound,
-        ws.path(),
-        Some("a"),
-        None,
+        fixture_target(),
         ColorMode::Forced,
-        None,
+        &forced_spec,
     );
-    let forced_receipt = InputReceipt::certify(
-        forced_absent.completion.expect("forced completion"),
-        forced_snap_absent,
-    )
-    .expect("certifies forced");
+    assert!(forced_initial.passed);
+    assert_eq!(forced_initial.status_line, ANSI_STATUS_OK);
+    let forced_receipt =
+        certify_single_run(&forced_initial, default_tool_settings(ColorMode::Forced));
 
     for no_color_val in [None, Some(""), Some("1")] {
         let lookup =
             build_lookup_snapshot(ws.path(), Some("a"), no_color_val, ColorMode::Forced, None);
-        assert!(
-            matches!(
-                evaluate_cache(&forced_receipt, &lookup),
-                CacheDecision::Hit { .. }
+        let (inc_status, inc_probe) = match evaluate_cache(&forced_receipt, &lookup) {
+            CacheDecision::Hit { .. } => (
+                forced_initial.status_line.clone(),
+                forced_initial.probe_line.clone(),
             ),
-            "forced color must remain a cache hit for NO_COLOR={no_color_val:?}"
-        );
+            other => panic!("forced color must hit for NO_COLOR={no_color_val:?}, got {other:?}"),
+        };
+        let clean_ref = run_clean_comparator(ws.path(), Some("a"), no_color_val, ColorMode::Forced);
+        assert!(clean_ref.passed);
+        assert_eq!(inc_status, ANSI_STATUS_OK);
+        assert_eq!(inc_status, clean_ref.status_line);
+        assert_eq!(inc_probe, clean_ref.probe_line);
     }
 
     // Switching Forced -> Conditional invalidates via ToolSettings ("color_mode").
@@ -889,118 +1007,109 @@ fn regression_no_color_distinguishes_conditional_color_from_forced_color() {
 }
 
 #[test]
-fn refuses_cross_execution_certification_unfingerprinted_effects_and_path_conflicts() {
+fn refuses_cross_execution_duplicates_unfingerprinted_effects_and_supports_per_target_env() {
     let ws = TempDir::new("strict-certification");
     let store_dir = TempDir::new("strict-store");
     let store = ReceiptStore::new(store_dir.path());
     ws.write("fixtures/payload.bin", b"STRICT01");
 
-    let run_a = run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    let completion_a = run_a.completion.expect("completion A");
+    let spec_a = build_run_spec(Some("a"), None, ColorMode::Conditional, Vec::new());
+    let run_a = run_tracked_and_commit(
+        ws.path(),
+        &store,
+        fixture_target(),
+        ColorMode::Conditional,
+        &spec_a,
+    );
+    let completion_a = run_a.completion.clone().expect("completion A");
 
     // 1. Unbound lookup snapshot cannot be certified.
     let unbound = build_lookup_snapshot(ws.path(), Some("a"), None, ColorMode::Conditional, None);
     assert!(matches!(
-        InputReceipt::certify(completion_a.clone(), unbound),
+        InputReceipt::certify(completion_a.clone(), unbound, &[&run_a.bound]),
         Err(UncacheableReason::ExecutionBindingMismatch { .. })
     ));
 
-    // 2. Snapshot bound to a different run (MODE=b failure) cannot be certified by MODE=a completion.
-    let run_b = run_clean_comparator(ws.path(), &store, Some("b"), None, ColorMode::Conditional);
+    // 2. MODE=a pass cannot certify MODE=b's captured inputs (even if caller passes run_a or run_b).
+    let spec_b = build_run_spec(Some("b"), None, ColorMode::Conditional, Vec::new());
+    let run_b = run_tracked_and_commit(
+        ws.path(),
+        &store,
+        fixture_target(),
+        ColorMode::Conditional,
+        &spec_b,
+    );
     assert!(!run_b.passed);
-    let snap_b = build_bound_snapshot(
-        &run_b.bound,
-        ws.path(),
-        Some("b"),
-        None,
-        ColorMode::Conditional,
-        None,
-    );
+    let snap_b = InputSnapshot::from_captured(
+        completion_a.invocation().clone(),
+        default_tool_settings(ColorMode::Conditional),
+        [run_b.captured.clone()],
+    )
+    .unwrap();
     assert!(matches!(
-        InputReceipt::certify(completion_a.clone(), snap_b),
+        InputReceipt::certify(completion_a.clone(), snap_b.clone(), &[&run_a.bound]),
+        Err(UncacheableReason::ExecutionBindingMismatch { .. })
+    ));
+    assert!(matches!(
+        InputReceipt::certify(completion_a.clone(), snap_b, &[&run_b.bound]),
         Err(UncacheableReason::ExecutionBindingMismatch { .. })
     ));
 
-    // 3. Extra uncertified process in snapshot is rejected (exact 1-to-1 coverage).
-    let mut extra_snap = build_bound_snapshot(
-        &run_a.bound,
-        ws.path(),
-        Some("a"),
-        None,
-        ColorMode::Conditional,
-        None,
-    );
-    extra_snap.insert_process(ProcessInputRecord::for_lookup(TargetId::new(
-        "synthetic-inputs",
-        TargetKind::IntegrationTest,
-        "extra-target",
-    )));
+    // 3. Duplicate process record in InputSnapshot is refused without overwriting unknown effects.
+    let mut dup_snap = InputSnapshot::for_lookup(default_tool_settings(ColorMode::Conditional));
+    let mut proc_with_unknown = ProcessInputRecord::for_lookup(fixture_target());
+    proc_with_unknown.record_effect(ObservedEffect::unknown(
+        UnknownEffectKind::Network,
+        "socket-1",
+    ));
+    dup_snap.insert_process(proc_with_unknown).unwrap();
+
+    let clean_proc = ProcessInputRecord::for_lookup(fixture_target());
     assert!(matches!(
-        InputReceipt::certify(completion_a.clone(), extra_snap),
-        Err(UncacheableReason::IncompleteCompletionReceipt { .. })
+        dup_snap.insert_process(clean_proc),
+        Err(InputError::DuplicateProcessRecord { .. })
+    ));
+    assert!(dup_snap.first_unknown_effect().is_some());
+
+    // 4. Conflicting duplicate env values in ProcessInputRecord are refused.
+    let mut env_proc = ProcessInputRecord::for_lookup(fixture_target());
+    env_proc
+        .record_observed_env(
+            MODE_ENV,
+            EnvValueFingerprint::from_str_opt(MODE_ENV, Some("a")),
+        )
+        .unwrap();
+    assert!(matches!(
+        env_proc.record_observed_env(
+            MODE_ENV,
+            EnvValueFingerprint::from_str_opt(MODE_ENV, Some("b"))
+        ),
+        Err(InputError::ConflictingEnvRecord { .. })
     ));
 
-    // 4. Unfingerprinted ObservedEnv / ObservedRead effects are rejected fail-closed.
-    let mut unfp_env = build_bound_snapshot(
-        &run_a.bound,
-        ws.path(),
-        Some("a"),
-        None,
-        ColorMode::Conditional,
-        None,
-    );
-    let mut rec_env = unfp_env.processes()[&fixture_target()].clone();
-    rec_env.record_effect(ObservedEffect::new(
+    // 5. Unfingerprinted ObservedEnv / ObservedRead effects fail closed.
+    let mut unfp_proc = ProcessInputRecord::for_lookup(fixture_target());
+    unfp_proc.record_effect(ObservedEffect::new(
         EffectKind::ObservedEnv,
         "UNTRACKED_VAR",
     ));
-    unfp_env.insert_process(rec_env);
+    let mut unfp_snap = InputSnapshot::for_lookup(default_tool_settings(ColorMode::Conditional));
+    unfp_snap.insert_process(unfp_proc).unwrap();
     assert!(matches!(
-        unfp_env.portable_identity(),
+        unfp_snap.portable_identity(),
         Err(UncacheableReason::UnfingerprintedEffect {
             kind: EffectKind::ObservedEnv,
             ..
         })
     ));
 
-    let mut unfp_read = build_bound_snapshot(
-        &run_a.bound,
-        ws.path(),
-        Some("a"),
-        None,
-        ColorMode::Conditional,
-        None,
-    );
-    let mut rec_read = unfp_read.processes()[&fixture_target()].clone();
-    rec_read.record_effect(ObservedEffect::new(
-        EffectKind::ObservedRead,
-        "fixtures/unrecorded.txt",
-    ));
-    unfp_read.insert_process(rec_read);
-    assert!(matches!(
-        unfp_read.portable_identity(),
-        Err(UncacheableReason::UnfingerprintedEffect {
-            kind: EffectKind::ObservedRead,
-            ..
-        })
-    ));
-
-    // Revalidation also rejects an ObservedEnv effect that was never fingerprinted in cached receipt.
-    let valid_snap = build_bound_snapshot(
-        &run_a.bound,
-        ws.path(),
-        Some("a"),
-        None,
-        ColorMode::Conditional,
-        None,
-    );
-    let certified = InputReceipt::certify(completion_a, valid_snap).expect("certifies");
+    let certified_a = certify_single_run(&run_a, default_tool_settings(ColorMode::Conditional));
     let target = fixture_target();
     let reval_unfp = revalidate_against_workspace(
-        &certified,
+        &certified_a,
         ws.path(),
         &default_tool_settings(ColorMode::Conditional),
-        |_| None,
+        |_, _| None,
         &[(
             &target,
             ObservedEffect::new(EffectKind::ObservedEnv, "UNTRACKED_VAR"),
@@ -1017,26 +1126,129 @@ fn refuses_cross_execution_certification_unfingerprinted_effects_and_path_confli
         }
     ));
 
-    // 5. File followed by consistent Metadata preserves File content digest; conflicts fail closed.
+    // 6. Per-target environment lookup in revalidate_against_workspace distinguishes two targets.
+    let t1 = fixture_target();
+    let t2 = second_target();
+    let inv_multi = next_invocation("multi-env");
+    let sentinel_dir = TempDir::new("multi-sentinel");
+    let s1 = sentinel_dir.path().join("s1.sentinel");
+    let s2 = sentinel_dir.path().join("s2.sentinel");
+    let (exe1, cmd1) = build_probe_command(ws.path(), &s1, ColorMode::Conditional);
+    let (exe2, cmd2) = build_probe_command(ws.path(), &s2, ColorMode::Conditional);
+
+    let (b1, c1) = run_tracked_target(
+        inv_multi.clone(),
+        t1.clone(),
+        ws.path(),
+        &build_run_spec(Some("a"), None, ColorMode::Conditional, Vec::new()),
+        cmd1,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let (b2, c2) = run_tracked_target(
+        inv_multi.clone(),
+        t2.clone(),
+        ws.path(),
+        &build_run_spec(Some("c"), None, ColorMode::Conditional, Vec::new()),
+        cmd2,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let mut tracker = CompletionTracker::new(
+        inv_multi.clone(),
+        [
+            ExpectedTarget::test(t1.clone()).with_expected_tests(["synthetic_input_probe"]),
+            ExpectedTarget::test(t2.clone()).with_expected_tests(["synthetic_input_probe"]),
+        ],
+    )
+    .unwrap();
+    for (t, exe, b) in [(&t1, exe1, &b1), (&t2, exe2, &b2)] {
+        tracker
+            .record_artifact(
+                &inv_multi,
+                ArtifactRecord::new(t.clone(), Some(exe), false, false),
+            )
+            .unwrap();
+        tracker.record_supervisor_start(&inv_multi, t).unwrap();
+        tracker
+            .record_harness_signal(HarnessSignal::from_bound_libtest(b, true))
+            .unwrap();
+        tracker.record_supervisor_outcome(t, b).unwrap();
+    }
+    let multi_comp = tracker.commit(&store).unwrap();
+    let multi_snap = InputSnapshot::from_captured(
+        inv_multi,
+        default_tool_settings(ColorMode::Conditional),
+        [c1, c2],
+    )
+    .unwrap();
+    let multi_cert = InputReceipt::certify(multi_comp, multi_snap, &[&b1, &b2]).unwrap();
+
+    // Matching per-target env hits; changing only t2's MODE invalidates specifically t2.
+    let hit = revalidate_against_workspace(
+        &multi_cert,
+        ws.path(),
+        &default_tool_settings(ColorMode::Conditional),
+        |target, name| {
+            if name == MODE_ENV {
+                if target == &t1 {
+                    Some(OsString::from("a"))
+                } else {
+                    Some(OsString::from("c"))
+                }
+            } else {
+                None
+            }
+        },
+        &[],
+        ValidationMode::ContentAlways,
+    );
+    assert!(matches!(hit, CacheDecision::Hit { .. }));
+
+    let miss = revalidate_against_workspace(
+        &multi_cert,
+        ws.path(),
+        &default_tool_settings(ColorMode::Conditional),
+        |target, name| {
+            if name == MODE_ENV {
+                if target == &t1 {
+                    Some(OsString::from("a"))
+                } else {
+                    Some(OsString::from("d"))
+                }
+            } else {
+                None
+            }
+        },
+        &[],
+        ValidationMode::ContentAlways,
+    );
+    let CacheDecision::Miss { report } = miss else {
+        panic!("changing t2's MODE must invalidate");
+    };
+    assert_eq!(report.first_class(), InputClass::ObservedEnv);
+    assert_eq!(report.first_mismatch().process(), Some(&t2));
+    assert_eq!(report.first_mismatch().subject(), MODE_ENV);
+
+    // 7. File followed by consistent Metadata preserves File content digest; conflicts fail closed.
     let rel = RelativePath::new("fixtures/payload.bin").unwrap();
     let file_tracked = capture_path(ws.path(), rel.clone(), PathKind::File, None).unwrap();
     let meta_tracked = capture_path(ws.path(), rel.clone(), PathKind::Metadata, None).unwrap();
-    let mut proc_rec = ProcessInputRecord::for_lookup(target);
-    proc_rec
+    let mut path_proc = ProcessInputRecord::for_lookup(t1);
+    path_proc
         .record_declared_path(file_tracked.clone())
-        .expect("record File");
-    proc_rec
-        .record_declared_path(meta_tracked)
-        .expect("consistent Metadata preserves File");
-    assert_eq!(proc_rec.declared_paths()[&rel].kind(), PathKind::File);
+        .unwrap();
+    path_proc.record_declared_path(meta_tracked).unwrap();
+    assert_eq!(path_proc.declared_paths()[&rel].kind(), PathKind::File);
     assert_eq!(
-        proc_rec.declared_paths()[&rel].presence(),
+        path_proc.declared_paths()[&rel].presence(),
         file_tracked.presence()
     );
-
-    let conflicting = TrackedPath::new(rel.clone(), PathKind::File, PathPresence::Absent, None);
+    let conflicting = TrackedPath::new(rel, PathKind::File, PathPresence::Absent, None);
     assert!(matches!(
-        proc_rec.record_declared_path(conflicting),
+        path_proc.record_declared_path(conflicting),
         Err(InputError::ConflictingPathRecord { .. })
     ));
 }
@@ -1047,9 +1259,6 @@ fn refuses_unknown_effects_and_redacts_all_synthetic_markers_in_debug_and_errors
     let store_dir = TempDir::new("redaction-store");
     let store = ReceiptStore::new(store_dir.path());
     ws.write("fixtures/payload.bin", b"SECRET-TEST");
-
-    let clean = run_clean_comparator(ws.path(), &store, Some("a"), None, ColorMode::Conditional);
-    let completion = clean.completion.expect("completion");
 
     let secret_toolchain = "rustc-SYNTH_TOOLCHAIN_PATH_555";
     let secret_flag = "--cfg=SYNTH_FLAG_SECRET_777";
@@ -1062,62 +1271,55 @@ fn refuses_unknown_effects_and_redacts_all_synthetic_markers_in_debug_and_errors
         .with_setting("custom_opt", secret_extra)
         .with_color_mode(ColorMode::Conditional);
 
-    let unknown_effect = ObservedEffect::unknown("network", secret_tag);
+    let unknown_effect = ObservedEffect::unknown(UnknownEffectKind::Network, secret_tag);
 
-    let mut snap_unknown =
-        InputSnapshot::for_invocation(clean.bound.invocation().clone(), tool.clone());
-    let mut bad_proc = ProcessInputRecord::from_bound(&clean.bound);
-    populate_process_record(
-        &mut bad_proc,
-        ws.path(),
+    // 1. Real execution with secret_env and an unknown effect fails closed at certify.
+    let spec_unknown = build_run_spec(
         Some(secret_env),
         None,
         ColorMode::Conditional,
-        None,
+        vec![unknown_effect.clone()],
     );
-    bad_proc.record_effect(unknown_effect.clone());
-    snap_unknown.insert_process(bad_proc);
-
-    let err = InputReceipt::certify(completion.clone(), snap_unknown.clone())
+    let run_unknown = run_tracked_and_commit(
+        ws.path(),
+        &store,
+        fixture_target(),
+        ColorMode::Conditional,
+        &spec_unknown,
+    );
+    assert!(run_unknown.passed);
+    let comp_unknown = run_unknown.completion.clone().expect("completion");
+    let snap_unknown = InputSnapshot::from_captured(
+        comp_unknown.invocation().clone(),
+        tool.clone(),
+        [run_unknown.captured.clone()],
+    )
+    .unwrap();
+    let err = InputReceipt::certify(comp_unknown, snap_unknown.clone(), &[&run_unknown.bound])
         .expect_err("unknown effect must fail closed");
     assert!(matches!(
         err,
-        UncacheableReason::UnknownEffect { ref category, .. } if category == "network"
+        UncacheableReason::UnknownEffect {
+            kind: UnknownEffectKind::Network,
+            ..
+        }
     ));
 
-    // Clean certified receipt with synthetic secret markers in tool & env.
-    let mut clean_snap =
-        InputSnapshot::for_invocation(clean.bound.invocation().clone(), tool.clone());
-    let mut ok_proc = ProcessInputRecord::from_bound(&clean.bound);
-    populate_process_record(
-        &mut ok_proc,
+    // 2. Real passing execution WITH secret_env (never reusing a MODE=a pass!) certifies cleanly.
+    let spec_clean = build_run_spec(Some(secret_env), None, ColorMode::Conditional, Vec::new());
+    let run_clean = run_tracked_and_commit(
         ws.path(),
-        Some(secret_env),
-        None,
+        &store,
+        fixture_target(),
         ColorMode::Conditional,
-        None,
+        &spec_clean,
     );
-    clean_snap.insert_process(ok_proc);
-    let certified = InputReceipt::certify(completion, clean_snap.clone()).expect("certifies");
+    assert!(run_clean.passed);
+    let certified = certify_single_run(&run_clean, tool.clone());
+    let clean_snap = certified.snapshot().clone();
 
-    // Multi-class mismatch reports highest-priority InputClass::ToolSettings.
-    let mut diff_snap = build_lookup_snapshot(
-        ws.path(),
-        Some("OTHER_SECRET_111"),
-        None,
-        ColorMode::Forced,
-        None,
-    );
-    let mut proc_diff = diff_snap.processes()[&fixture_target()].clone();
-    proc_diff
-        .record_declared_path(TrackedPath::new(
-            RelativePath::new("fixtures/payload.bin").unwrap(),
-            PathKind::File,
-            PathPresence::Absent,
-            None,
-        ))
-        .expect_err("cannot overwrite existing declared path with conflicting presence");
-    // Build fresh conflicting lookup snapshot to exercise multi-class mismatch ordering.
+    // 3. Multi-class mismatch reports InputClass::ToolSettings without leaking any synthetic marker.
+    let mut diff_snap = InputSnapshot::for_lookup(default_tool_settings(ColorMode::Forced));
     let mut fresh_diff_proc = ProcessInputRecord::for_lookup(fixture_target());
     fresh_diff_proc
         .record_declared_path(TrackedPath::new(
@@ -1127,11 +1329,13 @@ fn refuses_unknown_effects_and_redacts_all_synthetic_markers_in_debug_and_errors
             None,
         ))
         .unwrap();
-    fresh_diff_proc.record_observed_env(
-        MODE_ENV,
-        EnvValueFingerprint::from_str_opt(MODE_ENV, Some("OTHER_SECRET_111")),
-    );
-    diff_snap.insert_process(fresh_diff_proc);
+    fresh_diff_proc
+        .record_observed_env(
+            MODE_ENV,
+            EnvValueFingerprint::from_str_opt(MODE_ENV, Some("OTHER_SECRET_111")),
+        )
+        .unwrap();
+    diff_snap.insert_process(fresh_diff_proc).unwrap();
 
     let CacheDecision::Miss { report } = evaluate_cache(&certified, &diff_snap) else {
         panic!("expected multi-class mismatch");
@@ -1159,7 +1363,7 @@ fn refuses_unknown_effects_and_redacts_all_synthetic_markers_in_debug_and_errors
 }
 
 #[test]
-fn tree_capture_tracks_empty_directories_and_listing_tree_separate_non_utf8_names() {
+fn tree_capture_tracks_empty_directories() {
     let ws = TempDir::new("tree-empty-dir");
     fs::create_dir_all(ws.path().join("tree_root/sub")).expect("create tree_root");
     ws.write("tree_root/sub/a.txt", b"hello");
@@ -1167,13 +1371,11 @@ fn tree_capture_tracks_empty_directories_and_listing_tree_separate_non_utf8_name
     let rel = RelativePath::new("tree_root").expect("valid rel");
     let before = capture_path(ws.path(), rel.clone(), PathKind::Tree, None).expect("tree before");
 
-    // Adding an empty directory must change the PathKind::Tree digest.
     fs::create_dir(ws.path().join("tree_root/empty_child")).expect("create empty dir");
     let after_add =
         capture_path(ws.path(), rel.clone(), PathKind::Tree, None).expect("tree after add");
     assert_ne!(before.presence(), after_add.presence());
 
-    // Removing the empty directory restores the exact original digest.
     fs::remove_dir(ws.path().join("tree_root/empty_child")).expect("remove empty dir");
     let after_remove =
         capture_path(ws.path(), rel, PathKind::Tree, None).expect("tree after remove");

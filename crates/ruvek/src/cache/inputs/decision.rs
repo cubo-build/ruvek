@@ -10,13 +10,14 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use crate::cache::completion::{CompletionReceipt, InvocationId, TargetId};
+use crate::cache::completion::{BoundProcessOutcome, CompletionReceipt, InvocationId, TargetId};
 
-use super::capture::{PathValidation, ValidationMode, revalidate_path};
+use super::capture::{InputError, PathValidation, ValidationMode, revalidate_path};
 use super::digest::{Framer, InputDigest};
 use super::model::{
-    EffectKind, EnvValueFingerprint, ObservedEffect, PathPresence, ProcessInputRecord,
-    RelativePath, ToolSettings, TrackedPath, normalize_env_name,
+    CapturedProcessInputs, EffectKind, EnvValueFingerprint, ObservedEffect, PathPresence,
+    ProcessInputRecord, RelativePath, ToolSettings, TrackedPath, UnknownEffectKind,
+    normalize_env_name,
 };
 
 const PORTABLE_DECLARED_DOMAIN: &str = "ruvek-cache-declared-v1";
@@ -192,15 +193,15 @@ impl fmt::Display for InvalidationReport {
 
 /// Reason a run or snapshot cannot be cached.
 ///
-/// Redacts free-form effect tags to digests so private paths or values never
-/// leak through error formatting.
+/// Uses closed [`UnknownEffectKind`] variants and redacted digests so free-form
+/// tags, private paths, or secret values never leak through error formatting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UncacheableReason {
     /// An unknown or untracked effect was observed.
     UnknownEffect {
         process: TargetId,
-        category: String,
+        kind: UnknownEffectKind,
         subject_digest: InputDigest,
     },
     /// A declared or observed effect was recorded without a corresponding
@@ -210,7 +211,8 @@ pub enum UncacheableReason {
         kind: EffectKind,
         subject_digest: InputDigest,
     },
-    /// Snapshot was not bound to the completion receipt's exact execution.
+    /// Snapshot was not bound to the completion receipt's exact execution and
+    /// approved `run_id`s.
     ExecutionBindingMismatch { detail: String },
     /// Completion receipt and input snapshot did not cover the exact same
     /// target set.
@@ -228,11 +230,12 @@ impl fmt::Display for UncacheableReason {
         match self {
             Self::UnknownEffect {
                 process,
-                category,
+                kind,
                 subject_digest,
             } => write!(
                 f,
-                "uncacheable unknown effect '{category}' (sha256:{}) in process '{process}'",
+                "uncacheable unknown effect '{}' (sha256:{}) in process '{process}'",
+                kind.label(),
                 subject_digest.short_hex()
             ),
             Self::UnfingerprintedEffect {
@@ -329,15 +332,29 @@ impl fmt::Debug for InputSnapshot {
 }
 
 impl InputSnapshot {
-    /// Creates an invocation-bound input snapshot eligible for certification
-    /// with a matching [`CompletionReceipt`].
-    #[must_use]
-    pub fn for_invocation(invocation: InvocationId, tool: ToolSettings) -> Self {
-        Self {
+    /// Creates an invocation-bound input snapshot exclusively from immutable
+    /// [`CapturedProcessInputs`] produced by [`super::run_tracked_target`].
+    ///
+    /// # Errors
+    /// Returns [`InputError::DuplicateProcessRecord`] if the same target
+    /// appears more than once with conflicting contents.
+    pub fn from_captured<I>(
+        invocation: InvocationId,
+        tool: ToolSettings,
+        captured: I,
+    ) -> Result<Self, InputError>
+    where
+        I: IntoIterator<Item = CapturedProcessInputs>,
+    {
+        let mut snapshot = Self {
             invocation: Some(invocation),
             tool,
             processes: BTreeMap::new(),
+        };
+        for item in captured {
+            snapshot.insert_process(item.into_record())?;
         }
+        Ok(snapshot)
     }
 
     /// Creates an unbound input snapshot for cache lookup comparisons
@@ -351,12 +368,25 @@ impl InputSnapshot {
         }
     }
 
-    /// Inserts or replaces a per-process input record.
-    pub fn insert_process(&mut self, record: ProcessInputRecord) {
-        self.processes.insert(record.process().clone(), record);
+    /// Inserts a per-process input record without overwriting an existing
+    /// conflicting record (including any recorded unknown effects).
+    ///
+    /// # Errors
+    /// Returns [`InputError::DuplicateProcessRecord`] if the target already
+    /// exists in this snapshot with different inputs or effects.
+    pub fn insert_process(&mut self, record: ProcessInputRecord) -> Result<(), InputError> {
+        let key = record.process().clone();
+        match self.processes.get(&key) {
+            None => {
+                self.processes.insert(key, record);
+                Ok(())
+            }
+            Some(existing) if existing == &record => Ok(()),
+            Some(_) => Err(InputError::DuplicateProcessRecord { target: key }),
+        }
     }
 
-    /// Bound invocation identity, if created via [`Self::for_invocation`].
+    /// Bound invocation identity, if created via [`Self::from_captured`].
     #[must_use]
     pub fn invocation(&self) -> Option<&InvocationId> {
         self.invocation.as_ref()
@@ -447,9 +477,9 @@ fn validate_single_effect(
     effect: &ObservedEffect,
 ) -> Result<(), UncacheableReason> {
     match effect.kind() {
-        EffectKind::Unknown { category } => Err(UncacheableReason::UnknownEffect {
+        EffectKind::Unknown(kind) => Err(UncacheableReason::UnknownEffect {
             process: process.clone(),
-            category: category.clone(),
+            kind,
             subject_digest: effect.subject_digest(),
         }),
         EffectKind::ObservedEnv => {
@@ -527,7 +557,8 @@ fn hash_env_map(framer: &mut Framer, envs: &BTreeMap<String, EnvValueFingerprint
 }
 
 /// Certified cache receipt binding an issue-25 [`CompletionReceipt`] to its
-/// execution-bound [`InputSnapshot`] and [`PortableIdentity`].
+/// execution-bound [`InputSnapshot`], approved `run_id`s, and
+/// [`PortableIdentity`].
 ///
 /// [`fmt::Debug`] is redacted and never exposes raw tool flags, extra setting
 /// values, effect tags, or artifact paths.
@@ -550,23 +581,24 @@ impl fmt::Debug for InputReceipt {
 }
 
 impl InputReceipt {
-    /// Certifies a cacheable receipt from a verified [`CompletionReceipt`] and
-    /// its execution-bound [`InputSnapshot`].
+    /// Certifies a cacheable receipt from a verified [`CompletionReceipt`],
+    /// its immutable execution-bound [`InputSnapshot`], and the approved
+    /// [`BoundProcessOutcome`] runs that produced the completion.
     ///
     /// Fails closed if:
     /// - any process recorded an unknown or unfingerprinted effect;
     /// - `snapshot` is not bound to `completion.invocation()`;
-    /// - any process record is unbound, bound to a different invocation, or
-    ///   bound to a non-passing execution;
-    /// - the completion receipt is not a cacheable pass or any target failed;
-    /// - `snapshot.processes()` and `completion.targets()` do not match
-    ///   one-to-one.
+    /// - any target lacks a matching `approved_runs` entry with the exact
+    ///   `run_id`, `invocation`, `target`, and passing outcome;
+    /// - `completion.targets()`, `snapshot.processes()`, and `approved_runs`
+    ///   do not match one-to-one.
     ///
     /// # Errors
     /// Returns [`UncacheableReason`] explaining why the run cannot be cached.
     pub fn certify(
         completion: CompletionReceipt,
         snapshot: InputSnapshot,
+        approved_runs: &[&BoundProcessOutcome],
     ) -> Result<Self, UncacheableReason> {
         let identity = snapshot.portable_identity()?;
 
@@ -594,6 +626,33 @@ impl InputReceipt {
             });
         }
 
+        let mut runs_by_target: BTreeMap<&TargetId, &BoundProcessOutcome> = BTreeMap::new();
+        for run in approved_runs {
+            if run.invocation() != completion.invocation() {
+                return Err(UncacheableReason::ExecutionBindingMismatch {
+                    detail: format!(
+                        "approved run for target '{}' belongs to invocation '{}', expected '{}'",
+                        run.target(),
+                        run.invocation(),
+                        completion.invocation()
+                    ),
+                });
+            }
+            if !run.outcome().is_success() {
+                return Err(UncacheableReason::ExecutionBindingMismatch {
+                    detail: format!("approved run for target '{}' did not succeed", run.target()),
+                });
+            }
+            if runs_by_target.insert(run.target(), *run).is_some() {
+                return Err(UncacheableReason::ExecutionBindingMismatch {
+                    detail: format!(
+                        "duplicate approved run supplied for target '{}'",
+                        run.target()
+                    ),
+                });
+            }
+        }
+
         for (target_id, target_receipt) in completion.targets() {
             if target_receipt.exit_code() != 0 || !target_receipt.receipt().is_cacheable_pass() {
                 return Err(UncacheableReason::NonPassingReceipt {
@@ -614,12 +673,19 @@ impl InputReceipt {
                     ),
                 });
             };
-            if binding.invocation() != completion.invocation() {
+            let Some(approved_run) = runs_by_target.get(target_id) else {
+                return Err(UncacheableReason::ExecutionBindingMismatch {
+                    detail: format!("missing approved supervised run for target '{target_id}'"),
+                });
+            };
+            if binding.invocation() != completion.invocation()
+                || binding.run_id() != approved_run.run_id()
+            {
                 return Err(UncacheableReason::ExecutionBindingMismatch {
                     detail: format!(
-                        "input record for target '{target_id}' belongs to invocation '{}', expected '{}'",
-                        binding.invocation(),
-                        completion.invocation()
+                        "input record for target '{target_id}' run_id {} does not match approved run_id {}",
+                        binding.run_id(),
+                        approved_run.run_id()
                     ),
                 });
             }
@@ -637,6 +703,15 @@ impl InputReceipt {
                 return Err(UncacheableReason::IncompleteCompletionReceipt {
                     detail: format!(
                         "input snapshot target '{target_id}' is not covered by the completion receipt"
+                    ),
+                });
+            }
+        }
+        for target_id in runs_by_target.keys() {
+            if !completion.targets().contains_key(*target_id) {
+                return Err(UncacheableReason::IncompleteCompletionReceipt {
+                    detail: format!(
+                        "approved run target '{target_id}' is not covered by the completion receipt"
                     ),
                 });
             }
@@ -783,8 +858,8 @@ pub fn evaluate_cache(cached: &InputReceipt, current: &InputSnapshot) -> CacheDe
 }
 
 /// Revalidates a cached [`InputReceipt`] directly against `checkout_root`,
-/// `current_tool`, an environment lookup function, and any newly observed
-/// effects.
+/// `current_tool`, a per-target environment lookup function, and any newly
+/// observed effects.
 ///
 /// Unknown effects or effects lacking a per-process fingerprint fail closed
 /// immediately as [`CacheDecision::Uncacheable`].
@@ -793,7 +868,7 @@ pub fn revalidate_against_workspace(
     cached: &InputReceipt,
     checkout_root: &Path,
     current_tool: &ToolSettings,
-    env_lookup: impl Fn(&str) -> Option<OsString>,
+    env_lookup: impl Fn(&TargetId, &str) -> Option<OsString>,
     observed_effects: &[(&TargetId, ObservedEffect)],
     mode: ValidationMode,
 ) -> CacheDecision {
@@ -804,11 +879,11 @@ pub fn revalidate_against_workspace(
     }
 
     for (process, effect) in observed_effects {
-        if let EffectKind::Unknown { category } = effect.kind() {
+        if let EffectKind::Unknown(kind) = effect.kind() {
             return CacheDecision::Uncacheable {
                 reason: UncacheableReason::UnknownEffect {
                     process: (*process).clone(),
-                    category: category.clone(),
+                    kind,
                     subject_digest: effect.subject_digest(),
                 },
             };
@@ -817,7 +892,7 @@ pub fn revalidate_against_workspace(
             return CacheDecision::Uncacheable {
                 reason: UncacheableReason::UnfingerprintedEffect {
                     process: (*process).clone(),
-                    kind: effect.kind().clone(),
+                    kind: effect.kind(),
                     subject_digest: effect.subject_digest(),
                 },
             };
@@ -888,7 +963,7 @@ pub fn revalidate_against_workspace(
             }
         }
         for (name, recorded_fp) in proc_rec.declared_env() {
-            let current_val = env_lookup(name);
+            let current_val = env_lookup(target, name);
             let current_fp = EnvValueFingerprint::from_os(name, current_val.as_deref());
             if current_fp != *recorded_fp {
                 mismatches.push(InputMismatch::new(
@@ -900,7 +975,7 @@ pub fn revalidate_against_workspace(
             }
         }
         for (name, recorded_fp) in proc_rec.observed_env() {
-            let current_val = env_lookup(name);
+            let current_val = env_lookup(target, name);
             let current_fp = EnvValueFingerprint::from_os(name, current_val.as_deref());
             if current_fp != *recorded_fp {
                 mismatches.push(InputMismatch::new(

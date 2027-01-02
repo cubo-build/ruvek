@@ -9,6 +9,8 @@
 //!
 //! - Separates **declared** and **observed** reads per process
 //!   ([`ProcessInputRecord`]), including absent paths and environment names.
+//! - Captures execution inputs immutably at run time via [`run_tracked_target`]
+//!   into [`CapturedProcessInputs`] bound to the supervised `run_id`.
 //! - Fingerprints content and relevant [`ToolSettings`] separately from
 //!   checkout paths ([`PortableIdentity`]) so equivalent checkouts share a
 //!   matching portable key.
@@ -28,15 +30,15 @@ pub mod digest;
 pub mod model;
 pub mod settled_stat;
 
-pub use capture::{InputError, ValidationMode, capture_path};
+pub use capture::{InputError, TrackedRunSpec, ValidationMode, capture_path, run_tracked_target};
 pub use decision::{
     CacheDecision, InputClass, InputMismatch, InputReceipt, InputSnapshot, InvalidationReport,
     PortableIdentity, UncacheableReason, evaluate_cache, revalidate_against_workspace,
 };
 pub use digest::InputDigest;
 pub use model::{
-    ColorMode, EffectKind, EnvValueFingerprint, ExecutionBinding, LocalFileMeta, ObservedEffect,
-    PathKind, PathPresence, ProcessInputRecord, RelativePath, ToolSettings, TrackedPath,
-    normalize_env_name,
+    CapturedProcessInputs, ColorMode, EffectKind, EnvValueFingerprint, ExecutionBinding,
+    LocalFileMeta, ObservedEffect, PathKind, PathPresence, ProcessInputRecord, RelativePath,
+    ToolSettings, TrackedPath, UnknownEffectKind, normalize_env_name,
 };
 pub use settled_stat::{FileStat, Scan, Settle, Timestamp};

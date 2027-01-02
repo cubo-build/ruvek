@@ -1,17 +1,25 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Workspace-contained path capture, symlink escape guard, and settled-stat /
-//! content revalidation.
+//! Workspace-contained path capture, symlink escape guard, execution-bound
+//! tracked process runner, and settled-stat / content revalidation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::Path;
+use std::process::Command;
+
+use crate::build::process::{CancellationToken, ProcessPolicy};
+use crate::cache::completion::{BoundProcessOutcome, InvocationId, TargetId, run_bound_target};
 
 use super::digest::{Framer, InputDigest, digest_reader};
-use super::model::{LocalFileMeta, PathKind, PathPresence, RelativePath, TrackedPath};
+use super::model::{
+    CapturedProcessInputs, ColorMode, EffectKind, EnvValueFingerprint, LocalFileMeta,
+    ObservedEffect, PathKind, PathPresence, ProcessInputRecord, RelativePath, TrackedPath,
+};
 use super::settled_stat::{Scan, Settle, mode_of, stat_of};
 
 const METADATA_DOMAIN: &str = "ruvek-cache-path-meta-v1";
@@ -30,11 +38,17 @@ pub enum InputError {
     UnsupportedFileType { path: RelativePath, kind: PathKind },
     /// Conflicting path kind or presence recorded for the same path.
     ConflictingPathRecord { path: RelativePath },
+    /// Conflicting environment fingerprint recorded for the same variable name.
+    ConflictingEnvRecord { name: String },
+    /// Duplicate process record with conflicting contents or effects.
+    DuplicateProcessRecord { target: TargetId },
     /// Filesystem I/O failure while reading or inspecting a tracked path.
     Io {
         path: RelativePath,
         source: io::Error,
     },
+    /// Process supervision I/O failure while running a tracked target.
+    ProcessIo { source: io::Error },
 }
 
 impl fmt::Display for InputError {
@@ -59,8 +73,23 @@ impl fmt::Display for InputError {
             Self::ConflictingPathRecord { path } => {
                 write!(f, "conflicting path kind or presence recorded for '{path}'")
             }
+            Self::ConflictingEnvRecord { name } => {
+                write!(
+                    f,
+                    "conflicting environment fingerprint recorded for '{name}'"
+                )
+            }
+            Self::DuplicateProcessRecord { target } => {
+                write!(
+                    f,
+                    "duplicate conflicting input record for process '{target}'"
+                )
+            }
             Self::Io { path, source } => {
                 write!(f, "I/O error while reading input path '{path}': {source}")
+            }
+            Self::ProcessIo { source } => {
+                write!(f, "I/O error while running tracked target: {source}")
             }
         }
     }
@@ -69,11 +98,13 @@ impl fmt::Display for InputError {
 impl std::error::Error for InputError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::ProcessIo { source } => Some(source),
             Self::InvalidRelativePath
             | Self::SymlinkEscape { .. }
             | Self::UnsupportedFileType { .. }
-            | Self::ConflictingPathRecord { .. } => None,
+            | Self::ConflictingPathRecord { .. }
+            | Self::ConflictingEnvRecord { .. }
+            | Self::DuplicateProcessRecord { .. } => None,
         }
     }
 }
@@ -88,6 +119,208 @@ pub enum ValidationMode {
     /// Skip re-hashing only when local `FileStat` matches identically and
     /// `Settle` is proven settled on the current host boot.
     SettledStatAccelerated,
+}
+
+/// Declarative input-capture specification passed to [`run_tracked_target`].
+///
+/// Guarantees that the child process executes with the exact environment
+/// variables that are fingerprinted into the resulting immutable
+/// [`CapturedProcessInputs`].
+#[derive(Clone)]
+pub struct TrackedRunSpec {
+    declared_paths: Vec<(RelativePath, PathKind)>,
+    observed_paths: Vec<(RelativePath, PathKind)>,
+    declared_env: BTreeMap<String, Option<OsString>>,
+    observed_env: BTreeMap<String, Option<OsString>>,
+    color_mode: ColorMode,
+    no_color: Option<OsString>,
+    scan: Option<Scan>,
+    extra_effects: Vec<ObservedEffect>,
+}
+
+impl fmt::Debug for TrackedRunSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrackedRunSpec")
+            .field("declared_paths", &self.declared_paths.len())
+            .field("observed_paths", &self.observed_paths.len())
+            .field(
+                "declared_env_keys",
+                &self.declared_env.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "observed_env_keys",
+                &self.observed_env.keys().collect::<Vec<_>>(),
+            )
+            .field("color_mode", &self.color_mode)
+            .field("extra_effects", &self.extra_effects)
+            .finish()
+    }
+}
+
+impl TrackedRunSpec {
+    /// Creates an empty tracked run specification for `color_mode`.
+    #[must_use]
+    pub fn new(color_mode: ColorMode) -> Self {
+        Self {
+            declared_paths: Vec::new(),
+            observed_paths: Vec::new(),
+            declared_env: BTreeMap::new(),
+            observed_env: BTreeMap::new(),
+            color_mode,
+            no_color: None,
+            scan: None,
+            extra_effects: Vec::new(),
+        }
+    }
+
+    /// Declares a workspace path to capture before running the child process.
+    #[must_use]
+    pub fn with_declared_path(mut self, path: RelativePath, kind: PathKind) -> Self {
+        self.declared_paths.push((path, kind));
+        self
+    }
+
+    /// Declares an observed workspace path to capture after running the child.
+    #[must_use]
+    pub fn with_observed_path(mut self, path: RelativePath, kind: PathKind) -> Self {
+        self.observed_paths.push((path, kind));
+        self
+    }
+
+    /// Sets a declared environment variable value (`None` removes it on the
+    /// child `Command`) and fingerprints it.
+    #[must_use]
+    pub fn with_declared_env(
+        mut self,
+        name: impl Into<String>,
+        value: Option<impl Into<OsString>>,
+    ) -> Self {
+        self.declared_env.insert(name.into(), value.map(Into::into));
+        self
+    }
+
+    /// Sets an observed environment variable value (`None` removes it on the
+    /// child `Command`) and fingerprints it.
+    #[must_use]
+    pub fn with_observed_env(
+        mut self,
+        name: impl Into<String>,
+        value: Option<impl Into<OsString>>,
+    ) -> Self {
+        self.observed_env.insert(name.into(), value.map(Into::into));
+        self
+    }
+
+    /// Sets the child's `NO_COLOR` variable (`None` removes it) and records it
+    /// according to `color_mode` without manual omission.
+    #[must_use]
+    pub fn with_no_color(mut self, value: Option<impl Into<OsString>>) -> Self {
+        self.no_color = value.map(Into::into);
+        self
+    }
+
+    /// Sets an optional [`Scan`] anchor for local settled-stat classification.
+    #[must_use]
+    pub const fn with_scan(mut self, scan: Scan) -> Self {
+        self.scan = Some(scan);
+        self
+    }
+
+    /// Appends an additional observed effect (for example an unknown effect).
+    #[must_use]
+    pub fn with_effect(mut self, effect: ObservedEffect) -> Self {
+        self.extra_effects.push(effect);
+        self
+    }
+}
+
+/// Runs `command` through [`run_bound_target`] while atomically applying and
+/// capturing all declared/observed paths, environment fingerprints, and effects
+/// into an immutable [`CapturedProcessInputs`] bound to the resulting
+/// [`BoundProcessOutcome::run_id`].
+///
+/// # Errors
+/// Returns [`InputError`] if path capture, symlink containment, duplicate
+/// input recording, or process supervision fails.
+pub fn run_tracked_target(
+    invocation: InvocationId,
+    target: TargetId,
+    checkout_root: &Path,
+    spec: &TrackedRunSpec,
+    mut command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+) -> Result<(BoundProcessOutcome, CapturedProcessInputs), InputError> {
+    let scan = spec.scan.as_ref();
+    // 1. Capture declared paths before spawning the child.
+    let mut pre_declared = Vec::with_capacity(spec.declared_paths.len());
+    for (rel, kind) in &spec.declared_paths {
+        pre_declared.push(capture_path(checkout_root, rel.clone(), *kind, scan)?);
+    }
+
+    // 2. Apply exact tracked environment variables onto the child Command.
+    for (name, val) in &spec.declared_env {
+        match val {
+            Some(v) => {
+                command.env(name, v);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+    for (name, val) in &spec.observed_env {
+        match val {
+            Some(v) => {
+                command.env(name, v);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+    match &spec.no_color {
+        Some(v) => {
+            command.env("NO_COLOR", v);
+        }
+        None => {
+            command.env_remove("NO_COLOR");
+        }
+    }
+
+    // 3. Execute under issue-25 process supervision.
+    let bound = run_bound_target(invocation, target, command, policy, cancel)
+        .map_err(|source| InputError::ProcessIo { source })?;
+
+    // 4. Construct immutable execution-bound ProcessInputRecord.
+    let mut record = ProcessInputRecord::from_bound(&bound);
+    for tracked in pre_declared {
+        let rel_str = tracked.path().as_str().to_owned();
+        record.record_declared_path(tracked)?;
+        record.record_effect(ObservedEffect::new(EffectKind::DeclaredRead, rel_str));
+    }
+    for (rel, kind) in &spec.observed_paths {
+        let tracked = capture_path(checkout_root, rel.clone(), *kind, scan)?;
+        let rel_str = tracked.path().as_str().to_owned();
+        record.record_observed_path(tracked)?;
+        record.record_effect(ObservedEffect::new(EffectKind::ObservedRead, rel_str));
+    }
+    for (name, val) in &spec.declared_env {
+        record.record_declared_env(name, EnvValueFingerprint::from_os(name, val.as_deref()))?;
+    }
+    for (name, val) in &spec.observed_env {
+        record.record_observed_env(name, EnvValueFingerprint::from_os(name, val.as_deref()))?;
+        record.record_effect(ObservedEffect::new(EffectKind::ObservedEnv, name.clone()));
+    }
+    record.record_terminal_color_env(
+        spec.color_mode,
+        EnvValueFingerprint::from_os("NO_COLOR", spec.no_color.as_deref()),
+    )?;
+    for effect in &spec.extra_effects {
+        record.record_effect(effect.clone());
+    }
+
+    Ok((bound, CapturedProcessInputs::new(record)))
 }
 
 /// Result of revalidating one recorded [`TrackedPath`] against a checkout root.

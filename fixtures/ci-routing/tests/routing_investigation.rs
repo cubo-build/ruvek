@@ -64,10 +64,24 @@ fn record(
         job: job.to_owned(),
         matrix_cell: matrix_cell.map(str::to_owned),
         step: step.to_owned(),
+        declared_command: None,
         argv: argv.iter().map(|s| (*s).to_owned()).collect(),
         via_route,
         wrapper: None,
     }
+}
+
+fn record_for_command(
+    job: &str,
+    matrix_cell: Option<&str>,
+    step: &str,
+    declared_command: &str,
+    argv: &[&str],
+    via_route: bool,
+) -> InvocationRecord {
+    let mut rec = record(job, matrix_cell, step, argv, via_route);
+    rec.declared_command = Some(declared_command.to_owned());
+    rec
 }
 
 fn scenario_baseline_control() -> AuditInput {
@@ -608,6 +622,76 @@ fn factor_dynamic_matrix_requires_evidence() {
             .map(|s| &s.verdict),
         Some(StepVerdict::Unknown { .. })
     ));
+
+    // Cross-step cell completeness: if Step A (`build`) only has evidence in `crate=core`
+    // and Step B (`test`) only has evidence in `crate=cli`, both missing `(cell, step)` pairs
+    // stay Unknown and prevent full coverage until every applicable step is covered in every known cell.
+    let mut cross_step = input_with_workflow(
+        r#"name: Dynamic Multi-Step Matrix
+on: [push]
+jobs:
+  dynamic-verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - id: build
+        run: ruvek build --package ${{ matrix.crate }}
+      - id: test
+        run: ruvek build test --package ${{ matrix.crate }}
+"#,
+    );
+    cross_step.invocations.push(record(
+        "dynamic-verify",
+        Some("crate=core"),
+        "build",
+        &["ruvek", "build", "--package", "core"],
+        true,
+    ));
+    cross_step.invocations.push(record(
+        "dynamic-verify",
+        Some("crate=cli"),
+        "test",
+        &["ruvek", "build", "test", "--package", "cli"],
+        true,
+    ));
+    let partial_cross = run_audit(&cross_step, Strategy::CandidateReconciled, &limits);
+    assert_eq!(partial_cross.routed, 2);
+    assert_eq!(partial_cross.unknowns, 2);
+    assert!(!partial_cross.full_coverage);
+    assert!(matches!(
+        partial_cross
+            .find_cell_step("dynamic-verify", Some("crate=cli"), "build")
+            .map(|s| &s.verdict),
+        Some(StepVerdict::Unknown { .. })
+    ));
+    assert!(matches!(
+        partial_cross
+            .find_cell_step("dynamic-verify", Some("crate=core"), "test")
+            .map(|s| &s.verdict),
+        Some(StepVerdict::Unknown { .. })
+    ));
+
+    // Supplying the missing `(crate=cli, build)` and `(crate=core, test)` routed records
+    // completes all known cells for both steps.
+    cross_step.invocations.push(record(
+        "dynamic-verify",
+        Some("crate=cli"),
+        "build",
+        &["ruvek", "build", "--package", "cli"],
+        true,
+    ));
+    cross_step.invocations.push(record(
+        "dynamic-verify",
+        Some("crate=core"),
+        "test",
+        &["ruvek", "build", "test", "--package", "core"],
+        true,
+    ));
+    let complete_cross = run_audit(&cross_step, Strategy::CandidateReconciled, &limits);
+    assert_eq!(complete_cross.routed, 4);
+    assert_eq!(complete_cross.unknowns, 0);
+    assert!(complete_cross.full_coverage);
 }
 
 #[test]
@@ -649,8 +733,9 @@ fn factor_unknown_commands_require_evidence() {
     assert_eq!(cand_self.unknowns, 3);
     assert!(!cand_self.full_coverage);
 
-    // Two unknown commands in one step require conclusive evidence per unknown command;
-    // a single routed record cannot clear both.
+    // Two unknown commands in one step require conclusive evidence bound to EACH command:
+    // repeating the `cargo xtask package` capture twice (or supplying unattributed captures)
+    // must NOT prove `$CUSTOM_BUILD test --locked`.
     let mut multi_unknown = input_with_workflow(
         r#"name: Multi Unknown
 on: [push]
@@ -664,28 +749,39 @@ jobs:
           $CUSTOM_BUILD test --locked
 "#,
     );
-    multi_unknown.invocations.push(record(
+    multi_unknown.invocations.push(record_for_command(
         "opaque",
         None,
         "two-unknowns",
+        "cargo xtask package",
         &["ruvek", "build", "--package", "xtask"],
         true,
     ));
-    let cand_multi_one = run_audit(&multi_unknown, Strategy::CandidateReconciled, &limits);
-    assert_eq!(cand_multi_one.unknowns, 1);
-    assert!(!cand_multi_one.full_coverage);
-
-    multi_unknown.invocations.push(record(
+    multi_unknown.invocations.push(record_for_command(
         "opaque",
         None,
         "two-unknowns",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let cand_multi_dup = run_audit(&multi_unknown, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cand_multi_dup.unknowns, 1);
+    assert!(!cand_multi_dup.full_coverage);
+
+    // Binding conclusive routed evidence to the second command clears both.
+    multi_unknown.invocations.push(record_for_command(
+        "opaque",
+        None,
+        "two-unknowns",
+        "$CUSTOM_BUILD test --locked",
         &["ruvek", "build", "test", "--locked"],
         true,
     ));
-    let cand_multi_two = run_audit(&multi_unknown, Strategy::CandidateReconciled, &limits);
-    assert_eq!(cand_multi_two.unknowns, 0);
-    assert_eq!(cand_multi_two.routed, 1);
-    assert!(cand_multi_two.full_coverage);
+    let cand_multi_both = run_audit(&multi_unknown, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cand_multi_both.unknowns, 0);
+    assert_eq!(cand_multi_both.routed, 1);
+    assert!(cand_multi_both.full_coverage);
 }
 
 #[test]

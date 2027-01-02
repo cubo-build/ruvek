@@ -80,6 +80,7 @@ pub struct InvocationRecord {
     pub job: String,
     pub matrix_cell: Option<String>,
     pub step: String,
+    pub declared_command: Option<String>,
     pub argv: Vec<String>,
     pub via_route: bool,
     pub wrapper: Option<String>,

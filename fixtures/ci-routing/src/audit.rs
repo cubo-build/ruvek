@@ -237,12 +237,19 @@ fn evaluate_job_candidate(
             }
         }
         None => {
-            // Dynamic matrix: cannot enumerate cells statically; requires conclusive
-            // captured evidence per observed cell.
+            // Dynamic matrix: cannot enumerate cells statically; require every applicable
+            // step to have conclusive captured evidence in every known concrete cell.
             let expr = match &job.matrix {
                 crate::workflow::MatrixSpec::Dynamic { expression } => expression.as_str(),
                 _ => "dynamic matrix",
             };
+            let known_cells: BTreeSet<String> = input
+                .invocations
+                .iter()
+                .filter(|rec| rec.workflow == workflow_path && rec.job == job.id)
+                .filter_map(|rec| rec.matrix_cell.clone())
+                .collect();
+
             for (idx, step) in job.steps.iter().enumerate() {
                 if step.is_disabled() {
                     continue;
@@ -260,7 +267,16 @@ fn evaluate_job_candidate(
                 );
                 cost.invocations_reconciled += observed.len();
 
-                if observed.is_empty() {
+                let mut by_cell: BTreeMap<String, Vec<&InvocationRecord>> = BTreeMap::new();
+                let mut cell_less: Vec<&InvocationRecord> = Vec::new();
+                for rec in observed {
+                    match &rec.matrix_cell {
+                        Some(cell_name) => by_cell.entry(cell_name.clone()).or_default().push(rec),
+                        None => cell_less.push(rec),
+                    }
+                }
+
+                if known_cells.is_empty() && cell_less.is_empty() {
                     let verdict = if step.run.is_some() {
                         StepVerdict::Unknown {
                             reason: format!(
@@ -283,51 +299,64 @@ fn evaluate_job_candidate(
                     continue;
                 }
 
-                // Group observed invocations by concrete matrix cell so conclusive evidence
-                // in one cell cannot mask an unverified or opaque invocation in another cell.
-                let mut by_cell: BTreeMap<Option<String>, Vec<&InvocationRecord>> = BTreeMap::new();
-                for rec in observed {
-                    by_cell
-                        .entry(rec.matrix_cell.clone())
-                        .or_default()
-                        .push(rec);
-                }
-
-                for (cell_id, cell_records) in by_cell {
-                    let verdict = match cell_id.as_deref() {
-                        None => StepVerdict::Unknown {
-                            reason: format!(
-                                "dynamic matrix `{expr}` invocation lacks matrix cell identity"
-                            ),
-                            source: format!("{workflow_path}:{}:{step_label}", job.id),
-                        },
-                        Some(cell_name) => {
-                            let fallback_source =
-                                format!("{workflow_path}:{}[{cell_name}]:{step_label}", job.id);
-                            let fallback_reason = format!(
-                                "dynamic matrix cell `{cell_name}` lacks conclusive routed or exempt invocation evidence"
-                            );
-                            reconcile_observed_for_unknown(
-                                workflow_path,
-                                &job.id,
-                                &step_label,
-                                &cell_records,
-                                &input.policy,
-                                1,
-                                fallback_reason,
-                                fallback_source,
-                            )
+                for cell_name in &known_cells {
+                    let cell_records = by_cell.remove(cell_name).unwrap_or_default();
+                    let cell_source =
+                        format!("{workflow_path}:{}[{cell_name}]:{step_label}", job.id);
+                    let verdict = if cell_records.is_empty() {
+                        if step.run.is_some() {
+                            StepVerdict::Unknown {
+                                reason: format!(
+                                    "dynamic matrix cell `{cell_name}` has no captured invocation evidence for step `{step_label}`"
+                                ),
+                                source: cell_source,
+                            }
+                        } else {
+                            StepVerdict::Unrelated
                         }
+                    } else {
+                        let unknown_item = UnknownItem {
+                            command: step.run.clone().unwrap_or_else(|| step_label.clone()),
+                            reason: format!(
+                                "dynamic matrix cell `{cell_name}` lacks conclusive routed or exempt invocation evidence"
+                            ),
+                            source: cell_source,
+                        };
+                        reconcile_observed_for_unknown(
+                            workflow_path,
+                            &job.id,
+                            &step_label,
+                            &cell_records,
+                            &input.policy,
+                            &[unknown_item],
+                        )
                     };
 
                     steps.push(StepAudit {
                         workflow: workflow_path.to_owned(),
                         job: job.id.clone(),
-                        matrix_cell: cell_id.or_else(|| Some("<dynamic>".to_owned())),
+                        matrix_cell: Some(cell_name.clone()),
                         step: step_label.clone(),
                         verdict,
                         declared_commands: step.run.iter().cloned().collect(),
                         observed_invocations: cell_records.len(),
+                    });
+                }
+
+                if !cell_less.is_empty() {
+                    steps.push(StepAudit {
+                        workflow: workflow_path.to_owned(),
+                        job: job.id.clone(),
+                        matrix_cell: Some("<dynamic>".to_owned()),
+                        step: step_label.clone(),
+                        verdict: StepVerdict::Unknown {
+                            reason: format!(
+                                "dynamic matrix `{expr}` invocation lacks matrix cell identity"
+                            ),
+                            source: format!("{workflow_path}:{}:{step_label}", job.id),
+                        },
+                        declared_commands: step.run.iter().cloned().collect(),
+                        observed_invocations: cell_less.len(),
                     });
                 }
             }
@@ -427,15 +456,18 @@ fn evaluate_step_candidate(
                 source: step_source,
             }
         } else {
+            let unknown_item = UnknownItem {
+                command: resolved_run.clone(),
+                reason: fallback_reason,
+                source: step_source,
+            };
             reconcile_observed_for_unknown(
                 workflow_path,
                 &job.id,
                 &step_label,
                 &observed,
                 &input.policy,
-                1,
-                fallback_reason,
-                step_source,
+                &[unknown_item],
             )
         };
         steps.push(StepAudit {
@@ -466,6 +498,7 @@ fn evaluate_step_candidate(
 
     if contains_dynamic_expression(&resolved_run) {
         scanner.record_unknown(
+            resolved_run.clone(),
             "unresolved dynamic expression in `run:` script".to_owned(),
             &step_source,
         );
@@ -474,11 +507,14 @@ fn evaluate_step_candidate(
     }
 
     let declared_commands = scanner.declared;
-    let unknown_count = scanner.unknowns.len();
+    let unknown_items = scanner.unknowns;
     let static_verdict = if let Some(dev) = scanner.deviation {
         dev
-    } else if let Some((reason, source)) = scanner.unknowns.into_iter().next() {
-        StepVerdict::Unknown { reason, source }
+    } else if let Some(first) = unknown_items.first() {
+        StepVerdict::Unknown {
+            reason: first.reason.clone(),
+            source: first.source.clone(),
+        }
     } else if scanner.saw_routed {
         StepVerdict::Routed
     } else if let Some(reason) = scanner.exempt_reasons.into_iter().next() {
@@ -489,7 +525,7 @@ fn evaluate_step_candidate(
 
     let final_verdict = reconcile_static_and_observed(
         static_verdict,
-        unknown_count,
+        &unknown_items,
         workflow_path,
         &job.id,
         &step_label,
@@ -508,6 +544,12 @@ fn evaluate_step_candidate(
     });
 }
 
+struct UnknownItem {
+    command: String,
+    reason: String,
+    source: String,
+}
+
 struct ScriptScanner<'a> {
     workflow_path: &'a str,
     job_id: &'a str,
@@ -519,13 +561,14 @@ struct ScriptScanner<'a> {
     saw_routed: bool,
     exempt_reasons: Vec<String>,
     deviation: Option<StepVerdict>,
-    unknowns: Vec<(String, String)>,
+    unknowns: Vec<UnknownItem>,
 }
 
 impl<'a> ScriptScanner<'a> {
     fn scan_script(&mut self, script: &str, origin: &str, depth: usize) {
         if depth > MAX_SCRIPT_DEPTH {
             self.record_unknown(
+                origin.to_owned(),
                 format!("nested script depth exceeded limit ({MAX_SCRIPT_DEPTH})"),
                 origin,
             );
@@ -569,10 +612,16 @@ impl<'a> ScriptScanner<'a> {
             if let Some((wrapper_key, kind)) = self.match_declared_wrapper(invoked) {
                 match kind {
                     WrapperKind::DeclaredScript => {
-                        self.follow_local_script(Path::new(&wrapper_key), origin, depth + 1);
+                        self.follow_local_script(
+                            Path::new(&wrapper_key),
+                            &rendered,
+                            origin,
+                            depth + 1,
+                        );
                     }
                     WrapperKind::OpaqueWrapper => {
                         self.record_unknown(
+                            rendered,
                             format!(
                                 "opaque project wrapper `{wrapper_key}` requires captured invocation evidence"
                             ),
@@ -605,7 +654,7 @@ impl<'a> ScriptScanner<'a> {
                     continue;
                 }
                 CargoClass::Opaque(reason) => {
-                    self.record_unknown(reason, origin);
+                    self.record_unknown(rendered, reason, origin);
                     continue;
                 }
                 CargoClass::NonBuild => continue,
@@ -619,11 +668,12 @@ impl<'a> ScriptScanner<'a> {
                     continue;
                 }
                 Some(ShellCall::ScriptFile(path)) => {
-                    self.follow_local_script(Path::new(path), origin, depth + 1);
+                    self.follow_local_script(Path::new(path), &rendered, origin, depth + 1);
                     continue;
                 }
                 Some(ShellCall::Unknown) => {
                     self.record_unknown(
+                        rendered.clone(),
                         format!("unresolvable shell invocation `{rendered}` without evidence"),
                         origin,
                     );
@@ -634,7 +684,7 @@ impl<'a> ScriptScanner<'a> {
 
             // 5. Check direct local script execution (`./scripts/foo.sh` or `scripts/foo.sh`).
             if let Some(script_path) = direct_script_path(invoked) {
-                self.follow_local_script(Path::new(script_path), origin, depth + 1);
+                self.follow_local_script(Path::new(script_path), &rendered, origin, depth + 1);
                 continue;
             }
 
@@ -643,6 +693,7 @@ impl<'a> ScriptScanner<'a> {
                 && (program.contains('$') || program.contains('`'))
             {
                 self.record_unknown(
+                    rendered.clone(),
                     format!("dynamic command `{rendered}` requires captured invocation evidence"),
                     origin,
                 );
@@ -662,9 +713,16 @@ impl<'a> ScriptScanner<'a> {
             .map(|kind| (key, kind))
     }
 
-    fn follow_local_script(&mut self, raw_path: &Path, origin: &str, depth: usize) {
+    fn follow_local_script(
+        &mut self,
+        raw_path: &Path,
+        rendered_cmd: &str,
+        origin: &str,
+        depth: usize,
+    ) {
         let Some(norm) = normalize_rel_path(raw_path) else {
             self.record_unknown(
+                rendered_cmd.to_owned(),
                 format!(
                     "script path `{}` escapes workspace root",
                     raw_path.display()
@@ -678,6 +736,7 @@ impl<'a> ScriptScanner<'a> {
         }
         let Some(body) = self.input.scripts.get(&norm) else {
             self.record_unknown(
+                rendered_cmd.to_owned(),
                 format!(
                     "referenced local script `{}` is missing from fixture",
                     norm.display()
@@ -692,8 +751,12 @@ impl<'a> ScriptScanner<'a> {
         self.scan_script(body, &next_origin, depth);
     }
 
-    fn record_unknown(&mut self, reason: String, origin: &str) {
-        self.unknowns.push((reason, origin.to_owned()));
+    fn record_unknown(&mut self, command: String, reason: String, origin: &str) {
+        self.unknowns.push(UnknownItem {
+            command,
+            reason,
+            source: origin.to_owned(),
+        });
     }
 }
 
@@ -801,22 +864,18 @@ fn reconcile_observed_only(
 }
 
 /// Resolves an `Unknown` static step or dynamic matrix cell against observed records.
-/// Preserves `Unknown` unless every unknown command/cell has conclusive routed or exempt
-/// evidence and no opaque/inconclusive observed invocation remains.
-#[allow(clippy::too_many_arguments)]
+/// Preserves `Unknown` unless every declared unknown command has conclusive routed or
+/// exempt evidence explicitly bound to it (and no opaque/inconclusive observed invocation
+/// remains). Duplicate captures for one command cannot vouch for another unknown command.
 fn reconcile_observed_for_unknown(
     workflow: &str,
     job: &str,
     step: &str,
     observed: &[&InvocationRecord],
     policy: &RoutingPolicy,
-    required_conclusive: usize,
-    fallback_reason: String,
-    fallback_source: String,
+    unknowns: &[UnknownItem],
 ) -> StepVerdict {
-    let mut conclusive_routed = 0usize;
-    let mut conclusive_exempt = 0usize;
-    let mut exempt_reason = None;
+    let mut conclusive: Vec<(&InvocationRecord, Option<String>)> = Vec::new();
     let mut opaque_unknown = None;
 
     for rec in observed {
@@ -827,11 +886,8 @@ fn reconcile_observed_for_unknown(
                     opaque_unknown = Some(unk);
                 }
             }
-            ObservedOutcome::Routed => conclusive_routed += 1,
-            ObservedOutcome::Exempt(reason) => {
-                conclusive_exempt += 1;
-                exempt_reason = Some(reason);
-            }
+            ObservedOutcome::Routed => conclusive.push((rec, None)),
+            ObservedOutcome::Exempt(reason) => conclusive.push((rec, Some(reason))),
             ObservedOutcome::Unrelated => {}
         }
     }
@@ -840,29 +896,50 @@ fn reconcile_observed_for_unknown(
         return unk;
     }
 
-    let total_conclusive = conclusive_routed + conclusive_exempt;
-    if total_conclusive < required_conclusive.max(1) {
-        return StepVerdict::Unknown {
-            reason: fallback_reason,
-            source: fallback_source,
+    let require_explicit_binding = unknowns.len() > 1;
+    let mut saw_routed = false;
+    let mut exempt_reason = None;
+
+    for item in unknowns {
+        let matched = conclusive.iter().find(|(rec, _)| {
+            if require_explicit_binding {
+                rec.declared_command.as_deref() == Some(item.command.as_str())
+            } else {
+                rec.declared_command
+                    .as_deref()
+                    .is_none_or(|cmd| cmd == item.command)
+            }
+        });
+        let Some((_, maybe_exempt)) = matched else {
+            return StepVerdict::Unknown {
+                reason: item.reason.clone(),
+                source: item.source.clone(),
+            };
         };
+        if let Some(reason) = maybe_exempt {
+            exempt_reason = Some(reason.clone());
+        } else {
+            saw_routed = true;
+        }
     }
 
-    if conclusive_routed > 0 {
+    if saw_routed {
         StepVerdict::Routed
     } else if let Some(reason) = exempt_reason {
         StepVerdict::Exempt { reason }
-    } else {
+    } else if let Some(first) = unknowns.first() {
         StepVerdict::Unknown {
-            reason: fallback_reason,
-            source: fallback_source,
+            reason: first.reason.clone(),
+            source: first.source.clone(),
         }
+    } else {
+        StepVerdict::Unrelated
     }
 }
 
 fn reconcile_static_and_observed(
     static_verdict: StepVerdict,
-    unknown_count: usize,
+    unknown_items: &[UnknownItem],
     workflow: &str,
     job: &str,
     step: &str,
@@ -893,16 +970,7 @@ fn reconcile_static_and_observed(
             if observed.is_empty() {
                 StepVerdict::Unknown { reason, source }
             } else {
-                reconcile_observed_for_unknown(
-                    workflow,
-                    job,
-                    step,
-                    observed,
-                    policy,
-                    unknown_count.max(1),
-                    reason,
-                    source,
-                )
+                reconcile_observed_for_unknown(workflow, job, step, observed, policy, unknown_items)
             }
         }
         other => observed_opaque.unwrap_or(other),

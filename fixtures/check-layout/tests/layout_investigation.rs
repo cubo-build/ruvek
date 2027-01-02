@@ -201,10 +201,47 @@ fn negative_adding_production_module_over_limit_identifies_directory_and_counted
     fixture.write("src/alpha_example.rs", "fn main() {}\n");
     fixture.write("src/wire.gen.rs", "// generated\n");
 
-    // Single factor varied: add one real production module taking production count from 3 -> 4 (> 3).
+    let config = ClassificationConfig::fixture_default(3);
+
+    // Before adding `src/gamma.rs`: 6 source files (3 production + 1 test + 1 example + 1 generated).
+    let control_before = RawCountEvaluator.evaluate(&fixture.root, &config);
+    let candidate_before = ClassifiedEvaluator.evaluate(&fixture.root, &config);
+
+    assert_eq!(control_before.outcome, ScanOutcome::LimitExceeded);
+    assert_eq!(control_before.violations.len(), 1);
+    assert_eq!(control_before.violations[0].directory, Path::new("src"));
+    assert_eq!(control_before.violations[0].counted_production_count, 6);
+
+    assert_eq!(candidate_before.outcome, ScanOutcome::WithinLimit);
+    assert!(candidate_before.violations.is_empty());
+    let before_src = candidate_before
+        .directory("src")
+        .expect("src in candidate_before");
+    assert_eq!(before_src.raw_source_count, 6);
+    assert_eq!(before_src.counted_production_count, 3);
+    assert_eq!(
+        before_src.counted_production_paths,
+        paths(&["src/alpha.rs", "src/beta.rs", "src/lib.rs"])
+    );
+    assert_eq!(
+        before_src.excluded_paths.get(&ExcludedCategory::LocalTest),
+        Some(&paths(&["src/alpha_test.rs"]))
+    );
+    assert_eq!(
+        before_src.excluded_paths.get(&ExcludedCategory::Example),
+        Some(&paths(&["src/alpha_example.rs"]))
+    );
+    assert_eq!(
+        before_src.excluded_paths.get(&ExcludedCategory::Generated),
+        Some(&paths(&["src/wire.gen.rs"]))
+    );
+    assert!(candidate_before.ambiguities.is_empty());
+    assert!(candidate_before.coverage_gaps.is_empty());
+
+    // Single factor varied: add ONLY one real production module (`src/gamma.rs`),
+    // taking raw count 6 -> 7 and production count 3 -> 4 (> 3) with identical exclusions.
     fixture.write("src/gamma.rs", "pub fn gamma() -> u32 { 3 }\n");
 
-    let config = ClassificationConfig::fixture_default(3);
     let control = RawCountEvaluator.evaluate(&fixture.root, &config);
     let candidate = ClassifiedEvaluator.evaluate(&fixture.root, &config);
 
@@ -224,6 +261,7 @@ fn negative_adding_production_module_over_limit_identifies_directory_and_counted
         violation.counted_production_paths,
         paths(&["src/alpha.rs", "src/beta.rs", "src/gamma.rs", "src/lib.rs"])
     );
+    assert_eq!(violation.excluded_paths, before_src.excluded_paths);
     assert!(candidate.ambiguities.is_empty());
     assert!(candidate.coverage_gaps.is_empty());
 }
@@ -462,15 +500,23 @@ fn observed_comparison_summary() {
             ClassifiedEvaluator.evaluate(&f.root, &cfg),
         ));
     }
-    // 5. + production module over limit
+    // 5. Mixed exclusions (6 sources at limit) -> add only src/gamma.rs (7 sources, 4 prod > 3)
     {
         let f = TempFixture::new("summary_prod_over");
         f.seed_base_production_tree();
         f.write("src/alpha_test.rs", "#[test] fn t() {}\n");
         f.write("src/alpha_example.rs", "fn main() {}\n");
         f.write("src/wire.gen.rs", "// generated\n");
-        f.write("src/gamma.rs", "pub fn gamma() -> u32 { 3 }\n");
         let cfg = ClassificationConfig::fixture_default(3);
+        rows.push((
+            "prod-at-limit-mixed",
+            RawCountEvaluator.evaluate(&f.root, &cfg),
+        ));
+        rows.push((
+            "prod-at-limit-mixed",
+            ClassifiedEvaluator.evaluate(&f.root, &cfg),
+        ));
+        f.write("src/gamma.rs", "pub fn gamma() -> u32 { 3 }\n");
         rows.push(("prod-over-limit", RawCountEvaluator.evaluate(&f.root, &cfg)));
         rows.push((
             "prod-over-limit",

@@ -486,16 +486,13 @@ impl UnixSupervisor {
             command.process_group(0);
         }
         let mut child = command.spawn()?;
-        let pid = match i32::try_from(child.id()) {
-            Ok(pid) => pid,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "child pid exceeds i32",
-                ));
-            }
+        let Ok(pid) = i32::try_from(child.id()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "child pid exceeds i32",
+            ));
         };
         let leader_started = if containment == ContainmentMode::Isolated {
             process_start_time(pid)

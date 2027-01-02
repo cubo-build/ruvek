@@ -416,7 +416,7 @@ fn create_scratch_dir(root: &Path) -> Result<PathBuf, UpgradeError> {
         ));
         match fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => {
                 return Err(UpgradeError::Write {
                     path: candidate,

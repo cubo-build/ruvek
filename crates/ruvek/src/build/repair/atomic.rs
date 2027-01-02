@@ -294,7 +294,7 @@ fn create_unique_temp(parent: &Path, target: &Path) -> Result<(PathBuf, fs::File
         }
         match opts.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => {
                 return Err(Error::Write {
                     path: target.to_path_buf(),

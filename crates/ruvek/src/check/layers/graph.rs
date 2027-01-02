@@ -1238,7 +1238,7 @@ fn check_required_modules(
 }
 
 fn required_module_candidates(module: &str, src_prefix: Option<&Path>) -> Vec<PathBuf> {
-    let mut base = src_prefix.map(Path::to_path_buf).unwrap_or_default();
+    let mut base = src_prefix.map_or_else(PathBuf::new, Path::to_path_buf);
     let tail = module.strip_prefix("crate::").unwrap_or("");
     if tail.is_empty() {
         return vec![base.join("lib.rs"), base.join("main.rs")];

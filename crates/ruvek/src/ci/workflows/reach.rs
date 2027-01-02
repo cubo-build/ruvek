@@ -154,30 +154,27 @@ pub(crate) struct JobSummary {
 impl WorkflowSummary {
     pub(crate) fn from_doc(doc: &Node) -> Self {
         let callable_only = is_callable_only(doc);
-        let jobs = doc
-            .get("jobs")
-            .map(|jobs_node| {
-                jobs_node
-                    .entries()
-                    .iter()
-                    .map(|(name, job_node)| JobSummary {
-                        name: name.clone(),
-                        local_callee: if job_node.get("steps").is_none() {
-                            job_node.get("uses").and_then(|uses_node| {
-                                match parse_job_uses(uses_node) {
-                                    Ok(JobUses::Local(callee)) => Some(callee),
-                                    Ok(JobUses::External(_)) | Err(_) => None,
-                                }
+        let jobs = doc.get("jobs").map_or_else(Vec::new, |jobs_node| {
+            jobs_node
+                .entries()
+                .iter()
+                .map(|(name, job_node)| JobSummary {
+                    name: name.clone(),
+                    local_callee: if job_node.get("steps").is_none() {
+                        job_node
+                            .get("uses")
+                            .and_then(|uses_node| match parse_job_uses(uses_node) {
+                                Ok(JobUses::Local(callee)) => Some(callee),
+                                Ok(JobUses::External(_)) | Err(_) => None,
                             })
-                        } else {
-                            None
-                        },
-                        needs: parse_needs(job_node.get("needs")),
-                        gate: Gate::from_node(job_node),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    } else {
+                        None
+                    },
+                    needs: parse_needs(job_node.get("needs")),
+                    gate: Gate::from_node(job_node),
+                })
+                .collect()
+        });
         Self {
             callable_only,
             jobs,

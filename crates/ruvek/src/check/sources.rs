@@ -45,9 +45,52 @@ impl ScopeMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    Directory,
+    Symlink,
+    RegularFile,
+    Other,
+}
+
+trait FsOps {
+    fn read_ignore(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => fs::read(path).map(Some),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn entry_kind(&mut self, entry: &fs::DirEntry) -> io::Result<EntryKind> {
+        let kind = entry.file_type()?;
+        Ok(if kind.is_symlink() {
+            EntryKind::Symlink
+        } else if kind.is_dir() {
+            EntryKind::Directory
+        } else if kind.is_file() {
+            EntryKind::RegularFile
+        } else {
+            EntryKind::Other
+        })
+    }
+}
+
+struct RealFs;
+
+impl FsOps for RealFs {}
+
 struct ValidRoot<'a> {
     requested: &'a Path,
     canonical: PathBuf,
+    ignore_base: PathBuf,
+    ignore_layers: Vec<Ignore>,
+}
+
+struct RepoScope {
+    canonical_root: PathBuf,
+    requested_root: Option<PathBuf>,
     ignore_base: PathBuf,
     ignore_layers: Vec<Ignore>,
 }
@@ -69,6 +112,17 @@ fn discover_roots_in_workspace<P: AsRef<Path>>(
     workspace: Option<&Path>,
     roots: &[P],
     mode: ScopeMode,
+    report: &mut CheckReport,
+) -> Discovery {
+    let mut real_fs = RealFs;
+    discover_roots_in_workspace_with(workspace, roots, mode, &mut real_fs, report)
+}
+
+fn discover_roots_in_workspace_with<P: AsRef<Path>, F: FsOps>(
+    workspace: Option<&Path>,
+    roots: &[P],
+    mode: ScopeMode,
+    io: &mut F,
     report: &mut CheckReport,
 ) -> Discovery {
     let mut discovery = Discovery::default();
@@ -101,7 +155,7 @@ fn discover_roots_in_workspace<P: AsRef<Path>>(
     let mut valid_roots = Vec::new();
     for root in roots {
         let root = root.as_ref();
-        match validate_root(root, canonical_workspace.as_deref()) {
+        match validate_root(root, canonical_workspace.as_deref(), io) {
             Ok(valid) => valid_roots.push(valid),
             Err(error) => {
                 report.record(
@@ -121,6 +175,8 @@ fn discover_roots_in_workspace<P: AsRef<Path>>(
         files: BTreeMap::new(),
         visited_dirs: BTreeSet::new(),
         failed_dirs: BTreeSet::new(),
+        unreadable_files: BTreeSet::new(),
+        io,
         #[cfg(test)]
         discovery: &mut discovery,
         report,
@@ -132,6 +188,7 @@ fn discover_roots_in_workspace<P: AsRef<Path>>(
 
     let files = state.files;
     let failed_dirs = state.failed_dirs;
+    let unreadable_files = state.unreadable_files;
     let mut reported_empty = BTreeSet::new();
     for valid_root in &valid_roots {
         let has_files = files
@@ -140,7 +197,14 @@ fn discover_roots_in_workspace<P: AsRef<Path>>(
         let has_error = failed_dirs
             .iter()
             .any(|path| path.starts_with(&valid_root.canonical));
-        if !has_files && !has_error && reported_empty.insert(valid_root.canonical.as_path()) {
+        let has_unreadable = unreadable_files
+            .iter()
+            .any(|path| path.starts_with(&valid_root.canonical));
+        if !has_files
+            && !has_error
+            && !has_unreadable
+            && reported_empty.insert(valid_root.canonical.as_path())
+        {
             report.record(
                 mode.root_path(valid_root.requested),
                 None,
@@ -171,18 +235,20 @@ fn discover_roots_in_workspace<P: AsRef<Path>>(
     discovery
 }
 
-struct WalkState<'a> {
+struct WalkState<'a, F> {
     mode: ScopeMode,
     display_base: Option<&'a Path>,
     files: BTreeMap<PathBuf, PathBuf>,
     visited_dirs: BTreeSet<PathBuf>,
     failed_dirs: BTreeSet<PathBuf>,
+    unreadable_files: BTreeSet<PathBuf>,
+    io: &'a mut F,
     #[cfg(test)]
     discovery: &'a mut Discovery,
     report: &'a mut CheckReport,
 }
 
-impl WalkState<'_> {
+impl<F: FsOps> WalkState<'_, F> {
     fn record_error(&mut self, canonical_dir: &Path, display_path: &Path, message: String) {
         self.failed_dirs.insert(canonical_dir.to_path_buf());
         self.report
@@ -190,27 +256,49 @@ impl WalkState<'_> {
     }
 
     fn walk_root(&mut self, valid_root: &mut ValidRoot<'_>) {
-        let git_prefix = valid_root
-            .canonical
-            .strip_prefix(&valid_root.ignore_base)
+        let mut scopes = vec![RepoScope {
+            canonical_root: valid_root.canonical.clone(),
+            requested_root: Some(valid_root.requested.to_path_buf()),
+            ignore_base: valid_root.ignore_base.clone(),
+            ignore_layers: std::mem::take(&mut valid_root.ignore_layers),
+        }];
+
+        while let Some(scope) = scopes.pop() {
+            self.walk_repo_scope(scope, &mut scopes);
+        }
+    }
+
+    fn walk_repo_scope(&mut self, scope: RepoScope, scopes: &mut Vec<RepoScope>) {
+        let git_prefix = scope
+            .canonical_root
+            .strip_prefix(&scope.ignore_base)
             .unwrap_or(Path::new(""))
             .to_path_buf();
-        let mut layers = std::mem::take(&mut valid_root.ignore_layers);
+        let mut layers = scope.ignore_layers;
         let mut pending = vec![PathBuf::new()];
 
         while let Some(directory) = pending.pop() {
-            let canonical_dir = if directory.as_os_str().is_empty() {
-                valid_root.canonical.clone()
+            let is_scope_root = directory.as_os_str().is_empty();
+            let canonical_dir = if is_scope_root {
+                scope.canonical_root.clone()
             } else {
-                valid_root.canonical.join(&directory)
+                scope.canonical_root.join(&directory)
             };
+            if !is_scope_root && has_git_boundary(&canonical_dir) {
+                scopes.push(RepoScope {
+                    canonical_root: canonical_dir.clone(),
+                    requested_root: None,
+                    ignore_base: canonical_dir,
+                    ignore_layers: Vec::new(),
+                });
+                continue;
+            }
             if !self.visited_dirs.insert(canonical_dir.clone()) {
                 continue;
             }
-            let display_dir = if directory.as_os_str().is_empty() {
-                self.mode.root_path(valid_root.requested).to_path_buf()
-            } else {
-                relative_display(self.display_base, &canonical_dir)
+            let display_dir = match (&scope.requested_root, is_scope_root) {
+                (Some(requested), true) => self.mode.root_path(requested).to_path_buf(),
+                _ => relative_display(self.display_base, &canonical_dir),
             };
             let entries = match fs::read_dir(&canonical_dir) {
                 Ok(entries) => entries,
@@ -220,7 +308,7 @@ impl WalkState<'_> {
                 }
             };
 
-            let git_dir = if directory.as_os_str().is_empty() {
+            let git_dir = if is_scope_root {
                 git_prefix.clone()
             } else {
                 git_prefix.join(&directory)
@@ -228,13 +316,14 @@ impl WalkState<'_> {
             while layers.last().is_some_and(|layer| !layer.contains(&git_dir)) {
                 layers.pop();
             }
-            match Ignore::load(&canonical_dir, &git_dir) {
+            match Ignore::load(&canonical_dir, &git_dir, |path| self.io.read_ignore(path)) {
                 Ok(Some(layer)) => layers.push(layer),
                 Ok(None) => {}
                 Err(error) => {
                     let ignore_display =
                         relative_display(self.display_base, &canonical_dir.join(".gitignore"));
                     self.record_error(&canonical_dir, &ignore_display, error.to_string());
+                    continue;
                 }
             }
 
@@ -257,30 +346,32 @@ impl WalkState<'_> {
                     continue;
                 }
 
-                let kind = match entry.file_type() {
+                let kind = match self.io.entry_kind(&entry) {
                     Ok(kind) => kind,
                     Err(error) => {
                         self.record_error(&canonical_dir, &display_entry, error.to_string());
                         continue;
                     }
                 };
-                if kind.is_symlink() {
+                if kind == EntryKind::Symlink {
                     #[cfg(test)]
                     self.discovery.skipped_symlinks.push(display_entry);
                     continue;
                 }
                 let entry_git_path = git_prefix.join(&rel_path);
-                if Ignore::excluded(&layers, &entry_git_path, kind.is_dir()) {
+                let is_dir = kind == EntryKind::Directory;
+                if Ignore::excluded(&layers, &entry_git_path, is_dir) {
                     #[cfg(test)]
                     self.discovery.excluded_paths.push(display_entry);
                     continue;
                 }
-                if kind.is_dir() {
+                if is_dir {
                     pending.push(rel_path);
                 } else if rel_path.extension() == Some(OsStr::new("rs")) {
-                    if kind.is_file() {
+                    if kind == EntryKind::RegularFile {
                         self.files.entry(canonical_entry).or_insert(display_entry);
                     } else {
+                        self.unreadable_files.insert(canonical_entry);
                         self.report.record(
                             &display_entry,
                             None,
@@ -294,7 +385,11 @@ impl WalkState<'_> {
     }
 }
 
-fn validate_root<'a>(root: &'a Path, workspace: Option<&Path>) -> io::Result<ValidRoot<'a>> {
+fn validate_root<'a, F: FsOps>(
+    root: &'a Path,
+    workspace: Option<&Path>,
+    io: &mut F,
+) -> io::Result<ValidRoot<'a>> {
     if root.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -331,7 +426,7 @@ fn validate_root<'a>(root: &'a Path, workspace: Option<&Path>) -> io::Result<Val
     {
         return Err(io::Error::other("directory is outside the source scope"));
     }
-    let (ignore_base, ignore_layers) = load_ancestor_ignores(&canonical, workspace)?;
+    let (ignore_base, ignore_layers) = load_ancestor_ignores(&canonical, workspace, io)?;
     Ok(ValidRoot {
         requested: root,
         canonical,
@@ -340,9 +435,10 @@ fn validate_root<'a>(root: &'a Path, workspace: Option<&Path>) -> io::Result<Val
     })
 }
 
-fn load_ancestor_ignores(
+fn load_ancestor_ignores<F: FsOps>(
     canonical: &Path,
     workspace: Option<&Path>,
+    io: &mut F,
 ) -> io::Result<(PathBuf, Vec<Ignore>)> {
     let boundary = ignore_boundary(canonical, workspace);
     let Ok(prefix) = canonical.strip_prefix(&boundary) else {
@@ -357,11 +453,8 @@ fn load_ancestor_ignores(
         } else {
             boundary.join(parent)
         };
-        match Ignore::load(&location, parent) {
-            Ok(Some(layer)) => layers.push(layer),
-            Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
-            Err(error) => return Err(error),
+        if let Some(layer) = Ignore::load(&location, parent, |path| io.read_ignore(path))? {
+            layers.push(layer);
         }
         if Ignore::excluded(&layers, child, true) {
             return Err(io::Error::other("directory is ignored by .gitignore"));
@@ -370,9 +463,13 @@ fn load_ancestor_ignores(
     Ok((boundary, layers))
 }
 
+fn has_git_boundary(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".git")).is_ok_and(|meta| !meta.file_type().is_symlink())
+}
+
 fn ignore_boundary(canonical: &Path, workspace: Option<&Path>) -> PathBuf {
     for dir in canonical.ancestors() {
-        if fs::symlink_metadata(dir.join(".git")).is_ok() {
+        if has_git_boundary(dir) {
             return dir.to_path_buf();
         }
         if workspace.is_some_and(|boundary| dir == boundary) {
@@ -460,6 +557,12 @@ mod tests {
                 fs::create_dir_all(parent).unwrap();
             }
             fs::write(path, content).unwrap();
+        }
+
+        fn mkdir(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(&path).unwrap();
+            path
         }
     }
 
@@ -554,5 +657,181 @@ mod tests {
                 .message()
                 .contains("no source roots were requested")
         );
+    }
+
+    #[test]
+    fn nested_git_boundary_is_order_invariant_and_preserves_parent_exclusions() {
+        let tree = TempTree::new("nested-git");
+        tree.write("top.rs", "fn clean() {}\n");
+        tree.write(".gitignore", "*.gen.rs\n");
+        tree.write("other/legit.gen.rs", "fn broken(\n");
+        tree.mkdir("sub/.git");
+        tree.write(
+            "sub/bad.gen.rs",
+            "#[test] fn subject() { if ready() { assert!(ready()); } }\n",
+        );
+
+        let parent = tree.0.clone();
+        let sub = tree.0.join("sub");
+        let expected = [Path::new("sub").join("bad.gen.rs"), PathBuf::from("top.rs")];
+
+        let mut forward_report = CheckReport::new();
+        let forward_roots = [parent.clone(), sub.clone()];
+        let forward = discover_roots(&forward_roots, &mut forward_report);
+        assert!(forward_report.diagnostics().is_empty());
+        let forward_paths: Vec<_> = forward
+            .files
+            .iter()
+            .map(|file| file.display_path.clone())
+            .collect();
+        assert_eq!(forward_paths, expected);
+        assert!(
+            forward
+                .excluded_paths
+                .contains(&Path::new("other").join("legit.gen.rs"))
+        );
+
+        let mut reverse_report = CheckReport::new();
+        let reverse_roots = [sub, parent];
+        let reverse = discover_roots(&reverse_roots, &mut reverse_report);
+        assert!(reverse_report.diagnostics().is_empty());
+        let reverse_paths: Vec<_> = reverse
+            .files
+            .iter()
+            .map(|file| file.display_path.clone())
+            .collect();
+        assert_eq!(reverse_paths, expected);
+        assert_eq!(forward.files, reverse.files);
+    }
+
+    #[test]
+    fn propagates_permission_denied_on_ancestor_gitignore_and_allows_absent_file() {
+        struct DenyGitignore(PathBuf);
+
+        impl FsOps for DenyGitignore {
+            fn read_ignore(&mut self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+                if path == self.0 {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                RealFs.read_ignore(path)
+            }
+        }
+
+        let locked_ws = TempTree::new("denied-ancestor-ignore");
+        locked_ws.write(".gitignore", "/sub/\n");
+        let locked_sub = locked_ws.mkdir("sub");
+        locked_ws.write("sub/lib.rs", "fn clean() {}\n");
+
+        let mut deny = DenyGitignore(locked_ws.0.canonicalize().unwrap().join(".gitignore"));
+        let mut denied_report = CheckReport::new();
+        let denied_discovery = discover_roots_in_workspace_with(
+            Some(locked_ws.0.as_path()),
+            std::slice::from_ref(&locked_sub),
+            ScopeMode::SingleRoot,
+            &mut deny,
+            &mut denied_report,
+        );
+        assert!(denied_discovery.files.is_empty());
+        assert_eq!(denied_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(denied_report.coverage().discovery_errors(), 1);
+        assert_eq!(denied_report.coverage().selected(), 0);
+        assert_eq!(denied_report.diagnostics().len(), 1);
+        assert_eq!(
+            denied_report.diagnostics()[0].location().path(),
+            Path::new(".")
+        );
+        assert_eq!(
+            denied_report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Discovery)
+        );
+
+        // Absent ancestor .gitignore (NotFound) remains a clean discovery.
+        let clean_ws = TempTree::new("absent-ancestor-ignore");
+        let clean_sub = clean_ws.mkdir("sub");
+        clean_ws.write("sub/lib.rs", "fn clean() {}\n");
+
+        let mut clean_report = CheckReport::new();
+        let clean_discovery = discover_roots_in_workspace_with(
+            Some(clean_ws.0.as_path()),
+            std::slice::from_ref(&clean_sub),
+            ScopeMode::SingleRoot,
+            &mut deny,
+            &mut clean_report,
+        );
+        assert_eq!(clean_report.coverage().discovery_errors(), 0);
+        assert!(clean_report.diagnostics().is_empty());
+        assert_eq!(clean_discovery.files.len(), 1);
+        assert_eq!(clean_discovery.files[0].display_path, Path::new("lib.rs"));
+    }
+
+    #[test]
+    fn non_regular_rust_entry_records_read_error_without_empty_diagnostic() {
+        struct SpecialFileFs(PathBuf);
+
+        impl FsOps for SpecialFileFs {
+            fn entry_kind(&mut self, entry: &fs::DirEntry) -> io::Result<EntryKind> {
+                if entry.path() == self.0 {
+                    return Ok(EntryKind::Other);
+                }
+                RealFs.entry_kind(entry)
+            }
+        }
+
+        let fixture = TempTree::new("special-rs");
+        let fifo_root = fixture.mkdir("fifo");
+        fixture.write("fifo/x.rs", "");
+        let empty_root = fixture.mkdir("empty");
+        let special_path = fifo_root.canonicalize().unwrap().join("x.rs");
+
+        // Single root containing only a special .rs file emits Read, never Empty, and never queues x.rs.
+        let mut single_fs = SpecialFileFs(special_path.clone());
+        let mut single_report = CheckReport::new();
+        let single_discovery = discover_roots_in_workspace_with(
+            None,
+            std::slice::from_ref(&fifo_root),
+            ScopeMode::SingleRoot,
+            &mut single_fs,
+            &mut single_report,
+        );
+        assert!(single_discovery.files.is_empty());
+        assert_eq!(single_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(single_report.coverage().selected(), 1);
+        assert_eq!(single_report.coverage().read_errors(), 1);
+        assert_eq!(single_report.coverage().examined(), 0);
+        assert_eq!(single_report.coverage().discovery_errors(), 0);
+        assert_eq!(single_report.diagnostics().len(), 1);
+        assert_eq!(
+            single_report.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Read)
+        );
+        assert_eq!(
+            single_report.diagnostics()[0].location().path(),
+            Path::new("x.rs")
+        );
+
+        // Multi-root preserves Empty for a genuinely empty sibling root while attributing Read to fifo/x.rs.
+        let mut multi_fs = SpecialFileFs(special_path);
+        let mut multi_report = CheckReport::new();
+        let multi_roots = [fifo_root, empty_root.clone()];
+        let multi_discovery = discover_roots_in_workspace_with(
+            None,
+            &multi_roots,
+            ScopeMode::MultiRoot,
+            &mut multi_fs,
+            &mut multi_report,
+        );
+        assert!(multi_discovery.files.is_empty());
+        assert_eq!(multi_report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(multi_report.coverage().selected(), 1);
+        assert_eq!(multi_report.coverage().read_errors(), 1);
+        assert_eq!(multi_report.diagnostics().len(), 2);
+        assert!(multi_report.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Read)
+                && item.location().path() == Path::new("fifo").join("x.rs")
+        }));
+        assert!(multi_report.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Empty)
+                && item.location().path() == empty_root.as_path()
+        }));
     }
 }

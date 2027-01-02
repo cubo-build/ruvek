@@ -313,4 +313,68 @@ mod tests {
             [Path::new("sub").join("nested.rs"), PathBuf::from("top.rs")]
         );
     }
+
+    #[test]
+    fn nested_git_roots_read_and_parse_each_file_once_in_both_orders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = loop {
+            let candidate = temp.join(format!(
+                "ruvek-nested-git-pass-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("could not create temp dir: {error}"),
+            }
+        };
+        let sub = root.join("sub");
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::write(root.join("top.rs"), "fn clean() {}\n").unwrap();
+        fs::write(root.join(".gitignore"), "*.gen.rs\n").unwrap();
+        fs::write(root.join("other").join("legit.gen.rs"), "fn broken(\n").unwrap();
+        fs::write(
+            sub.join("bad.gen.rs"),
+            "#[test] fn nested() { if ready() { assert!(ready()); } }\n",
+        )
+        .unwrap();
+
+        for requested in [[root.clone(), sub.clone()], [sub, root.clone()]] {
+            let mut report = CheckReport::new();
+            let discovery = sources::discover_roots(&requested, &mut report);
+            let mut reads = Vec::new();
+            let mut parses = Vec::new();
+            scan_files(
+                discovery.files,
+                &mut report,
+                |path| {
+                    reads.push(path.to_owned());
+                    fs::read_to_string(path)
+                },
+                |text| {
+                    parses.push(text.to_owned());
+                    syn::parse_file(text)
+                },
+            );
+            assert_eq!(reads.len(), 2);
+            assert_eq!(parses.len(), 2);
+            assert_eq!(report.scope(), ".");
+            assert_eq!(report.coverage().selected(), 2);
+            assert_eq!(report.coverage().examined(), 2);
+            assert_eq!(report.coverage().discovery_errors(), 0);
+            assert_eq!(report.outcome(), CheckOutcome::Violation);
+            assert_eq!(report.diagnostics().len(), 1);
+            assert_eq!(
+                report.diagnostics()[0].location().path(),
+                Path::new("sub").join("bad.gen.rs")
+            );
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

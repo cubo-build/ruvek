@@ -543,3 +543,182 @@ fn windows_symlink_loop_is_skipped_without_failing_valid_scan() {
     assert_eq!(report.coverage().examined(), 1);
     assert!(report.diagnostics().is_empty());
 }
+
+#[test]
+fn nested_git_repository_boundary_matches_across_root_orders() {
+    let fixture = Fixture::new("nested-git-boundary");
+    fixture.write("top.rs", CLEAN);
+    fixture.write(".gitignore", "*.gen.rs\n");
+    fixture.write("other/legit.gen.rs", "fn broken(\n");
+    let sub = fixture.mkdir("sub");
+    fixture.mkdir("sub/.git");
+    fixture.write("sub/bad.gen.rs", BYPASS);
+
+    let root = &fixture.0;
+    let parent_first = check_roots([root, &sub]);
+    let child_first = check_roots([&sub, root]);
+    let expected = vec![DiagnosticKey {
+        path: Path::new("sub").join("bad.gen.rs"),
+        position: Some((3, 4)),
+        is_violation: true,
+    }];
+
+    for report in [&parent_first, &child_first] {
+        assert_eq!(report.scope(), ".");
+        assert_eq!(report.outcome(), CheckOutcome::Violation);
+        assert_eq!(report.coverage().selected(), 2);
+        assert_eq!(report.coverage().examined(), 2);
+        assert_eq!(report.coverage().discovery_errors(), 0);
+        assert_eq!(report.coverage().read_errors(), 0);
+        assert_eq!(report.coverage().parse_errors(), 0);
+        assert_eq!(diagnostic_keys(report.diagnostics()), expected);
+    }
+
+    let parent_only = check(root);
+    assert_eq!(parent_only.scope(), ".");
+    assert_eq!(parent_only.outcome(), CheckOutcome::Violation);
+    assert_eq!(parent_only.coverage().selected(), 2);
+    assert_eq!(parent_only.coverage().examined(), 2);
+    assert_eq!(diagnostic_keys(parent_only.diagnostics()), expected);
+
+    let sub_only = check(&sub);
+    assert_eq!(sub_only.scope(), ".");
+    assert_eq!(sub_only.outcome(), CheckOutcome::Violation);
+    assert_eq!(sub_only.coverage().selected(), 1);
+    assert_eq!(sub_only.coverage().examined(), 1);
+    assert_eq!(
+        diagnostic_keys(sub_only.diagnostics()),
+        vec![DiagnosticKey {
+            path: PathBuf::from("bad.gen.rs"),
+            position: Some((3, 4)),
+            is_violation: true,
+        }]
+    );
+
+    let empty_sub = fixture.mkdir("empty_sub");
+    fixture.mkdir("empty_sub/.git");
+    let empty_forward = check_roots([root, &empty_sub]);
+    let empty_reverse = check_roots([&empty_sub, root]);
+    assert_eq!(
+        diagnostic_keys(empty_forward.diagnostics()),
+        diagnostic_keys(empty_reverse.diagnostics())
+    );
+    for report in [&empty_forward, &empty_reverse] {
+        assert_eq!(report.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(report.coverage().examined(), 2);
+        assert_eq!(
+            diagnostic_keys(report.diagnostics()),
+            vec![
+                DiagnosticKey {
+                    path: empty_sub.clone(),
+                    position: None,
+                    is_violation: false,
+                },
+                DiagnosticKey {
+                    path: Path::new("sub").join("bad.gen.rs"),
+                    position: Some((3, 4)),
+                    is_violation: true,
+                },
+            ]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_ancestor_gitignore_fails_closed_instead_of_passing_silently() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("unreadable-ancestor-gitignore");
+    fixture.write(".gitignore", "/sub/\n");
+    let sub = fixture.mkdir("sub");
+    fixture.write("sub/lib.rs", CLEAN);
+
+    let gitignore = fixture.0.join(".gitignore");
+    let original = fs::metadata(&gitignore).unwrap().permissions();
+    fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read(&gitignore).is_err();
+
+    let single = check(&sub);
+    let multi = check_roots([&sub]);
+    let cli = check_cmd()
+        .current_dir(&fixture.0)
+        .arg("sub")
+        .output()
+        .unwrap();
+
+    fs::set_permissions(&gitignore, original).unwrap();
+
+    if denied {
+        assert_eq!(single.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(single.coverage().discovery_errors(), 1);
+        assert_eq!(single.coverage().examined(), 0);
+        assert_eq!(
+            single.diagnostics()[0].error_kind(),
+            Some(CheckErrorKind::Discovery)
+        );
+        assert_eq!(multi.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(multi.diagnostics()[0].location().path(), sub.as_path());
+        assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+    }
+
+    // Absent ancestor .gitignore is distinguished from an unreadable one.
+    fs::remove_file(&gitignore).unwrap();
+    let absent = check(&sub);
+    assert_eq!(absent.outcome(), CheckOutcome::Passed);
+    assert_eq!(absent.coverage().examined(), 1);
+    let control = check_cmd()
+        .current_dir(&fixture.0)
+        .arg("sub")
+        .output()
+        .unwrap();
+    assert_eq!(control.status.code(), Some(0), "{control:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_rust_source_reports_read_error_without_blocking_or_empty_diagnostic() {
+    let fixture = Fixture::new("fifo-source");
+    let fifo_dir = fixture.mkdir("fifo");
+    let empty_dir = fixture.mkdir("empty");
+    let fifo_path = fifo_dir.join("x.rs");
+
+    let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(status.success(), "mkfifo failed: {status}");
+
+    let single = check(&fifo_dir);
+    assert_eq!(single.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(single.coverage().selected(), 1);
+    assert_eq!(single.coverage().read_errors(), 1);
+    assert_eq!(single.coverage().examined(), 0);
+    assert_eq!(single.coverage().discovery_errors(), 0);
+    assert_eq!(single.diagnostics().len(), 1);
+    assert_eq!(
+        single.diagnostics()[0].error_kind(),
+        Some(CheckErrorKind::Read)
+    );
+    assert_eq!(single.diagnostics()[0].location().path(), Path::new("x.rs"));
+    assert_eq!(single.diagnostics()[0].message(), "expected a regular file");
+
+    let mixed = check_roots([&fifo_dir, &empty_dir]);
+    assert_eq!(mixed.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(mixed.coverage().selected(), 1);
+    assert_eq!(mixed.coverage().read_errors(), 1);
+    assert_eq!(mixed.diagnostics().len(), 2);
+    assert!(mixed.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Read)
+            && item.location().path() == Path::new("fifo").join("x.rs")
+    }));
+    assert!(mixed.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Empty)
+            && item.location().path() == empty_dir.as_path()
+    }));
+
+    let cli = check_cmd().arg(&fifo_dir).output().unwrap();
+    assert_eq!(cli.status.code(), Some(2), "{cli:?}");
+    assert!(stderr(&cli).contains("expected a regular file"), "{cli:?}");
+    assert!(
+        !stderr(&cli).contains("no Rust source files were selected"),
+        "{cli:?}"
+    );
+}

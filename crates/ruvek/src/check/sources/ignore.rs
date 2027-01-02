@@ -1,4 +1,3 @@
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -25,23 +24,15 @@ impl Ignore {
             .unwrap_or(false)
     }
 
-    pub(super) fn load(location: &Path, directory: &Path) -> io::Result<Option<Self>> {
-        let path = location.join(".gitignore");
-        Self::read(&path, directory, fs::symlink_metadata(&path))
-    }
-
-    fn read(
-        path: &Path,
+    pub(super) fn load(
+        location: &Path,
         directory: &Path,
-        metadata: io::Result<fs::Metadata>,
+        read: impl FnOnce(&Path) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<Option<Self>> {
-        match metadata {
-            Ok(meta) if meta.is_file() => (),
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        }
-        let contents = fs::read(path)?;
+        let path = location.join(".gitignore");
+        let Some(contents) = read(&path)? else {
+            return Ok(None);
+        };
         let rules = contents
             .strip_prefix(b"\xef\xbb\xbf")
             .unwrap_or(&contents)

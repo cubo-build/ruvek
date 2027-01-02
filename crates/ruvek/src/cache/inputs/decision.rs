@@ -986,18 +986,15 @@ pub fn revalidate_against_workspace(
     let mut mismatches = Vec::new();
     compare_tool_settings(cached.snapshot().tool(), current_tool, &mut mismatches);
 
-    let canonical_root = match fs::canonicalize(checkout_root) {
-        Ok(root) => root,
-        Err(_) => {
-            mismatches.push(InputMismatch::new(
-                InputClass::DeclaredPath,
-                None,
-                ".",
-                "checkout root is unavailable or unreadable",
-            ));
-            let report = InvalidationReport::new(mismatches).expect("non-empty mismatch");
-            return CacheDecision::Miss { report };
-        }
+    let Ok(canonical_root) = fs::canonicalize(checkout_root) else {
+        mismatches.push(InputMismatch::new(
+            InputClass::DeclaredPath,
+            None,
+            ".",
+            "checkout root is unavailable or unreadable",
+        ));
+        let report = InvalidationReport::new(mismatches).expect("non-empty mismatch");
+        return CacheDecision::Miss { report };
     };
 
     for (target, proc_rec) in cached.snapshot().processes() {

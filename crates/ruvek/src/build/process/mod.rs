@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+pub(crate) mod handle;
 mod state;
 mod stream;
 #[cfg(unix)]
@@ -582,6 +583,14 @@ pub(super) struct CleanupReport {
 pub(super) enum SpawnError {
     NotSpawned(io::Error),
     AfterSpawn(io::Error),
+}
+
+impl SpawnError {
+    pub(super) fn into_io(self) -> io::Error {
+        match self {
+            Self::NotSpawned(error) | Self::AfterSpawn(error) => error,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1512,5 +1521,39 @@ mod tests {
         let outcome =
             run_supervised(control_command(), &policy, &CancellationToken::new()).unwrap();
         assert!(outcome.is_success());
+    }
+
+    #[test]
+    fn spawn_error_explicit_conversion_supports_supervised_handle_and_preserves_variants() {
+        let not_spawned =
+            SpawnError::NotSpawned(io::Error::new(io::ErrorKind::NotFound, "missing binary"));
+        assert_eq!(not_spawned.into_io().kind(), io::ErrorKind::NotFound);
+
+        let after_spawn = SpawnError::AfterSpawn(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "post-spawn failure",
+        ));
+        assert_eq!(after_spawn.into_io().kind(), io::ErrorKind::InvalidData);
+
+        let missing =
+            std::env::temp_dir().join("definitely-missing-ruvek-supervised-handle-binary");
+        let err =
+            match handle::SupervisedHandle::spawn(Command::new(&missing), ProcessPolicy::new()) {
+                Ok(_) => panic!("missing binary must fail SupervisedHandle::spawn"),
+                Err(err) => err,
+            };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let admission_err = run_supervised_with_on_spawn(
+            Command::new(&missing),
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+            |_, _| Ok(()),
+        )
+        .expect_err("missing binary must fail run_supervised_with_on_spawn");
+        assert!(matches!(
+            admission_err,
+            SupervisedRunError::SpawnFailed(ref inner) if inner.kind() == io::ErrorKind::NotFound
+        ));
     }
 }

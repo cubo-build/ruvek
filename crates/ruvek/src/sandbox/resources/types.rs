@@ -12,6 +12,7 @@ use crate::build::process::{DescendantState, TerminationProof, TerminationReason
 
 use super::pool::{ReleaseReceipt, ResourcePool};
 use super::runner::{get_retained_pool, has_retained_pool};
+use super::tree::SpawnedTree;
 
 /// Maximum length accepted for an [`OwnerId`].
 pub const MAX_OWNER_LEN: usize = 64;
@@ -278,10 +279,22 @@ pub struct ExecutionProof {
     execution_id: ExecutionId,
     run_dir: PathBuf,
     pid: Option<u32>,
+    tree_contained: bool,
     reason: TerminationReason,
     descendant_state: DescendantState,
     proof: TerminationProof,
     consumed: Arc<AtomicBool>,
+}
+
+pub(crate) struct ExecutionProofInput {
+    pub(crate) token: LeaseToken,
+    pub(crate) execution_id: ExecutionId,
+    pub(crate) run_dir: PathBuf,
+    pub(crate) pid: Option<u32>,
+    pub(crate) tree_contained: bool,
+    pub(crate) reason: TerminationReason,
+    pub(crate) descendant_state: DescendantState,
+    pub(crate) proof: TerminationProof,
 }
 
 impl PartialEq for ExecutionProof {
@@ -290,6 +303,7 @@ impl PartialEq for ExecutionProof {
             && self.execution_id == other.execution_id
             && self.run_dir == other.run_dir
             && self.pid == other.pid
+            && self.tree_contained == other.tree_contained
             && self.reason == other.reason
             && self.descendant_state == other.descendant_state
             && self.proof == other.proof
@@ -299,23 +313,16 @@ impl PartialEq for ExecutionProof {
 impl Eq for ExecutionProof {}
 
 impl ExecutionProof {
-    pub(crate) fn new(
-        token: LeaseToken,
-        execution_id: ExecutionId,
-        run_dir: PathBuf,
-        pid: Option<u32>,
-        reason: TerminationReason,
-        descendant_state: DescendantState,
-        proof: TerminationProof,
-    ) -> Self {
+    pub(crate) fn new(input: ExecutionProofInput) -> Self {
         Self {
-            token,
-            execution_id,
-            run_dir,
-            pid,
-            reason,
-            descendant_state,
-            proof,
+            token: input.token,
+            execution_id: input.execution_id,
+            run_dir: input.run_dir,
+            pid: input.pid,
+            tree_contained: input.tree_contained,
+            reason: input.reason,
+            descendant_state: input.descendant_state,
+            proof: input.proof,
             consumed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -386,10 +393,12 @@ impl ExecutionProof {
         self.proof
     }
 
-    /// Returns `true` only when descendants were accounted for and termination proof is complete.
+    /// Returns `true` only when OS tree containment was verified (or no child spawned),
+    /// descendants were accounted for, and termination proof is complete.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
-        matches!(self.descendant_state, DescendantState::AccountedFor)
+        (self.pid.is_none() || self.tree_contained)
+            && matches!(self.descendant_state, DescendantState::AccountedFor)
             && matches!(self.proof, TerminationProof::Complete)
     }
 
@@ -421,7 +430,7 @@ impl ExecutionProof {
 pub struct LeaseRecovery {
     token: LeaseToken,
     execution_id: Option<ExecutionId>,
-    observed_pid: Option<u32>,
+    spawned_tree: Option<SpawnedTree>,
     run_dir: PathBuf,
     complete_proof: Option<ExecutionProof>,
     retained_pool: Option<Arc<ResourcePool>>,
@@ -431,7 +440,7 @@ impl PartialEq for LeaseRecovery {
     fn eq(&self, other: &Self) -> bool {
         self.token == other.token
             && self.execution_id == other.execution_id
-            && self.observed_pid == other.observed_pid
+            && self.spawned_tree == other.spawned_tree
             && self.run_dir == other.run_dir
     }
 }
@@ -442,7 +451,7 @@ impl LeaseRecovery {
     pub(crate) fn new(
         token: LeaseToken,
         execution_id: Option<ExecutionId>,
-        observed_pid: Option<u32>,
+        spawned_tree: Option<SpawnedTree>,
         run_dir: PathBuf,
         complete_proof: Option<ExecutionProof>,
         retained_pool: Option<Arc<ResourcePool>>,
@@ -450,7 +459,7 @@ impl LeaseRecovery {
         Self {
             token,
             execution_id,
-            observed_pid,
+            spawned_tree,
             run_dir,
             complete_proof,
             retained_pool,
@@ -493,10 +502,20 @@ impl LeaseRecovery {
         self.execution_id
     }
 
-    /// Direct child PID observed before cleanup failed or remained incomplete, if known.
+    /// Direct child PID recorded when the supervised run spawned, if known.
     #[must_use]
-    pub const fn observed_pid(&self) -> Option<u32> {
-        self.observed_pid
+    pub fn observed_pid(&self) -> Option<u32> {
+        self.spawned_tree.map(|tree| tree.child_pid)
+    }
+
+    /// Returns `true` if a spawned process tree with verified OS containment was recorded.
+    #[must_use]
+    pub fn tree_contained(&self) -> bool {
+        self.spawned_tree.is_some_and(|tree| tree.tree_contained)
+    }
+
+    pub(crate) const fn spawned_tree(&self) -> Option<SpawnedTree> {
+        self.spawned_tree
     }
 
     /// Private run directory path retained pending proven collection.

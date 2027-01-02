@@ -15,6 +15,7 @@ mod ports;
 mod runner;
 #[cfg(test)]
 mod tests;
+mod tree;
 mod types;
 
 pub use pool::{LeaseSnapshot, ReleaseReceipt, ResourcePool};

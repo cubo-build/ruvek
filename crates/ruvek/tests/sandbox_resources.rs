@@ -819,8 +819,7 @@ fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
 }
 
 #[test]
-fn handoff_port_is_blocked_during_active_loopback_supervision_and_same_gen_proof_a_cannot_release_b()
- {
+fn recovery_and_handoff_port_are_blocked_during_active_loopback_barrier_and_require_tree_proof() {
     let root = SyntheticRoot::new("loopback-supervision-guards");
     let pool = Arc::new(ResourcePool::open(&root.0).unwrap());
 
@@ -830,6 +829,20 @@ fn handoff_port_is_blocked_during_active_loopback_supervision_and_same_gen_proof
     let token = lease.token().clone();
     let port = lease.ports()[0];
 
+    // Run A completes cleanly -> mints `proof_a` and a terminal `stale_recovery_a`.
+    let (outcome_a, proof_a) = pool
+        .supervise_lease(
+            &token,
+            fixture_command("verify-env-ok"),
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(outcome_a.exit_code(), Some(0));
+    assert!(proof_a.is_complete());
+    let stale_recovery_a = pool.lease_recovery(&token).unwrap();
+
+    // Run B in the SAME generation blocks at the synthetic loopback barrier (`Running` state).
     let coord = bind_coordinator();
     let coord_addr = coord.local_addr().unwrap().to_string();
 
@@ -846,14 +859,32 @@ fn handoff_port_is_blocked_during_active_loopback_supervision_and_same_gen_proof
         )
     });
 
-    // Wait until the synthetic child has bound/exercised resources and connected over loopback.
+    // Wait until Run B's child has bound/exercised resources and reached the barrier.
     let (mut child_stream, _) = accept_with_deadline(&coord, ACCEPT_DEADLINE).unwrap();
     child_stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
     let mut ready = [0_u8; 1];
     child_stream.read_exact(&mut ready).unwrap();
     assert_eq!(ready[0], b'r');
 
-    // While supervision is actively running, `handoff_port`, `handoff`, and `release` MUST fail closed.
+    // DURING THE BARRIER (`Running`): `lease_recovery`, `recover_after_external_collection`,
+    // `retry_cleanup`, `release_with_proof(&proof_a)`, `handoff_port`, `handoff`, and `release`
+    // MUST all fail closed without touching the active reservation.
+    assert!(matches!(
+        pool.lease_recovery(&token),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+    assert!(matches!(
+        stale_recovery_a.recover_after_external_collection_in(&pool),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+    assert!(matches!(
+        stale_recovery_a.retry_cleanup_in(&pool),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+    assert!(matches!(
+        pool.release_with_proof(&proof_a),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
     assert!(matches!(
         pool.handoff_port(&token, 0),
         Err(ResourceError::ReleaseBlockedByDescendants { .. })
@@ -867,46 +898,61 @@ fn handoff_port_is_blocked_during_active_loopback_supervision_and_same_gen_proof
         pool.release(&token),
         Err(ResourceError::ReleaseBlockedByDescendants { .. })
     ));
+    assert_eq!(pool.active_count(), 1);
+    assert!(lease.scratch_dir().is_dir());
 
-    // Release the loopback barrier so Run A exits cleanly and produces `proof_a`.
+    // Release the loopback barrier so Run B exits cleanly and produces `proof_b`.
     child_stream.write_all(b"q").unwrap();
-    let (outcome_a, proof_a) = worker.join().unwrap().unwrap();
-    assert_eq!(outcome_a.exit_code(), Some(0));
-    assert!(proof_a.is_complete());
+    let (outcome_b, proof_b) = worker.join().unwrap().unwrap();
+    assert_eq!(outcome_b.exit_code(), Some(0));
+    assert!(proof_b.is_complete());
+    assert_ne!(proof_a.execution_id(), proof_b.execution_id());
 
-    // Run B in the SAME generation with `Uncontained` containment ends incomplete, superseding `proof_a`.
-    let (_, proof_b) = pool
+    // `proof_a` from Run A still cannot release Run B in the same generation.
+    assert_eq!(
+        pool.release_with_proof(&proof_a).unwrap_err().kind(),
+        ErrorKind::ReleaseBlocked
+    );
+
+    // `proof_b` releases the lease and frees the bound loopback port cleanly.
+    let receipt_b = pool.release_with_proof(&proof_b).unwrap();
+    assert_eq!(receipt_b.released_ports(), &[port]);
+    assert_eq!(pool.active_count(), 0);
+    let rebound = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    assert!(
+        rebound.is_ok(),
+        "port {port} must be free after proof_b release"
+    );
+    drop(rebound);
+
+    // Uncontained execution cannot bypass tree proof via `recover_after_external_collection`.
+    let uncontained_lease = pool
+        .allocate(AllocationRequest::new(
+            OwnerId::new("uncontained-run").unwrap(),
+        ))
+        .unwrap();
+    let (_, incomplete_proof) = pool
         .supervise_lease(
-            &token,
+            uncontained_lease.token(),
             fixture_command("verify-env-ok"),
             &ruvek::build::process::ProcessPolicy::new()
                 .with_containment(ruvek::build::process::ContainmentMode::Uncontained),
             &CancellationToken::new(),
         )
         .unwrap();
-    assert!(!proof_b.is_complete());
-    assert_ne!(proof_a.execution_id(), proof_b.execution_id());
+    assert!(!incomplete_proof.is_complete());
+    let uncontained_recovery = pool.lease_recovery(uncontained_lease.token()).unwrap();
+    assert!(!uncontained_recovery.tree_contained());
     assert_eq!(
-        pool.release_with_proof(&proof_a).unwrap_err().kind(),
+        uncontained_recovery
+            .recover_after_external_collection_in(&pool)
+            .unwrap_err()
+            .kind(),
         ErrorKind::ReleaseBlocked
     );
-    assert!(matches!(
-        pool.handoff_port(&token, 0),
-        Err(ResourceError::ReleaseBlockedByDescendants { .. })
-    ));
+    assert_eq!(pool.active_count(), 1);
 
-    // Recover Run B via its bound `LeaseRecovery` handle and verify port release + clean control repeat.
-    let recovery_b = pool.lease_recovery(&token).unwrap();
-    let receipt = recovery_b
-        .recover_after_external_collection_in(&pool)
-        .unwrap();
-    assert_eq!(receipt.released_ports(), &[port]);
-    assert_eq!(pool.active_count(), 0);
-    let rebound = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
-    assert!(rebound.is_ok(), "port {port} must be free after recovery");
-    drop(rebound);
-
-    // Clean post-recovery control run on the same pool.
+    // Clean post-failure control run on the same pool succeeds without interference.
     let control = run_in_pool(
         &pool,
         AllocationRequest::new(OwnerId::new("post-guard-control").unwrap()).with_ports(1),
@@ -916,7 +962,7 @@ fn handoff_port_is_blocked_during_active_loopback_supervision_and_same_gen_proof
     );
     assert_eq!(control.status(), RunStatus::Passed);
     assert!(control.released());
-    assert_eq!(pool.active_count(), 0);
+    assert_eq!(pool.active_count(), 1);
 }
 
 #[cfg(all(unix, feature = "check"))]

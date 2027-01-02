@@ -14,11 +14,12 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use crate::build::process::{
-    CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, TerminationReason,
-    run_supervised,
+    CancellationToken, ContainmentMode, DescendantState, ProcessOutcome, ProcessPolicy,
+    SupervisedRunError, TerminationReason, run_supervised_with_on_spawn,
 };
 
 use super::pool::{LeaseSnapshot, ResourcePool, SuperviseError};
+use super::tree::SpawnedTree;
 use super::types::{
     AllocationRequest, ErrorKind, ExecutionId, ExecutionProof, Generation, IsolationNotice,
     LeaseId, LeaseRecovery, LeaseToken, OwnerId, PoolId, ResourceError,
@@ -49,7 +50,7 @@ struct RetainedRunEntry {
     pool: Arc<ResourcePool>,
     token: LeaseToken,
     execution_id: Option<ExecutionId>,
-    observed_pid: Option<u32>,
+    spawned_tree: Option<SpawnedTree>,
     run_dir: PathBuf,
     complete_proof: Option<ExecutionProof>,
 }
@@ -63,7 +64,7 @@ pub(crate) fn register_retained_run(pool: Arc<ResourcePool>, recovery: &LeaseRec
         pool,
         token: recovery.token().clone(),
         execution_id: recovery.execution_id(),
-        observed_pid: recovery.observed_pid(),
+        spawned_tree: recovery.spawned_tree(),
         run_dir: recovery.run_dir().to_path_buf(),
         complete_proof: recovery.complete_proof().cloned(),
     };
@@ -112,7 +113,7 @@ pub fn retained_recoveries() -> Vec<LeaseRecovery> {
             LeaseRecovery::new(
                 entry.token.clone(),
                 entry.execution_id,
-                entry.observed_pid,
+                entry.spawned_tree,
                 entry.run_dir.clone(),
                 entry.complete_proof.clone(),
                 Some(Arc::clone(&entry.pool)),
@@ -523,6 +524,15 @@ pub fn apply_lease_env(command: &mut Command, lease: &LeaseSnapshot) {
     }
 }
 
+pub(crate) fn default_supervised_runner(
+    command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+    on_spawn: &mut dyn FnMut(u32, bool) -> io::Result<()>,
+) -> Result<ProcessOutcome, SupervisedRunError> {
+    run_supervised_with_on_spawn(command, policy, cancel, on_spawn)
+}
+
 /// Executes a command inside an existing pool under an active lease, restricting
 /// listener FD inheritance strictly to this child via `pre_exec` on Unix, classifying
 /// real spawn failures (respecting `env`, `PATH`, and `current_dir`) separately from
@@ -534,7 +544,15 @@ pub fn run_in_pool(
     policy: &ProcessPolicy,
     cancel: &CancellationToken,
 ) -> RunReport {
-    run_in_pool_with(pool, None, request, command, policy, cancel, run_supervised)
+    run_in_pool_with(
+        pool,
+        None,
+        request,
+        command,
+        policy,
+        cancel,
+        default_supervised_runner,
+    )
 }
 
 pub(crate) fn run_in_pool_with<F>(
@@ -547,7 +565,12 @@ pub(crate) fn run_in_pool_with<F>(
     runner: F,
 ) -> RunReport
 where
-    F: FnOnce(Command, &ProcessPolicy, &CancellationToken) -> io::Result<ProcessOutcome>,
+    F: FnOnce(
+        Command,
+        &ProcessPolicy,
+        &CancellationToken,
+        &mut dyn FnMut(u32, bool) -> io::Result<()>,
+    ) -> Result<ProcessOutcome, SupervisedRunError>,
 {
     let owner_str = request.owner().as_str().to_owned();
 
@@ -565,7 +588,7 @@ where
         match pool.supervise_lease_internal(lease.token(), command, policy, cancel, runner) {
             Ok(pair) => pair,
             Err(SuperviseError::PreSpawn(error)) => {
-                // Proven pre-spawn failure (no child process ever ran; lease stayed `Idle`):
+                // Proven pre-spawn failure (`SupervisedRunError::SpawnFailed`; lease stayed `Idle`):
                 // release the unused lease immediately and classify as `AllocationFailed`.
                 let _ = pool.release(lease.token());
                 return RunReport::from_resource_error(owner_str, error);
@@ -573,13 +596,14 @@ where
             Err(SuperviseError::PostSpawn {
                 error,
                 execution_id,
+                spawned_tree,
             }) => {
-                // Post-spawn or unproved failure: retain the lease, bound sockets, and
-                // `lease.lock` in `pool`, and pin `retained_pool` beyond the report lifetime.
+                // Post-spawn failure: retain the lease, bound sockets, and `lease.lock`
+                // in `pool`, and pin `retained_pool` beyond the report lifetime.
                 let recovery = LeaseRecovery::new(
                     lease.token().clone(),
                     Some(execution_id),
-                    None,
+                    spawned_tree,
                     lease.run_dir().to_path_buf(),
                     None,
                     retained_pool.clone(),
@@ -609,7 +633,7 @@ where
             }
         };
 
-    finalize_run(pool, retained_pool, &lease, outcome, proof)
+    finalize_run(pool, retained_pool, &lease, policy, outcome, proof)
 }
 
 #[cfg(unix)]
@@ -655,6 +679,22 @@ pub(crate) fn configure_child_only_port_inheritance_from_fds(
 /// until explicit recovery succeeds.
 #[must_use]
 pub fn execute_run(config: &RunConfig, cancel: &CancellationToken) -> RunReport {
+    execute_run_with(config, cancel, default_supervised_runner)
+}
+
+pub(crate) fn execute_run_with<F>(
+    config: &RunConfig,
+    cancel: &CancellationToken,
+    runner: F,
+) -> RunReport
+where
+    F: FnOnce(
+        Command,
+        &ProcessPolicy,
+        &CancellationToken,
+        &mut dyn FnMut(u32, bool) -> io::Result<()>,
+    ) -> Result<ProcessOutcome, SupervisedRunError>,
+{
     let owner_str = config.owner().to_owned();
     let owner = match OwnerId::new(owner_str.clone()) {
         Ok(owner) => owner,
@@ -674,7 +714,7 @@ pub fn execute_run(config: &RunConfig, cancel: &CancellationToken) -> RunReport 
         command,
         config.policy(),
         cancel,
-        run_supervised,
+        runner,
     )
 }
 
@@ -682,6 +722,7 @@ fn finalize_run(
     pool: &ResourcePool,
     retained_pool: Option<Arc<ResourcePool>>,
     lease: &LeaseSnapshot,
+    policy: &ProcessPolicy,
     outcome: ProcessOutcome,
     proof: ExecutionProof,
 ) -> RunReport {
@@ -709,10 +750,23 @@ fn finalize_run(
         None
     } else {
         let complete_proof = proof.is_complete().then(|| proof.clone());
+        let spawned_tree = pool
+            .lease_recovery(lease.token())
+            .ok()
+            .and_then(|rec| rec.spawned_tree())
+            .or_else(|| {
+                outcome.pid().map(|pid| {
+                    SpawnedTree::from_spawn(
+                        pid,
+                        policy.containment() == ContainmentMode::Isolated,
+                        policy.allow_breakaway(),
+                    )
+                })
+            });
         let handle = LeaseRecovery::new(
             lease.token().clone(),
             Some(proof.execution_id()),
-            outcome.pid(),
+            spawned_tree,
             lease.run_dir().to_path_buf(),
             complete_proof,
             retained_pool.clone(),
@@ -1108,47 +1162,6 @@ fn check_executable_file(path: &Path) -> Result<(), ResourceError> {
         }
     }
     Ok(())
-}
-
-/// Classifies `io::Error` codes that can only arise from kernel `chdir`/`execve`/`CreateProcessW`
-/// launch failures inside `Command::spawn` before any target child program executes.
-pub(crate) fn is_proven_pre_spawn_io_error(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        #[cfg(target_os = "linux")]
-        const EXTRA: &[i32] = &[36, 40];
-        #[cfg(target_os = "macos")]
-        const EXTRA: &[i32] = &[62, 63];
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        const EXTRA: &[i32] = &[];
-
-        // POSIX launch-only errnos: ENOENT (2), E2BIG (7), ENOEXEC (8), EACCES (13),
-        // ENOTDIR (20), EISDIR (21), ETXTBSY (26), plus platform ELOOP / ENAMETOOLONG.
-        if let Some(code) = error.raw_os_error()
-            && (matches!(code, 2 | 7 | 8 | 13 | 20 | 21 | 26) || EXTRA.contains(&code))
-        {
-            return true;
-        }
-        matches!(error.kind(), io::ErrorKind::NotFound)
-    }
-    #[cfg(windows)]
-    {
-        // Win32 CreateProcessW launch-only errors: ERROR_FILE_NOT_FOUND (2),
-        // ERROR_PATH_NOT_FOUND (3), ERROR_BAD_ENVIRONMENT (10), ERROR_BAD_FORMAT (11),
-        // ERROR_INVALID_NAME (123), ERROR_BAD_EXE_FORMAT (193),
-        // ERROR_FILENAME_EXCED_RANGE (206), ERROR_DIRECTORY (267),
-        // ERROR_ELEVATION_REQUIRED (740).
-        if let Some(code) = error.raw_os_error()
-            && matches!(code, 2 | 3 | 10 | 11 | 123 | 193 | 206 | 267 | 740)
-        {
-            return true;
-        }
-        matches!(error.kind(), io::ErrorKind::NotFound)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        matches!(error.kind(), io::ErrorKind::NotFound)
-    }
 }
 
 const fn descendant_state_str(state: DescendantState) -> &'static str {

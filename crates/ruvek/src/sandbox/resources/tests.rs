@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use crate::build::process::{CancellationToken, ContainmentMode, DescendantState, ProcessPolicy};
+use crate::build::process::{
+    CancellationToken, ContainmentMode, DescendantState, ProcessPolicy, SupervisedRunError,
+};
 
-use super::runner::run_in_pool_with;
+use super::runner::{execute_run_with, remove_retained_run, run_in_pool_with};
 use super::*;
 
 struct SyntheticRoot(PathBuf);
@@ -390,16 +392,30 @@ fn direct_token_release_and_childless_cancel_are_blocked_when_awaiting_proof() {
 }
 
 #[test]
-fn execute_run_retains_pool_beyond_report_drop_and_recovers_after_error() {
+fn execute_run_retains_pool_beyond_report_drop_and_recovers_contained_tree_after_error() {
     let temp = SyntheticRoot::new("retain-beyond-report");
     let exe = std::env::current_exe().unwrap();
 
+    // 1. Contained child spawns and exits, then post-spawn supervision fails:
+    //    `execute_run` pins the pool beyond `RunReport` drop, and external-collection
+    //    recovery succeeds only because the contained child tree is confirmed dead.
     let cfg = RunConfig::new(&temp.0, "retained-owner", &exe)
         .with_ports(1)
-        .with_args(["--list"])
-        .with_policy(ProcessPolicy::new().with_containment(ContainmentMode::Uncontained));
+        .with_args(["--list"]);
 
-    let report = execute_run(&cfg, &CancellationToken::new());
+    let report = execute_run_with(
+        &cfg,
+        &CancellationToken::new(),
+        |mut cmd, _pol, _tok, on_spawn| {
+            let mut child = cmd.spawn().map_err(SupervisedRunError::SpawnFailed)?;
+            let child_pid = child.id();
+            on_spawn(child_pid, true).map_err(SupervisedRunError::PostSpawnFailed)?;
+            let _ = child.wait();
+            Err(SupervisedRunError::PostSpawnFailed(io::Error::other(
+                "simulated post-spawn supervision failure after contained child exit",
+            )))
+        },
+    );
     assert_eq!(report.status(), RunStatus::CleanupIncomplete);
     assert_eq!(report.exit_code(), 2);
     assert!(!report.released());
@@ -409,6 +425,8 @@ fn execute_run_retains_pool_beyond_report_drop_and_recovers_after_error() {
     let pool_id = recovery_meta.pool_id();
     let run_dir = recovery_meta.run_dir().to_path_buf();
     assert!(recovery_meta.holds_pool());
+    assert!(recovery_meta.observed_pid().is_some());
+    assert!(recovery_meta.tree_contained());
     assert!(run_dir.is_dir());
 
     // Drop the entire `RunReport` (including its embedded `LeaseRecovery`) without cloning it.
@@ -436,6 +454,7 @@ fn execute_run_retains_pool_beyond_report_drop_and_recovers_after_error() {
         .find(|item| item.pool_id() == pool_id && item.lease_id() == lease_id)
         .expect("retained recovery registered beyond RunReport drop");
     assert!(retained.holds_pool());
+    assert!(retained.tree_contained());
 
     // Unproved descendants cannot be released via `retry_cleanup`.
     assert_eq!(
@@ -446,8 +465,7 @@ fn execute_run_retains_pool_beyond_report_drop_and_recovers_after_error() {
         TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))).is_err()
     );
 
-    // Explicit external-collection recovery verifies the direct `--list` child has exited,
-    // atomically removes `run_dir`, drops sockets + `lease.lock`, and purges the registry entry.
+    // Contained tree is OS-verified dead, so explicit external-collection recovery succeeds.
     let receipt = retained.recover_after_external_collection().unwrap();
     assert_eq!(receipt.pool_id(), pool_id);
     assert_eq!(receipt.lease_id(), lease_id);
@@ -467,7 +485,27 @@ fn execute_run_retains_pool_beyond_report_drop_and_recovers_after_error() {
     );
     drop(rebind_after_recovery);
 
-    // Post-error clean control on the same root succeeds without leaked state.
+    // 2. Negative control: an `Uncontained` run has no OS tree containment, so
+    //    `recover_after_external_collection` MUST fail closed (`ReleaseBlocked`).
+    let uncontained_cfg = RunConfig::new(&temp.0, "uncontained-owner", &exe)
+        .with_args(["--list"])
+        .with_policy(ProcessPolicy::new().with_containment(ContainmentMode::Uncontained));
+    let uncontained_report = execute_run(&uncontained_cfg, &CancellationToken::new());
+    assert_eq!(uncontained_report.status(), RunStatus::CleanupIncomplete);
+    let u_rec = uncontained_report.recovery().unwrap().clone();
+    assert!(!u_rec.tree_contained());
+    drop(uncontained_report);
+    assert_eq!(
+        u_rec
+            .recover_after_external_collection()
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReleaseBlocked
+    );
+    assert!(super::pool::probe_lease_locked(u_rec.run_dir()));
+    remove_retained_run(u_rec.pool_id(), u_rec.lease_id());
+
+    // 3. Post-error clean control on the same root succeeds without leaked state.
     let control_cfg = RunConfig::new(&temp.0, "post-recovery-control", &exe)
         .with_ports(1)
         .with_args(["--list"]);
@@ -487,6 +525,12 @@ fn proof_a_cannot_release_or_recover_run_b_in_same_generation_and_proofs_are_sin
         .allocate(AllocationRequest::new(OwnerId::new("same-gen").unwrap()).with_ports(1))
         .unwrap();
     let port = lease.ports()[0];
+
+    // Idle lease cannot mint a recovery handle.
+    assert_eq!(
+        pool_a.lease_recovery(lease.token()).unwrap_err().kind(),
+        ErrorKind::ReleaseBlocked
+    );
 
     // Run A in generation 1 completes cleanly -> `proof_a`.
     let mut cmd_a = Command::new(&exe);
@@ -509,26 +553,39 @@ fn proof_a_cannot_release_or_recover_run_b_in_same_generation_and_proofs_are_sin
     );
     let stale_recovery_a = pool_a.lease_recovery(lease.token()).unwrap();
 
-    // Run B in the SAME generation (generation 1) ends without complete proof (`Uncontained`).
+    // Run B in the SAME generation (generation 1) spawns a contained child and hits a
+    // post-spawn supervision failure, transitioning to `TerminalIncomplete`.
     let mut cmd_b = Command::new(&exe);
     cmd_b.arg("--list");
-    let (_, proof_b) = pool_a
-        .supervise_lease(
+    let post_err = pool_a
+        .supervise_lease_internal(
             lease.token(),
             cmd_b,
-            &ProcessPolicy::new().with_containment(ContainmentMode::Uncontained),
+            &ProcessPolicy::new(),
             &CancellationToken::new(),
+            |mut cmd, _pol, _tok, on_spawn| {
+                let mut child = cmd.spawn().map_err(SupervisedRunError::SpawnFailed)?;
+                on_spawn(child.id(), true).map_err(SupervisedRunError::PostSpawnFailed)?;
+                let _ = child.wait();
+                Err(SupervisedRunError::PostSpawnFailed(io::Error::other(
+                    "simulated post-spawn supervision error in run B",
+                )))
+            },
         )
-        .unwrap();
-    assert!(!proof_b.is_complete());
-    assert_ne!(proof_a.execution_id(), proof_b.execution_id());
+        .err()
+        .expect("expected post-spawn failure");
+    let exec_b = match post_err {
+        super::pool::SuperviseError::PostSpawn { execution_id, .. } => execution_id,
+        super::pool::SuperviseError::PreSpawn(err) => panic!("unexpected pre-spawn: {err}"),
+    };
+    assert_ne!(proof_a.execution_id(), exec_b);
 
     // Proof A (from Run A) MUST NOT release Run B in the same generation, and must not be burned.
     assert_eq!(
         pool_a.release_with_proof(&proof_a).unwrap_err().kind(),
         ErrorKind::ReleaseBlocked
     );
-    // `handoff_port` MUST also fail closed while awaiting proof for Run B.
+    // `handoff_port` MUST also fail closed while Run B lacks termination proof.
     assert_eq!(
         pool_a.handoff_port(lease.token(), 0).unwrap_err().kind(),
         ErrorKind::ReleaseBlocked
@@ -547,9 +604,10 @@ fn proof_a_cannot_release_or_recover_run_b_in_same_generation_and_proofs_are_sin
         TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))).is_err()
     );
 
-    // Current execution's recovery handle recovers Run B cleanly once `--list` exited.
+    // Current execution's recovery handle recovers Run B cleanly once its contained child exited.
     let recovery_b = pool_a.lease_recovery(lease.token()).unwrap();
-    assert_eq!(recovery_b.execution_id(), Some(proof_b.execution_id()));
+    assert_eq!(recovery_b.execution_id(), Some(exec_b));
+    assert!(recovery_b.tree_contained());
     let receipt_b = recovery_b
         .recover_after_external_collection_in(&pool_a)
         .unwrap();
@@ -588,6 +646,16 @@ fn proof_a_cannot_release_or_recover_run_b_in_same_generation_and_proofs_are_sin
         )
         .unwrap();
     assert!(!proof_2b.is_complete());
+    // Uncontained Run 2B also refuses `recover_after_external_collection_in`.
+    let uncontained_rec_2b = pool_a.lease_recovery(lease_2.token()).unwrap();
+    assert!(!uncontained_rec_2b.tree_contained());
+    assert_eq!(
+        uncontained_rec_2b
+            .recover_after_external_collection_in(&pool_a)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReleaseBlocked
+    );
 
     // Also create a clean single-run orphan `lease_3` to test single-use proof consumption.
     let lease_3 = pool_a
@@ -1006,21 +1074,20 @@ fn distinguishes_missing_path_and_non_executable_pre_spawn_from_post_spawn() {
         assert_eq!(pool.active_count(), 0);
     }
 
-    // 4. Real `Command::spawn` launch `NotFound` failure after pre-check rolls back cleanly
-    //    to `AllocationFailed` with 0 retained leases on both Unix and Windows.
+    // 4. Typed `SupervisedRunError::SpawnFailed` rolls back cleanly to `AllocationFailed`
+    //    with 0 retained leases even for an arbitrary `ErrorKind::Other` (no errno heuristic).
     let exe = std::env::current_exe().unwrap();
     let launch_fail_report = run_in_pool_with(
         &pool,
         None,
-        AllocationRequest::new(OwnerId::new("launch-not-found").unwrap()).with_ports(1),
+        AllocationRequest::new(OwnerId::new("typed-spawn-fail").unwrap()).with_ports(1),
         Command::new(&exe),
         &ProcessPolicy::new(),
         &CancellationToken::new(),
-        |_cmd, _policy, _cancel| {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "simulated kernel spawn ENOENT/ERROR_FILE_NOT_FOUND",
-            ))
+        |_cmd, _policy, _cancel, _on_spawn| {
+            Err(SupervisedRunError::SpawnFailed(io::Error::other(
+                "typed pre-spawn failure without errno heuristic",
+            )))
         },
     );
     assert_eq!(launch_fail_report.status(), RunStatus::AllocationFailed);
@@ -1032,46 +1099,26 @@ fn distinguishes_missing_path_and_non_executable_pre_spawn_from_post_spawn() {
     assert!(launch_fail_report.recovery().is_none());
     assert_eq!(pool.active_count(), 0);
 
-    // 5. Post-spawn error (after valid executable launched) -> CleanupIncomplete, lease + socket retained.
-    let post_report = run_in_pool_with(
+    // 5. Post-spawn error WITHOUT a recorded process tree (`observed_pid == None`) ->
+    //    `CleanupIncomplete`, lease + socket retained, AND `ExternalCollection` MUST fail closed!
+    let unlinked_post = run_in_pool_with(
         &pool,
         None,
-        AllocationRequest::new(OwnerId::new("post-spawn").unwrap()).with_ports(1),
+        AllocationRequest::new(OwnerId::new("post-unlinked").unwrap()),
         Command::new(&exe),
         &ProcessPolicy::new(),
         &CancellationToken::new(),
-        |_cmd, _policy, _cancel| Err(io::Error::other("simulated post-spawn wait failure")),
+        |_cmd, _policy, _cancel, _on_spawn| {
+            Err(SupervisedRunError::PostSpawnFailed(io::Error::other(
+                "post-spawn failure before tree link",
+            )))
+        },
     );
-    assert_eq!(post_report.status(), RunStatus::CleanupIncomplete);
-    assert_eq!(post_report.exit_code(), 2);
-    assert_eq!(post_report.error_kind(), Some(ErrorKind::SpawnFailed));
+    assert_eq!(unlinked_post.status(), RunStatus::CleanupIncomplete);
+    let unlinked_recovery = unlinked_post.recovery().expect("unlinked recovery");
+    assert_eq!(unlinked_recovery.observed_pid(), None);
     assert_eq!(
-        post_report.descendant_state(),
-        Some(DescendantState::Unknown)
-    );
-    assert!(!post_report.released());
-    assert_eq!(pool.active_count(), 1);
-    assert!(post_report.scratch_dir().unwrap().is_dir());
-
-    let port = post_report.ports()[0];
-    let rebind = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
-    assert!(
-        rebind.is_err(),
-        "port {port} must remain bound after post-spawn error without termination proof"
-    );
-
-    // Live PID check: external-collection recovery refuses release while an observed PID is alive.
-    let post_recovery = post_report.recovery().expect("post-spawn recovery handle");
-    let live_pid_recovery = LeaseRecovery::new(
-        post_recovery.token().clone(),
-        post_recovery.execution_id(),
-        Some(std::process::id()),
-        post_recovery.run_dir().to_path_buf(),
-        None,
-        None,
-    );
-    assert_eq!(
-        live_pid_recovery
+        unlinked_recovery
             .recover_after_external_collection_in(&pool)
             .unwrap_err()
             .kind(),
@@ -1079,14 +1126,174 @@ fn distinguishes_missing_path_and_non_executable_pre_spawn_from_post_spawn() {
     );
     assert_eq!(pool.active_count(), 1);
 
-    // Once external collection is confirmed (no live child PID), recovery releases the lease and port.
-    let recovered = post_recovery
+    // 6. Post-spawn error WITH a live process tree (`std::process::id()`) ->
+    //    `ExternalCollection` MUST fail closed while the process is alive.
+    let live_post = run_in_pool_with(
+        &pool,
+        None,
+        AllocationRequest::new(OwnerId::new("post-live-tree").unwrap()).with_ports(1),
+        Command::new(&exe),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+        |_cmd, _policy, _cancel, on_spawn| {
+            on_spawn(std::process::id(), true).map_err(SupervisedRunError::PostSpawnFailed)?;
+            Err(SupervisedRunError::PostSpawnFailed(io::Error::other(
+                "simulated post-spawn failure with live pid",
+            )))
+        },
+    );
+    assert_eq!(live_post.status(), RunStatus::CleanupIncomplete);
+    let live_port = live_post.ports()[0];
+    assert!(
+        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            live_port
+        )))
+        .is_err()
+    );
+    let live_recovery = live_post.recovery().expect("live recovery");
+    assert_eq!(live_recovery.observed_pid(), Some(std::process::id()));
+    assert_eq!(
+        live_recovery
+            .recover_after_external_collection_in(&pool)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReleaseBlocked
+    );
+    assert_eq!(pool.active_count(), 2);
+
+    // 7. Post-spawn error WITH a contained child tree that exited -> `ExternalCollection` succeeds.
+    let exited_post = run_in_pool_with(
+        &pool,
+        None,
+        AllocationRequest::new(OwnerId::new("post-dead-tree").unwrap()).with_ports(1),
+        Command::new(&exe),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+        |mut cmd, _policy, _cancel, on_spawn| {
+            cmd.arg("--list");
+            let mut child = cmd.spawn().map_err(SupervisedRunError::SpawnFailed)?;
+            on_spawn(child.id(), true).map_err(SupervisedRunError::PostSpawnFailed)?;
+            let _ = child.wait();
+            Err(SupervisedRunError::PostSpawnFailed(io::Error::other(
+                "simulated post-spawn failure after contained child exited",
+            )))
+        },
+    );
+    assert_eq!(exited_post.status(), RunStatus::CleanupIncomplete);
+    let exited_port = exited_post.ports()[0];
+    let exited_recovery = exited_post.recovery().expect("exited recovery");
+    let recovered = exited_recovery
         .recover_after_external_collection_in(&pool)
         .unwrap();
-    assert_eq!(recovered.released_ports(), &[port]);
-    assert_eq!(pool.active_count(), 0);
+    assert_eq!(recovered.released_ports(), &[exited_port]);
+    assert_eq!(pool.active_count(), 2);
     assert!(
-        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))).is_ok()
+        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            exited_port
+        )))
+        .is_ok()
+    );
+
+    // 8. On Unix, even after the direct child `child_pid` has exited and been reaped,
+    //    a surviving grandchild in `child_pgid == child_pid` MUST still block recovery
+    //    until that grandchild also exits.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let mut leader = Command::new("/bin/sh")
+            .args(["-c", "(/bin/sh -c 'read _ || true') >/dev/null 2>&1 &"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let leader_pid = leader.id();
+        let hold_stdin = leader.stdin.take().unwrap();
+        // Reap the direct leader completely while its background subshell stays alive in `leader_pid`'s PGID.
+        let _ = leader.wait().unwrap();
+
+        let pgid_post = run_in_pool_with(
+            &pool,
+            None,
+            AllocationRequest::new(OwnerId::new("post-surviving-pgid").unwrap()).with_ports(1),
+            Command::new(&exe),
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+            |_cmd, _policy, _cancel, on_spawn| {
+                on_spawn(leader_pid, true).map_err(SupervisedRunError::PostSpawnFailed)?;
+                Err(SupervisedRunError::PostSpawnFailed(io::Error::other(
+                    "simulated post-spawn failure with surviving grandchild in child_pgid",
+                )))
+            },
+        );
+        let pgid_port = pgid_post.ports()[0];
+        let pgid_recovery = pgid_post.recovery().expect("pgid recovery");
+        assert_eq!(
+            pgid_recovery
+                .recover_after_external_collection_in(&pool)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ReleaseBlocked,
+            "surviving grandchild in isolated PGID must block external-collection recovery"
+        );
+
+        // Closing the pipe delivers EOF to the subshell so the entire PGID drains.
+        drop(hold_stdin);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while super::tree::verify_spawned_tree_dead(pgid_recovery.spawned_tree().unwrap())
+            != super::tree::TreeStatus::Dead
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background PGID subshell to exit after stdin EOF"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let pgid_receipt = pgid_recovery
+            .recover_after_external_collection_in(&pool)
+            .unwrap();
+        assert_eq!(pgid_receipt.released_ports(), &[pgid_port]);
+    }
+}
+
+#[test]
+fn partial_rollback_propagates_rename_and_lock_reacquire_failures() {
+    let temp = SyntheticRoot::new("partial-rollback-errors");
+    let runs_dir = temp.0.join("runs");
+    fs::create_dir(&runs_dir).unwrap();
+    let target_dir = runs_dir.join("run-1");
+    fs::create_dir(&target_dir).unwrap();
+    fs::write(target_dir.join("lease.meta"), "pool_id=1\n").unwrap();
+
+    let (effective_dir, rollback_err) =
+        super::pool::test_partial_rollback_rename_failure(&runs_dir, &target_dir)
+            .expect_err("simulated remove + rollback rename collision must fail");
+    assert_ne!(effective_dir, target_dir);
+    assert!(
+        effective_dir.is_dir(),
+        "stranded staging directory must be tracked"
+    );
+    assert_eq!(rollback_err.kind(), ErrorKind::CleanupFailed);
+    let msg = rollback_err.to_string();
+    assert!(
+        msg.contains("simulated partial remove_dir_all failure"),
+        "{msg}"
+    );
+    assert!(msg.contains("rollback rename from"), "{msg}");
+
+    let combined = super::pool::test_format_lock_reacquire_error(rollback_err, &effective_dir);
+    assert_eq!(combined.kind(), ErrorKind::CleanupFailed);
+    let combined_msg = combined.to_string();
+    assert!(
+        combined_msg.contains("failed to re-acquire exclusive lease.lock"),
+        "{combined_msg}"
     );
 }
 

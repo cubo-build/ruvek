@@ -499,6 +499,12 @@ struct PlanResolutionKey {
     invocation: InvocationOverrides,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedPlan {
+    key: PlanResolutionKey,
+    plan: EffectivePlan,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CachedRuleOutcome {
     input_digest: [u8; 32],
@@ -512,8 +518,7 @@ struct CachedRuleOutcome {
 /// Any invalid or conflicting configuration clears all cached plan and analysis state.
 #[derive(Clone, Debug, Default)]
 pub struct PlanCache {
-    last_plan_key: Option<PlanResolutionKey>,
-    last_plan: Option<EffectivePlan>,
+    last_plan: Option<CachedPlan>,
     last_root: Option<PathBuf>,
     rule_outcomes: BTreeMap<&'static str, CachedRuleOutcome>,
 }
@@ -528,7 +533,7 @@ impl PlanCache {
     /// Last valid resolved plan, if the most recent resolution succeeded.
     #[must_use]
     pub fn last_plan(&self) -> Option<&EffectivePlan> {
-        self.last_plan.as_ref()
+        self.last_plan.as_ref().map(|cached| &cached.plan)
     }
 
     /// Aggregated cached outcome across the blocking rules of the last valid plan when backed by a
@@ -536,7 +541,7 @@ impl PlanCache {
     /// blocking rule lacks a verified cached outcome.
     #[must_use]
     pub fn cached_outcome(&self) -> Option<CheckOutcome> {
-        let plan = self.last_plan.as_ref()?;
+        let plan = self.last_plan()?;
         self.last_root.as_ref()?;
         let mut outcome = CheckOutcome::Passed;
         for rule in plan.blocking_rules() {
@@ -547,7 +552,6 @@ impl PlanCache {
     }
 
     fn invalidate_all(&mut self) {
-        self.last_plan_key = None;
         self.last_plan = None;
         self.last_root = None;
         self.rule_outcomes.clear();
@@ -558,7 +562,7 @@ impl PlanCache {
         key: PlanResolutionKey,
         plan: EffectivePlan,
     ) -> (&EffectivePlan, PlanDiff) {
-        let diff = diff_plans(self.last_plan.as_ref(), &plan);
+        let diff = diff_plans(self.last_plan(), &plan);
         for &removed in diff.removed_rules() {
             self.rule_outcomes.remove(removed);
         }
@@ -568,9 +572,8 @@ impl PlanCache {
         for off_rule in plan.off_rules() {
             self.rule_outcomes.remove(off_rule.id());
         }
-        self.last_plan_key = Some(key);
-        self.last_plan = Some(plan);
-        (self.last_plan.as_ref().expect("just populated"), diff)
+        let cached = self.last_plan.insert(CachedPlan { key, plan });
+        (&cached.plan, diff)
     }
 
     fn resolve_cached(
@@ -586,28 +589,34 @@ impl PlanCache {
             project: project.clone(),
             invocation: invocation.clone(),
         };
-        if self.last_plan_key.as_ref() == Some(&key) && self.last_plan.is_some() {
-            let plan = self.last_plan.as_ref().expect("checked is_some");
-            let unchanged_rules = plan.rules().iter().map(EffectiveRule::id).collect();
-            let diff = PlanDiff {
-                preset_changed: false,
-                changed_rules: Vec::new(),
-                removed_rules: Vec::new(),
-                unchanged_rules,
+        let needs_resolve = self
+            .last_plan
+            .as_ref()
+            .is_none_or(|cached| cached.key != key);
+        if needs_resolve {
+            let resolved = match effective_config {
+                Some(config) => resolve_with_config(registry, config, project, invocation),
+                None => resolve(registry, project, invocation),
             };
-            return Ok((plan, diff));
+            return match resolved {
+                Ok(plan) => Ok(self.apply_plan(key, plan)),
+                Err(error) => {
+                    self.invalidate_all();
+                    Err(error)
+                }
+            };
         }
-        let resolved = match effective_config {
-            Some(config) => resolve_with_config(registry, config, project, invocation),
-            None => resolve(registry, project, invocation),
+        let Some(cached) = self.last_plan.as_ref() else {
+            unreachable!("empty cache takes the needs_resolve branch");
         };
-        match resolved {
-            Ok(plan) => Ok(self.apply_plan(key, plan)),
-            Err(error) => {
-                self.invalidate_all();
-                Err(error)
-            }
-        }
+        let unchanged_rules = cached.plan.rules().iter().map(EffectiveRule::id).collect();
+        let diff = PlanDiff {
+            preset_changed: false,
+            changed_rules: Vec::new(),
+            removed_rules: Vec::new(),
+            unchanged_rules,
+        };
+        Ok((&cached.plan, diff))
     }
 
     /// Recomputes the effective plan and returns the affected scope diff.
@@ -1143,17 +1152,18 @@ impl Sha256 {
         self.compress(&block);
 
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+        let (chunks, _) = out.as_chunks_mut::<4>();
+        for (chunk, word) in chunks.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
         }
         out
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (slot, word_bytes) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-            *slot =
-                u32::from_be_bytes([word_bytes[0], word_bytes[1], word_bytes[2], word_bytes[3]]);
+        let (words, _) = block.as_chunks::<4>();
+        for (slot, &word_bytes) in w[..16].iter_mut().zip(words) {
+            *slot = u32::from_be_bytes(word_bytes);
         }
         for idx in 16..64 {
             let s0 =

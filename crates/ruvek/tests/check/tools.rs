@@ -20,6 +20,9 @@ impl DisposableWorkspace {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
+        #[cfg(windows)]
+        let temp = std::env::temp_dir();
+        #[cfg(not(windows))]
         let temp = std::env::temp_dir().canonicalize().unwrap();
         loop {
             let path = temp.join(format!(

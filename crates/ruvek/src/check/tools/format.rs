@@ -229,13 +229,35 @@ fn is_warning_header(trimmed: &str) -> bool {
 }
 
 fn is_diagnostic_continuation(raw_line: &str, trimmed: &str) -> bool {
+    if is_explicit_error_header(trimmed) {
+        return false;
+    }
     raw_line.starts_with(' ')
         || raw_line.starts_with('\t')
+        || trimmed == "..."
         || trimmed.starts_with("-->")
+        || trimmed.starts_with(":::")
         || trimmed.starts_with('|')
         || trimmed.starts_with('=')
         || trimmed.starts_with("note:")
         || trimmed.starts_with("help:")
+        || is_numbered_gutter_line(trimmed)
+}
+
+fn is_explicit_error_header(trimmed: &str) -> bool {
+    trimmed.starts_with("error:")
+        || trimmed.starts_with("error[")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("Error ")
+        || trimmed.starts_with("fatal:")
+}
+
+fn is_numbered_gutter_line(trimmed: &str) -> bool {
+    let Some((left, _)) = trimmed.split_once('|') else {
+        return false;
+    };
+    let digits = left.trim_end_matches(' ');
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn parse_diff_diagnostics(

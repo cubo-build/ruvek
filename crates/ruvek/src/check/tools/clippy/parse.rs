@@ -425,6 +425,9 @@ fn reconcile_stderr_summaries(
         .map(str::trim)
         .filter(|line| is_error_line(line))
     {
+        if line == "error: Failed to build all targets" {
+            continue;
+        }
         let Some(summary) = parse_compile_summary(line) else {
             return false;
         };

@@ -1153,6 +1153,32 @@ fn rustc_abort_summary_allows_denied_clippy_violation_and_per_target_counts_reco
 
 #[test]
 fn per_invocation_rule_level_and_issue_identity_do_not_bleed_across_targets() {
+    let metadata_with_peer = r#"{
+      "workspace_root": ".",
+      "workspace_members": ["demo 0.1.0", "peer 0.1.0"],
+      "packages": [
+        {
+          "id": "demo 0.1.0",
+          "name": "demo",
+          "manifest_path": "demo/Cargo.toml",
+          "features": {"extra": []},
+          "targets": [
+            {"name": "demo", "kind": ["lib"]},
+            {"name": "feature_demo", "kind": ["example"], "required-features": ["extra"]}
+          ]
+        },
+        {
+          "id": "peer 0.1.0",
+          "name": "peer",
+          "manifest_path": "peer/Cargo.toml",
+          "features": {},
+          "targets": [
+            {"name": "peer", "kind": ["lib"]}
+          ]
+        }
+      ]
+    }"#;
+    let peer_artifact = r#"{"reason":"compiler-artifact","package_id":"peer 0.1.0","target":{"kind":["lib"],"name":"peer"}}"#;
     let lib_complexity_denied = concat!(
         r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"the function has a cognitive complexity of (30/25)","code":{"code":"clippy::cognitive_complexity"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":12,"column_start":1,"is_primary":true}]}}"#,
         "\n",
@@ -1161,9 +1187,9 @@ fn per_invocation_rule_level_and_issue_identity_do_not_bleed_across_targets() {
     );
     let runner = FakeCommandRunner::new()
         .respond("cargo clippy --version", 0, "clippy 0.1.101")
-        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond("cargo metadata", 0, metadata_with_peer)
         .output(
-            "cargo clippy --message-format=json --package demo --lib",
+            "cargo clippy --message-format=json --package demo --lib --features extra",
             Some(101),
             lib_complexity_denied,
             "error: could not compile `demo` (lib) due to 1 previous error\n",
@@ -1172,6 +1198,11 @@ fn per_invocation_rule_level_and_issue_identity_do_not_bleed_across_targets() {
             "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
             0,
             &format!("{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+        )
+        .respond(
+            "cargo clippy --message-format=json --package peer --lib",
+            0,
+            &format!("{peer_artifact}\n{BUILD_OK}\n"),
         );
 
     let config = ToolsConfig {
@@ -1195,10 +1226,23 @@ fn per_invocation_rule_level_and_issue_identity_do_not_bleed_across_targets() {
     let result = check_tools_with_runner(Path::new("."), &config, &runner);
     assert_eq!(result.outcome(), CheckOutcome::Incomplete);
     assert_eq!(result.exit_code(), 2);
+    let clippy = result
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+    assert_eq!(
+        clippy.invocations,
+        vec![
+            "clippy:0:pkg=demo:target=demo:kind=lib:features=extra".to_owned(),
+            "clippy:1:pkg=demo:target=feature_demo:kind=example:features=extra".to_owned(),
+            "clippy:2:pkg=peer:target=peer:kind=lib".to_owned(),
+        ]
+    );
     assert!(result.report().diagnostics().iter().any(|item| {
         item.is_violation()
             && item.rule() == "clippy::cognitive_complexity"
-            && item.invocation() == Some("clippy:0:pkg=demo:target=demo:kind=lib")
+            && item.invocation() == Some("clippy:0:pkg=demo:target=demo:kind=lib:features=extra")
             && item.target() == Some("demo:demo (lib)")
     }));
     assert!(result.report().diagnostics().iter().any(|item| {
@@ -1207,6 +1251,30 @@ fn per_invocation_rule_level_and_issue_identity_do_not_bleed_across_targets() {
             && item.invocation()
                 == Some("clippy:1:pkg=demo:target=feature_demo:kind=example:features=extra")
             && item.target() == Some("demo:feature_demo (example)")
+    }));
+
+    // Also verify `LIB_AND_EXAMPLE_METADATA` (omitted `features` map forwards requested features).
+    let runner_omitted_features = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo clippy --message-format=json --package demo --lib --features extra",
+            Some(101),
+            lib_complexity_denied,
+            "error: could not compile `demo` (lib) due to 1 previous error\n",
+        )
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &format!("{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+        );
+    let omitted_res = check_tools_with_runner(Path::new("."), &config, &runner_omitted_features);
+    assert_eq!(omitted_res.outcome(), CheckOutcome::Incomplete);
+    assert!(omitted_res.report().diagnostics().iter().any(|item| {
+        item.is_violation()
+            && item.rule() == "clippy::cognitive_complexity"
+            && item.invocation() == Some("clippy:0:pkg=demo:target=demo:kind=lib:features=extra")
+            && item.target() == Some("demo:demo (lib)")
     }));
 }
 
@@ -1220,6 +1288,41 @@ fn format_ignores_benign_cargo_warnings_and_fails_closed_when_metadata_fails() {
     let clean = check_tools_with_runner(Path::new("."), &format_only_config(), &runner_warn);
     assert_eq!(clean.outcome(), CheckOutcome::Passed);
     assert_eq!(clean.exit_code(), 0);
+
+    // Negative control: a real parse error immediately after a warning block (with no blank line)
+    // must still fail closed (Incomplete, exit 2), avoid presuming coverage, and keep diffs.
+    let warn_then_error =
+        format!("{warn_stderr}error: expected item, found `}}`\n --> src/broken.rs:2:1\n");
+    let runner_warn_err = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo fmt --all -- --check",
+            Some(1),
+            "Diff in /repo/src/lib.rs:3:\n-fn a(){}\n+fn a() {}\n",
+            &warn_then_error,
+        );
+    let warn_err =
+        check_tools_with_runner(Path::new("/repo"), &format_only_config(), &runner_warn_err);
+    assert_eq!(warn_err.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(warn_err.exit_code(), 2);
+    let warn_err_fmt = warn_err
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Rustfmt)
+        .unwrap();
+    assert!(warn_err_fmt.coverage.checked.is_empty());
+    assert!(
+        warn_err
+            .report()
+            .diagnostics()
+            .iter()
+            .any(|item| item.is_violation() && item.rule() == "rustfmt::format")
+    );
+    assert!(warn_err.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolExecution)
+            && item.message().contains("expected item")
+    }));
 
     let runner_bad_meta = FakeCommandRunner::new()
         .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")

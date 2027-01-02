@@ -1329,3 +1329,76 @@ fn main() {
     assert!(report.all_children_reaped());
     assert!(!pid_is_alive(pid2));
 }
+
+#[test]
+fn rename_z_to_a_at_max_files_one_restarts_and_preserves_notification_order() {
+    let ws = TempDir::new("rename-max1");
+    ws.write("z.rs", "v1\n");
+    let state_dir = TempDir::new("rename-max1-state");
+    let port_file = state_dir.path.join("port.txt");
+
+    let runner = FixtureWatchRunner::new(ws.path.join("a.rs"), port_file.clone());
+    let policy = WatchPolicy::new()
+        .with_debounce(Duration::from_millis(20))
+        .with_fingerprint_policy(FingerprintPolicy::new().with_max_files(1))
+        .with_run_policy(
+            ProcessPolicy::new()
+                .with_grace_period(Duration::from_millis(120))
+                .with_reap_grace(Duration::from_millis(300)),
+        );
+    let events: Arc<Mutex<Vec<WatchNotification>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_obs = Arc::clone(&events);
+    let (sender, session) = WatchSession::new(&ws.path, policy, runner).expect("create session");
+    let session = session.with_observer(move |note| {
+        events_obs.lock().expect("lock").push(note);
+    });
+    let handle = thread::spawn(move || session.run());
+
+    let (pid1, _port1) = wait_for_port_file(&port_file, None, Duration::from_secs(10));
+
+    // Rename z.rs -> a.rs with max_files=1; session must converge to gen 2, not fail.
+    fs::remove_file(ws.path.join("z.rs")).expect("remove z.rs");
+    ws.write("a.rs", "v2-renamed\n");
+    assert_eq!(sender.notify_changed("a.rs"), SendOutcome::Accepted);
+    assert_eq!(sender.notify_changed("z.rs"), SendOutcome::Accepted);
+
+    let (pid2, port2) = wait_for_port_file(&port_file, Some(pid1), Duration::from_secs(10));
+    assert_ne!(pid1, pid2);
+    assert!(!pid_is_alive(pid1));
+    assert_eq!(query_server(port2), format!("PID={pid2};TAG=v2-renamed"));
+
+    assert_eq!(sender.shutdown(), SendOutcome::Accepted);
+    assert_eq!(sender.notify_changed("a.rs"), SendOutcome::Closed);
+
+    let report = handle.join().expect("join watch thread").expect("watch ok");
+    assert_eq!(report.generations().len(), 2);
+    assert!(report.all_children_reaped());
+    assert!(!pid_is_alive(pid2));
+
+    // Verify BuildFinished never precedes GenerationStarted for any generation.
+    let recorded = events.lock().expect("lock");
+    for generation in [1_u64, 2_u64] {
+        let started_idx = recorded
+            .iter()
+            .position(|note| {
+                matches!(
+                    note,
+                    WatchNotification::GenerationStarted { generation: g, .. } if *g == generation
+                )
+            })
+            .expect("GenerationStarted recorded");
+        let build_finished_idx = recorded
+            .iter()
+            .position(|note| {
+                matches!(
+                    note,
+                    WatchNotification::BuildFinished { generation: g, .. } if *g == generation
+                )
+            })
+            .expect("BuildFinished recorded");
+        assert!(
+            started_idx < build_finished_idx,
+            "BuildFinished preceded GenerationStarted for generation {generation}"
+        );
+    }
+}

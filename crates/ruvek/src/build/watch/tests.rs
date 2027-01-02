@@ -333,10 +333,62 @@ fn fingerprint_refresh_paths_aligns_parent_dir_and_symlink_ancestor_with_scan() 
 }
 
 #[test]
+fn fingerprint_refresh_paths_handles_rename_at_max_files_and_dir_to_file_replacement() {
+    let ws = TempWorkspace::new("fp-rename-max1");
+    ws.write("z.rs", "pub fn v() -> u32 { 1 }\n");
+    let policy = FingerprintPolicy::new().with_max_files(1);
+    let base = WorkspaceSnapshot::scan(&ws.root, &policy).expect("base scan");
+    assert_eq!(base.file_count(), 1);
+
+    // Rename z.rs -> a.rs: sorted path order visits a.rs (new) before z.rs (deleted).
+    ws.remove("z.rs");
+    ws.write("a.rs", "pub fn v() -> u32 { 2 }\n");
+    let renamed = base
+        .refresh_paths(
+            &ws.root,
+            &[PathBuf::from("a.rs"), PathBuf::from("z.rs")],
+            &policy,
+        )
+        .expect("rename z.rs -> a.rs with max_files=1 must not falsely fail");
+    let full_renamed = WorkspaceSnapshot::scan(&ws.root, &policy).expect("full scan");
+    assert_eq!(renamed.fingerprint(), full_renamed.fingerprint());
+    assert_eq!(renamed.file_count(), 1);
+    assert!(renamed.contains(std::path::Path::new("a.rs")));
+    assert!(!renamed.contains(std::path::Path::new("z.rs")));
+
+    // Real overflow (two files on disk with max_files=1) must still fail closed.
+    ws.write("b.rs", "pub fn extra() {}\n");
+    let err = renamed
+        .refresh_paths(&ws.root, &[PathBuf::from("b.rs")], &policy)
+        .expect_err("two files on disk with max_files=1 must fail closed");
+    assert!(matches!(err, WatchError::FingerprintLimit(_)));
+
+    // Replacing a directory with a regular file must drop obsolete children and match scan.
+    let dir_ws = TempWorkspace::new("fp-dir-to-file");
+    dir_ws.write("sub/child.rs", "pub fn c() {}\n");
+    let default_policy = FingerprintPolicy::new();
+    let with_dir = WorkspaceSnapshot::scan(&dir_ws.root, &default_policy).expect("scan dir");
+    assert!(with_dir.contains(std::path::Path::new("sub/child.rs")));
+    fs::remove_dir_all(dir_ws.root.join("sub")).expect("remove dir");
+    dir_ws.write("sub", "now a regular file\n");
+    let replaced = with_dir
+        .refresh_paths(&dir_ws.root, &[PathBuf::from("sub")], &default_policy)
+        .expect("refresh dir->file replacement");
+    let full_replaced = WorkspaceSnapshot::scan(&dir_ws.root, &default_policy).expect("full scan");
+    assert!(!replaced.contains(std::path::Path::new("sub/child.rs")));
+    assert!(replaced.contains(std::path::Path::new("sub")));
+    assert_eq!(replaced.fingerprint(), full_replaced.fingerprint());
+    assert_eq!(replaced.file_count(), full_replaced.file_count());
+}
+
+#[test]
 fn event_channel_shutdown_does_not_busy_spin_on_repeated_drain() {
     let (sender, channel) = WatchEventSender::new(4);
     assert_eq!(sender.shutdown(), SendOutcome::Accepted);
     assert!(channel.is_shutdown());
+    assert_eq!(sender.notify_changed("src/lib.rs"), SendOutcome::Closed);
+    assert_eq!(sender.notify_overflow(), SendOutcome::Closed);
+    assert_eq!(sender.shutdown(), SendOutcome::Closed);
 
     let first = channel.drain_or_wait(Some(Instant::now() + Duration::from_secs(1)));
     assert!(first.shutdown);

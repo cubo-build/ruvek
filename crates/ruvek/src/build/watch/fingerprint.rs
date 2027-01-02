@@ -180,11 +180,11 @@ impl WorkspaceSnapshot {
                     return Self::scan(&canonical, policy);
                 }
                 Ok(meta) if meta.is_file() => {
+                    entries.retain(|existing, _| {
+                        existing == &relative || !existing.starts_with(&relative)
+                    });
                     if !entries.contains_key(&relative) && entries.len() >= policy.max_files {
-                        return Err(WatchError::FingerprintLimit(format!(
-                            "workspace file count exceeds limit of {}",
-                            policy.max_files
-                        )));
+                        return Self::scan(&canonical, policy);
                     }
                     let digest = hash_file(&normalized_full, meta.len(), policy.max_file_bytes)?;
                     entries.insert(relative, digest);

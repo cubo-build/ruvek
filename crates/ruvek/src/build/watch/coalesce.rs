@@ -57,7 +57,7 @@ impl WatchEventSender {
     /// the watch loop performs a full workspace rescan instead of silently dropping changes.
     pub fn send(&self, event: WatchEvent) -> SendOutcome {
         let mut guard = self.inner.lock_state();
-        if guard.closed {
+        if guard.closed || guard.shutdown_requested {
             return SendOutcome::Closed;
         }
         let outcome = match event {

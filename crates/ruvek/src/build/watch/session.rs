@@ -4,7 +4,7 @@
 //! Bounded local watch loop coordinating fingerprinting, coalescing, and supervised reruns.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime};
 
@@ -263,10 +263,19 @@ impl<R: WatchRunner> WatchSession<R> {
         let observer = Arc::clone(&self.observer);
         let started_at = SystemTime::now();
 
+        let (start_tx, start_rx) = mpsc::sync_channel::<()>(1);
         let handle = thread::Builder::new()
             .name(format!("ruvek-watch-gen-{generation}"))
             .spawn(move || {
                 let _done_guard = ActiveDoneGuard { channel };
+                if start_rx.recv().is_err() {
+                    return (
+                        runner,
+                        Err(WatchError::InvalidPolicy(
+                            "watch generation aborted before start".into(),
+                        )),
+                    );
+                }
                 let execution = execute_generation(
                     &mut runner,
                     generation,
@@ -286,11 +295,15 @@ impl<R: WatchRunner> WatchSession<R> {
             cancel,
             handle: Some(handle),
         };
+        // Declared after `active` so if `emit` unwinds, `gate` drops first, waking the worker
+        // with `Err` before `ActiveRun::drop` joins the thread.
+        let gate = start_tx;
         self.emit(WatchNotification::GenerationStarted {
             generation,
             trigger: pending.trigger,
             fingerprint: pending.fingerprint,
         });
+        let _ = gate.send(());
 
         Ok(active)
     }

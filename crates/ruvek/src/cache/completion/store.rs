@@ -17,14 +17,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::build::process::{DescendantState, TerminationProof};
 
-use super::receipt::Receipt;
+use super::receipt::{Receipt, TestCaseId};
 use super::{
-    ArtifactRecord, CompletionReceipt, InvocationId, TargetId, TargetKind, TargetReceipt,
-    TargetReceiptInit,
+    ArtifactRecord, CompletionReceipt, HarnessKind, InvocationId, TargetId, TargetKind,
+    TargetReceipt, TargetReceiptInit,
 };
 
-const FORMAT_HEADER: &str = "ruvek-completion-receipt-v1";
+const LEGACY_V1_FORMAT_HEADER: &str = "ruvek-completion-receipt-v1";
+const FORMAT_HEADER: &str = "ruvek-completion-receipt-v2";
 const FORMAT_END: &str = "END";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptFormatVersion {
+    V1Legacy,
+    V2,
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -200,10 +207,14 @@ fn encode_receipt(receipt: &CompletionReceipt) -> String {
         out.push_str(&format!(
             "target_req\t{}\t{}\t{}\t{}\t{}\n",
             u8::from(target_receipt.requires_artifact()),
-            target_receipt.completed_tests().len(),
-            target_receipt.ignored_tests().len(),
+            target_receipt.completed_cases().len(),
+            target_receipt.ignored_cases().len(),
             target_receipt.expected_tests().len(),
             target_receipt.batch_targets().len(),
+        ));
+        out.push_str(&format!(
+            "harness\t{}\n",
+            encode_harness_kind(target_receipt.harness_kind()),
         ));
         if let Some(artifact) = target_receipt.artifact() {
             let exe = artifact.executable().map_or_else(String::new, |path| {
@@ -225,19 +236,25 @@ fn encode_receipt(receipt: &CompletionReceipt) -> String {
             out.push_str(&encode_hex(name.as_bytes()));
             out.push('\n');
         }
-        for name in target_receipt.completed_tests() {
+        for case in target_receipt.completed_cases() {
             out.push_str("passed\t");
-            out.push_str(&encode_hex(name.as_bytes()));
+            out.push_str(&encode_hex(case.target.as_bytes()));
+            out.push('\t');
+            out.push_str(&encode_hex(case.name.as_bytes()));
             out.push('\n');
         }
-        for name in target_receipt.ignored_tests() {
+        for case in target_receipt.ignored_cases() {
             out.push_str("ignored\t");
-            out.push_str(&encode_hex(name.as_bytes()));
+            out.push_str(&encode_hex(case.target.as_bytes()));
+            out.push('\t');
+            out.push_str(&encode_hex(case.name.as_bytes()));
             out.push('\n');
         }
-        for name in target_receipt.failed_tests() {
+        for case in target_receipt.failed_cases() {
             out.push_str("failed\t");
-            out.push_str(&encode_hex(name.as_bytes()));
+            out.push_str(&encode_hex(case.target.as_bytes()));
+            out.push('\t');
+            out.push_str(&encode_hex(case.name.as_bytes()));
             out.push('\n');
         }
     }
@@ -254,12 +271,16 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
             path: path.to_path_buf(),
         });
     };
-    if header != FORMAT_HEADER {
-        return Err(StoreError::CorruptReceipt {
-            path: path.to_path_buf(),
-            detail: format!("unexpected format header '{header}'"),
-        });
-    }
+    let version = match header {
+        FORMAT_HEADER => ReceiptFormatVersion::V2,
+        LEGACY_V1_FORMAT_HEADER => ReceiptFormatVersion::V1Legacy,
+        _ => {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!("unexpected format header '{header}'"),
+            });
+        }
+    };
 
     let mut invocation: Option<InvocationId> = None;
     let mut summary: Option<Receipt> = None;
@@ -280,7 +301,7 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
         }
         if line == FORMAT_END {
             if let Some(builder) = current.take() {
-                let target_receipt = builder.finish(path)?;
+                let target_receipt = builder.finish(path, version)?;
                 insert_unique_target(path, &mut targets, target_receipt)?;
             }
             saw_end = true;
@@ -357,7 +378,7 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                 cached,
             ] => {
                 if let Some(builder) = current.take() {
-                    let target_receipt = builder.finish(path)?;
+                    let target_receipt = builder.finish(path, version)?;
                     insert_unique_target(path, &mut targets, target_receipt)?;
                 }
                 let inv = invocation
@@ -385,12 +406,16 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                 current = Some(TargetBuilder {
                     target: TargetId::new(package, kind, name),
                     invocation: inv,
+                    harness_kind: None,
                     artifact: None,
                     requirements: None,
                     expected_tests: BTreeSet::new(),
                     batch_targets: BTreeSet::new(),
                     receipt,
                     exit_code,
+                    completed_cases: BTreeSet::new(),
+                    ignored_cases: BTreeSet::new(),
+                    failed_cases: BTreeSet::new(),
                     completed_tests: BTreeSet::new(),
                     ignored_tests: BTreeSet::new(),
                     failed_tests: BTreeSet::new(),
@@ -450,6 +475,19 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                     batch_target_count,
                 });
             }
+            ["harness", raw_kind] if version == ReceiptFormatVersion::V2 => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "harness appeared outside a target block".to_owned(),
+                })?;
+                if builder.harness_kind.is_some() {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!("duplicate harness for target '{}'", builder.target),
+                    });
+                }
+                builder.harness_kind = Some(decode_harness_kind(path, raw_kind)?);
+            }
             ["batch_target", hex] => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
                     path: path.to_path_buf(),
@@ -507,7 +545,28 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                     has_doctests,
                 ));
             }
-            ["passed", hex] => {
+            ["passed", target_hex, hex] if version == ReceiptFormatVersion::V2 => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "passed test appeared outside a target block".to_owned(),
+                })?;
+                let case_target = decode_hex_string(path, target_hex)?;
+                let name = decode_hex_string(path, hex)?;
+                if !builder.completed_tests.insert(name.clone()) {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "duplicate passed test '{name}' in target '{}'",
+                            builder.target
+                        ),
+                    });
+                }
+                builder.completed_cases.insert(TestCaseId {
+                    target: case_target,
+                    name,
+                });
+            }
+            ["passed", hex] if version == ReceiptFormatVersion::V1Legacy => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
                     path: path.to_path_buf(),
                     detail: "passed test appeared outside a target block".to_owned(),
@@ -522,8 +581,33 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                         ),
                     });
                 }
+                builder.completed_cases.insert(TestCaseId {
+                    target: builder.target.to_string(),
+                    name,
+                });
             }
-            ["ignored", hex] => {
+            ["ignored", target_hex, hex] if version == ReceiptFormatVersion::V2 => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "ignored test appeared outside a target block".to_owned(),
+                })?;
+                let case_target = decode_hex_string(path, target_hex)?;
+                let name = decode_hex_string(path, hex)?;
+                if !builder.ignored_tests.insert(name.clone()) {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "duplicate ignored test '{name}' in target '{}'",
+                            builder.target
+                        ),
+                    });
+                }
+                builder.ignored_cases.insert(TestCaseId {
+                    target: case_target,
+                    name,
+                });
+            }
+            ["ignored", hex] if version == ReceiptFormatVersion::V1Legacy => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
                     path: path.to_path_buf(),
                     detail: "ignored test appeared outside a target block".to_owned(),
@@ -538,8 +622,33 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                         ),
                     });
                 }
+                builder.ignored_cases.insert(TestCaseId {
+                    target: builder.target.to_string(),
+                    name,
+                });
             }
-            ["failed", hex] => {
+            ["failed", target_hex, hex] if version == ReceiptFormatVersion::V2 => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "failed test appeared outside a target block".to_owned(),
+                })?;
+                let case_target = decode_hex_string(path, target_hex)?;
+                let name = decode_hex_string(path, hex)?;
+                if !builder.failed_tests.insert(name.clone()) {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "duplicate failed test '{name}' in target '{}'",
+                            builder.target
+                        ),
+                    });
+                }
+                builder.failed_cases.insert(TestCaseId {
+                    target: case_target,
+                    name,
+                });
+            }
+            ["failed", hex] if version == ReceiptFormatVersion::V1Legacy => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
                     path: path.to_path_buf(),
                     detail: "failed test appeared outside a target block".to_owned(),
@@ -554,6 +663,10 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                         ),
                     });
                 }
+                builder.failed_cases.insert(TestCaseId {
+                    target: builder.target.to_string(),
+                    name,
+                });
             }
             _ => {
                 return Err(StoreError::CorruptReceipt {
@@ -641,25 +754,45 @@ struct TargetRequirements {
 struct TargetBuilder {
     target: TargetId,
     invocation: InvocationId,
+    harness_kind: Option<Option<HarnessKind>>,
     artifact: Option<ArtifactRecord>,
     requirements: Option<TargetRequirements>,
     expected_tests: BTreeSet<String>,
     batch_targets: BTreeSet<String>,
     receipt: Receipt,
     exit_code: i32,
+    completed_cases: BTreeSet<TestCaseId>,
+    ignored_cases: BTreeSet<TestCaseId>,
+    failed_cases: BTreeSet<TestCaseId>,
     completed_tests: BTreeSet<String>,
     ignored_tests: BTreeSet<String>,
     failed_tests: BTreeSet<String>,
 }
 
 impl TargetBuilder {
-    fn finish(self, path: &Path) -> Result<TargetReceipt, StoreError> {
+    fn finish(
+        self,
+        path: &Path,
+        version: ReceiptFormatVersion,
+    ) -> Result<TargetReceipt, StoreError> {
         let requirements = self
             .requirements
             .ok_or_else(|| StoreError::CorruptReceipt {
                 path: path.to_path_buf(),
                 detail: format!("committed target '{}' missing target_req line", self.target),
             })?;
+        // Legacy v1 receipts recorded no harness backend; leave `harness_kind` as `None`
+        // so reading succeeds without silently inferring Cargo libtest or Nextest.
+        let harness_kind = match version {
+            ReceiptFormatVersion::V2 => {
+                self.harness_kind
+                    .ok_or_else(|| StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!("committed target '{}' missing harness line", self.target),
+                    })?
+            }
+            ReceiptFormatVersion::V1Legacy => None,
+        };
         if self.batch_targets.len() != requirements.batch_target_count {
             return Err(StoreError::CorruptReceipt {
                 path: path.to_path_buf(),
@@ -670,6 +803,38 @@ impl TargetBuilder {
                     self.batch_targets.len()
                 ),
             });
+        }
+        match (version, harness_kind) {
+            (ReceiptFormatVersion::V2, None) => {
+                if self.receipt != Receipt::default()
+                    || !self.batch_targets.is_empty()
+                    || !self.expected_tests.is_empty()
+                    || !self.completed_cases.is_empty()
+                    || !self.ignored_cases.is_empty()
+                    || !self.failed_cases.is_empty()
+                {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "committed supervisor-only target '{}' cannot persist harness counts or cases",
+                            self.target
+                        ),
+                    });
+                }
+            }
+            (ReceiptFormatVersion::V2, Some(HarnessKind::Nextest))
+                if self.target.kind() == TargetKind::Doctest =>
+            {
+                return Err(StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "committed doctest target '{}' cannot record nextest harness origin",
+                        self.target
+                    ),
+                });
+            }
+            (ReceiptFormatVersion::V2, Some(HarnessKind::Libtest | HarnessKind::Nextest))
+            | (ReceiptFormatVersion::V1Legacy, _) => {}
         }
         if (self.receipt.executed > 0 || self.receipt.picked > 0) && self.batch_targets.is_empty() {
             return Err(StoreError::CorruptReceipt {
@@ -688,6 +853,22 @@ impl TargetBuilder {
                     detail: format!(
                         "committed target '{}' has mismatched batch_target '{label}'",
                         self.target
+                    ),
+                });
+            }
+        }
+        for case in self
+            .completed_cases
+            .iter()
+            .chain(&self.ignored_cases)
+            .chain(&self.failed_cases)
+        {
+            if case.target != expected_label {
+                return Err(StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "committed target '{}' has case '{}' bound to mismatched target '{}'",
+                        self.target, case.name, case.target
                     ),
                 });
             }
@@ -801,7 +982,7 @@ impl TargetBuilder {
                 ),
             });
         }
-        if !self.completed_tests.is_empty()
+        if (harness_kind == Some(HarnessKind::Nextest) || !self.completed_tests.is_empty())
             && self.completed_tests.len() as u64 != self.receipt.passed
         {
             return Err(StoreError::CorruptReceipt {
@@ -814,11 +995,14 @@ impl TargetBuilder {
                 ),
             });
         }
-        if self.ignored_tests.len() as u64 > self.receipt.skipped {
+        if (harness_kind == Some(HarnessKind::Nextest)
+            && self.ignored_tests.len() as u64 != self.receipt.skipped)
+            || self.ignored_tests.len() as u64 > self.receipt.skipped
+        {
             return Err(StoreError::CorruptReceipt {
                 path: path.to_path_buf(),
                 detail: format!(
-                    "committed target '{}' has {} named ignored tests exceeding receipt.skipped={}",
+                    "committed target '{}' has {} named ignored tests mismatching receipt.skipped={}",
                     self.target,
                     self.ignored_tests.len(),
                     self.receipt.skipped
@@ -842,11 +1026,15 @@ impl TargetBuilder {
         Ok(TargetReceipt::from_parts(TargetReceiptInit {
             target: self.target,
             invocation: self.invocation,
+            harness_kind,
             artifact: self.artifact,
             require_artifact: requirements.require_artifact,
             expected_tests: self.expected_tests,
             batch_targets: self.batch_targets,
             receipt: self.receipt,
+            completed_cases: self.completed_cases,
+            ignored_cases: self.ignored_cases,
+            failed_cases: self.failed_cases,
             completed_tests: self.completed_tests,
             ignored_tests: self.ignored_tests,
             failed_tests: self.failed_tests,
@@ -885,6 +1073,26 @@ fn parse_bool_flag(path: &Path, raw: &str) -> Result<bool, StoreError> {
         _ => Err(StoreError::CorruptReceipt {
             path: path.to_path_buf(),
             detail: format!("invalid boolean flag '{raw}'"),
+        }),
+    }
+}
+
+fn encode_harness_kind(kind: Option<HarnessKind>) -> &'static str {
+    match kind {
+        None => "none",
+        Some(HarnessKind::Libtest) => "libtest",
+        Some(HarnessKind::Nextest) => "nextest",
+    }
+}
+
+fn decode_harness_kind(path: &Path, raw: &str) -> Result<Option<HarnessKind>, StoreError> {
+    match raw {
+        "none" => Ok(None),
+        "libtest" => Ok(Some(HarnessKind::Libtest)),
+        "nextest" => Ok(Some(HarnessKind::Nextest)),
+        _ => Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: format!("unknown harness kind '{raw}'"),
         }),
     }
 }

@@ -56,8 +56,9 @@ fn main() -> ExitCode {
             );
             ExitCode::from(code)
         }
-        Err(CliParseError::Check(CheckParseError::Message(message)))
-        | Err(CliParseError::Init(message)) => {
+        Err(
+            CliParseError::Check(CheckParseError::Message(message)) | CliParseError::Init(message),
+        ) => {
             eprintln!("{message}");
             ExitCode::from(2)
         }

@@ -2,6 +2,7 @@ pub mod candidate;
 pub mod clippy_oracle;
 pub mod corpus;
 pub mod legacy;
+pub mod runtime_oracle;
 pub mod token_matcher;
 pub(crate) mod uses;
 

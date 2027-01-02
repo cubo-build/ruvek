@@ -164,6 +164,28 @@ impl ScopeEnv {
         self.classify_segments(path.leading_colon.is_some(), &segments)
     }
 
+    fn is_std_smart_pointer_wrapper(&self, path: &Path) -> bool {
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|seg| seg.ident.to_string())
+            .collect();
+        let resolved = self.resolve_segments(path.leading_colon.is_some(), &segments);
+        if matches!(
+            resolved.as_str(),
+            "std::sync::Arc"
+                | "alloc::sync::Arc"
+                | "std::rc::Rc"
+                | "alloc::rc::Rc"
+                | "std::boxed::Box"
+                | "alloc::boxed::Box"
+        ) {
+            return true;
+        }
+        // `Box` is in the Rust prelude; unwrap it only when not shadowed by a local struct or import.
+        resolved == "Box" && !self.local_structs.contains("Box")
+    }
+
     fn classify_type(&self, ty: &Type) -> Option<LockOrigin> {
         match ty {
             Type::Reference(r) => self.classify_type(&r.elem),
@@ -171,7 +193,7 @@ impl ScopeEnv {
             Type::Paren(p) => self.classify_type(&p.elem),
             Type::Path(tp) => {
                 let last = tp.path.segments.last()?;
-                if (last.ident == "Arc" || last.ident == "Rc" || last.ident == "Box")
+                if self.is_std_smart_pointer_wrapper(&tp.path)
                     && let PathArguments::AngleBracketed(args) = &last.arguments
                     && let Some(GenericArgument::Type(inner)) = args.args.first()
                 {

@@ -177,37 +177,49 @@ impl ClippyStableOracle {
         fs::write(&src_path, &full_source)
             .map_err(|err| format!("failed to write scenario file: {err}"))?;
 
-        let (default_exit_code, default_sev, unrelated_default) =
-            self.run_clippy(&src_path, &safe_name, needs_external, "-W")?;
-        if default_exit_code != 0 {
+        let default_mode = self.run_clippy(&src_path, &safe_name, needs_external, "-W")?;
+        let deny_mode = self.run_clippy(&src_path, &safe_name, needs_external, "-D")?;
+
+        if !default_mode.unrelated_errors.is_empty() {
             return Err(format!(
-                "scenario `{scenario_id}` failed to compile under clippy-driver -W (rc={default_exit_code})"
+                "scenario `{scenario_id}` emitted unrelated errors under -W: {:?}",
+                default_mode.unrelated_errors
             ));
         }
-        let (deny_exit_code, deny_sev, _) =
-            self.run_clippy(&src_path, &safe_name, needs_external, "-D")?;
+        if !deny_mode.unrelated_errors.is_empty() {
+            return Err(format!(
+                "scenario `{scenario_id}` emitted unrelated errors under -D: {:?}",
+                deny_mode.unrelated_errors
+            ));
+        }
 
         let elapsed_micros = start.elapsed().as_micros();
-        let verdict = if let Some(ref sev) = deny_sev {
-            Verdict::Detected {
+        let verdict = match (
+            default_mode.exit_code,
+            default_mode.await_holding_lock_level.as_deref(),
+            deny_mode.exit_code,
+            deny_mode.await_holding_lock_level.as_deref(),
+        ) {
+            (0, None, 0, None) => Verdict::Clean,
+            (0, Some("warning"), deny_rc, Some("error")) if deny_rc != 0 => Verdict::Detected {
                 await_line: 0,
                 binding: "clippy::await_holding_lock".to_owned(),
-                reason: format!(
-                    "default={:?}(rc={default_exit_code}), deny={sev}(rc={deny_exit_code})",
-                    default_sev.as_deref().unwrap_or("none")
-                ),
+                reason: format!("default=\"warning\"(rc=0), deny=error(rc={deny_rc})"),
+            },
+            (def_rc, def_sev, deny_rc, deny_sev) => {
+                return Err(format!(
+                    "incoherent clippy-driver outcome on `{scenario_id}`: -W=(rc={def_rc}, sev={def_sev:?}), -D=(rc={deny_rc}, sev={deny_sev:?})"
+                ));
             }
-        } else {
-            Verdict::Clean
         };
 
         Ok(ClippyRun {
             verdict,
-            default_severity: default_sev,
-            default_exit_code,
-            deny_severity: deny_sev,
-            deny_exit_code,
-            unrelated_lints: unrelated_default,
+            default_severity: default_mode.await_holding_lock_level,
+            default_exit_code: default_mode.exit_code,
+            deny_severity: deny_mode.await_holding_lock_level,
+            deny_exit_code: deny_mode.exit_code,
+            unrelated_lints: default_mode.unrelated_lints,
             elapsed_micros,
         })
     }
@@ -218,7 +230,7 @@ impl ClippyStableOracle {
         crate_name: &str,
         needs_external: bool,
         level_flag: &str,
-    ) -> Result<(i32, Option<String>, Vec<String>), String> {
+    ) -> Result<ModeOutput, String> {
         let out_rmeta = self
             .temp_dir
             .join(format!("lib{crate_name}_{level_flag}.rmeta"));
@@ -251,24 +263,50 @@ impl ClippyStableOracle {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         let mut await_holding_lock_level: Option<String> = None;
-        let mut unrelated: Vec<String> = Vec::new();
+        let mut unrelated_lints: Vec<String> = Vec::new();
+        let mut unrelated_errors: Vec<String> = Vec::new();
 
         for line in stderr.lines() {
             if !line.starts_with('{') {
                 continue;
             }
+            let Some(level) = extract_json_string(line, "level") else {
+                continue;
+            };
             if let Some(code) = extract_json_code(line) {
-                let level = extract_json_string(line, "level").unwrap_or_default();
                 if code == "clippy::await_holding_lock" {
                     await_holding_lock_level = Some(level);
-                } else if !code.is_empty() && !unrelated.contains(&code) {
-                    unrelated.push(code);
+                } else if !code.is_empty() {
+                    if level == "error" && !unrelated_errors.contains(&code) {
+                        unrelated_errors.push(code.clone());
+                    }
+                    if !unrelated_lints.contains(&code) {
+                        unrelated_lints.push(code);
+                    }
+                }
+            } else if level == "error" {
+                let message = extract_json_string(line, "message")
+                    .unwrap_or_else(|| "unnamed error".to_owned());
+                if !message.starts_with("aborting due to") && !unrelated_errors.contains(&message) {
+                    unrelated_errors.push(message);
                 }
             }
         }
 
-        Ok((exit_code, await_holding_lock_level, unrelated))
+        Ok(ModeOutput {
+            exit_code,
+            await_holding_lock_level,
+            unrelated_lints,
+            unrelated_errors,
+        })
     }
+}
+
+struct ModeOutput {
+    exit_code: i32,
+    await_holding_lock_level: Option<String>,
+    unrelated_lints: Vec<String>,
+    unrelated_errors: Vec<String>,
 }
 
 impl Drop for ClippyStableOracle {

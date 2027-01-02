@@ -263,6 +263,20 @@ pub async fn case(v: &Vault<i32>) {
 }
 "#,
     },
+    Scenario {
+        id: "18-renamed-external-lock-as-arc",
+        pair_group: "F-rename-ext",
+        description: "Regression: same external lock `external_sync::CustomMutex` renamed to `Arc` must stay Inconclusive, not Clean",
+        needs_external_crate: true,
+        source: r#"
+use external_sync::CustomMutex as Arc;
+pub async fn case(v: &Arc<i32>) {
+    let ticket = v.lock();
+    let _ = ticket.value();
+    yield_now().await;
+}
+"#,
+    },
 ];
 
 pub fn by_id(id: &str) -> &'static Scenario {

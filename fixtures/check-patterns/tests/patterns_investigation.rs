@@ -1,6 +1,6 @@
 use ruvek_patterns_fixture::clippy_oracle::ClippyStableOracle;
 use ruvek_patterns_fixture::corpus::{SCENARIOS, by_id};
-use ruvek_patterns_fixture::{Verdict, candidate, legacy, token_matcher};
+use ruvek_patterns_fixture::{Verdict, candidate, legacy, runtime_oracle, token_matcher};
 
 #[test]
 fn controls_dropped_guard_and_tuple_constructors_stay_clean() {
@@ -165,7 +165,11 @@ fn paired_option_guard_controls_reproduce_clippy_gap_and_candidate_precision() {
 fn regression_renamed_external_lock_remains_inconclusive_never_silent_pass() {
     let clippy = ClippyStableOracle::new().expect("stable clippy-driver available");
 
-    for id in ["15-renamed-external-acquire", "16-renamed-external-lock"] {
+    for id in [
+        "15-renamed-external-acquire",
+        "16-renamed-external-lock",
+        "18-renamed-external-lock-as-arc",
+    ] {
         let scenario = by_id(id);
         let cand = candidate::evaluate(scenario.source);
         let clp = clippy
@@ -182,11 +186,94 @@ fn regression_renamed_external_lock_remains_inconclusive_never_silent_pass() {
         );
     }
 
+    // Pairing: the same external type renamed to `Vault` (`16`) and `Arc` (`18`) must produce
+    // identical Inconclusive verdicts (import resolution runs before smart-pointer unwrapping).
+    let as_vault = candidate::evaluate(by_id("16-renamed-external-lock").source);
+    let as_arc = candidate::evaluate(by_id("18-renamed-external-lock-as-arc").source);
+    assert_eq!(as_vault.verdict.label(), "Inconclusive");
+    assert_eq!(as_arc.verdict.label(), "Inconclusive");
+
+    // Control: genuine `std::sync::Arc<std::sync::Mutex<i32>>` still unwraps to KnownStd.
+    let genuine_arc = r#"
+use std::sync::{Arc, Mutex};
+pub async fn case(m: &Arc<Mutex<i32>>) {
+    let token = m.lock().unwrap();
+    let _ = *token;
+    yield_now().await;
+}
+"#;
+    assert!(
+        matches!(
+            candidate::evaluate(genuine_arc).verdict,
+            Verdict::Detected { .. }
+        ),
+        "genuine std::sync::Arc<Mutex<i32>> must still be detected"
+    );
+
     // Control: renamed external lock explicitly dropped before .await is Clean.
     let ext_dropped = by_id("17-renamed-external-dropped");
     assert_eq!(
         candidate::evaluate(ext_dropped.source).verdict,
         Verdict::Clean
+    );
+}
+
+#[test]
+fn runtime_oracle_proves_actual_guard_ownership_during_pending_for_cases_07_to_12() {
+    for (id, expected_held) in [
+        ("07-option-some-held", true),
+        ("08-option-ok-held", true),
+        ("09-option-removed-and-dropped", false),
+        ("10-option-empty", false),
+        ("11-shadowing-outer-live", true),
+        ("12-shadowing-outer-dropped", false),
+    ] {
+        let proof = runtime_oracle::prove_scenario(id)
+            .unwrap_or_else(|| panic!("missing runtime proof for {id}"));
+        assert_eq!(
+            proof.held_at_pending, expected_held,
+            "runtime try_lock at Poll::Pending mismatch on {id}"
+        );
+        assert!(
+            proof.unlocked_after_drop,
+            "mutex must be unlocked after dropping suspended future on {id}"
+        );
+    }
+}
+
+#[test]
+fn regression_clippy_oracle_rejects_unrelated_errors_never_clean() {
+    let clippy = ClippyStableOracle::new().expect("stable clippy-driver available");
+
+    let type_error = r#"
+pub async fn broken() {
+    let _: i32 = "not_an_int";
+    yield_now().await;
+}
+"#;
+    let err = clippy
+        .evaluate("regression-type-error", type_error, false)
+        .expect_err("type error must fail ClippyStableOracle instead of returning Clean");
+    assert!(
+        err.contains("unrelated errors") || err.contains("incoherent"),
+        "unexpected error message: {err}"
+    );
+
+    let denied_unrelated = r#"
+#![deny(unused_variables)]
+pub async fn denied() {
+    let unused = 1_i32;
+    yield_now().await;
+}
+"#;
+    let err = clippy
+        .evaluate("regression-denied-unrelated", denied_unrelated, false)
+        .expect_err(
+            "denied unrelated lint must fail ClippyStableOracle instead of returning Clean",
+        );
+    assert!(
+        err.contains("unrelated errors") || err.contains("incoherent"),
+        "unexpected error message: {err}"
     );
 }
 
@@ -201,6 +288,7 @@ fn post_failure_control_repetition_has_no_state_leakage() {
         "11-shadowing-outer-live",
         "15-renamed-external-acquire",
         "16-renamed-external-lock",
+        "18-renamed-external-lock-as-arc",
     ] {
         let s = by_id(fail_id);
         let cand = candidate::evaluate(s.source);

@@ -20,8 +20,9 @@ Lock-justification policy (`cubo-build/ruvek#63`) is explicitly out of scope for
 - `src/legacy/`: legacy binding-lifetime baseline (`guards.rs` + minimal AST body walker).
 - `src/token_matcher.rs`: token/name matching baseline.
 - `src/candidate.rs`: fail-closed syntax binding-lifetime candidate.
-- `src/clippy_oracle.rs`: offline Rust Stable `clippy-driver` harness for `clippy::await_holding_lock`.
-- `src/corpus.rs`: 17 paired single-factor Rust scenarios (direct guard, renamed identifier, explicit drop, scope exit, tuple constructors, `Option::Some`, `Result::ok`, `Option::take` + drop, empty `Option`, shadowing, renamed `std::sync::Mutex`, and renamed external lock).
+- `src/clippy_oracle.rs`: offline Rust Stable `clippy-driver` harness for `clippy::await_holding_lock` with strict `-W`/`-D` coherence and unrelated-error rejection.
+- `src/runtime_oracle.rs`: independent runtime `Poll::Pending` + post-drop `try_lock()` ownership oracle for scenarios `07`–`12`.
+- `src/corpus.rs`: 18 paired single-factor Rust scenarios (direct guard, renamed identifier, explicit drop, scope exit, tuple constructors, `Option::Some`, `Result::ok`, `Option::take` + drop, empty `Option`, shadowing, renamed `std::sync::Mutex`, and renamed external locks including `Vault` and `Arc` aliases).
 - `tests/patterns_investigation.rs`: reproducible control, negative, regression, post-failure repetition, and full paired-matrix tests.
 - `LICENSE-APACHE` and `LICENSE-MIT`: preserved dual-license notices for transferred modules.
 

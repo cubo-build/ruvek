@@ -606,3 +606,45 @@ layers = "domain=domain;infra=infra->domain;app=app->domain,infra"
             .any(|item| item.message().contains("must declare at least one layer"))
     );
 }
+
+#[test]
+fn workspace_nested_crate_root_resolves_layers_and_required_modules() {
+    let project = TempProject::new("workspace-nested-crate");
+    project.write(
+        "ruvek.toml",
+        r#"version = 1
+preset = "pedantic"
+
+[rules]
+test-conditional-assertion = "blocking"
+
+[rules.arch-layer-direction]
+state = "blocking"
+layers = "domain=domain;infra=infra->domain"
+required_modules = "domain,infra"
+"#,
+    );
+    project.write("crates/app/src/lib.rs", "pub mod domain;\npub mod infra;\n");
+    project.write("crates/app/src/infra.rs", "pub struct Db;\n");
+    project.write(
+        "crates/app/src/domain.rs",
+        "use crate::infra::Db;\npub fn load(_: Db) {}\n",
+    );
+
+    let violation = project.run_cli(&["--json"]);
+    assert_eq!(violation.status.code(), Some(1), "{violation:?}");
+    let violation_json = std::str::from_utf8(&violation.stdout).unwrap();
+    assert!(violation_json.contains("\"outcome\":\"violation\""));
+    assert!(violation_json.contains("\"rule\":\"arch-layer-direction\""));
+    assert!(violation_json.contains("crates/app/src/domain.rs"));
+
+    project.write("crates/app/src/domain.rs", "pub struct Order;\n");
+    project.write(
+        "crates/app/src/infra.rs",
+        "use crate::domain::Order;\npub fn save(_: Order) {}\n",
+    );
+    let passed = project.run_cli(&["--json"]);
+    assert_eq!(passed.status.code(), Some(0), "{passed:?}");
+    let passed_json = std::str::from_utf8(&passed.stdout).unwrap();
+    assert!(passed_json.contains("\"outcome\":\"passed\""));
+}

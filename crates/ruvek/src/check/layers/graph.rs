@@ -154,6 +154,7 @@ fn analyze_root_group(
     report: &mut CheckReport,
 ) {
     let src_prefix = detect_src_prefix(indices, parsed);
+    let src_prefix = src_prefix.as_deref();
 
     let mut path_to_idx: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut known_dirs: BTreeSet<PathBuf> = BTreeSet::from([PathBuf::new()]);
@@ -526,7 +527,7 @@ fn is_excluded_test_module(module_name: &str, test_only_modules: &BTreeSet<Strin
     })
 }
 
-fn detect_src_prefix(indices: &[usize], parsed: &[ParsedFile]) -> Option<&'static Path> {
+fn detect_src_prefix(indices: &[usize], parsed: &[ParsedFile]) -> Option<PathBuf> {
     let src_lib = Path::new("src").join("lib.rs");
     let src_main = Path::new("src").join("main.rs");
     let has_src_root = indices.iter().any(|&idx| {
@@ -539,10 +540,27 @@ fn detect_src_prefix(indices: &[usize], parsed: &[ParsedFile]) -> Option<&'stati
                 normalize_relative(&parsed[idx].root_relative).starts_with(Path::new("src"))
             }))
     {
-        Some(Path::new("src"))
-    } else {
-        None
+        return Some(PathBuf::from("src"));
     }
+
+    let mut nested_src_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for &idx in indices {
+        let norm = normalize_relative(&parsed[idx].root_relative);
+        let is_crate_root_file = matches!(
+            norm.file_name().and_then(|name| name.to_str()),
+            Some("lib.rs" | "main.rs")
+        );
+        if is_crate_root_file
+            && let Some(parent) = norm.parent()
+            && parent.file_name().and_then(|name| name.to_str()) == Some("src")
+        {
+            nested_src_roots.insert(parent.to_path_buf());
+        }
+    }
+    if nested_src_roots.len() == 1 {
+        return nested_src_roots.into_iter().next();
+    }
+    None
 }
 
 fn module_name_for_path(path: &Path, src_prefix: Option<&Path>) -> String {

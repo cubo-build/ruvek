@@ -1,0 +1,10 @@
+version = 1
+preset = "pedantic"
+
+[rules]
+test-conditional-assertion = "blocking"
+
+[rules.arch-layer-direction]
+state = "blocking"
+layers = "build=build;ci=ci;runtime=cache,test->build;config=sdk::init,sdk::upgrade;check=check->config;project=project->check;contract=sdk::contract,sdk::init::cli->build,config,check"
+required_modules = "build,cache,check,ci,project,sdk,test"

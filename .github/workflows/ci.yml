@@ -50,3 +50,5 @@ jobs:
         run: cargo +stable test --workspace --locked --offline
       - name: Build documentation
         run: cargo +stable doc --workspace --no-deps --locked --offline
+      - name: Self-check repository with ruvek
+        run: cargo +stable run --locked --offline -p ruvek --bin ruvek -- check . --format text

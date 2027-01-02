@@ -316,7 +316,7 @@ fn status(item: &CheckDiagnostic) -> &'static str {
     }
 }
 
-fn wire_path(path: &Path) -> String {
+pub(crate) fn wire_path(path: &Path) -> String {
     use std::path::Component;
 
     let mut out = String::new();

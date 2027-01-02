@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,6 +31,9 @@ pub const ENV_GENERATION: &str = "RUVEK_SANDBOX_GENERATION";
 pub const ENV_PORTS: &str = "RUVEK_SANDBOX_PORTS";
 /// Environment variable prefix for individual bound loopback ports (`RUVEK_SANDBOX_PORT_0`, ...).
 pub const ENV_PORT_PREFIX: &str = "RUVEK_SANDBOX_PORT_";
+/// Environment variable prefix for inherited bound listener file descriptors on Unix
+/// (`RUVEK_SANDBOX_PORT_FD_0`, ...).
+pub const ENV_PORT_FD_PREFIX: &str = "RUVEK_SANDBOX_PORT_FD_";
 /// Environment variable recording the non-hermetic local isolation notice.
 pub const ENV_ISOLATION: &str = "RUVEK_SANDBOX_ISOLATION";
 
@@ -46,9 +50,9 @@ pub enum RunStatus {
     CommandFailed,
     /// Run was cancelled or stopped by a supervision limit, descendants accounted for, resources released.
     Interrupted,
-    /// Resource allocation, validation, or command spawn failed before execution completed.
+    /// Resource allocation or validation failed before command execution began.
     AllocationFailed,
-    /// Command ended but descendant cleanup or resource release was incomplete.
+    /// Command ended or failed after allocation without complete descendant cleanup proof.
     CleanupIncomplete,
 }
 
@@ -326,6 +330,12 @@ impl RunReport {
             self.exit_code(),
             escape_json(&self.owner),
         );
+        match self.lease_id {
+            Some(id) => {
+                let _ = write!(out, ",\"lease_id\":{}", id.get());
+            }
+            None => out.push_str(",\"lease_id\":null"),
+        }
         match self.generation {
             Some(gen_val) => {
                 let _ = write!(out, ",\"generation\":{}", gen_val.get());
@@ -358,6 +368,16 @@ impl RunReport {
                 );
             }
             None => out.push_str(",\"descendant_state\":null"),
+        }
+        match self.termination_reason {
+            Some(reason) => {
+                let _ = write!(
+                    out,
+                    ",\"termination_reason\":\"{}\"",
+                    termination_reason_str(reason)
+                );
+            }
+            None => out.push_str(",\"termination_reason\":null"),
         }
         let _ = write!(out, ",\"released\":{}", self.released);
         match self.error_kind {
@@ -410,15 +430,30 @@ pub fn apply_lease_env(command: &mut Command, lease: &LeaseSnapshot) {
     }
 }
 
-/// Executes a command inside an existing pool under an active lease, releasing the lease
-/// only after supervised descendants stop cleanly.
+/// Executes a command inside an existing pool under an active lease, passing inherited
+/// loopback listener descriptors on Unix and releasing the lease only after supervised
+/// descendants stop cleanly.
 pub fn run_in_pool(
+    pool: &ResourcePool,
+    request: AllocationRequest,
+    command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+) -> RunReport {
+    run_in_pool_with(pool, request, command, policy, cancel, run_supervised)
+}
+
+pub(crate) fn run_in_pool_with<F>(
     pool: &ResourcePool,
     request: AllocationRequest,
     mut command: Command,
     policy: &ProcessPolicy,
     cancel: &CancellationToken,
-) -> RunReport {
+    runner: F,
+) -> RunReport
+where
+    F: FnOnce(Command, &ProcessPolicy, &CancellationToken) -> io::Result<ProcessOutcome>,
+{
     let owner_str = request.owner().as_str().to_owned();
     let lease = match pool.allocate(request) {
         Ok(lease) => lease,
@@ -426,15 +461,34 @@ pub fn run_in_pool(
     };
 
     apply_lease_env(&mut command, &lease);
-    let outcome = match run_supervised(command, policy, cancel) {
+
+    #[cfg(unix)]
+    let _inherited_fds = match pool.dup_inheritable_port_fds(lease.token()) {
+        Ok(fds) => {
+            for (idx, fd) in &fds {
+                command.env(format!("{ENV_PORT_FD_PREFIX}{idx}"), fd.raw().to_string());
+            }
+            fds
+        }
+        Err(error) => {
+            // No child was spawned yet, so releasing the fresh lease is safe.
+            let _ = pool.release(lease.token());
+            return RunReport::from_resource_error(owner_str, error);
+        }
+    };
+
+    let outcome = match runner(command, policy, cancel) {
         Ok(outcome) => outcome,
         Err(error) => {
+            // Fail closed: `run_supervised` can return `Err` after spawning a child
+            // (e.g., stream-drainer or wait failure) without a `ProcessOutcome` proving
+            // descendant collection. Retain the lease in the pool so directories and
+            // ports are never recycled prematurely without termination proof.
             let spawn_err = ResourceError::SpawnFailed {
                 reason: error.to_string(),
             };
-            let released = pool.release(lease.token()).is_ok();
             return RunReport {
-                status: RunStatus::AllocationFailed,
+                status: RunStatus::CleanupIncomplete,
                 owner: owner_str,
                 lease_id: Some(lease.lease_id()),
                 generation: Some(lease.generation()),
@@ -443,9 +497,9 @@ pub fn run_in_pool(
                 target_dir: Some(lease.target_dir().to_path_buf()),
                 ports: lease.ports().to_vec(),
                 child_exit_code: None,
-                descendant_state: None,
+                descendant_state: Some(DescendantState::Unknown),
                 termination_reason: None,
-                released,
+                released: false,
                 error_kind: Some(spawn_err.kind()),
                 error_message: Some(spawn_err.to_string()),
                 stdout: Vec::new(),
@@ -526,6 +580,17 @@ const fn descendant_state_str(state: DescendantState) -> &'static str {
         DescendantState::AccountedFor => "accounted_for",
         DescendantState::Surviving { .. } => "surviving",
         DescendantState::Unknown => "unknown",
+    }
+}
+
+const fn termination_reason_str(reason: TerminationReason) -> &'static str {
+    match reason {
+        TerminationReason::Exited => "exited",
+        TerminationReason::TotalDeadline => "total_deadline",
+        TerminationReason::IdleDeadline => "idle_deadline",
+        TerminationReason::OutputLimitExceeded => "output_limit_exceeded",
+        TerminationReason::Cancelled => "cancelled",
+        _ => "unknown",
     }
 }
 

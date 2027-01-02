@@ -4,10 +4,16 @@
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use ruvek::build::process::CancellationToken;
 use ruvek::sandbox::resources::{RunConfig, execute_run};
 use ruvek::sdk::contract::{ParsedSandboxCommand, SANDBOX_USAGE, SandboxParseError};
+
+static INTERRUPT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn parse_error(error: &SandboxParseError) -> ExitCode {
     match error {
@@ -56,7 +62,10 @@ pub(super) fn run(command: ParsedSandboxCommand) -> ExitCode {
     let config = RunConfig::new(root, args.owner().to_owned(), args.program().to_os_string())
         .with_ports(args.ports())
         .with_args(args.command_args().iter().cloned());
-    let report = execute_run(&config, &CancellationToken::new());
+
+    let cancel = CancellationToken::new();
+    let _signal_guard = SignalCancelGuard::install(cancel.clone());
+    let report = execute_run(&config, &cancel);
 
     if args.json() {
         if let Err(error) = writeln!(io::stdout().lock(), "{}", report.to_json()) {
@@ -73,3 +82,81 @@ pub(super) fn run(command: ParsedSandboxCommand) -> ExitCode {
     }
     ExitCode::from(report.exit_code())
 }
+
+struct SignalCancelGuard {
+    done: Arc<AtomicBool>,
+    watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl SignalCancelGuard {
+    fn install(cancel: CancellationToken) -> Self {
+        INTERRUPT_REQUESTED.store(false, Ordering::SeqCst);
+        install_os_handler();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+        let watcher = thread::spawn(move || {
+            while !done_worker.load(Ordering::Acquire) {
+                if INTERRUPT_REQUESTED.load(Ordering::SeqCst) {
+                    cancel.cancel();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Self {
+            done,
+            watcher: Some(watcher),
+        }
+    }
+}
+
+impl Drop for SignalCancelGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(handle) = self.watcher.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn install_os_handler() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    extern "C" fn handle_signal(_sig: i32) {
+        INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    // SAFETY: `handle_signal` only performs an async-signal-safe atomic store.
+    unsafe {
+        let _ = signal(SIGINT, handle_signal);
+        let _ = signal(SIGTERM, handle_signal);
+    }
+}
+
+#[cfg(windows)]
+fn install_os_handler() {
+    unsafe extern "system" fn handle_ctrl(_ctrl_type: u32) -> i32 {
+        INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
+        1
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: unsafe extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+
+    // SAFETY: `handle_ctrl` only sets an atomic flag and returns `TRUE` (1) so the
+    // supervisor can reap the child Job Object and clean up sandbox directories.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(handle_ctrl, 1);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn install_os_handler() {}

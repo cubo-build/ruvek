@@ -7,9 +7,14 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
-use crate::build::process::{CancellationToken, ContainmentMode, ProcessPolicy, run_supervised};
+use crate::build::process::{
+    CancellationToken, ContainmentMode, DescendantState, ProcessPolicy, run_supervised,
+};
 
+use super::runner::run_in_pool_with;
 use super::*;
 
 struct SyntheticRoot(PathBuf);
@@ -94,6 +99,30 @@ fn pool_rejects_missing_and_non_directory_roots() {
 }
 
 #[test]
+fn concurrent_pool_open_on_same_root_does_not_race_on_runs_dir() {
+    let temp = SyntheticRoot::new("concurrent-open");
+    let barrier = Arc::new(Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let root = temp.0.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                ResourcePool::open(&root).unwrap().pool_id()
+            })
+        })
+        .collect();
+
+    let mut ids = Vec::new();
+    for handle in handles {
+        ids.push(handle.join().unwrap());
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 8);
+}
+
+#[test]
 fn allocate_creates_private_dirs_metadata_and_loopback_ports_and_releases_cleanly() {
     let temp = SyntheticRoot::new("alloc-release");
     let pool = ResourcePool::open(&temp.0).unwrap();
@@ -102,6 +131,7 @@ fn allocate_creates_private_dirs_metadata_and_loopback_ports_and_releases_cleanl
     let lease = pool
         .allocate(AllocationRequest::new(owner).with_ports(2))
         .unwrap();
+    assert_eq!(lease.pool_id(), pool.pool_id());
     assert_eq!(lease.generation(), Generation::INITIAL);
     assert_eq!(
         lease.isolation(),
@@ -116,17 +146,65 @@ fn allocate_creates_private_dirs_metadata_and_loopback_ports_and_releases_cleanl
     assert_ne!(lease.ports()[1], 0);
 
     let meta = fs::read_to_string(lease.run_dir().join("lease.meta")).unwrap();
+    assert!(meta.contains(&format!("pool_id={}", pool.pool_id().get())));
     assert!(meta.contains("owner=unit-owner"));
     assert!(meta.contains("generation=1"));
     assert!(meta.contains("isolation=non_hermetic_local_resources"));
     assert_eq!(pool.active_count(), 1);
 
     let receipt = pool.release(lease.token()).unwrap();
+    assert_eq!(receipt.pool_id(), pool.pool_id());
     assert_eq!(receipt.lease_id(), lease.lease_id());
     assert_eq!(receipt.generation(), Generation::INITIAL);
     assert_eq!(receipt.released_ports(), lease.ports());
+    assert!(receipt.handed_off_ports().is_empty());
     assert!(!lease.run_dir().exists());
     assert_eq!(pool.active_count(), 0);
+}
+
+#[test]
+fn tokens_are_isolated_across_pools_even_with_identical_owner_and_root() {
+    let temp = SyntheticRoot::new("pool-isolation");
+    let pool_a = ResourcePool::open(&temp.0).unwrap();
+    let pool_b = ResourcePool::open(&temp.0).unwrap();
+    assert_ne!(pool_a.pool_id(), pool_b.pool_id());
+
+    let same_owner = OwnerId::new("identical-owner").unwrap();
+    let lease_a = pool_a
+        .allocate(AllocationRequest::new(same_owner.clone()).with_ports(1))
+        .unwrap();
+    let lease_b = pool_b
+        .allocate(AllocationRequest::new(same_owner.clone()).with_ports(1))
+        .unwrap();
+    assert_eq!(lease_a.lease_id(), lease_b.lease_id());
+    assert_eq!(lease_a.generation(), lease_b.generation());
+    assert_ne!(lease_a.run_dir(), lease_b.run_dir());
+
+    // Pool A's token must be rejected by Pool B on every operation.
+    assert!(matches!(
+        pool_b.inspect(lease_a.token()),
+        Err(ResourceError::ForeignPool { expected_pool, actual_pool, .. })
+            if expected_pool == pool_b.pool_id() && actual_pool == pool_a.pool_id()
+    ));
+    assert!(matches!(
+        pool_b.handoff(lease_a.token(), OwnerId::new("other").unwrap()),
+        Err(ResourceError::ForeignPool { .. })
+    ));
+    assert!(matches!(
+        pool_b.handoff_port(lease_a.token(), 0),
+        Err(ResourceError::ForeignPool { .. })
+    ));
+    assert!(matches!(
+        pool_b.release(lease_a.token()),
+        Err(ResourceError::ForeignPool { .. })
+    ));
+
+    // Pool B's lease and directory remain intact.
+    assert_eq!(pool_b.active_count(), 1);
+    assert!(lease_b.run_dir().is_dir());
+
+    pool_a.release(lease_a.token()).unwrap();
+    pool_b.release(lease_b.token()).unwrap();
 }
 
 #[test]
@@ -175,29 +253,46 @@ fn stale_owner_cannot_inspect_handoff_or_release_after_handoff() {
 }
 
 #[test]
-fn port_handoff_transfers_bound_loopback_listener_once() {
+fn taken_listener_cannot_be_assigned_to_next_generation_or_falsely_released() {
     let temp = SyntheticRoot::new("port-handoff");
     let pool = ResourcePool::open(&temp.0).unwrap();
     let owner = OwnerId::new("port-owner").unwrap();
 
     let lease = pool
-        .allocate(AllocationRequest::new(owner).with_ports(1))
+        .allocate(AllocationRequest::new(owner).with_ports(2))
         .unwrap();
+    let port0 = lease.ports()[0];
+    let port1 = lease.ports()[1];
     assert!(pool.is_port_held(lease.token(), 0).unwrap());
+    assert!(pool.is_port_held(lease.token(), 1).unwrap());
 
     let handoff = pool.handoff_port(lease.token(), 0).unwrap().unwrap();
-    assert_eq!(handoff.port(), lease.ports()[0]);
+    assert_eq!(handoff.port(), port0);
     assert!(handoff.socket_addr().ip().is_loopback());
     assert!(!pool.is_port_held(lease.token(), 0).unwrap());
     assert!(pool.handoff_port(lease.token(), 0).unwrap().is_none());
 
+    // Inspecting the lease only reports still-held ports.
+    let inspected = pool.inspect(lease.token()).unwrap();
+    assert_eq!(inspected.ports(), &[port1]);
+
+    // Attempting to hand off the lease to a new generation fails closed while a listener is detached.
+    assert!(matches!(
+        pool.handoff(lease.token(), OwnerId::new("next-gen").unwrap()),
+        Err(ResourceError::PortAlreadyHandedOff { port, .. }) if port == port0
+    ));
+
+    // The extracted listener remains usable over loopback.
     let listener = handoff.into_listener();
     let addr = listener.local_addr().unwrap();
     let _client = TcpStream::connect(addr).unwrap();
     let (_accepted, peer) = listener.accept().unwrap();
     assert!(peer.ip().is_loopback());
 
-    pool.release(lease.token()).unwrap();
+    // Releasing the lease only reports port1 in `released_ports` and records port0 in `handed_off_ports`.
+    let receipt = pool.release(lease.token()).unwrap();
+    assert_eq!(receipt.released_ports(), &[port1]);
+    assert_eq!(receipt.handed_off_ports(), &[port0]);
 }
 
 #[test]
@@ -240,4 +335,84 @@ fn release_after_supervised_blocks_when_termination_proof_is_incomplete() {
     // Explicit release still cleans up once caller acknowledges.
     pool.release(lease.token()).unwrap();
     assert!(!lease.run_dir().exists());
+}
+
+#[test]
+fn post_spawn_error_retains_lease_without_proven_descendant_collection() {
+    let temp = SyntheticRoot::new("post-spawn-err");
+    let pool = ResourcePool::open(&temp.0).unwrap();
+    let owner = OwnerId::new("post-spawn").unwrap();
+
+    let report = run_in_pool_with(
+        &pool,
+        AllocationRequest::new(owner).with_ports(1),
+        Command::new("unused-command"),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+        |_cmd, _policy, _cancel| Err(io::Error::other("simulated post-spawn wait failure")),
+    );
+
+    assert_eq!(report.status(), RunStatus::CleanupIncomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert_eq!(report.error_kind(), Some(ErrorKind::SpawnFailed));
+    assert_eq!(report.descendant_state(), Some(DescendantState::Unknown));
+    assert_eq!(report.termination_reason(), None);
+    assert!(!report.released());
+    assert_eq!(pool.active_count(), 1);
+    assert!(report.scratch_dir().unwrap().is_dir());
+}
+
+#[test]
+fn shared_root_allows_proven_recovery_of_stopped_orphan_run_and_blocks_unproved() {
+    let temp = SyntheticRoot::new("shared-recovery");
+    let orphan_dir = {
+        let pool_a = ResourcePool::open(&temp.0).unwrap();
+        let lease = pool_a
+            .allocate(AllocationRequest::new(OwnerId::new("orphan").unwrap()))
+            .unwrap();
+        lease.run_dir().to_path_buf()
+    };
+    assert!(orphan_dir.is_dir());
+
+    let pool_b = ResourcePool::open(&temp.0).unwrap();
+    let exe = std::env::current_exe().unwrap();
+
+    // Uncontained outcome lacks complete proof -> recovery must fail closed.
+    let mut uncontained_cmd = Command::new(&exe);
+    uncontained_cmd.arg("--list");
+    let incomplete = run_supervised(
+        uncontained_cmd,
+        &ProcessPolicy::new().with_containment(ContainmentMode::Uncontained),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        pool_b.recover_stopped_run(&orphan_dir, &incomplete),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+    assert!(orphan_dir.is_dir());
+
+    // Complete supervised proof allows safe recovery on the shared root.
+    let mut complete_cmd = Command::new(&exe);
+    complete_cmd.arg("--list");
+    let complete = run_supervised(
+        complete_cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let recovered = pool_b.recover_stopped_run(&orphan_dir, &complete).unwrap();
+    assert_eq!(recovered, orphan_dir);
+    assert!(!orphan_dir.exists());
+
+    // Active lease in pool_b cannot be recovered out from under itself.
+    let active = pool_b
+        .allocate(AllocationRequest::new(OwnerId::new("active").unwrap()))
+        .unwrap();
+    assert!(matches!(
+        pool_b.recover_stopped_run(active.run_dir(), &complete),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+    assert!(active.run_dir().is_dir());
+    pool_b.release(active.token()).unwrap();
 }

@@ -64,6 +64,31 @@ impl fmt::Display for OwnerId {
     }
 }
 
+/// Unique identifier assigned to each [`super::ResourcePool`] instance.
+///
+/// Prevents a [`LeaseToken`] minted by one pool from being accepted by another pool
+/// even when both pools share the same owner name, lease counter, or root directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PoolId(u64);
+
+impl PoolId {
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Raw numeric pool identifier.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for PoolId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Monotonic ownership generation for a resource lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Generation(u64);
@@ -121,23 +146,37 @@ impl fmt::Display for LeaseId {
     }
 }
 
-/// Capability token binding a lease ID to a specific owner and generation.
+/// Capability token binding a pool ID and lease ID to a specific owner and generation.
 ///
-/// Only the holder of the current generation's token can hand off or release the lease.
+/// Only the holder of the current generation's token from the originating pool can
+/// inspect, hand off, or release the lease.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LeaseToken {
+    pool_id: PoolId,
     lease_id: LeaseId,
     owner: OwnerId,
     generation: Generation,
 }
 
 impl LeaseToken {
-    pub(crate) fn new(lease_id: LeaseId, owner: OwnerId, generation: Generation) -> Self {
+    pub(crate) fn new(
+        pool_id: PoolId,
+        lease_id: LeaseId,
+        owner: OwnerId,
+        generation: Generation,
+    ) -> Self {
         Self {
+            pool_id,
             lease_id,
             owner,
             generation,
         }
+    }
+
+    /// Identifier of the pool that minted this token.
+    #[must_use]
+    pub const fn pool_id(&self) -> PoolId {
+        self.pool_id
     }
 
     /// Identifier of the lease this token refers to.
@@ -233,7 +272,9 @@ pub enum ErrorKind {
     InvalidRoot,
     PortLimitExceeded,
     PortBindFailed,
+    PortAlreadyHandedOff,
     AllocationFailed,
+    ForeignPool,
     StaleOwner,
     UnknownLease,
     GenerationOverflow,
@@ -251,7 +292,9 @@ impl ErrorKind {
             Self::InvalidRoot => "invalid_root",
             Self::PortLimitExceeded => "port_limit_exceeded",
             Self::PortBindFailed => "port_bind_failed",
+            Self::PortAlreadyHandedOff => "port_already_handed_off",
             Self::AllocationFailed => "allocation_failed",
+            Self::ForeignPool => "foreign_pool",
             Self::StaleOwner => "stale_owner",
             Self::UnknownLease => "unknown_lease",
             Self::GenerationOverflow => "generation_overflow",
@@ -280,8 +323,16 @@ pub enum ResourceError {
     PortLimitExceeded { requested: usize, max: usize },
     /// Binding a local loopback port failed.
     PortBindFailed { reason: String },
+    /// A bound port listener was already extracted and cannot be assigned to a new generation.
+    PortAlreadyHandedOff { lease_id: LeaseId, port: u16 },
     /// Creating private scratch/target directories or metadata failed.
     AllocationFailed { path: PathBuf, reason: String },
+    /// A token minted by a different [`super::ResourcePool`] was presented.
+    ForeignPool {
+        lease_id: LeaseId,
+        expected_pool: PoolId,
+        actual_pool: PoolId,
+    },
     /// A stale owner or outdated generation attempted to mutate or release a lease.
     StaleOwner {
         lease_id: LeaseId,
@@ -298,7 +349,7 @@ pub enum ResourceError {
     ReleaseBlockedByDescendants { lease_id: LeaseId, reason: String },
     /// Removing disposable directories failed during release.
     CleanupFailed { path: PathBuf, reason: String },
-    /// Spawning or supervising the child command failed before a process outcome existed.
+    /// Spawning or supervising the child command failed without complete termination proof.
     SpawnFailed { reason: String },
 }
 
@@ -311,7 +362,9 @@ impl ResourceError {
             Self::InvalidRoot { .. } => ErrorKind::InvalidRoot,
             Self::PortLimitExceeded { .. } => ErrorKind::PortLimitExceeded,
             Self::PortBindFailed { .. } => ErrorKind::PortBindFailed,
+            Self::PortAlreadyHandedOff { .. } => ErrorKind::PortAlreadyHandedOff,
             Self::AllocationFailed { .. } => ErrorKind::AllocationFailed,
+            Self::ForeignPool { .. } => ErrorKind::ForeignPool,
             Self::StaleOwner { .. } => ErrorKind::StaleOwner,
             Self::UnknownLease { .. } => ErrorKind::UnknownLease,
             Self::GenerationOverflow { .. } => ErrorKind::GenerationOverflow,
@@ -347,6 +400,10 @@ impl fmt::Display for ResourceError {
             Self::PortBindFailed { reason } => {
                 write!(f, "failed to bind sandbox loopback port: {reason}")
             }
+            Self::PortAlreadyHandedOff { lease_id, port } => write!(
+                f,
+                "cannot hand off sandbox lease {lease_id}: loopback port {port} listener was already extracted"
+            ),
             Self::AllocationFailed { path, reason } => {
                 write!(
                     f,
@@ -354,6 +411,14 @@ impl fmt::Display for ResourceError {
                     path.display()
                 )
             }
+            Self::ForeignPool {
+                lease_id,
+                expected_pool,
+                actual_pool,
+            } => write!(
+                f,
+                "sandbox token for lease {lease_id} belongs to pool {actual_pool}, not pool {expected_pool}"
+            ),
             Self::StaleOwner {
                 lease_id,
                 expected_owner,

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Integration tests for `ruvek::sandbox::resources` covering concurrent consumers,
-//! stale-owner rejection, allocation vs test failure, isolated interruption, and
+//! stale-owner rejection, allocation vs test failure, isolated interruption, effective
+//! loopback listener handoff to synthetic children, CLI Ctrl+C cancellation, and
 //! CLI/SDK parity using only loopback sockets and synthetic local directories.
 
 #![cfg(feature = "sandbox")]
@@ -17,9 +18,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ruvek::build::process::{CancellationToken, DescendantState, ProcessPolicy};
+use ruvek::build::process::{CancellationToken, DescendantState, ProcessPolicy, TerminationReason};
 use ruvek::sandbox::resources::{
     AllocationRequest, ENV_GENERATION, ENV_ISOLATION, ENV_OWNER, ENV_PORTS, ENV_SCRATCH_DIR,
     ENV_TARGET_DIR, ErrorKind, Generation, IsolationNotice, MAX_PORTS_PER_LEASE, OwnerId,
@@ -29,6 +30,7 @@ use ruvek::sandbox::resources::{
 const FIXTURE_MODE_ENV: &str = "RUVEK_SANDBOX_RES_FIXTURE_MODE";
 const FIXTURE_COORD_ADDR_ENV: &str = "RUVEK_SANDBOX_RES_COORD_ADDR";
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_DEADLINE: Duration = Duration::from_secs(15);
 
 struct SyntheticRoot(PathBuf);
 
@@ -112,6 +114,14 @@ fn run_fixture(mode: &str) -> i32 {
             if read_back != marker {
                 return 19;
             }
+
+            #[cfg(unix)]
+            if let Ok(fd_str) = env::var("RUVEK_SANDBOX_PORT_FD_0")
+                && let Err(code) = exercise_inherited_listener(&fd_str)
+            {
+                return code;
+            }
+
             let _ = writeln!(io::stdout(), "ok:{owner}:{generation}:{ports}");
             0
         }
@@ -190,11 +200,122 @@ fn run_fixture(mode: &str) -> i32 {
     }
 }
 
+#[cfg(unix)]
+fn exercise_inherited_listener(fd_str: &str) -> Result<(), i32> {
+    use std::os::fd::FromRawFd;
+
+    let fd: i32 = fd_str.parse().map_err(|_| 40)?;
+    let expected_port: u16 = env::var("RUVEK_SANDBOX_PORT_0")
+        .map_err(|_| 41)?
+        .parse()
+        .map_err(|_| 42)?;
+
+    // SAFETY: `fd` was inherited from `run_in_pool`'s duplicated bound loopback TcpListener.
+    let listener = unsafe { TcpListener::from_raw_fd(fd) };
+    let local_addr = listener.local_addr().map_err(|_| 43)?;
+    if !local_addr.ip().is_loopback() || local_addr.port() != expected_port {
+        return Err(44);
+    }
+
+    let client_handle = thread::spawn(move || -> io::Result<()> {
+        let mut client = TcpStream::connect(local_addr)?;
+        client.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+        client.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+        client.write_all(b"ping")?;
+        let mut reply = [0_u8; 4];
+        client.read_exact(&mut reply)?;
+        if &reply != b"pong" {
+            return Err(io::Error::other("unexpected loopback reply"));
+        }
+        Ok(())
+    });
+
+    let (mut server, peer) = accept_with_deadline(&listener, ACCEPT_DEADLINE).map_err(|_| 45)?;
+    if !peer.ip().is_loopback() {
+        return Err(46);
+    }
+    server
+        .set_read_timeout(Some(SOCKET_TIMEOUT))
+        .map_err(|_| 47)?;
+    server
+        .set_write_timeout(Some(SOCKET_TIMEOUT))
+        .map_err(|_| 48)?;
+    let mut req = [0_u8; 4];
+    server.read_exact(&mut req).map_err(|_| 49)?;
+    if &req != b"ping" {
+        return Err(50);
+    }
+    server.write_all(b"pong").map_err(|_| 51)?;
+    client_handle.join().map_err(|_| 52)?.map_err(|_| 53)?;
+    Ok(())
+}
+
 fn bind_coordinator() -> TcpListener {
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
     let listener = TcpListener::bind(addr).unwrap();
-    listener.set_nonblocking(false).unwrap();
+    listener.set_nonblocking(true).unwrap();
     listener
+}
+
+fn accept_with_deadline(
+    listener: &TcpListener,
+    deadline: Duration,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    listener.set_nonblocking(true)?;
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, addr)) => {
+                stream.set_nonblocking(false)?;
+                return Ok((stream, addr));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if start.elapsed() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for fixture loopback connection",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn accept_pair(listener: &TcpListener) -> (TcpStream, TcpStream) {
+    let mut child_stream = None;
+    let mut grandchild_stream = None;
+    for _ in 0..2 {
+        let (mut stream, _) = accept_with_deadline(listener, ACCEPT_DEADLINE)
+            .expect("fixture child/grandchild should connect before deadline");
+        stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+        let mut tag = [0_u8; 1];
+        stream.read_exact(&mut tag).unwrap();
+        match tag[0] {
+            b'c' => child_stream = Some(stream),
+            b'g' => grandchild_stream = Some(stream),
+            other => panic!("unexpected tag byte {other}"),
+        }
+    }
+    (child_stream.unwrap(), grandchild_stream.unwrap())
+}
+
+fn assert_stream_closed(stream: &mut TcpStream, label: &str) {
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+    let mut buf = [0_u8; 1];
+    match stream.read(&mut buf) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            ) => {}
+        Err(error) => panic!("{label}: expected EOF/reset after reap, got error: {error}"),
+        Ok(n) => panic!("{label}: expected closed socket after reap, read {n} bytes"),
+    }
 }
 
 #[test]
@@ -210,34 +331,23 @@ fn two_independent_consumers_run_concurrently_without_sharing_resources() {
             let barrier = Arc::clone(&barrier);
             thread::spawn(move || {
                 let owner = OwnerId::new(name).unwrap();
-                let lease = pool
-                    .allocate(AllocationRequest::new(owner).with_ports(2))
-                    .unwrap();
-
-                // Synchronize while both consumers hold active resources simultaneously.
-                barrier.wait();
-
-                let mut cmd = fixture_command("verify-env-ok");
-                ruvek::sandbox::resources::apply_lease_env(&mut cmd, &lease);
-                let outcome = ruvek::build::process::run_supervised(
-                    cmd,
+                let report = run_in_pool(
+                    &pool,
+                    AllocationRequest::new(owner).with_ports(2),
+                    fixture_command("verify-env-ok"),
                     &ProcessPolicy::new(),
                     &CancellationToken::new(),
-                )
-                .unwrap();
-                assert!(outcome.is_success(), "stderr: {:?}", outcome.stderr());
-
-                // Hold until both finishes so neither reuses the other's ports or dirs.
+                );
                 barrier.wait();
-
-                let scratch = lease.scratch_dir().to_path_buf();
-                let target = lease.target_dir().to_path_buf();
-                let ports = lease.ports().to_vec();
-                let receipt = pool
-                    .release_after_supervised(lease.token(), &outcome)
-                    .unwrap();
-                assert!(!receipt.removed_dir().exists());
-                (scratch, target, ports)
+                assert_eq!(report.status(), RunStatus::Passed, "report: {report:?}");
+                assert_eq!(report.termination_reason(), Some(TerminationReason::Exited));
+                assert!(report.released());
+                assert!(!report.scratch_dir().unwrap().exists());
+                (
+                    report.scratch_dir().unwrap().to_path_buf(),
+                    report.target_dir().unwrap().to_path_buf(),
+                    report.ports().to_vec(),
+                )
             })
         })
         .collect();
@@ -253,13 +363,29 @@ fn two_independent_consumers_run_concurrently_without_sharing_resources() {
     assert_ne!(target_a, target_b);
     assert_ne!(scratch_a, target_a);
     assert_ne!(scratch_b, target_b);
+    assert_eq!(ports_a.len(), 2);
+    assert_eq!(ports_b.len(), 2);
 
-    let all_ports: BTreeSet<u16> = ports_a.iter().chain(ports_b.iter()).copied().collect();
+    // Also prove simultaneous active port distinctness while both leases are held.
+    let lease_1 = pool
+        .allocate(AllocationRequest::new(OwnerId::new("hold-1").unwrap()).with_ports(2))
+        .unwrap();
+    let lease_2 = pool
+        .allocate(AllocationRequest::new(OwnerId::new("hold-2").unwrap()).with_ports(2))
+        .unwrap();
+    let all_ports: BTreeSet<u16> = lease_1
+        .ports()
+        .iter()
+        .chain(lease_2.ports().iter())
+        .copied()
+        .collect();
     assert_eq!(
         all_ports.len(),
         4,
-        "concurrent consumers must receive 4 distinct loopback ports"
+        "concurrent leases must hold 4 distinct loopback ports simultaneously"
     );
+    pool.release(lease_1.token()).unwrap();
+    pool.release(lease_2.token()).unwrap();
     assert_eq!(pool.active_count(), 0);
 }
 
@@ -299,10 +425,12 @@ fn stale_owner_cannot_release_another_generation_and_preserves_active_lease() {
     assert_eq!(port_handoff.generation(), Generation::new(2).unwrap());
     let listener = port_handoff.into_listener();
     let _probe = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let _ = listener.accept().unwrap();
+    let _ = accept_with_deadline(&listener, ACCEPT_DEADLINE).unwrap();
 
     let receipt = pool.release(gen2.token()).unwrap();
     assert_eq!(receipt.generation(), Generation::new(2).unwrap());
+    assert!(receipt.released_ports().is_empty());
+    assert_eq!(receipt.handed_off_ports(), &[gen2.ports()[0]]);
     assert!(!gen2.run_dir().exists());
     assert_eq!(pool.active_count(), 0);
 }
@@ -351,6 +479,10 @@ fn distinguishes_allocation_failure_from_test_failure() {
     assert_eq!(
         fail_report.descendant_state(),
         Some(DescendantState::AccountedFor)
+    );
+    assert_eq!(
+        fail_report.termination_reason(),
+        Some(TerminationReason::Exited)
     );
     assert!(fail_report.released());
     assert!(!fail_report.scratch_dir().unwrap().exists());
@@ -402,24 +534,6 @@ fn interrupting_one_run_reaps_descendants_and_preserves_other_consumer() {
         )
     });
 
-    // Wait for both child+grandchild pairs to connect on loopback.
-    let accept_pair = |listener: &TcpListener| -> (TcpStream, TcpStream) {
-        let mut child_stream = None;
-        let mut grandchild_stream = None;
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
-            let mut tag = [0_u8; 1];
-            stream.read_exact(&mut tag).unwrap();
-            match tag[0] {
-                b'c' => child_stream = Some(stream),
-                b'g' => grandchild_stream = Some(stream),
-                other => panic!("unexpected tag byte {other}"),
-            }
-        }
-        (child_stream.unwrap(), grandchild_stream.unwrap())
-    };
-
     let (mut child_a, mut grandchild_a) = accept_pair(&coord_a);
     let (mut child_b, _grandchild_b) = accept_pair(&coord_b);
 
@@ -429,16 +543,19 @@ fn interrupting_one_run_reaps_descendants_and_preserves_other_consumer() {
     assert_eq!(report_a.status(), RunStatus::Interrupted);
     assert_eq!(report_a.exit_code(), 2);
     assert_eq!(
+        report_a.termination_reason(),
+        Some(TerminationReason::Cancelled)
+    );
+    assert_eq!(
         report_a.descendant_state(),
         Some(DescendantState::AccountedFor)
     );
     assert!(report_a.released());
     assert!(!report_a.scratch_dir().unwrap().exists());
 
-    // Confirm run A's child and grandchild sockets closed (processes reaped).
-    let mut eof = [0_u8; 1];
-    assert_eq!(child_a.read(&mut eof).unwrap_or(0), 0);
-    assert_eq!(grandchild_a.read(&mut eof).unwrap_or(0), 0);
+    // Confirm run A's child and grandchild sockets closed cleanly (timeout is a failure).
+    assert_stream_closed(&mut child_a, "child_a");
+    assert_stream_closed(&mut grandchild_a, "grandchild_a");
 
     // Run B must still be alive with its own lease active; now release it cleanly.
     assert_eq!(pool.active_count(), 1);
@@ -476,13 +593,12 @@ fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
     let exe = env::current_exe().unwrap();
     let ruvek_bin = env!("CARGO_BIN_EXE_ruvek");
 
-    // 1. Passing run parity.
-    let mut sdk_cmd = fixture_command("verify-env-ok");
+    // 1. Passing run parity (also exercises inherited loopback listener on Unix).
     let pool = ResourcePool::open(&root.0).unwrap();
     let sdk_pass = run_in_pool(
         &pool,
         AllocationRequest::new(OwnerId::new("parity-pass").unwrap()).with_ports(2),
-        sdk_cmd,
+        fixture_command("verify-env-ok"),
         &ProcessPolicy::new(),
         &CancellationToken::new(),
     );
@@ -524,6 +640,7 @@ fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
         cli_pass_json.contains("\"owner\":\"parity-pass\""),
         "{cli_pass_json}"
     );
+    assert!(cli_pass_json.contains("\"lease_id\":1"), "{cli_pass_json}");
     assert!(
         cli_pass_json.contains("\"generation\":1"),
         "{cli_pass_json}"
@@ -541,6 +658,10 @@ fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
         "{cli_pass_json}"
     );
     assert!(
+        cli_pass_json.contains("\"termination_reason\":\"exited\""),
+        "{cli_pass_json}"
+    );
+    assert!(
         cli_pass_json.contains("\"released\":true"),
         "{cli_pass_json}"
     );
@@ -550,11 +671,10 @@ fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
     );
 
     // 2. Command failure parity (distinguished from allocation failure).
-    sdk_cmd = fixture_command("test-failure");
     let sdk_fail = run_in_pool(
         &pool,
         AllocationRequest::new(OwnerId::new("parity-fail").unwrap()).with_ports(1),
-        sdk_cmd,
+        fixture_command("test-failure"),
         &ProcessPolicy::new(),
         &CancellationToken::new(),
     );
@@ -589,8 +709,13 @@ fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
         "{cli_fail_json}"
     );
     assert!(cli_fail_json.contains("\"exit_code\":1"), "{cli_fail_json}");
+    assert!(cli_fail_json.contains("\"lease_id\":1"), "{cli_fail_json}");
     assert!(
         cli_fail_json.contains("\"child_exit_code\":7"),
+        "{cli_fail_json}"
+    );
+    assert!(
+        cli_fail_json.contains("\"termination_reason\":\"exited\""),
         "{cli_fail_json}"
     );
     assert!(
@@ -637,24 +762,80 @@ fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
     assert_eq!(cli_alloc.status.code(), Some(2));
     let cli_alloc_json = String::from_utf8(cli_alloc.stdout).unwrap();
     assert!(
-        cli_alloc_json.contains("\"status\":\"allocation_failed\""),
+        cli_alloc_json.contains("\"lease_id\":null"),
         "{cli_alloc_json}"
     );
     assert!(
-        cli_alloc_json.contains("\"exit_code\":2"),
-        "{cli_alloc_json}"
-    );
-    assert!(
-        cli_alloc_json.contains("\"child_exit_code\":null"),
-        "{cli_alloc_json}"
-    );
-    assert!(
-        cli_alloc_json.contains("\"released\":false"),
-        "{cli_alloc_json}"
-    );
-    assert!(
-        cli_alloc_json.contains("\"error_kind\":\"invalid_root\""),
+        cli_alloc_json.contains("\"termination_reason\":null"),
         "{cli_alloc_json}"
     );
     assert_eq!(sdk_alloc.to_json(), cli_alloc_json.trim());
+}
+
+#[cfg(all(unix, feature = "check"))]
+#[test]
+fn cli_sigint_cancels_reaps_descendants_and_releases_resources() {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGINT: i32 = 2;
+
+    let root = SyntheticRoot::new("cli-sigint");
+    let coord = bind_coordinator();
+    let coord_addr = coord.local_addr().unwrap().to_string();
+    let exe = env::current_exe().unwrap();
+    let ruvek_bin = env!("CARGO_BIN_EXE_ruvek");
+
+    let child = Command::new(ruvek_bin)
+        .args([
+            "sandbox",
+            "run",
+            "--root",
+            root.0.to_str().unwrap(),
+            "--owner",
+            "cli-sigint",
+            "--ports",
+            "1",
+            "--json",
+            "--",
+            exe.to_str().unwrap(),
+            "--exact",
+            "fixture_entrypoint",
+            "--nocapture",
+        ])
+        .env(FIXTURE_MODE_ENV, "hold-with-grandchild")
+        .env(FIXTURE_COORD_ADDR_ENV, &coord_addr)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let (mut child_stream, mut grandchild_stream) = accept_pair(&coord);
+
+    // Send SIGINT (Ctrl+C) to the `ruvek` CLI process.
+    let pid = i32::try_from(child.id()).unwrap();
+    // SAFETY: `pid` is the live `ruvek` child process spawned above.
+    assert_eq!(unsafe { kill(pid, SIGINT) }, 0);
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(json.contains("\"status\":\"interrupted\""), "{json}");
+    assert!(
+        json.contains("\"termination_reason\":\"cancelled\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"descendant_state\":\"accounted_for\""),
+        "{json}"
+    );
+    assert!(json.contains("\"released\":true"), "{json}");
+
+    // Confirm both child and grandchild were reaped cleanly (no timeout masquerading as EOF).
+    assert_stream_closed(&mut child_stream, "cli_child");
+    assert_stream_closed(&mut grandchild_stream, "cli_grandchild");
+
+    // Confirm the runs directory is completely clean (no leaked run directories).
+    let remaining = fs::read_dir(root.0.join("runs")).unwrap().count();
+    assert_eq!(remaining, 0);
 }

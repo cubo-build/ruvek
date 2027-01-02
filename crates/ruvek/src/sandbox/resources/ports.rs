@@ -47,6 +47,60 @@ impl ReservedPort {
     pub(crate) fn take_listener(&mut self) -> Option<TcpListener> {
         self.listener.take()
     }
+
+    /// Duplicates the bound listener into a new inheritable (non-`FD_CLOEXEC`) descriptor
+    /// so a supervised child process can adopt the live loopback socket directly without
+    /// releasing the parent pool's reservation.
+    #[cfg(unix)]
+    pub(crate) fn dup_inheritable_fd(&self) -> Result<Option<InheritedFd>, ResourceError> {
+        use std::os::fd::AsRawFd;
+
+        unsafe extern "C" {
+            fn dup(fd: i32) -> i32;
+        }
+
+        let Some(listener) = self.listener.as_ref() else {
+            return Ok(None);
+        };
+        // SAFETY: `listener.as_raw_fd()` is a valid open socket descriptor owned by `self`.
+        // POSIX `dup` creates a new descriptor with `FD_CLOEXEC` cleared.
+        let duplicated = unsafe { dup(listener.as_raw_fd()) };
+        if duplicated < 0 {
+            return Err(ResourceError::PortBindFailed {
+                reason: format!(
+                    "failed to duplicate listener fd for port {}: {}",
+                    self.port,
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        Ok(Some(InheritedFd { fd: duplicated }))
+    }
+}
+
+/// RAII guard for a duplicated inheritable listener descriptor passed to a child process.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct InheritedFd {
+    fd: i32,
+}
+
+#[cfg(unix)]
+impl InheritedFd {
+    pub(crate) const fn raw(&self) -> i32 {
+        self.fd
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InheritedFd {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        // SAFETY: `self.fd` was returned by `dup` and is closed exactly once on drop.
+        let _ = unsafe { close(self.fd) };
+    }
 }
 
 /// Owned loopback listener handed off from an active lease to a consumer.

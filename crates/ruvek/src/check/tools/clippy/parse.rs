@@ -6,13 +6,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use super::RuleSelection;
+use super::groups::{normalize_lint_name, referenced_cli_lints};
 use crate::check::CheckErrorKind;
 use crate::check::tools::json::{Json, json_lines};
 use crate::check::tools::runner::ToolOutput;
 use crate::check::tools::workspace::{CargoTarget, TargetIdentity};
 use crate::check::tools::{
-    DiagnosticLevel, NormalizedDiagnostic, ToolId, ToolIssue, normalize_path_with_roots,
+    DiagnosticLevel, NormalizedDiagnostic, ToolId, ToolIssue, is_stderr_warning_continuation,
+    is_stderr_warning_header, normalize_path_with_roots,
 };
+
+pub(super) struct InvocationParseContext<'a> {
+    pub(super) id: &'a str,
+    pub(super) expected_targets: &'a BTreeMap<TargetIdentity, BTreeSet<String>>,
+    pub(super) rules: &'a RuleSelection,
+    pub(super) workspace_roots: &'a [&'a Path],
+    pub(super) root: &'a Path,
+    pub(super) required_targets: &'a BTreeSet<CargoTarget>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct ParsedInvocation {
@@ -25,10 +37,7 @@ pub(super) struct ParsedInvocation {
 
 pub(super) fn parse_invocation(
     output: &ToolOutput,
-    invocation_id: &str,
-    workspace_roots: &[&Path],
-    root: &Path,
-    required_targets: &BTreeSet<CargoTarget>,
+    ctx: &InvocationParseContext<'_>,
 ) -> ParsedInvocation {
     let mut parsed = ParsedInvocation::default();
 
@@ -40,7 +49,7 @@ pub(super) fn parse_invocation(
                 PathBuf::from("."),
                 "`cargo clippy` was terminated by a signal",
             )
-            .with_invocation(invocation_id),
+            .with_invocation(ctx.id),
         );
     }
 
@@ -55,7 +64,7 @@ pub(super) fn parse_invocation(
                         PathBuf::from("."),
                         format!("malformed Clippy JSON stream: {reason}"),
                     )
-                    .with_invocation(invocation_id),
+                    .with_invocation(ctx.id),
                 );
                 return parsed;
             }
@@ -69,25 +78,22 @@ pub(super) fn parse_invocation(
                     PathBuf::from("."),
                     "unexpected record after Cargo `build-finished` message",
                 )
-                .with_invocation(invocation_id),
+                .with_invocation(ctx.id),
             );
             return parsed;
         }
 
         match record.get("reason").and_then(Json::text) {
             Some("compiler-message") => {
-                parse_compiler_message(
-                    &record,
-                    invocation_id,
-                    workspace_roots,
-                    root,
-                    required_targets,
-                    &mut parsed,
-                );
+                parse_compiler_message(&record, ctx, &mut parsed);
             }
-            Some("compiler-artifact") => match TargetIdentity::from_record(&record) {
-                Ok(identity) => {
-                    parsed.checked.insert(identity);
+            Some("compiler-artifact") => match TargetIdentity::artifact_from_record(&record) {
+                Ok((identity, artifact_features)) => {
+                    if let Some(expected_features) = ctx.expected_targets.get(&identity)
+                        && expected_features.is_subset(&artifact_features)
+                    {
+                        parsed.checked.insert(identity);
+                    }
                 }
                 Err(reason) => {
                     parsed.issues.push(
@@ -97,7 +103,7 @@ pub(super) fn parse_invocation(
                             PathBuf::from("."),
                             reason,
                         )
-                        .with_invocation(invocation_id),
+                        .with_invocation(ctx.id),
                     );
                     return parsed;
                 }
@@ -112,7 +118,7 @@ pub(super) fn parse_invocation(
                             PathBuf::from("."),
                             "Cargo `build-finished` message has no boolean `success`",
                         )
-                        .with_invocation(invocation_id),
+                        .with_invocation(ctx.id),
                     );
                     return parsed;
                 }
@@ -126,14 +132,14 @@ pub(super) fn parse_invocation(
                         PathBuf::from("."),
                         "Cargo JSON record has no `reason`",
                     )
-                    .with_invocation(invocation_id),
+                    .with_invocation(ctx.id),
                 );
                 return parsed;
             }
         }
     }
 
-    classify_completion(output, invocation_id, &mut parsed);
+    classify_completion(output, ctx, &mut parsed);
     parsed
 }
 
@@ -154,16 +160,15 @@ fn resolve_optional_target(
                 kinds: identity.kinds,
                 required_features: Vec::new(),
                 available_features: None,
+                manifest_path: None,
+                src_path: None,
             }),
     )
 }
 
 fn parse_compiler_message(
     record: &Json,
-    invocation_id: &str,
-    workspace_roots: &[&Path],
-    root: &Path,
-    required_targets: &BTreeSet<CargoTarget>,
+    ctx: &InvocationParseContext<'_>,
     parsed: &mut ParsedInvocation,
 ) {
     let Some(message) = record.get("message") else {
@@ -174,7 +179,7 @@ fn parse_compiler_message(
                 PathBuf::from("."),
                 "Cargo diagnostic has no `message`",
             )
-            .with_invocation(invocation_id),
+            .with_invocation(ctx.id),
         );
         return;
     };
@@ -186,7 +191,7 @@ fn parse_compiler_message(
                 PathBuf::from("."),
                 "Cargo diagnostic has no `level`",
             )
-            .with_invocation(invocation_id),
+            .with_invocation(ctx.id),
         );
         return;
     };
@@ -199,7 +204,7 @@ fn parse_compiler_message(
                 PathBuf::from("."),
                 "Clippy diagnostic has no message text",
             )
-            .with_invocation(invocation_id),
+            .with_invocation(ctx.id),
         );
         return;
     };
@@ -212,8 +217,8 @@ fn parse_compiler_message(
                 PathBuf::from("."),
                 text.to_owned(),
             )
-            .with_invocation(invocation_id)
-            .with_opt_target(resolve_optional_target(record, required_targets)),
+            .with_invocation(ctx.id)
+            .with_opt_target(resolve_optional_target(record, ctx.required_targets)),
         );
         return;
     }
@@ -226,6 +231,19 @@ fn parse_compiler_message(
 
     let code = message.at(&["code", "code"]).and_then(Json::text);
     let Some(rule) = code.filter(|code| is_clippy_rule(code)) else {
+        if let Some(lint_issue_rule) = detect_unrecognized_lint_issue(code, text, ctx.rules) {
+            parsed.issues.push(
+                ToolIssue::new(
+                    CheckErrorKind::ToolCoverage,
+                    lint_issue_rule,
+                    PathBuf::from("."),
+                    text.to_owned(),
+                )
+                .with_invocation(ctx.id)
+                .with_opt_target(resolve_optional_target(record, ctx.required_targets)),
+            );
+            return;
+        }
         if diagnostic_level == DiagnosticLevel::Error {
             if code.is_none() && is_empty_spans(message) && is_rustc_abort_summary(text) {
                 return;
@@ -240,8 +258,8 @@ fn parse_compiler_message(
                     PathBuf::from("."),
                     text.to_owned(),
                 )
-                .with_invocation(invocation_id)
-                .with_opt_target(resolve_optional_target(record, required_targets)),
+                .with_invocation(ctx.id)
+                .with_opt_target(resolve_optional_target(record, ctx.required_targets)),
             );
         }
         return;
@@ -257,13 +275,14 @@ fn parse_compiler_message(
                     PathBuf::from("."),
                     format!("Clippy diagnostic has missing or invalid target identity: {reason}"),
                 )
-                .with_invocation(invocation_id),
+                .with_invocation(ctx.id),
             );
             return;
         }
     };
 
-    let target = required_targets
+    let target = ctx
+        .required_targets
         .iter()
         .find(|candidate| candidate.identity() == identity)
         .cloned()
@@ -274,6 +293,8 @@ fn parse_compiler_message(
             kinds: identity.kinds.clone(),
             required_features: Vec::new(),
             available_features: None,
+            manifest_path: None,
+            src_path: None,
         });
 
     if diagnostic_level == DiagnosticLevel::Error {
@@ -285,7 +306,7 @@ fn parse_compiler_message(
     }
 
     let (path, line, column, byte_range) =
-        match extract_location(record, message, rule, workspace_roots, root) {
+        match extract_location(record, message, rule, ctx.workspace_roots, ctx.root) {
             Ok(location) => location,
             Err(reason) => {
                 parsed.issues.push(
@@ -295,7 +316,7 @@ fn parse_compiler_message(
                         PathBuf::from("."),
                         reason,
                     )
-                    .with_invocation(invocation_id)
+                    .with_invocation(ctx.id)
                     .with_opt_target(Some(target)),
                 );
                 return;
@@ -304,7 +325,7 @@ fn parse_compiler_message(
 
     parsed.diagnostics.push(NormalizedDiagnostic {
         tool: ToolId::Clippy,
-        invocation_id: invocation_id.to_owned(),
+        invocation_id: ctx.id.to_owned(),
         target: Some(target),
         rule: rule.to_owned(),
         level: diagnostic_level,
@@ -314,6 +335,56 @@ fn parse_compiler_message(
         byte_range,
         message: text.to_owned(),
     });
+}
+
+fn detect_unrecognized_lint_issue(
+    code: Option<&str>,
+    text: &str,
+    rules: &RuleSelection,
+) -> Option<String> {
+    let code = code?;
+    if !matches!(code, "unknown_lints" | "renamed_and_removed_lints") {
+        return None;
+    }
+    let extracted = extract_first_backticked(text).map(normalize_lint_name);
+    let cli_lints = referenced_cli_lints(&rules.extra_args);
+    let is_requested_or_configured = |lint: &str| {
+        rules
+            .required_rules
+            .iter()
+            .any(|req| normalize_lint_name(&req.id) == lint)
+            || rules
+                .active_rules
+                .keys()
+                .any(|key| normalize_lint_name(key) == lint)
+            || cli_lints.iter().any(|cli| cli == lint)
+    };
+
+    match code {
+        "unknown_lints" => match extracted {
+            Some(lint) if lint.starts_with("clippy::") || is_requested_or_configured(&lint) => {
+                Some(lint)
+            }
+            None => Some("unknown_lints".to_owned()),
+            _ => None,
+        },
+        "renamed_and_removed_lints" => match extracted {
+            Some(lint)
+                if is_requested_or_configured(&lint)
+                    || (lint.starts_with("clippy::") && text.contains("has been removed")) =>
+            {
+                Some(lint)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_first_backticked(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once('`')?;
+    let (token, _) = rest.split_once('`')?;
+    (!token.is_empty()).then_some(token)
 }
 
 fn is_empty_spans(message: &Json) -> bool {
@@ -333,7 +404,11 @@ fn is_rustc_abort_summary(text: &str) -> bool {
     matches!(kind, "error" | "errors") && count_str.parse::<usize>().is_ok_and(|n| n > 0)
 }
 
-fn classify_completion(output: &ToolOutput, invocation_id: &str, parsed: &mut ParsedInvocation) {
+fn classify_completion(
+    output: &ToolOutput,
+    ctx: &InvocationParseContext<'_>,
+    parsed: &mut ParsedInvocation,
+) {
     if !parsed.issues.is_empty() {
         if parsed.finished.is_none() && output.status.is_some() {
             parsed.issues.push(
@@ -343,7 +418,7 @@ fn classify_completion(output: &ToolOutput, invocation_id: &str, parsed: &mut Pa
                     PathBuf::from("."),
                     "Clippy report ended before Cargo emitted `build-finished`",
                 )
-                .with_invocation(invocation_id),
+                .with_invocation(ctx.id),
             );
         }
         return;
@@ -359,9 +434,11 @@ fn classify_completion(output: &ToolOutput, invocation_id: &str, parsed: &mut Pa
     }
 
     if parsed.finished == Some(false) && stopped_by_denied_lints(output, parsed) {
-        parsed
-            .checked
-            .extend(parsed.denied_errors_by_target.keys().cloned());
+        for identity in parsed.denied_errors_by_target.keys() {
+            if ctx.expected_targets.contains_key(identity) {
+                parsed.checked.insert(identity.clone());
+            }
+        }
         return;
     }
 
@@ -373,7 +450,7 @@ fn classify_completion(output: &ToolOutput, invocation_id: &str, parsed: &mut Pa
                 PathBuf::from("."),
                 "Clippy report ended before Cargo emitted `build-finished`",
             )
-            .with_invocation(invocation_id),
+            .with_invocation(ctx.id),
         );
         return;
     }
@@ -392,7 +469,7 @@ fn classify_completion(output: &ToolOutput, invocation_id: &str, parsed: &mut Pa
             PathBuf::from("."),
             detail,
         )
-        .with_invocation(invocation_id),
+        .with_invocation(ctx.id),
     );
 }
 
@@ -407,28 +484,37 @@ fn stopped_by_denied_lints(output: &ToolOutput, parsed: &ParsedInvocation) -> bo
     }
 }
 
-fn is_error_line(line: &str) -> bool {
-    line.starts_with("error:") || line.starts_with("error[")
-}
-
 fn reconcile_stderr_summaries(
     stderr: &str,
     parsed: &ParsedInvocation,
     allow_empty_summaries: bool,
 ) -> bool {
     let mut summary_count = 0usize;
+    let mut saw_keep_going_trailer = false;
     let mut seen_unit_summaries: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut counts_by_target: BTreeMap<TargetIdentity, usize> = BTreeMap::new();
+    let mut in_warning_block = false;
 
-    for line in stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| is_error_line(line))
-    {
-        if line == "error: Failed to build all targets" {
+    for raw_line in stderr.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            in_warning_block = false;
             continue;
         }
-        let Some(summary) = parse_compile_summary(line) else {
+        if is_stderr_warning_header(trimmed) {
+            in_warning_block = true;
+            continue;
+        }
+        if in_warning_block && is_stderr_warning_continuation(raw_line, trimmed) {
+            continue;
+        }
+        in_warning_block = false;
+
+        if trimmed == "error: Failed to build all targets" {
+            saw_keep_going_trailer = true;
+            continue;
+        }
+        let Some(summary) = parse_compile_summary(trimmed) else {
             return false;
         };
         if !seen_unit_summaries.insert((summary.package, summary.target_desc)) {
@@ -446,7 +532,7 @@ fn reconcile_stderr_summaries(
     }
 
     if summary_count == 0 {
-        return allow_empty_summaries;
+        return allow_empty_summaries && !saw_keep_going_trailer;
     }
 
     parsed

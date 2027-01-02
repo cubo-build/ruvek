@@ -4,6 +4,7 @@
 //! Stable `cargo clippy --message-format=json` orchestration, target coverage reconciliation,
 //! and required blocking rule verification.
 
+mod groups;
 mod invocations;
 mod parse;
 
@@ -11,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use groups::{EffectiveRuleState, resolve_effective_rule_state};
 use invocations::build_invocations;
-use parse::{DedupKey, parse_invocation};
+use parse::{DedupKey, InvocationParseContext, parse_invocation};
 
 use super::runner::{CommandRunner, probe_cargo_subcommand};
 use super::workspace::{CargoTarget, TargetIdentity, TargetRequest, WorkspaceMetadata};
@@ -131,7 +133,7 @@ pub(crate) fn run_clippy_probed(
 
     let invocations = build_invocations(root, &required_targets, request, rules);
     let workspace_roots = [workspace.root.as_path(), workspace.raw_root.as_path()];
-    let mut checked_identities: BTreeSet<TargetIdentity> = BTreeSet::new();
+    let mut checked_slots: BTreeSet<SlotKey> = BTreeSet::new();
     let mut seen_per_target: BTreeSet<DedupKey> = BTreeSet::new();
     let mut expected_slots: Vec<(String, CargoTarget)> = Vec::new();
     let mut target_invocation: BTreeMap<TargetIdentity, String> = BTreeMap::new();
@@ -142,7 +144,7 @@ pub(crate) fn run_clippy_probed(
         result.invocations.push(invocation.id.clone());
         for target in &required_targets {
             let identity = target.identity();
-            if invocation.expected_targets.contains(&identity) {
+            if invocation.expected_targets.contains_key(&identity) {
                 expected_slots.push((invocation.id.clone(), target.clone()));
                 target_invocation
                     .entry(identity)
@@ -173,38 +175,47 @@ pub(crate) fn run_clippy_probed(
             }
         };
 
-        let mut parsed = parse_invocation(
-            &output,
-            &invocation.id,
-            &workspace_roots,
+        let parse_ctx = InvocationParseContext {
+            id: &invocation.id,
+            expected_targets: &invocation.expected_targets,
+            rules,
+            workspace_roots: &workspace_roots,
             root,
-            &required_targets,
-        );
+            required_targets: &required_targets,
+        };
+        let mut parsed = parse_invocation(&output, &parse_ctx);
 
-        // Only credit targets that this invocation was explicitly responsible for checking.
-        // A library built as a dependency of an example does not prove an empty `--lib` run.
-        for expected in &invocation.expected_targets {
-            if parsed.checked.contains(expected) {
-                checked_identities.insert(expected.clone());
+        // Only credit `(invocation, target)` slots whose expected target and feature set
+        // reconciled within this exact invocation.
+        for expected_identity in invocation.expected_targets.keys() {
+            if parsed.checked.contains(expected_identity) {
+                checked_slots.insert((invocation.id.clone(), expected_identity.clone()));
             }
         }
 
         for diagnostic in parsed.diagnostics {
+            let in_expected_scope = diagnostic
+                .target
+                .as_ref()
+                .is_some_and(|target| invocation.expected_targets.contains_key(&target.identity()));
+
             if diagnostic.level == DiagnosticLevel::Warning {
+                if !in_expected_scope {
+                    // Out-of-scope dependency warnings neither invalidate requested `Deny`
+                    // coverage nor pollute requested target diagnostics.
+                    continue;
+                }
                 warning_observations
                     .entry(diagnostic.rule.clone())
                     .or_insert_with(|| (invocation.id.clone(), diagnostic.target.clone()));
             }
-            if let Some(target) = &diagnostic.target {
-                let identity = target.identity();
-                if invocation.expected_targets.contains(&identity) {
-                    observed_by_slot
-                        .entry((invocation.id.clone(), identity))
-                        .or_default()
-                        .entry(diagnostic.rule.clone())
-                        .or_default()
-                        .insert(diagnostic.level);
-                }
+            if in_expected_scope && let Some(target) = &diagnostic.target {
+                observed_by_slot
+                    .entry((invocation.id.clone(), target.identity()))
+                    .or_default()
+                    .entry(diagnostic.rule.clone())
+                    .or_default()
+                    .insert(diagnostic.level);
             }
             let key = DedupKey::from_diagnostic(&diagnostic);
             if seen_per_target.insert(key) {
@@ -220,7 +231,16 @@ pub(crate) fn run_clippy_probed(
     let mut checked = BTreeSet::new();
     let mut missing = BTreeSet::new();
     for target in &required_targets {
-        if checked_identities.contains(&target.identity()) {
+        let identity = target.identity();
+        let mut had_slot = false;
+        let all_slots_checked = expected_slots
+            .iter()
+            .filter(|(_, candidate)| candidate.identity() == identity)
+            .all(|(inv_id, _)| {
+                had_slot = true;
+                checked_slots.contains(&(inv_id.clone(), identity.clone()))
+            });
+        if had_slot && all_slots_checked {
             checked.insert(target.clone());
         } else {
             missing.insert(target.clone());
@@ -296,7 +316,7 @@ pub(crate) fn run_clippy_probed(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CliLintLevel {
+pub(super) enum CliLintLevel {
     Allow,
     Warn,
     Deny,
@@ -320,11 +340,20 @@ fn verify_required_rules(
 
     for required in &rules.required_rules {
         let configured = rules.active_rules.get(&required.id).copied();
-        let cli_override = effective_cli_override(&required.id, &rules.extra_args);
+        let state = resolve_effective_rule_state(&required.id, configured, &rules.extra_args);
         let warning_obs = warning_observations.get(&required.id);
 
         match required.level {
             RuleLevel::Deny => {
+                let unverified_slot = expected_slots.iter().find(|(inv_id, target)| {
+                    !observed_by_slot
+                        .get(&(inv_id.clone(), target.identity()))
+                        .and_then(|by_rule| by_rule.get(&required.id))
+                        .is_some_and(|levels| levels.contains(&DiagnosticLevel::Error))
+                });
+                let all_slots_observed_error =
+                    !expected_slots.is_empty() && unverified_slot.is_none();
+
                 if matches!(cap_lints, Some(CliLintLevel::Allow | CliLintLevel::Warn)) {
                     issues.push(
                         ToolIssue::new(
@@ -333,20 +362,6 @@ fn verify_required_rules(
                             PathBuf::from("."),
                             format!(
                                 "required blocking rule `{}` was capped below deny by `--cap-lints`",
-                                required.id
-                            ),
-                        )
-                        .with_opt_invocation(default_inv.clone()),
-                    );
-                    incomplete = true;
-                } else if matches!(cli_override, Some(CliLintLevel::Allow | CliLintLevel::Warn)) {
-                    issues.push(
-                        ToolIssue::new(
-                            CheckErrorKind::ToolCoverage,
-                            required.id.clone(),
-                            PathBuf::from("."),
-                            format!(
-                                "required blocking rule `{}` was neutralized or weakened by CLI arguments",
                                 required.id
                             ),
                         )
@@ -368,63 +383,86 @@ fn verify_required_rules(
                         .with_opt_target(target.clone()),
                     );
                     incomplete = true;
-                } else if let Some(actual) = configured {
-                    if actual < RuleLevel::Deny
-                        && !matches!(
-                            cli_override,
-                            Some(CliLintLevel::Deny | CliLintLevel::Forbid)
-                        )
-                    {
-                        issues.push(
-                            ToolIssue::new(
-                                CheckErrorKind::ToolCoverage,
-                                required.id.clone(),
-                                PathBuf::from("."),
-                                format!(
-                                    "required blocking rule `{}` is configured below deny",
-                                    required.id
-                                ),
-                            )
-                            .with_opt_invocation(default_inv.clone()),
-                        );
-                        incomplete = true;
-                    }
-                } else if !matches!(
-                    cli_override,
-                    Some(CliLintLevel::Deny | CliLintLevel::Forbid)
-                ) {
-                    let unverified_slot = expected_slots.iter().find(|(inv_id, target)| {
-                        !observed_by_slot
-                            .get(&(inv_id.clone(), target.identity()))
-                            .and_then(|by_rule| by_rule.get(&required.id))
-                            .is_some_and(|levels| levels.contains(&DiagnosticLevel::Error))
-                    });
-                    if expected_slots.is_empty() || unverified_slot.is_some() {
-                        let (inv, tgt) = match unverified_slot {
-                            Some((inv_id, target)) => (Some(inv_id.clone()), Some(target.clone())),
-                            None => (default_inv.clone(), None),
-                        };
-                        issues.push(
-                            ToolIssue::new(
-                                CheckErrorKind::ToolCoverage,
-                                required.id.clone(),
-                                PathBuf::from("."),
-                                format!(
-                                    "required blocking rule `{}` was not verified as enabled at deny level",
-                                    required.id
-                                ),
-                            )
-                            .with_opt_invocation(inv)
-                            .with_opt_target(tgt),
-                        );
-                        incomplete = true;
+                } else if all_slots_observed_error {
+                    // Every expected target emitted this rule at `Error` level without warnings.
+                } else {
+                    match state {
+                        EffectiveRuleState::Known {
+                            level: CliLintLevel::Deny | CliLintLevel::Forbid,
+                            ..
+                        } => {}
+                        EffectiveRuleState::Known {
+                            level: CliLintLevel::Allow | CliLintLevel::Warn,
+                            weakened_by_cli: true,
+                        }
+                        | EffectiveRuleState::AmbiguousWeakened => {
+                            issues.push(
+                                ToolIssue::new(
+                                    CheckErrorKind::ToolCoverage,
+                                    required.id.clone(),
+                                    PathBuf::from("."),
+                                    format!(
+                                        "required blocking rule `{}` was neutralized or weakened by CLI arguments",
+                                        required.id
+                                    ),
+                                )
+                                .with_opt_invocation(default_inv.clone()),
+                            );
+                            incomplete = true;
+                        }
+                        EffectiveRuleState::Known {
+                            level: CliLintLevel::Allow | CliLintLevel::Warn,
+                            weakened_by_cli: false,
+                        } => {
+                            issues.push(
+                                ToolIssue::new(
+                                    CheckErrorKind::ToolCoverage,
+                                    required.id.clone(),
+                                    PathBuf::from("."),
+                                    format!(
+                                        "required blocking rule `{}` is configured below deny",
+                                        required.id
+                                    ),
+                                )
+                                .with_opt_invocation(default_inv.clone()),
+                            );
+                            incomplete = true;
+                        }
+                        EffectiveRuleState::Unset => {
+                            let (inv, tgt) = match unverified_slot {
+                                Some((inv_id, target)) => {
+                                    (Some(inv_id.clone()), Some(target.clone()))
+                                }
+                                None => (default_inv.clone(), None),
+                            };
+                            issues.push(
+                                ToolIssue::new(
+                                    CheckErrorKind::ToolCoverage,
+                                    required.id.clone(),
+                                    PathBuf::from("."),
+                                    format!(
+                                        "required blocking rule `{}` was not verified as enabled at deny level",
+                                        required.id
+                                    ),
+                                )
+                                .with_opt_invocation(inv)
+                                .with_opt_target(tgt),
+                            );
+                            incomplete = true;
+                        }
                     }
                 }
             }
             RuleLevel::Warn => {
-                if matches!(cap_lints, Some(CliLintLevel::Allow))
-                    || matches!(cli_override, Some(CliLintLevel::Allow))
-                {
+                let unverified_slot = expected_slots.iter().find(|(inv_id, target)| {
+                    !observed_by_slot
+                        .get(&(inv_id.clone(), target.identity()))
+                        .and_then(|by_rule| by_rule.get(&required.id))
+                        .is_some_and(|levels| !levels.is_empty())
+                });
+                let all_slots_observed = !expected_slots.is_empty() && unverified_slot.is_none();
+
+                if matches!(cap_lints, Some(CliLintLevel::Allow)) {
                     issues.push(
                         ToolIssue::new(
                             CheckErrorKind::ToolCoverage,
@@ -438,32 +476,55 @@ fn verify_required_rules(
                         .with_opt_invocation(default_inv.clone()),
                     );
                     incomplete = true;
-                } else if configured.is_none() && cli_override.is_none() {
-                    let unverified_slot = expected_slots.iter().find(|(inv_id, target)| {
-                        !observed_by_slot
-                            .get(&(inv_id.clone(), target.identity()))
-                            .and_then(|by_rule| by_rule.get(&required.id))
-                            .is_some_and(|levels| !levels.is_empty())
-                    });
-                    if expected_slots.is_empty() || unverified_slot.is_some() {
-                        let (inv, tgt) = match unverified_slot {
-                            Some((inv_id, target)) => (Some(inv_id.clone()), Some(target.clone())),
-                            None => (default_inv.clone(), None),
-                        };
-                        issues.push(
-                            ToolIssue::new(
-                                CheckErrorKind::ToolCoverage,
-                                required.id.clone(),
-                                PathBuf::from("."),
-                                format!(
-                                    "required rule `{}` was not verified as enabled",
-                                    required.id
-                                ),
-                            )
-                            .with_opt_invocation(inv)
-                            .with_opt_target(tgt),
-                        );
-                        incomplete = true;
+                } else if all_slots_observed {
+                    // Every expected target emitted this rule.
+                } else {
+                    match state {
+                        EffectiveRuleState::Known {
+                            level: CliLintLevel::Warn | CliLintLevel::Deny | CliLintLevel::Forbid,
+                            ..
+                        } => {}
+                        EffectiveRuleState::Known {
+                            level: CliLintLevel::Allow,
+                            ..
+                        }
+                        | EffectiveRuleState::AmbiguousWeakened => {
+                            issues.push(
+                                ToolIssue::new(
+                                    CheckErrorKind::ToolCoverage,
+                                    required.id.clone(),
+                                    PathBuf::from("."),
+                                    format!(
+                                        "required rule `{}` was neutralized by CLI arguments",
+                                        required.id
+                                    ),
+                                )
+                                .with_opt_invocation(default_inv.clone()),
+                            );
+                            incomplete = true;
+                        }
+                        EffectiveRuleState::Unset => {
+                            let (inv, tgt) = match unverified_slot {
+                                Some((inv_id, target)) => {
+                                    (Some(inv_id.clone()), Some(target.clone()))
+                                }
+                                None => (default_inv.clone(), None),
+                            };
+                            issues.push(
+                                ToolIssue::new(
+                                    CheckErrorKind::ToolCoverage,
+                                    required.id.clone(),
+                                    PathBuf::from("."),
+                                    format!(
+                                        "required rule `{}` was not verified as enabled",
+                                        required.id
+                                    ),
+                                )
+                                .with_opt_invocation(inv)
+                                .with_opt_target(tgt),
+                            );
+                            incomplete = true;
+                        }
                     }
                 }
             }
@@ -499,104 +560,4 @@ fn parse_lint_level_name(name: &str) -> Option<CliLintLevel> {
         "forbid" => Some(CliLintLevel::Forbid),
         _ => None,
     }
-}
-
-fn effective_cli_override(rule_id: &str, extra_args: &[String]) -> Option<CliLintLevel> {
-    let normalized_rule = normalize_lint_name(rule_id);
-    let mut effective = None;
-    let mut forbid_locked = false;
-    let mut index = 0;
-
-    while index < extra_args.len() {
-        let arg = extra_args[index].as_str();
-        let parsed = match arg {
-            "-A" | "--allow" => {
-                index += 1;
-                extra_args
-                    .get(index)
-                    .map(|val| (CliLintLevel::Allow, val.as_str()))
-            }
-            "-W" | "--warn" => {
-                index += 1;
-                extra_args
-                    .get(index)
-                    .map(|val| (CliLintLevel::Warn, val.as_str()))
-            }
-            "-D" | "--deny" => {
-                index += 1;
-                extra_args
-                    .get(index)
-                    .map(|val| (CliLintLevel::Deny, val.as_str()))
-            }
-            "-F" | "--forbid" => {
-                index += 1;
-                extra_args
-                    .get(index)
-                    .map(|val| (CliLintLevel::Forbid, val.as_str()))
-            }
-            _ => arg
-                .strip_prefix("-A")
-                .or_else(|| arg.strip_prefix("--allow="))
-                .map(|val| (CliLintLevel::Allow, val))
-                .or_else(|| {
-                    arg.strip_prefix("-W")
-                        .or_else(|| arg.strip_prefix("--warn="))
-                        .map(|val| (CliLintLevel::Warn, val))
-                })
-                .or_else(|| {
-                    arg.strip_prefix("-D")
-                        .or_else(|| arg.strip_prefix("--deny="))
-                        .map(|val| (CliLintLevel::Deny, val))
-                })
-                .or_else(|| {
-                    arg.strip_prefix("-F")
-                        .or_else(|| arg.strip_prefix("--forbid="))
-                        .map(|val| (CliLintLevel::Forbid, val))
-                }),
-        };
-
-        if let Some((level, target)) = parsed
-            && cli_flag_applies_to_rule(level, target, &normalized_rule)
-        {
-            if level == CliLintLevel::Forbid {
-                forbid_locked = true;
-                effective = Some(CliLintLevel::Forbid);
-            } else if !forbid_locked {
-                effective = Some(level);
-            }
-        }
-        index += 1;
-    }
-    effective
-}
-
-fn normalize_lint_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase().replace('-', "_")
-}
-
-fn cli_flag_applies_to_rule(level: CliLintLevel, flag_target: &str, normalized_rule: &str) -> bool {
-    let target = normalize_lint_name(flag_target);
-    if target == normalized_rule {
-        return true;
-    }
-    if matches!(level, CliLintLevel::Allow | CliLintLevel::Warn)
-        && normalized_rule.starts_with("clippy::")
-    {
-        return matches!(
-            target.as_str(),
-            "warnings"
-                | "clippy"
-                | "clippy::all"
-                | "clippy::complexity"
-                | "clippy::correctness"
-                | "clippy::suspicious"
-                | "clippy::style"
-                | "clippy::perf"
-                | "clippy::pedantic"
-                | "clippy::restriction"
-                | "clippy::nursery"
-                | "clippy::cargo"
-        );
-    }
-    false
 }

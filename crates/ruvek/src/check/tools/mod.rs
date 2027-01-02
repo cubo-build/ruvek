@@ -512,6 +512,46 @@ fn strip_windows_verbatim(text: &str) -> Cow<'_, str> {
     }
 }
 
+pub(crate) fn is_stderr_warning_header(trimmed: &str) -> bool {
+    trimmed.starts_with("Warning:")
+        || trimmed.starts_with("warning:")
+        || trimmed.starts_with("warning[")
+}
+
+pub(crate) fn is_stderr_warning_continuation(raw_line: &str, trimmed: &str) -> bool {
+    if is_explicit_stderr_error(trimmed) {
+        return false;
+    }
+    raw_line.starts_with(' ')
+        || raw_line.starts_with('\t')
+        || trimmed == "..."
+        || trimmed.starts_with("-->")
+        || trimmed.starts_with(":::")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('=')
+        || trimmed.starts_with("note:")
+        || trimmed.starts_with("help:")
+        || is_numbered_gutter_line(trimmed)
+}
+
+fn is_explicit_stderr_error(trimmed: &str) -> bool {
+    trimmed.starts_with("error:")
+        || trimmed.starts_with("error[")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("Error ")
+        || trimmed.starts_with("fatal:")
+        || trimmed.starts_with("panicked at")
+        || (trimmed.starts_with("thread '") && trimmed.contains("panicked"))
+}
+
+fn is_numbered_gutter_line(trimmed: &str) -> bool {
+    let Some((left, _)) = trimmed.split_once('|') else {
+        return false;
+    };
+    let digits = left.trim_end_matches(' ');
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod clippy_tests;
 #[cfg(test)]

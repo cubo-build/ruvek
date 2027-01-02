@@ -123,7 +123,11 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
         .unwrap();
     assert_eq!(
         String::from_utf8(disabled_summary).unwrap(),
-        "passed [check-tools] — all Cargo quality tools disabled (0 targets checked)\n"
+        concat!(
+            "passed [check-tools] — all Cargo quality tools disabled (0 targets checked)\n",
+            "  tool rustfmt: disabled (invocations: 0, targets: 0/0 checked, 0 missing)\n",
+            "  tool clippy: disabled (invocations: 0, targets: 0/0 checked, 0 missing)\n",
+        )
     );
 
     // 2. Clean control: library + feature-gated example both covered and repeatable without Cargo.lock.
@@ -196,8 +200,27 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
         "{fmt_json}"
     );
 
+    // 3b. Requesting only `alpha` via `target_names` does not run `--all` or report `beta`'s diff.
+    let fmt_alpha_only = ToolsConfig {
+        format: FormatConfig { enabled: true },
+        clippy: ClippyConfig { enabled: false },
+        targets: TargetRequest {
+            target_names: BTreeSet::from(["alpha".to_owned()]),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+    let fmt_alpha_clean = check_tools(ws.path(), &fmt_alpha_only);
+    assert_eq!(
+        fmt_alpha_clean.outcome(),
+        CheckOutcome::Passed,
+        "{fmt_alpha_clean:?}"
+    );
+    assert_eq!(fmt_alpha_clean.exit_code(), 0);
+
     // 4. Real rustfmt simultaneous diff + syntax error -> Incomplete (exit 2) preserving diff.
-    ws.write("crates/alpha/src/lib.rs", "pub fn broken(\n");
+    ws.write("crates/alpha/src/lib.rs", "pub fn value()->usize{42}\n");
+    ws.write("crates/beta/src/lib.rs", "pub fn broken(\n");
     let fmt_incomplete = check_tools(ws.path(), &fmt_only);
     assert_eq!(
         fmt_incomplete.outcome(),
@@ -212,6 +235,11 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
         .unwrap();
     assert_eq!(fmt_summary.status, ToolStatus::Incomplete);
     assert!(fmt_summary.coverage.checked.is_empty());
+    assert!(fmt_incomplete.report().diagnostics().iter().any(|item| {
+        item.is_violation()
+            && item.rule() == "rustfmt::format"
+            && item.location().path() == Path::new("crates/alpha/src/lib.rs")
+    }));
     assert!(
         fmt_incomplete
             .report()
@@ -248,4 +276,22 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
             && item.tool() == Some("clippy")
             && item.target() == Some("alpha:alpha (lib)")
     }));
+
+    // 6. Restore the disposable lockfile-less workspace and repeat the clean control after failures.
+    seed_lockfileless_workspace(&ws);
+    let _ = fs::remove_file(ws.path().join("Cargo.lock"));
+    assert!(!ws.path().join("Cargo.lock").exists());
+    let post_failure = check_tools(ws.path(), &control_cfg);
+    assert_eq!(
+        post_failure.outcome(),
+        CheckOutcome::Passed,
+        "{post_failure:?}"
+    );
+    assert_eq!(post_failure.exit_code(), 0);
+    let mut post_failure_json = Vec::new();
+    post_failure
+        .report()
+        .write_json(&mut post_failure_json)
+        .unwrap();
+    assert_eq!(first_json, post_failure_json);
 }

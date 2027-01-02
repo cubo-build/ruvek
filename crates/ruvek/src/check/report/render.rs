@@ -169,6 +169,19 @@ impl CheckReport {
                 write!(errors, ":{line}:{column}")?;
             }
             writeln!(errors, " — {}", item.message())?;
+            if item.tool().is_some() || item.target().is_some() || item.invocation().is_some() {
+                let mut provenance = Vec::new();
+                if let Some(tool) = item.tool() {
+                    provenance.push(format!("tool: {tool}"));
+                }
+                if let Some(target) = item.target() {
+                    provenance.push(format!("target: {target}"));
+                }
+                if let Some(invocation) = item.invocation() {
+                    provenance.push(format!("invocation: {invocation}"));
+                }
+                writeln!(errors, "  {}", provenance.join(", "))?;
+            }
             writeln!(errors, "  action: {}", item.action())?;
         }
         if self.outcome() == CheckOutcome::Passed {
@@ -189,6 +202,7 @@ impl CheckReport {
                         checked.len()
                     )?;
                 }
+                write_summary_tool_coverage(out, tools)?;
             } else {
                 writeln!(
                     out,
@@ -196,9 +210,34 @@ impl CheckReport {
                     self.coverage().examined()
                 )?;
             }
+        } else if let Some(tools) = self.tool_evidence() {
+            write_summary_tool_coverage(errors, tools)?;
         }
         Ok(())
     }
+}
+
+fn write_summary_tool_coverage(out: &mut dyn Write, tools: &[ToolEvidenceEntry]) -> io::Result<()> {
+    for entry in tools {
+        write!(
+            out,
+            "  tool {}: {} (invocations: {}, targets: {}/{} checked, {} missing)",
+            entry.name,
+            entry.status,
+            entry.invocations.len(),
+            entry.checked_targets.len(),
+            entry.required_targets.len(),
+            entry.missing_targets.len(),
+        )?;
+        if !entry.checked_targets.is_empty() {
+            write!(out, " — checked: {}", entry.checked_targets.join(", "))?;
+        }
+        if !entry.missing_targets.is_empty() {
+            write!(out, " — missing: {}", entry.missing_targets.join(", "))?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn status(item: &CheckDiagnostic) -> &'static str {

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use super::json::Json;
 use super::runner::fake::FakeCommandRunner;
 use super::{
     ClippyConfig, DiagnosticLevel, FormatConfig, RequiredRule, RuleLevel, RuleSelection,
@@ -30,8 +31,9 @@ const LIB_AND_EXAMPLE_METADATA: &str = r#"{
   ]
 }"#;
 
-const LIB_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"}}"#;
-const EXAMPLE_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"}}"#;
+const LIB_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"features":[]}"#;
+const LIB_EXTRA_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"features":["extra"]}"#;
+const EXAMPLE_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"},"features":["extra"]}"#;
 const BUILD_OK: &str = r#"{"reason":"build-finished","success":true}"#;
 const BUILD_FAIL: &str = r#"{"reason":"build-finished","success":false}"#;
 
@@ -75,7 +77,11 @@ fn disabled_tools_never_start() {
         .unwrap();
     assert_eq!(
         String::from_utf8(summary_out).unwrap(),
-        "passed [check-tools] — all Cargo quality tools disabled (0 targets checked)\n"
+        concat!(
+            "passed [check-tools] — all Cargo quality tools disabled (0 targets checked)\n",
+            "  tool rustfmt: disabled (invocations: 0, targets: 0/0 checked, 0 missing)\n",
+            "  tool clippy: disabled (invocations: 0, targets: 0/0 checked, 0 missing)\n",
+        )
     );
     assert!(summary_err.is_empty());
 
@@ -108,7 +114,7 @@ fn control_clean_library_and_feature_gated_example_both_appear_when_requested() 
         .respond(
             "cargo clippy --message-format=json --package demo --lib",
             0,
-            &format!("{LIB_ARTIFACT}\n{BUILD_OK}\n"),
+            &format!("{LIB_EXTRA_ARTIFACT}\n{BUILD_OK}\n"),
         )
         .respond(
             "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
@@ -155,7 +161,11 @@ fn control_clean_library_and_feature_gated_example_both_appear_when_requested() 
         .unwrap();
     assert_eq!(
         String::from_utf8(summary_out).unwrap(),
-        "passed [check-tools] — checked 2 required target(s)\n"
+        concat!(
+            "passed [check-tools] — checked 2 required target(s)\n",
+            "  tool rustfmt: passed (invocations: 1, targets: 2/2 checked, 0 missing) — checked: demo:demo (lib), demo:feature_demo (example)\n",
+            "  tool clippy: passed (invocations: 2, targets: 2/2 checked, 0 missing) — checked: demo:demo (lib), demo:feature_demo (example)\n",
+        )
     );
     assert!(summary_err.is_empty());
 
@@ -795,7 +805,7 @@ fn nonexistent_requested_target_or_package_cannot_pass_with_valid_lib() {
         .respond(
             "cargo clippy --message-format=json --package demo --lib",
             0,
-            &format!("{LIB_ARTIFACT}\n{BUILD_OK}\n"),
+            &format!("{LIB_EXTRA_ARTIFACT}\n{BUILD_OK}\n"),
         );
 
     let config = ToolsConfig {
@@ -833,7 +843,7 @@ fn library_dependency_artifact_does_not_prove_empty_lib_invocation() {
         .respond(
             "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
             0,
-            &format!("{LIB_ARTIFACT}\n{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+            &format!("{LIB_EXTRA_ARTIFACT}\n{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
         );
 
     let config = ToolsConfig {
@@ -864,16 +874,24 @@ fn library_dependency_artifact_does_not_prove_empty_lib_invocation() {
 #[test]
 fn cli_allow_or_cap_lints_cannot_neutralize_required_deny_rule() {
     let clean_stream = format!("{LIB_ARTIFACT}\n{BUILD_OK}\n");
-    for (extra_args, expected_reason) in [
+    for (rule_id, extra_args, expected_reason) in [
         (
+            "clippy::cognitive_complexity",
             vec!["-A".to_owned(), "clippy::cognitive_complexity".to_owned()],
             "neutralized or weakened by CLI arguments",
         ),
         (
+            "clippy::cognitive_complexity",
+            vec!["-Aclippy::nursery".to_owned()],
+            "neutralized or weakened by CLI arguments",
+        ),
+        (
+            "clippy::needless_return",
             vec!["-Aclippy::all".to_owned()],
             "neutralized or weakened by CLI arguments",
         ),
         (
+            "clippy::cognitive_complexity",
             vec!["--cap-lints".to_owned(), "warn".to_owned()],
             "capped below deny by `--cap-lints`",
         ),
@@ -891,13 +909,10 @@ fn cli_allow_or_cap_lints_cannot_neutralize_required_deny_rule() {
             },
             rules: RuleSelection {
                 required_rules: vec![RequiredRule {
-                    id: "clippy::cognitive_complexity".to_owned(),
+                    id: rule_id.to_owned(),
                     level: RuleLevel::Deny,
                 }],
-                active_rules: BTreeMap::from([(
-                    "clippy::cognitive_complexity".to_owned(),
-                    RuleLevel::Deny,
-                )]),
+                active_rules: BTreeMap::from([(rule_id.to_owned(), RuleLevel::Deny)]),
                 extra_args,
             },
         };
@@ -906,7 +921,7 @@ fn cli_allow_or_cap_lints_cannot_neutralize_required_deny_rule() {
         assert_eq!(result.exit_code(), 2);
         assert!(result.report().diagnostics().iter().any(|item| {
             item.error_kind() == Some(CheckErrorKind::ToolCoverage)
-                && item.rule() == "clippy::cognitive_complexity"
+                && item.rule() == rule_id
                 && item.message().contains(expected_reason)
         }));
     }
@@ -1341,4 +1356,531 @@ fn format_ignores_benign_cargo_warnings_and_fails_closed_when_metadata_fails() {
         "{:?}",
         bad_meta.tools()
     );
+}
+
+#[test]
+fn format_scopes_requested_packages_and_sources_and_rejects_truncated_diff_headers() {
+    let scoped_metadata = r#"{
+      "workspace_root": "/repo",
+      "workspace_members": ["alpha 0.1.0", "beta 0.1.0"],
+      "packages": [
+        {
+          "id": "alpha 0.1.0",
+          "name": "alpha",
+          "manifest_path": "/repo/crates/alpha/Cargo.toml",
+          "targets": [
+            {"name": "alpha", "kind": ["lib"], "src_path": "/repo/crates/alpha/src/lib.rs"},
+            {"name": "gated", "kind": ["example"], "src_path": "/repo/crates/alpha/examples/gated.rs", "required-features": ["extra"]}
+          ]
+        },
+        {
+          "id": "beta 0.1.0",
+          "name": "beta",
+          "manifest_path": "/repo/crates/beta/Cargo.toml",
+          "targets": [
+            {"name": "beta", "kind": ["lib"], "src_path": "/repo/crates/beta/src/lib.rs"}
+          ]
+        }
+      ]
+    }"#;
+
+    // Requesting only `target_names = ["alpha"]` (without setting `packages`) must run
+    // `--package alpha` (never `--all`) and delimit sources via metadata (excluding `beta` and `gated`).
+    let scoped_diff = concat!(
+        "Diff in /repo/crates/alpha/src/lib.rs:2:\n-fn a(){}\n+fn a() {}\n",
+        "Diff in /repo/crates/alpha/examples/gated.rs:1:\n-fn g(){}\n+fn g() {}\n",
+        "Diff in /repo/crates/beta/src/lib.rs:1:\n-fn b(){}\n+fn b() {}\n",
+    );
+    let scoped_runner = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, scoped_metadata)
+        .output(
+            "cargo fmt --package alpha -- --check",
+            Some(1),
+            scoped_diff,
+            "",
+        );
+    let alpha_target_only = ToolsConfig {
+        format: FormatConfig { enabled: true },
+        clippy: ClippyConfig { enabled: false },
+        targets: TargetRequest {
+            target_names: BTreeSet::from(["alpha".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+    let scoped_res =
+        check_tools_with_runner(Path::new("/repo"), &alpha_target_only, &scoped_runner);
+    assert_eq!(scoped_res.outcome(), CheckOutcome::Violation);
+    assert_eq!(scoped_res.exit_code(), 1);
+    for call in scoped_runner.calls.borrow().iter() {
+        assert!(!call.contains("--all"), "unexpected --all in `{call}`");
+    }
+    let fmt = scoped_res
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Rustfmt)
+        .unwrap();
+    assert_eq!(fmt.invocations, vec!["rustfmt:0:packages=alpha".to_owned()]);
+    assert_eq!(fmt.diagnostics.len(), 1, "{:?}", fmt.diagnostics);
+    assert_eq!(
+        fmt.diagnostics[0].path,
+        Path::new("crates/alpha/src/lib.rs")
+    );
+    assert_eq!(fmt.coverage.checked.len(), 1);
+    assert!(
+        fmt.coverage
+            .checked
+            .iter()
+            .all(|t| t.package_name == "alpha" && t.name == "alpha")
+    );
+
+    // Truncated diff headers without hunk body must fail closed (`Incomplete`, exit 2) with zero checked targets,
+    // while preserving any earlier complete diff block in the stream.
+    for (stdout, expected_violations) in [
+        ("Diff in /repo/src/lib.rs:3:\n", 0usize),
+        (
+            "Diff in /repo/src/a.rs:1:\n-fn a(){}\n+fn a() {}\nDiff in /repo/src/b.rs:4:\n",
+            1usize,
+        ),
+        ("Diff in /repo/src/broken_header_without_colon\n", 0usize),
+    ] {
+        let trunc_runner = FakeCommandRunner::new()
+            .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .output("cargo fmt --all -- --check", Some(1), stdout, "");
+        let trunc =
+            check_tools_with_runner(Path::new("/repo"), &format_only_config(), &trunc_runner);
+        assert_eq!(trunc.outcome(), CheckOutcome::Incomplete, "{stdout}");
+        assert_eq!(trunc.exit_code(), 2);
+        let trunc_fmt = trunc
+            .tools()
+            .iter()
+            .find(|tool| tool.tool == ToolId::Rustfmt)
+            .unwrap();
+        assert!(trunc_fmt.coverage.checked.is_empty(), "{stdout}");
+        assert_eq!(trunc_fmt.diagnostics.len(), expected_violations, "{stdout}");
+        assert!(
+            trunc
+                .report()
+                .diagnostics()
+                .iter()
+                .any(|item| { item.error_kind() == Some(CheckErrorKind::ToolMalformed) })
+        );
+    }
+}
+
+#[test]
+fn featureless_artifact_does_not_satisfy_feature_gated_target_invocation() {
+    let empty_features_example = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"},"features":[]}"#;
+    let omitted_features_example = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"}}"#;
+
+    for bad_example_artifact in [empty_features_example, omitted_features_example] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond(
+                "cargo clippy --message-format=json --package demo --lib --features extra",
+                0,
+                &format!("{LIB_EXTRA_ARTIFACT}\n{BUILD_OK}\n"),
+            )
+            .respond(
+                "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+                0,
+                &format!("{bad_example_artifact}\n{BUILD_OK}\n"),
+            );
+        let config = ToolsConfig {
+            format: FormatConfig { enabled: false },
+            clippy: ClippyConfig { enabled: true },
+            targets: TargetRequest {
+                features: BTreeSet::from(["extra".to_owned()]),
+                locked: Some(false),
+                ..TargetRequest::default()
+            },
+            rules: RuleSelection::default(),
+        };
+        let result = check_tools_with_runner(Path::new("."), &config, &runner);
+        assert_eq!(result.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(result.exit_code(), 2);
+        let clippy = result
+            .tools()
+            .iter()
+            .find(|tool| tool.tool == ToolId::Clippy)
+            .unwrap();
+        assert!(clippy.coverage.checked.iter().any(|t| t.name == "demo"));
+        assert!(
+            clippy
+                .coverage
+                .missing
+                .iter()
+                .any(|t| t.name == "feature_demo")
+        );
+        assert!(result.report().diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+                && item.invocation()
+                    == Some("clippy:1:pkg=demo:target=feature_demo:kind=example:features=extra")
+                && item.target() == Some("demo:feature_demo (example)")
+        }));
+    }
+}
+
+#[test]
+fn unknown_lints_fails_closed_and_non_pertinent_group_allow_respects_precedence() {
+    // 1. `-Dclippy::inexistente` triggers rustc `unknown_lints` warning and exit 0 -> must fail closed (2).
+    let unknown_stream = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"unknown lint: `clippy::inexistente`","code":{"code":"unknown_lints","explanation":null},"level":"warning","spans":[]}}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"features":[]}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":true}"#,
+        "\n",
+    );
+    for required_rules in [
+        Vec::new(),
+        vec![RequiredRule {
+            id: "clippy::inexistente".to_owned(),
+            level: RuleLevel::Deny,
+        }],
+    ] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo clippy --message-format=json", 0, unknown_stream);
+        let config = ToolsConfig {
+            format: FormatConfig { enabled: false },
+            clippy: ClippyConfig { enabled: true },
+            targets: TargetRequest {
+                locked: Some(false),
+                ..TargetRequest::default()
+            },
+            rules: RuleSelection {
+                required_rules,
+                active_rules: BTreeMap::new(),
+                extra_args: vec!["-Dclippy::inexistente".to_owned()],
+            },
+        };
+        let res = check_tools_with_runner(Path::new("."), &config, &runner);
+        assert_eq!(res.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(res.exit_code(), 2);
+        assert!(res.report().diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+                && item.rule() == "clippy::inexistente"
+        }));
+    }
+
+    // 2. Non-pertinent group allow (`-Aclippy::cargo`, `-Aclippy::pedantic`, `-Awarnings`) after
+    // `-Dclippy::needless_return` must pass (0), and precedence (`-A` before `-D`) must also pass (0).
+    let clean_stream = format!("{LIB_ARTIFACT}\n{BUILD_OK}\n");
+    for (rule_id, extra_args, expected_outcome, expected_code) in [
+        (
+            "clippy::needless_return",
+            vec!["-Dclippy::needless_return", "-Aclippy::cargo"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        (
+            "clippy::needless_return",
+            vec!["-Dclippy::needless_return", "-Aclippy::pedantic"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        (
+            "clippy::needless_return",
+            vec!["-Dclippy::needless_return", "-Awarnings"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        (
+            "clippy::needless_return",
+            vec!["-Aclippy::style", "-Dclippy::needless_return"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        (
+            "clippy::cargo_common_metadata",
+            vec!["-Aclippy::cargo", "-Dclippy::cargo_common_metadata"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        // Pertinent group allow AFTER `-D` genuinely weakens the rule -> Incomplete (2).
+        (
+            "clippy::needless_return",
+            vec!["-Dclippy::needless_return", "-Aclippy::style"],
+            CheckOutcome::Incomplete,
+            2u8,
+        ),
+        (
+            "clippy::cargo_common_metadata",
+            vec!["-Dclippy::cargo_common_metadata", "-Aclippy::cargo"],
+            CheckOutcome::Incomplete,
+            2u8,
+        ),
+    ] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo clippy --message-format=json", 0, &clean_stream);
+        let config = ToolsConfig {
+            format: FormatConfig { enabled: false },
+            clippy: ClippyConfig { enabled: true },
+            targets: TargetRequest {
+                locked: Some(false),
+                ..TargetRequest::default()
+            },
+            rules: RuleSelection {
+                required_rules: vec![RequiredRule {
+                    id: rule_id.to_owned(),
+                    level: RuleLevel::Deny,
+                }],
+                active_rules: BTreeMap::new(),
+                extra_args: extra_args.into_iter().map(str::to_owned).collect(),
+            },
+        };
+        let res = check_tools_with_runner(Path::new("."), &config, &runner);
+        assert_eq!(res.outcome(), expected_outcome, "{rule_id}");
+        assert_eq!(res.exit_code(), expected_code, "{rule_id}");
+    }
+}
+
+#[test]
+fn out_of_scope_dependency_warning_does_not_invalidate_requested_target_deny() {
+    let dep_warning_and_clean_example = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"unneeded `return`","code":{"code":"clippy::needless_return"},"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":2,"column_start":5,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"features":["extra"]}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"},"features":["extra"]}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":true}"#,
+        "\n",
+    );
+    let runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            dep_warning_and_clean_example,
+        );
+    let config = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            target_names: BTreeSet::from(["feature_demo".to_owned()]),
+            features: BTreeSet::from(["extra".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection {
+            required_rules: vec![RequiredRule {
+                id: "clippy::needless_return".to_owned(),
+                level: RuleLevel::Deny,
+            }],
+            active_rules: BTreeMap::from([("clippy::needless_return".to_owned(), RuleLevel::Deny)]),
+            extra_args: Vec::new(),
+        },
+    };
+    let passed = check_tools_with_runner(Path::new("."), &config, &runner);
+    assert_eq!(passed.outcome(), CheckOutcome::Passed);
+    assert_eq!(passed.exit_code(), 0);
+    let clippy = passed
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+    assert!(clippy.diagnostics.is_empty());
+
+    // Negative control: a warning emitted by the requested `feature_demo` target itself DOES invalidate Deny.
+    let in_scope_warning = dep_warning_and_clean_example.replace(
+        r#""target":{"kind":["lib"],"name":"demo"},"message""#,
+        r#""target":{"kind":["example"],"name":"feature_demo"},"message""#,
+    );
+    let runner_in_scope = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &in_scope_warning,
+        );
+    let failed = check_tools_with_runner(Path::new("."), &config, &runner_in_scope);
+    assert_eq!(failed.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(failed.exit_code(), 2);
+}
+
+#[test]
+fn driver_status_one_with_fatal_or_panic_stderr_returns_incomplete_preserving_lint() {
+    let denied_stream = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"unneeded `return`","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":2,"column_start":5,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    for (stderr, marker) in [
+        ("fatal: failed to write dep-info\n", "fatal:"),
+        (
+            "thread 'rustc' panicked at compiler/rustc_lint/src/levels.rs:42:9:\nunexpected state\n",
+            "panicked at",
+        ),
+    ] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .output(
+                "cargo clippy --message-format=json",
+                Some(1),
+                denied_stream,
+                stderr,
+            );
+        let res = check_tools_with_runner(Path::new("."), &clippy_only_config(), &runner);
+        assert_eq!(res.outcome(), CheckOutcome::Incomplete, "{stderr}");
+        assert_eq!(res.exit_code(), 2);
+        let clippy = res
+            .tools()
+            .iter()
+            .find(|tool| tool.tool == ToolId::Clippy)
+            .unwrap();
+        assert!(clippy.coverage.checked.is_empty(), "{stderr}");
+        assert!(
+            res.report()
+                .diagnostics()
+                .iter()
+                .any(|item| { item.is_violation() && item.rule() == "clippy::needless_return" })
+        );
+        assert!(res.report().diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::ToolExecution)
+                && item.message().contains(marker)
+        }));
+    }
+}
+
+#[test]
+fn summary_distinguishes_identical_diagnostics_by_target_and_invocation_and_matches_json_coverage()
+{
+    let lib_msg = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"unneeded `return`","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"src/shared.rs","line_start":3,"column_start":5,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    let example_msg = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"},"message":{"message":"unneeded `return`","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"src/shared.rs","line_start":3,"column_start":5,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    let runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo clippy --message-format=json --package demo --lib --features extra",
+            Some(101),
+            lib_msg,
+            "error: could not compile `demo` (lib) due to 1 previous error\n",
+        )
+        .output(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            Some(101),
+            example_msg,
+            "error: could not compile `demo` (example \"feature_demo\") due to 1 previous error\n",
+        );
+    let config = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            features: BTreeSet::from(["extra".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+
+    let violation_res = check_tools_with_runner(Path::new("."), &config, &runner);
+    assert_eq!(violation_res.outcome(), CheckOutcome::Violation);
+
+    let mut summary_out = Vec::new();
+    let mut summary_err = Vec::new();
+    violation_res
+        .report()
+        .write_summary(Path::new("."), &mut summary_out, &mut summary_err)
+        .unwrap();
+    assert!(summary_out.is_empty());
+    let summary_err = String::from_utf8(summary_err).unwrap();
+
+    let mut json_bytes = Vec::new();
+    violation_res.report().write_json(&mut json_bytes).unwrap();
+    let parsed_json = Json::parse(&String::from_utf8(json_bytes).unwrap()).unwrap();
+
+    for diag in parsed_json.get("diagnostics").unwrap().items() {
+        let target = diag.get("target").and_then(Json::text).unwrap();
+        let invocation = diag.get("invocation").and_then(Json::text).unwrap();
+        assert!(
+            summary_err.contains(&format!(
+                "  tool: clippy, target: {target}, invocation: {invocation}\n"
+            )),
+            "{summary_err}"
+        );
+    }
+    for tool_entry in parsed_json.get("tools").unwrap().items() {
+        let name = tool_entry.get("name").and_then(Json::text).unwrap();
+        let status = tool_entry.get("status").and_then(Json::text).unwrap();
+        let inv_len = tool_entry.get("invocations").unwrap().items().len();
+        let cov = tool_entry.get("coverage").unwrap();
+        let req_len = cov.get("required").unwrap().items().len();
+        let chk_len = cov.get("checked").unwrap().items().len();
+        let mis_len = cov.get("missing").unwrap().items().len();
+        assert!(
+            summary_err.contains(&format!(
+                "  tool {name}: {status} (invocations: {inv_len}, targets: {chk_len}/{req_len} checked, {mis_len} missing)"
+            )),
+            "{summary_err}"
+        );
+    }
+
+    // Also verify clean run with rustfmt disabled and clippy passed: summary stdout has per-tool coverage matching JSON.
+    let clean_runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond(
+            "cargo clippy --message-format=json --package demo --lib --features extra",
+            0,
+            &format!("{LIB_EXTRA_ARTIFACT}\n{BUILD_OK}\n"),
+        )
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &format!("{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+        );
+    let clean_res = check_tools_with_runner(Path::new("."), &config, &clean_runner);
+    assert_eq!(clean_res.outcome(), CheckOutcome::Passed);
+    let mut clean_out = Vec::new();
+    let mut clean_err = Vec::new();
+    clean_res
+        .report()
+        .write_summary(Path::new("."), &mut clean_out, &mut clean_err)
+        .unwrap();
+    assert!(clean_err.is_empty());
+    let clean_out = String::from_utf8(clean_out).unwrap();
+    let mut clean_json_bytes = Vec::new();
+    clean_res
+        .report()
+        .write_json(&mut clean_json_bytes)
+        .unwrap();
+    let clean_json = Json::parse(&String::from_utf8(clean_json_bytes).unwrap()).unwrap();
+    for tool_entry in clean_json.get("tools").unwrap().items() {
+        let name = tool_entry.get("name").and_then(Json::text).unwrap();
+        let status = tool_entry.get("status").and_then(Json::text).unwrap();
+        let inv_len = tool_entry.get("invocations").unwrap().items().len();
+        let cov = tool_entry.get("coverage").unwrap();
+        let req_len = cov.get("required").unwrap().items().len();
+        let chk_len = cov.get("checked").unwrap().items().len();
+        let mis_len = cov.get("missing").unwrap().items().len();
+        assert!(
+            clean_out.contains(&format!(
+                "  tool {name}: {status} (invocations: {inv_len}, targets: {chk_len}/{req_len} checked, {mis_len} missing)"
+            )),
+            "{clean_out}"
+        );
+    }
 }

@@ -3,7 +3,7 @@
 
 //! Cargo metadata loading and deterministic package, target and feature request planning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +32,14 @@ impl TargetIdentity {
             kinds,
         })
     }
+
+    pub(crate) fn artifact_from_record(record: &Json) -> Result<(Self, BTreeSet<String>), String> {
+        let identity = Self::from_record(record)?;
+        let features = optional_string_array(record, "features")?
+            .into_iter()
+            .collect();
+        Ok((identity, features))
+    }
 }
 
 /// A Cargo target discovered from `cargo metadata`.
@@ -43,6 +51,8 @@ pub struct CargoTarget {
     pub kinds: Vec<String>,
     pub required_features: Vec<String>,
     pub available_features: Option<BTreeSet<String>>,
+    pub(crate) manifest_path: Option<PathBuf>,
+    pub(crate) src_path: Option<PathBuf>,
 }
 
 impl CargoTarget {
@@ -125,6 +135,7 @@ pub(crate) enum MetadataError {
 pub(crate) struct WorkspaceMetadata {
     pub(crate) root: PathBuf,
     pub(crate) raw_root: PathBuf,
+    pub(crate) package_manifests: BTreeMap<String, PathBuf>,
     pub(crate) targets: BTreeSet<CargoTarget>,
 }
 
@@ -170,12 +181,24 @@ impl WorkspaceMetadata {
         };
         let root = fs::canonicalize(&raw_root).unwrap_or_else(|_| raw_root.clone());
 
-        let targets = parse_workspace_targets(&metadata).map_err(MetadataError::Malformed)?;
+        let (package_manifests, targets) =
+            parse_workspace_targets(&metadata).map_err(MetadataError::Malformed)?;
         Ok(Self {
             root,
             raw_root,
+            package_manifests,
             targets,
         })
+    }
+
+    pub(crate) fn member_package_names(&self) -> BTreeSet<&str> {
+        let mut names: BTreeSet<&str> = self.package_manifests.keys().map(String::as_str).collect();
+        names.extend(
+            self.targets
+                .iter()
+                .map(|target| target.package_name.as_str()),
+        );
+        names
     }
 
     /// Computes the deterministic sorted set of required targets for `request`.
@@ -315,8 +338,11 @@ fn optional_string_array(json: &Json, key: &str) -> Result<Vec<String>, String> 
     }
 }
 
-fn parse_workspace_targets(metadata: &Json) -> Result<BTreeSet<CargoTarget>, String> {
+fn parse_workspace_targets(
+    metadata: &Json,
+) -> Result<(BTreeMap<String, PathBuf>, BTreeSet<CargoTarget>), String> {
     let packages = required_array(metadata, "packages")?;
+    let mut package_manifests = BTreeMap::new();
     let mut targets = BTreeSet::new();
 
     for member in required_array(metadata, "workspace_members")? {
@@ -328,10 +354,27 @@ fn parse_workspace_targets(metadata: &Json) -> Result<BTreeSet<CargoTarget>, Str
             .find(|pkg| pkg.get("id").and_then(Json::text) == Some(id))
             .ok_or_else(|| format!("Cargo metadata omitted workspace member `{id}`"))?;
         let package_name = required_text(package, "name")?;
+        let manifest_path = package
+            .get("manifest_path")
+            .and_then(Json::text)
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from);
+        if let Some(manifest) = &manifest_path {
+            package_manifests.insert(package_name.to_owned(), manifest.clone());
+        } else {
+            package_manifests
+                .entry(package_name.to_owned())
+                .or_insert_with(|| PathBuf::from("Cargo.toml"));
+        }
         let available_features = parse_package_features(package);
         for target in required_array(package, "targets")? {
             let name = required_text(target, "name")?;
             let kinds = string_array(target, "kind")?;
+            let src_path = target
+                .get("src_path")
+                .and_then(Json::text)
+                .filter(|text| !text.is_empty())
+                .map(PathBuf::from);
             let mut required_features = optional_string_array(target, "required-features")?;
             required_features.sort();
             required_features.dedup();
@@ -342,11 +385,13 @@ fn parse_workspace_targets(metadata: &Json) -> Result<BTreeSet<CargoTarget>, Str
                 kinds,
                 required_features,
                 available_features: available_features.clone(),
+                manifest_path: manifest_path.clone(),
+                src_path,
             });
         }
     }
 
-    Ok(targets)
+    Ok((package_manifests, targets))
 }
 
 fn parse_package_features(package: &Json) -> Option<BTreeSet<String>> {

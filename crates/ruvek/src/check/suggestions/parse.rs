@@ -550,8 +550,7 @@ fn extract_target_key(record: &Json, origin: &VerifiedRecordOrigin) -> Option<Ta
         .to_owned();
     let kinds: Vec<String> = target
         .get("kind")
-        .map(Json::items)
-        .unwrap_or_default()
+        .map_or(&[][..], Json::items)
         .iter()
         .filter_map(Json::text)
         .map(str::to_owned)
@@ -658,9 +657,7 @@ fn extract_target(
         name: key.name,
         kinds: key.kinds,
         features: observed.and_then(|item| item.features.clone()),
-        profiles: observed
-            .map(|item| item.profiles.clone())
-            .unwrap_or_default(),
+        profiles: observed.map_or_else(BTreeSet::new, |item| item.profiles.clone()),
     })
 }
 
@@ -792,8 +789,7 @@ fn parse_suggestion_spans(spans: &Json) -> Result<Vec<RawSuggestionSpan>, Sugges
 
         let expected_lines: Vec<String> = span
             .get("text")
-            .map(Json::items)
-            .unwrap_or_default()
+            .map_or(&[][..], Json::items)
             .iter()
             .filter_map(|entry| entry.get("text").and_then(Json::text).map(str::to_owned))
             .collect();
@@ -1209,7 +1205,7 @@ fn diagnostic_hits_edited_region(
     canonical_stage: &Path,
     stage_root: &Path,
 ) -> bool {
-    let spans = message.get("spans").map(Json::items).unwrap_or_default();
+    let spans = message.get("spans").map_or(&[][..], Json::items);
     for span in spans {
         let Some(file_name) = span.get("file_name").and_then(Json::text) else {
             continue;

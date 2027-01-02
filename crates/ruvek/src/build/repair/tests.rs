@@ -134,14 +134,14 @@ fn preview_leaves_files_untouched_and_apply_twice_is_idempotent() {
         .lines()
         .iter()
         .filter(|l| l.kind() == DiffKind::Removed)
-        .map(|l| l.text())
+        .map(super::diff::DiffLine::text)
         .collect();
     let added: Vec<&str> = plan
         .diff()
         .lines()
         .iter()
         .filter(|l| l.kind() == DiffKind::Added)
-        .map(|l| l.text())
+        .map(super::diff::DiffLine::text)
         .collect();
     assert_eq!(removed, ["target-dir = \"custom-target\""]);
     assert!(added.is_empty());

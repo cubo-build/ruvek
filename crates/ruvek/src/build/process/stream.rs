@@ -620,6 +620,10 @@ mod platform {
             }
         }
 
+        #[expect(
+            clippy::unused_self,
+            reason = "Unix no-op matching the Windows platform interface"
+        )]
         pub(super) fn before_close(&self) {}
     }
 
@@ -749,6 +753,10 @@ mod platform {
             Ok(!stopped.load(Ordering::SeqCst))
         }
 
+        #[expect(
+            clippy::unused_self,
+            reason = "Unix no-op matching the Windows platform interface"
+        )]
         pub(super) fn before_close(&self) {}
     }
 

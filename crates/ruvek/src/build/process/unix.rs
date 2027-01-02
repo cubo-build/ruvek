@@ -486,16 +486,13 @@ impl UnixSupervisor {
             command.process_group(0);
         }
         let mut child = command.spawn().map_err(SpawnError::NotSpawned)?;
-        let pid = match i32::try_from(child.id()) {
-            Ok(pid) => pid,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(SpawnError::AfterSpawn(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "child pid exceeds i32",
-                )));
-            }
+        let Ok(pid) = i32::try_from(child.id()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SpawnError::AfterSpawn(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "child pid exceeds i32",
+            )));
         };
         let leader_started = if containment == ContainmentMode::Isolated {
             process_start_time(pid)
@@ -1008,6 +1005,13 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "StartTime is String on non-Linux Unix targets"
+        )
+    )]
     fn clone_started(started: &StartTime) -> StartTime {
         #[cfg(target_os = "linux")]
         {

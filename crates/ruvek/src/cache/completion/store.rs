@@ -206,10 +206,9 @@ fn encode_receipt(receipt: &CompletionReceipt) -> String {
             target_receipt.batch_targets().len(),
         ));
         if let Some(artifact) = target_receipt.artifact() {
-            let exe = artifact
-                .executable()
-                .map(|path| encode_hex(path.to_string_lossy().as_bytes()))
-                .unwrap_or_default();
+            let exe = artifact.executable().map_or_else(String::new, |path| {
+                encode_hex(path.to_string_lossy().as_bytes())
+            });
             out.push_str(&format!(
                 "artifact\t{exe}\t{}\t{}\n",
                 u8::from(artifact.is_fresh()),

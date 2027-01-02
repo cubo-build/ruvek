@@ -1,16 +1,22 @@
+#[cfg(feature = "bench")]
+mod bench_cli;
 #[cfg(feature = "build")]
 mod cargo_cli;
 
 use std::io;
+#[cfg(feature = "check")]
 use std::path::Path;
 use std::process::ExitCode;
 
+#[cfg(feature = "check")]
 use ruvek::check::profiles::{ProjectProfile, check_project};
+#[cfg(feature = "check")]
 use ruvek::sdk::contract::{
-    CHECK_USAGE, CheckFormat, CheckParseError, CliParseError, ParsedCheckArgs, ParsedCheckCommand,
-    ParsedCliCommand, parse_cli_args,
+    CHECK_USAGE, CheckFormat, CheckParseError, ParsedCheckArgs, ParsedCheckCommand,
 };
+use ruvek::sdk::contract::{CliParseError, ParsedCliCommand, parse_cli_args};
 
+#[cfg(feature = "check")]
 const CHECK_HELP: &str = "\
 Scan Rust source files in DIRECTORY (default: current directory).
 Loads ruvek.toml from DIRECTORY when present and resolves built-in rules before discovery.
@@ -28,17 +34,27 @@ Exit codes:
   2  Scan incomplete (input missing, unreadable, invalid, or empty), or invalid usage.";
 
 fn top_usage() -> String {
-    #[cfg(not(feature = "build"))]
-    {
-        CHECK_USAGE.to_owned()
+    let lines: &[&str] = &[
+        #[cfg(feature = "check")]
+        CHECK_USAGE,
+        ruvek::sdk::init::cli::USAGE,
+        #[cfg(feature = "build")]
+        ruvek::sdk::contract::CARGO_USAGE,
+        #[cfg(feature = "bench")]
+        ruvek::sdk::contract::BENCH_USAGE,
+    ];
+
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == 0 {
+            out.push_str(line);
+        } else {
+            let clause = line.strip_prefix("Usage: ").unwrap_or(line);
+            out.push_str("\n       ");
+            out.push_str(clause);
+        }
     }
-    #[cfg(feature = "build")]
-    {
-        let cargo_clause = ruvek::sdk::contract::CARGO_USAGE
-            .strip_prefix("Usage: ")
-            .unwrap_or(ruvek::sdk::contract::CARGO_USAGE);
-        format!("{CHECK_USAGE}\n       {cargo_clause}")
-    }
+    out
 }
 
 fn main() -> ExitCode {
@@ -46,7 +62,11 @@ fn main() -> ExitCode {
         Ok(ParsedCliCommand::Help) => help(),
         #[cfg(feature = "build")]
         Ok(ParsedCliCommand::Cargo(command)) => cargo_cli::run(command),
+        #[cfg(feature = "bench")]
+        Ok(ParsedCliCommand::Bench(command)) => bench_cli::run(command),
+        #[cfg(feature = "check")]
         Ok(ParsedCliCommand::Check(ParsedCheckCommand::Help)) => help(),
+        #[cfg(feature = "check")]
         Ok(ParsedCliCommand::Check(ParsedCheckCommand::Run(parsed))) => run(&parsed),
         Ok(ParsedCliCommand::Init(command)) => {
             let code = ruvek::sdk::init::cli::run_parsed(
@@ -56,17 +76,24 @@ fn main() -> ExitCode {
             );
             ExitCode::from(code)
         }
-        Err(CliParseError::Check(CheckParseError::Message(message)))
-        | Err(CliParseError::Init(message)) => {
+        #[cfg(feature = "check")]
+        Err(CliParseError::Check(CheckParseError::Message(message))) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+        Err(CliParseError::Init(message)) => {
             eprintln!("{message}");
             ExitCode::from(2)
         }
         #[cfg(feature = "build")]
         Err(CliParseError::Cargo(_)) => cargo_cli::usage_error(),
+        #[cfg(feature = "bench")]
+        Err(CliParseError::Bench(error)) => bench_cli::usage_error(&error),
         Ok(_) | Err(_) => usage_error(),
     }
 }
 
+#[cfg(feature = "check")]
 fn run(args: &ParsedCheckArgs) -> ExitCode {
     let root = Path::new(args.directory());
     let outcome = match check_project(
@@ -108,11 +135,10 @@ fn run(args: &ParsedCheckArgs) -> ExitCode {
 }
 
 fn help() -> ExitCode {
-    println!(
-        "{}\n{}\n\n{CHECK_HELP}",
-        top_usage(),
-        ruvek::sdk::init::cli::USAGE
-    );
+    #[cfg(feature = "check")]
+    println!("{}\n\n{CHECK_HELP}", top_usage());
+    #[cfg(not(feature = "check"))]
+    println!("{}", top_usage());
     ExitCode::SUCCESS
 }
 

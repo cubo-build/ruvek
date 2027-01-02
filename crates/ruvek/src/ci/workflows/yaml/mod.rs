@@ -148,7 +148,7 @@ impl Resolver<'_> {
                 for (key, value) in entries {
                     if key == "<<" {
                         let resolved = self.resolve(value, next_depth)?;
-                        self.collect_merge(&resolved, &mut merged)?;
+                        Self::collect_merge(&resolved, &mut merged)?;
                     } else {
                         let resolved = self.resolve(value, next_depth)?;
                         explicit.push((key.clone(), resolved));
@@ -170,7 +170,7 @@ impl Resolver<'_> {
         }
     }
 
-    fn collect_merge(&self, node: &Node, out: &mut Vec<(String, Node)>) -> Result<(), YamlError> {
+    fn collect_merge(node: &Node, out: &mut Vec<(String, Node)>) -> Result<(), YamlError> {
         match &node.value {
             Value::Map(entries) => {
                 for (key, value) in entries {

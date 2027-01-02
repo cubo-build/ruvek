@@ -287,7 +287,7 @@ fn check_bindings(
         .commits()
         .commits()
         .iter()
-        .map(|commit| commit.revision())
+        .map(crate::ci::changes::CommitRecord::revision)
         .collect();
     for revision in evidence.commit_bodies().keys() {
         if !known_commits.contains(revision) {

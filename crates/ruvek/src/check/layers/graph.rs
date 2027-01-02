@@ -1807,6 +1807,10 @@ fn anchor_in_module_with_globs(
                     }
                 }
             } else {
+                let child = format!("{module}::{first}");
+                if !rest.is_empty() && modules.contains_key(&child) {
+                    return AnchorResult::anchored_one(child, rest.to_vec());
+                }
                 if let Some(alias) = module_data.and_then(|data| data.local_aliases.get(first)) {
                     if !seen.insert((0, first.clone())) {
                         return AnchorResult::Unresolved;
@@ -1821,7 +1825,6 @@ fn anchor_in_module_with_globs(
                 if anchored_self {
                     return AnchorResult::anchored_one(module.to_owned(), current);
                 }
-                let child = format!("{module}::{first}");
                 if modules.contains_key(&child) {
                     return AnchorResult::anchored_one(child, rest.to_vec());
                 }

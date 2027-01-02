@@ -648,3 +648,40 @@ required_modules = "domain,infra"
     let passed_json = std::str::from_utf8(&passed.stdout).unwrap();
     assert!(passed_json.contains("\"outcome\":\"passed\""));
 }
+
+#[test]
+fn child_module_reexporting_same_named_item_does_not_shadow_module_paths() {
+    let project = TempProject::new("same-name-reexport");
+    project.write(
+        "ruvek.toml",
+        r#"version = 1
+preset = "pedantic"
+
+[rules]
+test-conditional-assertion = "blocking"
+
+[rules.arch-layer-direction]
+state = "blocking"
+layers = "domain=domain;infra=infra->domain"
+required_modules = "domain,infra"
+"#,
+    );
+    project.write("src/lib.rs", "pub mod domain;\npub mod infra;\n");
+    project.write(
+        "src/domain/mod.rs",
+        "mod resolve;\npub use resolve::{helper, resolve};\n",
+    );
+    project.write(
+        "src/domain/resolve.rs",
+        "pub fn resolve() {}\npub fn helper() {}\n",
+    );
+    project.write(
+        "src/infra.rs",
+        "use crate::domain::{helper, resolve};\npub fn run() { resolve(); helper(); }\n",
+    );
+
+    let passed = project.run_cli(&["--json"]);
+    assert_eq!(passed.status.code(), Some(0), "{passed:?}");
+    let passed_json = std::str::from_utf8(&passed.stdout).unwrap();
+    assert!(passed_json.contains("\"outcome\":\"passed\""));
+}

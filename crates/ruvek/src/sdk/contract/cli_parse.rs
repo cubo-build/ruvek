@@ -1,21 +1,56 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Effect-free CLI argument parsers shared by the `ruvek` binary and `sdk::contract`.
+//! Effect-free CLI argument parsers and canonical subcommand table shared by the
+//! `ruvek` binary (`main.rs`) and `sdk::contract`.
 
-#[cfg(feature = "check")]
-use std::ffi::OsStr;
-#[cfg(any(feature = "check", feature = "build"))]
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 #[cfg(any(feature = "check", feature = "build"))]
 use super::inventory::FlagSpec;
+use super::inventory::{CommandSpec, OperationSafety, RetiredCommand, RetiredStatus};
 #[cfg(feature = "build")]
 use crate::build::cargo::Mode as CargoMode;
 #[cfg(feature = "check")]
 use crate::check::profiles::{InvocationOverrides as RuleInvocationOverrides, RuleState};
+use crate::sdk::init::cli::{
+    FLAGS as INIT_FLAGS, ParsedInitCommand, parse_command_args as parse_init_command_args,
+};
 #[cfg(feature = "check")]
 use crate::sdk::init::{InvocationOverrides as ConfigInvocationOverrides, Preset};
+
+/// Top-level help flag accepted directly by `ruvek --help`.
+pub(super) const TOP_LEVEL_HELP_FLAG: &str = "--help";
+
+/// Canonical usage line for `ruvek check`.
+#[cfg(feature = "check")]
+pub const CHECK_USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|json | --json] [--preset recommended|strict|pedantic] [--rule <id>=blocking|off]";
+
+/// Canonical usage line for `ruvek cargo`.
+#[cfg(feature = "build")]
+pub const CARGO_USAGE: &str = "Usage: ruvek cargo [--] <check|test|build> [CARGO_ARGS...]";
+
+/// Installed top-level subcommands compiled into this build of Ruvek.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CliSubcommand {
+    #[cfg(feature = "check")]
+    Check,
+    Init,
+    #[cfg(feature = "build")]
+    Cargo,
+}
+
+impl CliSubcommand {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            #[cfg(feature = "check")]
+            Self::Check => "check",
+            Self::Init => "init",
+            #[cfg(feature = "build")]
+            Self::Cargo => "cargo",
+        }
+    }
+}
 
 #[cfg(feature = "check")]
 const CHECK_FLAG_JSON: &str = "--json";
@@ -67,6 +102,172 @@ pub(super) const CARGO_SUBOPERATIONS: &[&str] = &[
     CARGO_OP_BUILD,
     CARGO_OP_BUILD_SHORT,
 ];
+
+/// Single canonical table of installed subcommands shared by `main.rs` and `CommandInventory`.
+pub(super) const INSTALLED_COMMANDS: &[CommandSpec] = &[
+    #[cfg(feature = "check")]
+    CommandSpec::new(
+        CliSubcommand::Check,
+        OperationSafety::SafeReadOnly,
+        CHECK_FLAGS,
+        &[],
+        false,
+    ),
+    CommandSpec::new(
+        CliSubcommand::Init,
+        OperationSafety::SafeReadOnly,
+        INIT_FLAGS,
+        &[],
+        false,
+    ),
+    #[cfg(feature = "build")]
+    CommandSpec::new(
+        CliSubcommand::Cargo,
+        OperationSafety::RequiresOptIn,
+        CARGO_FLAGS,
+        CARGO_SUBOPERATIONS,
+        true,
+    ),
+];
+
+/// Canonical table of retired subcommands recognized by the CLI contract.
+pub(super) const RETIRED_COMMANDS: &[RetiredCommand] = &[
+    RetiredCommand::new(
+        "scan",
+        #[cfg(feature = "check")]
+        RetiredStatus::ReplacedBy("check"),
+        #[cfg(not(feature = "check"))]
+        RetiredStatus::Unsupported("the `check` subcommand is not enabled in this build"),
+    ),
+    RetiredCommand::new(
+        "lint",
+        #[cfg(feature = "check")]
+        RetiredStatus::ReplacedBy("check"),
+        #[cfg(not(feature = "check"))]
+        RetiredStatus::Unsupported("the `check` subcommand is not enabled in this build"),
+    ),
+    RetiredCommand::new("configure", RetiredStatus::ReplacedBy("init")),
+    RetiredCommand::new(
+        "upgrade",
+        RetiredStatus::Unsupported(
+            "configuration upgrade migration is tracked separately and is not installed on this CLI interface",
+        ),
+    ),
+    RetiredCommand::new(
+        "format",
+        RetiredStatus::Unsupported(
+            "formatting is delegated to `cargo fmt` and is not a ruvek subcommand",
+        ),
+    ),
+];
+
+/// Effect-free top-level parse result for `ruvek <subcommand|flag> ...`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ParsedCliCommand {
+    /// Top-level help requested (`ruvek --help`).
+    Help,
+    /// `ruvek check ...` invocation.
+    #[cfg(feature = "check")]
+    Check(ParsedCheckCommand),
+    /// `ruvek init ...` invocation.
+    Init(ParsedInitCommand),
+    /// `ruvek cargo ...` invocation.
+    #[cfg(feature = "build")]
+    Cargo(ParsedCargoCommand),
+}
+
+/// Typed top-level parse error shared by `main.rs` and `CommandInventory`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CliParseError {
+    /// No subcommand or `--help` token was supplied after `ruvek`.
+    MissingSubcommand,
+    /// Extra tokens followed top-level `ruvek --help`.
+    UnexpectedArgsAfterHelp,
+    /// Subcommand is retired on the installed CLI.
+    RetiredSubcommand {
+        /// Retired subcommand token.
+        command: String,
+        /// Replacement or explicit unsupported reason.
+        status: RetiredStatus,
+    },
+    /// Subcommand is not installed in this build.
+    UnknownSubcommand(String),
+    /// `ruvek check` argument validation error.
+    #[cfg(feature = "check")]
+    Check(CheckParseError),
+    /// `ruvek init` argument validation error.
+    Init(String),
+    /// `ruvek cargo` argument validation error.
+    #[cfg(feature = "build")]
+    Cargo(CargoParseError),
+}
+
+/// Parses top-level `ruvek` arguments (excluding `argv[0]`) against the shared installed
+/// command table ([`super::CommandInventory::installed`]) without performing any filesystem I/O
+/// or spawning external tools.
+///
+/// # Errors
+/// Returns a typed [`CliParseError`] when the subcommand or its arguments are invalid.
+pub fn parse_cli_args<I>(args: I) -> Result<ParsedCliCommand, CliParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    parse_cli_args_with_specs(INSTALLED_COMMANDS, RETIRED_COMMANDS, args)
+}
+
+pub(super) fn parse_cli_args_with_specs<I>(
+    commands: &[CommandSpec],
+    retired: &[RetiredCommand],
+    args: I,
+) -> Result<ParsedCliCommand, CliParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        return Err(CliParseError::MissingSubcommand);
+    };
+    if first == TOP_LEVEL_HELP_FLAG {
+        return if args.next().is_none() {
+            Ok(ParsedCliCommand::Help)
+        } else {
+            Err(CliParseError::UnexpectedArgsAfterHelp)
+        };
+    }
+    if let Some(entry) = first
+        .to_str()
+        .and_then(|token| retired.iter().find(|item| item.name() == token))
+    {
+        return Err(CliParseError::RetiredSubcommand {
+            command: entry.name().to_owned(),
+            status: entry.status(),
+        });
+    }
+    let Some(spec) = commands
+        .iter()
+        .find(|spec| OsStr::new(spec.name()) == first.as_os_str())
+    else {
+        return Err(CliParseError::UnknownSubcommand(
+            first.to_string_lossy().into_owned(),
+        ));
+    };
+
+    match spec.subcommand() {
+        #[cfg(feature = "check")]
+        CliSubcommand::Check => parse_check_args(args)
+            .map(ParsedCliCommand::Check)
+            .map_err(CliParseError::Check),
+        CliSubcommand::Init => parse_init_command_args(args)
+            .map(ParsedCliCommand::Init)
+            .map_err(CliParseError::Init),
+        #[cfg(feature = "build")]
+        CliSubcommand::Cargo => parse_cargo_args(args)
+            .map(ParsedCliCommand::Cargo)
+            .map_err(CliParseError::Cargo),
+    }
+}
 
 /// Output format selected for `ruvek check`.
 #[cfg(feature = "check")]

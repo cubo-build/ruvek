@@ -15,6 +15,7 @@ mod sources;
 pub mod tools;
 
 use report::Snapshot;
+pub(crate) use report::wire_path;
 pub use report::{
     CheckDiagnostic, CheckErrorKind, CheckOutcome, CheckReport, Coverage, Excerpt, Location,
     PolicySummary, SCHEMA_VERSION,

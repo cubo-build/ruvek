@@ -14,9 +14,9 @@
 
 mod config;
 mod error;
-mod json;
+pub(crate) mod json;
 mod plan;
-mod report;
+pub(crate) mod report;
 
 pub use config::{
     CURRENT_CONFIG_VERSION, ConfigSchemaVersion, EffectiveSnapshot, LEGACY_CONFIG_VERSION,
@@ -25,6 +25,7 @@ pub use config::{
 pub use error::{UpgradeError, UpgradeStage};
 pub use plan::{StagedUpgrade, UpgradeOutcome, UpgradePlan, plan_upgrade};
 pub use report::{
-    CURRENT_REPORT_VERSION, LEGACY_REPORT_VERSION, MigratedReport, ReportCoverage, ReportFinding,
-    ReportPolicy, ReportSchemaVersion, ReportSummary, migrate_report_str,
+    CURRENT_REPORT_VERSION, LEGACY_REPORT_VERSION, MigratedReport, ReportCoverage, ReportExcerpt,
+    ReportFinding, ReportPolicy, ReportPosition, ReportSchemaVersion, ReportSummary,
+    ReportToolCoverage, ReportToolSummary, migrate_report_str,
 };

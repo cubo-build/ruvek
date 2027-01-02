@@ -464,8 +464,8 @@ fn previous_report_migrates_through_sdk_upgrade_and_preserves_contract() {
     let pos = diag.position().unwrap();
     assert_eq!(pos.line(), 12);
     assert_eq!(pos.column(), 5);
-    assert_eq!(pos.byte_start(), 180);
-    assert_eq!(pos.byte_end(), 212);
+    assert_eq!(pos.byte_start(), Some(180));
+    assert_eq!(pos.byte_end(), Some(212));
     let excerpt = diag.excerpt().unwrap();
     assert_eq!(excerpt.text(), "if ok { assert!(true); }");
     assert_eq!(excerpt.column(), 1);
@@ -929,4 +929,537 @@ fn documented_readme_commands_validate_against_installed_inventory() {
             .diff(&DirectorySnapshot::capture(&fixture.0).unwrap())
             .is_empty()
     );
+}
+
+#[test]
+fn shared_cli_inventory_cross_checks_help_and_parser_in_both_directions() {
+    use std::ffi::OsString;
+
+    use ruvek::sdk::contract::{CliParseError, ParsedCliCommand, parse_cli_args};
+
+    let inventory = CommandInventory::installed();
+
+    // Forward: every command in `CommandInventory::installed()` is accepted by `parse_cli_args`.
+    for spec in inventory.commands() {
+        let help_res = parse_cli_args([OsString::from(spec.name()), OsString::from("--help")]);
+        assert!(
+            help_res.is_ok(),
+            "shared parse_cli_args rejected installed command `{}`: {help_res:?}",
+            spec.name()
+        );
+        let inv = inventory
+            .parse_invocation(&["ruvek", spec.name(), "--help"])
+            .unwrap();
+        assert!(inv.is_help());
+        assert_eq!(inv.safety(), OperationSafety::SafeReadOnly);
+    }
+
+    // Top-level `--help` agrees across shared parser and inventory.
+    assert!(matches!(
+        parse_cli_args([OsString::from("--help")]),
+        Ok(ParsedCliCommand::Help)
+    ));
+    let top_help = inventory.parse_invocation(&["ruvek", "--help"]).unwrap();
+    assert!(top_help.is_help());
+    assert_eq!(top_help.safety(), OperationSafety::SafeReadOnly);
+
+    // Reverse: retired and unknown commands fail closed identically in `parse_cli_args` and inventory.
+    for retired in inventory.retired_commands() {
+        assert!(matches!(
+            parse_cli_args([OsString::from(retired.name())]),
+            Err(CliParseError::RetiredSubcommand { ref command, status })
+                if command == retired.name() && status == retired.status()
+        ));
+        assert!(matches!(
+            inventory.parse_invocation(&["ruvek", retired.name()]),
+            Err(ContractError::RetiredCommand { ref command, status, .. })
+                if command == retired.name() && status == retired.status()
+        ));
+    }
+    for unknown in ["bench", "publish", "shadow-cmd"] {
+        assert!(matches!(
+            parse_cli_args([OsString::from(unknown)]),
+            Err(CliParseError::UnknownSubcommand(ref cmd)) if cmd == unknown
+        ));
+        assert!(matches!(
+            inventory.parse_invocation(&["ruvek", unknown]),
+            Err(ContractError::UnknownCommand { ref command, .. }) if command == unknown
+        ));
+    }
+
+    // Build canonical help text for the compiled feature set and verify two-way help checks.
+    let usage_lines = [
+        #[cfg(feature = "check")]
+        ruvek::sdk::contract::CHECK_USAGE,
+        #[cfg(feature = "build")]
+        ruvek::sdk::contract::CARGO_USAGE,
+        ruvek::sdk::init::cli::USAGE,
+    ];
+    let canonical_help = format!("{}\n", usage_lines.join("\n"));
+    inventory.verify_help_text(&canonical_help).unwrap();
+
+    // Reverse help -> inventory negative controls: extra command, extra flag, extra sub-operation,
+    // bare undeclared subcommand token, duplicate usage line, and malformed usage line fail closed.
+    let extra_cmd = format!("{canonical_help}Usage: ruvek bench [DIRECTORY]\n");
+    assert!(matches!(
+        inventory.verify_help_text(&extra_cmd),
+        Err(ContractError::HelpDrift { .. })
+    ));
+
+    let extra_flag = canonical_help.replacen("[--confirm]", "[--confirm] [--ghost]", 1);
+    assert!(matches!(
+        inventory.verify_help_text(&extra_flag),
+        Err(ContractError::HelpDrift { .. })
+    ));
+
+    let extra_init_subop =
+        canonical_help.replacen("ruvek init [DIRECTORY]", "ruvek init <create|delete>", 1);
+    assert!(matches!(
+        inventory.verify_help_text(&extra_init_subop),
+        Err(ContractError::HelpDrift { .. })
+    ));
+
+    let bare_init_subop =
+        canonical_help.replacen("ruvek init [DIRECTORY]", "ruvek init apply [DIRECTORY]", 1);
+    assert!(matches!(
+        inventory.verify_help_text(&bare_init_subop),
+        Err(ContractError::HelpDrift { .. })
+    ));
+
+    let duplicate_init = format!("{canonical_help}{}\n", ruvek::sdk::init::cli::USAGE);
+    assert!(matches!(
+        inventory.verify_help_text(&duplicate_init),
+        Err(ContractError::HelpDrift { .. })
+    ));
+
+    let malformed_usage = format!("{canonical_help}Usage: other-tool init\n");
+    assert!(matches!(
+        inventory.verify_help_text(&malformed_usage),
+        Err(ContractError::HelpDrift { .. })
+    ));
+
+    #[cfg(feature = "build")]
+    {
+        let extra_cargo_subop =
+            canonical_help.replacen("<check|test|build>", "<check|test|build|publish>", 1);
+        assert!(matches!(
+            inventory.verify_help_text(&extra_cargo_subop),
+            Err(ContractError::HelpDrift { .. })
+        ));
+        let missing_cargo_subop = canonical_help.replacen("<check|test|build>", "<check|test>", 1);
+        assert!(matches!(
+            inventory.verify_help_text(&missing_cargo_subop),
+            Err(ContractError::HelpDrift { .. })
+        ));
+    }
+
+    // Real binary subcommand `--help` cross-check without mutating a fixture.
+    #[cfg(feature = "check")]
+    {
+        use std::process::Command;
+
+        let fixture = TempFixture::new("help-parity");
+        fixture.write("src/lib.rs", CLEAN_SOURCE);
+        let before = DirectorySnapshot::capture(&fixture.0).unwrap();
+
+        let root_help = Command::new(env!("CARGO_BIN_EXE_ruvek"))
+            .current_dir(&fixture.0)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert_eq!(root_help.status.code(), Some(0));
+        let root_help_text = String::from_utf8(root_help.stdout).unwrap();
+        inventory.verify_help_text(&root_help_text).unwrap();
+
+        for spec in inventory.commands() {
+            let sub_help = Command::new(env!("CARGO_BIN_EXE_ruvek"))
+                .current_dir(&fixture.0)
+                .args([spec.name(), "--help"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                sub_help.status.code(),
+                Some(0),
+                "`ruvek {} --help` failed: {}",
+                spec.name(),
+                String::from_utf8_lossy(&sub_help.stderr)
+            );
+        }
+
+        assert!(
+            before
+                .diff(&DirectorySnapshot::capture(&fixture.0).unwrap())
+                .is_empty()
+        );
+    }
+}
+
+#[cfg(feature = "check")]
+#[test]
+fn real_check_tools_reports_preserve_tool_coverage_null_byte_positions_policy_and_tools() {
+    use std::collections::BTreeMap;
+    use std::io;
+    use std::path::Path;
+    use std::process::Command;
+
+    use ruvek::check::profiles::{
+        InvocationOverrides as RuleInvocationOverrides, ProjectProfile, check_project,
+    };
+    use ruvek::check::tools::{
+        ClippyConfig, CommandRunner, FormatConfig, RequiredRule, RuleLevel, RuleSelection,
+        TargetRequest, ToolOutput, ToolsConfig, check_tools_with_runner,
+    };
+    use ruvek::check::{CheckErrorKind, CheckOutcome};
+    use ruvek::sdk::contract::compare_check_surfaces;
+    use ruvek::sdk::init::{InvocationOverrides as ConfigInvocationOverrides, Preset};
+
+    struct ScriptedRunner {
+        responses: Vec<(String, ToolOutput)>,
+    }
+
+    impl ScriptedRunner {
+        fn new() -> Self {
+            Self {
+                responses: Vec::new(),
+            }
+        }
+
+        fn respond(mut self, prefix: &str, status: i32, stdout: &str) -> Self {
+            self.responses.push((
+                prefix.to_owned(),
+                ToolOutput {
+                    status: Some(status),
+                    stdout: stdout.to_owned(),
+                    stderr: String::new(),
+                },
+            ));
+            self
+        }
+    }
+
+    impl CommandRunner for ScriptedRunner {
+        fn run(&self, _: &Path, program: &str, args: &[&str]) -> io::Result<ToolOutput> {
+            let cmd = std::iter::once(program)
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.responses
+                .iter()
+                .filter(|(prefix, _)| {
+                    cmd == *prefix
+                        || cmd
+                            .strip_prefix(prefix.as_str())
+                            .is_some_and(|rest| rest.starts_with(' '))
+                })
+                .max_by_key(|(prefix, _)| prefix.len())
+                .map(|(_, out)| out.clone())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, cmd))
+        }
+    }
+
+    const METADATA: &str = r#"{
+      "workspace_root": ".",
+      "workspace_members": ["demo 0.1.0"],
+      "packages": [
+        {
+          "id": "demo 0.1.0",
+          "name": "demo",
+          "manifest_path": "Cargo.toml",
+          "targets": [
+            {"name": "demo", "kind": ["lib"]},
+            {"name": "feature_demo", "kind": ["example"], "required-features": ["extra"]}
+          ]
+        }
+      ]
+    }"#;
+
+    // 1. Real `check/tools/tests.rs:524` fixture: required Clippy rule observed as warning ->
+    // `id: "check-tool-coverage"`, `error_category: "tool_coverage"`, `tool`, `invocation`, `target`, `tools`.
+    let warning_stream = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"function is too complex","code":{"code":"clippy::cognitive_complexity"},"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":10,"column_start":1,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":true}"#,
+        "\n",
+    );
+    let cov_config = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection {
+            required_rules: vec![RequiredRule {
+                id: "clippy::cognitive_complexity".to_owned(),
+                level: RuleLevel::Deny,
+            }],
+            active_rules: BTreeMap::new(),
+            extra_args: Vec::new(),
+        },
+    };
+    let cov_runner = ScriptedRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, METADATA)
+        .respond("cargo clippy --message-format=json", 0, warning_stream);
+    let cov_result = check_tools_with_runner(Path::new("."), &cov_config, &cov_runner);
+    assert_eq!(cov_result.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(cov_result.exit_code(), 2);
+
+    let mut cov_json_buf = Vec::new();
+    cov_result.report().write_json(&mut cov_json_buf).unwrap();
+    let cov_json = String::from_utf8(cov_json_buf).unwrap();
+    assert!(cov_json.contains(r#""error_category":"tool_coverage""#));
+
+    let parsed_cov = parse_check_report_json(&cov_json, "tool_coverage fixture").unwrap();
+    assert_eq!(parsed_cov.outcome(), "incomplete");
+    assert!(!parsed_cov.is_complete());
+    assert_eq!(parsed_cov.diagnostics().len(), 1);
+    let cov_diag = &parsed_cov.diagnostics()[0];
+    assert_eq!(cov_diag.id(), "check-tool-coverage");
+    assert_eq!(cov_diag.rule(), "clippy::cognitive_complexity");
+    assert_eq!(cov_diag.error_category(), Some("tool_coverage"));
+    assert_eq!(cov_diag.tool(), Some("clippy"));
+    assert!(cov_diag.invocation().is_some());
+    assert_eq!(cov_diag.target(), Some("demo:demo (lib)"));
+    let cov_tools = parsed_cov.tools().unwrap();
+    assert_eq!(cov_tools.len(), 2);
+    assert_eq!(cov_tools[0].name(), "rustfmt");
+    assert_eq!(cov_tools[0].status(), "disabled");
+    assert_eq!(cov_tools[1].name(), "clippy");
+    assert_eq!(cov_tools[1].status(), "incomplete");
+
+    let cov_agreement = compare_check_surfaces(
+        cov_result.report(),
+        cov_result.exit_code(),
+        &cov_json,
+        "tool_coverage surface",
+    )
+    .unwrap();
+    assert_eq!(cov_agreement.exit_code(), 2);
+    assert!(!cov_agreement.is_complete());
+    assert_eq!(cov_agreement.diagnostic_count(), 1);
+
+    let cov_migrated = migrate_report_str(&cov_json).unwrap();
+    assert_eq!(cov_migrated.source_version(), ReportSchemaVersion::V1);
+    let cov_cmp = verify_migrated_report(&cov_json, &cov_json, "tool_coverage migration").unwrap();
+    assert!(!cov_cmp.is_complete());
+    assert_eq!(cov_cmp.finding_count(), 1);
+
+    // Controls for `target`, `tool`, `invocation`, `error_category`, and `tools` loss/drift.
+    let cov_inv_fragment = format!(r#","invocation":"{}""#, cov_diag.invocation().unwrap());
+    let cov_without_tools = {
+        let idx = cov_json.find(r#","tools":["#).unwrap();
+        format!("{}}}\n", &cov_json[..idx])
+    };
+    for (label, tampered) in [
+        (
+            "dropped target",
+            cov_json.replacen(r#","target":"demo:demo (lib)""#, "", 1),
+        ),
+        (
+            "mutated target",
+            cov_json.replacen(
+                r#""target":"demo:demo (lib)""#,
+                r#""target":"demo:other (bin)""#,
+                1,
+            ),
+        ),
+        (
+            "dropped diagnostic tool",
+            cov_json.replacen(r#","tool":"clippy""#, "", 1),
+        ),
+        (
+            "dropped diagnostic invocation",
+            cov_json.replacen(&cov_inv_fragment, "", 1),
+        ),
+        (
+            "mutated error_category",
+            cov_json.replacen(
+                r#""error_category":"tool_coverage""#,
+                r#""error_category":"tool_execution""#,
+                1,
+            ),
+        ),
+        ("dropped tools array", cov_without_tools),
+        (
+            "mutated tool status",
+            cov_json.replacen(
+                r#""name":"clippy","status":"incomplete""#,
+                r#""name":"clippy","status":"passed""#,
+                1,
+            ),
+        ),
+    ] {
+        assert!(
+            matches!(
+                compare_check_surfaces(cov_result.report(), 2, &tampered, label),
+                Err(ContractError::SurfaceMismatch { .. })
+            ),
+            "{label}: expected SurfaceMismatch"
+        );
+        assert!(
+            matches!(
+                verify_migrated_report(&cov_json, &tampered, label),
+                Err(ContractError::MigrationDrift { .. })
+            ),
+            "{label}: expected MigrationDrift"
+        );
+    }
+
+    // 2. Real `check/tools/tests.rs:3072-3100` & `render.rs:356-366` fixture:
+    // `rustfmt::format` diagnostic with line/column position and `byte_start: null, byte_end: null`.
+    let fmt_config = ToolsConfig {
+        format: FormatConfig { enabled: true },
+        clippy: ClippyConfig { enabled: false },
+        ..ToolsConfig::default()
+    };
+    let fmt_runner = ScriptedRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, METADATA)
+        .respond(
+            "cargo fmt --all -- --check --color=never",
+            1,
+            "Diff in /repo/src/lib.rs:1:\n-fn a(){}\n+fn a() {}\n",
+        );
+    let fmt_result = check_tools_with_runner(Path::new("/repo"), &fmt_config, &fmt_runner);
+    assert_eq!(fmt_result.outcome(), CheckOutcome::Violation);
+    assert_eq!(fmt_result.exit_code(), 1);
+
+    let mut fmt_json_buf = Vec::new();
+    fmt_result.report().write_json(&mut fmt_json_buf).unwrap();
+    let fmt_json = String::from_utf8(fmt_json_buf).unwrap();
+    assert!(
+        fmt_json.contains(
+            r#""location":{"path":"src/lib.rs","position":{"line":1,"column":1,"byte_start":null,"byte_end":null}}"#
+        ),
+        "{fmt_json}"
+    );
+
+    let parsed_fmt = parse_check_report_json(&fmt_json, "rustfmt null-byte position").unwrap();
+    let fmt_diag = &parsed_fmt.diagnostics()[0];
+    let fmt_pos = fmt_diag.position().unwrap();
+    assert_eq!(fmt_pos.line(), 1);
+    assert_eq!(fmt_pos.column(), 1);
+    assert_eq!(fmt_pos.byte_start(), None);
+    assert_eq!(fmt_pos.byte_end(), None);
+    assert_eq!(fmt_diag.tool(), Some("rustfmt"));
+    assert_eq!(fmt_diag.invocation(), Some("rustfmt:0:all"));
+
+    compare_check_surfaces(
+        fmt_result.report(),
+        fmt_result.exit_code(),
+        &fmt_json,
+        "rustfmt null-byte surface",
+    )
+    .unwrap();
+    verify_migrated_report(&fmt_json, &fmt_json, "rustfmt null-byte migration").unwrap();
+
+    // Half-null byte offsets fail closed as invalid JSON in both parsers.
+    for half_null in [
+        fmt_json.replacen(
+            r#""byte_start":null,"byte_end":null"#,
+            r#""byte_start":0,"byte_end":null"#,
+            1,
+        ),
+        fmt_json.replacen(
+            r#""byte_start":null,"byte_end":null"#,
+            r#""byte_start":null,"byte_end":4"#,
+            1,
+        ),
+    ] {
+        assert!(matches!(
+            parse_check_report_json(&half_null, "half-null bytes"),
+            Err(ContractError::InvalidReportJson { .. })
+        ));
+        assert!(migrate_report_str(&half_null).is_err());
+    }
+
+    // Every CheckErrorKind category is accepted by both report parsers.
+    for kind in [
+        CheckErrorKind::Discovery,
+        CheckErrorKind::Read,
+        CheckErrorKind::Parse,
+        CheckErrorKind::Empty,
+        CheckErrorKind::ToolMissing,
+        CheckErrorKind::ToolExecution,
+        CheckErrorKind::ToolMalformed,
+        CheckErrorKind::ToolCoverage,
+    ] {
+        let mut cat_json = cov_json.replacen(
+            r#""error_category":"tool_coverage""#,
+            &format!(r#""error_category":"{}""#, kind.as_str()),
+            1,
+        );
+        match kind {
+            CheckErrorKind::Discovery => {
+                cat_json =
+                    cat_json.replacen(r#""discovery_errors":0"#, r#""discovery_errors":1"#, 1);
+            }
+            CheckErrorKind::Read => {
+                cat_json = cat_json
+                    .replacen(r#""selected":0"#, r#""selected":1"#, 1)
+                    .replacen(r#""read_errors":0"#, r#""read_errors":1"#, 1);
+            }
+            CheckErrorKind::Parse => {
+                cat_json = cat_json
+                    .replacen(r#""selected":0"#, r#""selected":1"#, 1)
+                    .replacen(r#""parse_errors":0"#, r#""parse_errors":1"#, 1);
+            }
+            _ => {}
+        }
+        let reparsed = parse_check_report_json(&cat_json, kind.as_str()).unwrap();
+        assert_eq!(
+            reparsed.diagnostics()[0].error_category(),
+            Some(kind.as_str())
+        );
+        assert!(migrate_report_str(&cat_json).is_ok(), "{}", kind.as_str());
+    }
+
+    // 3. End-to-end CLI `--preset strict` vs `check_project` verifies `policy` preservation and loss detection.
+    let policy_fixture = TempFixture::new("policy-surface");
+    policy_fixture.write("src/lib.rs", VIOLATING_SOURCE);
+    let cli_strict = Command::new(env!("CARGO_BIN_EXE_ruvek"))
+        .args(["check", "--json", "--preset", "strict"])
+        .arg(&policy_fixture.0)
+        .output()
+        .unwrap();
+    let strict_code = u8::try_from(cli_strict.status.code().unwrap()).unwrap();
+    let strict_json = String::from_utf8(cli_strict.stdout).unwrap();
+    assert!(
+        strict_json.contains(r#""policy":{"preset":"strict""#),
+        "{strict_json}"
+    );
+
+    let mut cfg_overrides = ConfigInvocationOverrides::new();
+    cfg_overrides.set_preset(Preset::Strict).unwrap();
+    let sdk_strict = check_project(
+        &policy_fixture.0,
+        &cfg_overrides,
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    let strict_agreement = compare_check_surfaces(
+        sdk_strict.report(),
+        strict_code,
+        &strict_json,
+        "ruvek check --json --preset strict",
+    )
+    .unwrap();
+    assert_eq!(strict_agreement.exit_code(), 1);
+
+    // Comparing a report WITH `policy` against `ruvek::check::check` (which has `policy: None`)
+    // or dropping `policy` from CLI JSON must fail closed with `SurfaceMismatch`.
+    let sdk_without_policy = ruvek::check::check(&policy_fixture.0);
+    assert!(matches!(
+        compare_check_surfaces(
+            &sdk_without_policy,
+            strict_code,
+            &strict_json,
+            "policy presence mismatch"
+        ),
+        Err(ContractError::SurfaceMismatch { .. })
+    ));
 }

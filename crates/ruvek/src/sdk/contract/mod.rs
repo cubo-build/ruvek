@@ -46,18 +46,21 @@ mod snapshot;
 mod verify;
 
 #[cfg(feature = "build")]
-pub use cli_parse::{CargoParseError, ParsedCargoCommand, parse_cargo_args};
+pub use cli_parse::{CARGO_USAGE, CargoParseError, ParsedCargoCommand, parse_cargo_args};
 #[cfg(feature = "check")]
 pub use cli_parse::{
-    CheckFormat, CheckParseError, ParsedCheckArgs, ParsedCheckCommand, parse_check_args,
+    CHECK_USAGE, CheckFormat, CheckParseError, ParsedCheckArgs, ParsedCheckCommand,
+    parse_check_args,
 };
+pub use cli_parse::{CliParseError, ParsedCliCommand, parse_cli_args};
 pub use inventory::{
     CommandInventory, CommandSpec, ContractError, DocumentedCommand, FlagSpec, OperationSafety,
     ParsedInvocation, RetiredCommand, RetiredStatus,
 };
 pub use report::{
     CURRENT_CHECK_SCHEMA_VERSION, MigrationComparison, ReportDiagnosticSummary, ReportExcerpt,
-    ReportPosition, ReportSummary, parse_check_report_json, verify_migrated_report,
+    ReportPolicy, ReportPosition, ReportSummary, ReportToolCoverage, ReportToolSummary,
+    parse_check_report_json, verify_migrated_report,
 };
 pub use snapshot::{DirectoryDiff, DirectorySnapshot};
 #[cfg(feature = "check")]

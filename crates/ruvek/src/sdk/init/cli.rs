@@ -52,6 +52,7 @@ Exit codes:
   0  Preview or confirmed update completed.
   2  Invalid usage, unknown setting, invalid version, conflict, or I/O error.";
 
+#[derive(Debug)]
 enum Parsed {
     Help,
     Run {
@@ -61,22 +62,33 @@ enum Parsed {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ParsedInitAction {
-    Help,
-    Preview,
-    Confirm,
+/// Effect-free parsed command for `ruvek init`, shared by the CLI binary and `sdk::contract`.
+#[derive(Debug)]
+pub struct ParsedInitCommand(Parsed);
+
+impl ParsedInitCommand {
+    /// Whether this invocation requests `ruvek init --help`.
+    #[must_use]
+    pub const fn is_help(&self) -> bool {
+        matches!(self.0, Parsed::Help)
+    }
+
+    /// Whether this invocation supplies `--confirm` to persist changes to `ruvek.toml`.
+    #[must_use]
+    pub const fn is_confirm(&self) -> bool {
+        matches!(self.0, Parsed::Run { confirm: true, .. })
+    }
 }
 
-pub(crate) fn parse_invocation_args<I>(args: I) -> Result<ParsedInitAction, String>
+/// Parses `ruvek init` arguments without performing any filesystem I/O.
+///
+/// # Errors
+/// Returns the formatted CLI error message when options or values are invalid.
+pub fn parse_command_args<I>(args: I) -> Result<ParsedInitCommand, String>
 where
     I: IntoIterator<Item = OsString>,
 {
-    match parse_args(args.into_iter())? {
-        Parsed::Help => Ok(ParsedInitAction::Help),
-        Parsed::Run { confirm: true, .. } => Ok(ParsedInitAction::Confirm),
-        Parsed::Run { confirm: false, .. } => Ok(ParsedInitAction::Preview),
-    }
+    parse_args(args.into_iter()).map(ParsedInitCommand)
 }
 
 /// Runs `ruvek init` with the arguments following the `init` subcommand.
@@ -86,15 +98,24 @@ pub fn run_args<I>(args: I, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u
 where
     I: IntoIterator<Item = OsString>,
 {
-    let parsed = match parse_args(args.into_iter()) {
-        Ok(parsed) => parsed,
+    match parse_command_args(args) {
+        Ok(parsed) => run_parsed(parsed, stdout, stderr),
         Err(message) => {
             let _ = writeln!(stderr, "{message}");
-            return 2;
+            2
         }
-    };
+    }
+}
 
-    let (directory, request, confirm) = match parsed {
+/// Executes an already-parsed [`ParsedInitCommand`].
+///
+/// Returns `0` on success and `2` on validation, conflict, or I/O errors.
+pub fn run_parsed(
+    command: ParsedInitCommand,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let (directory, request, confirm) = match command.0 {
         Parsed::Help => {
             if let Err(error) = writeln!(stdout, "{USAGE}\n\n{HELP}") {
                 let _ = writeln!(stderr, "could not write help: {error}");

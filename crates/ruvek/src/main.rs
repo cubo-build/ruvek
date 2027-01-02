@@ -1,20 +1,16 @@
 #[cfg(feature = "build")]
 mod cargo_cli;
 
-use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
 use ruvek::check::profiles::{ProjectProfile, check_project};
 use ruvek::sdk::contract::{
-    CheckFormat, CheckParseError, ParsedCheckArgs, ParsedCheckCommand, parse_check_args,
+    CHECK_USAGE, CheckFormat, CheckParseError, CliParseError, ParsedCheckArgs, ParsedCheckCommand,
+    ParsedCliCommand, parse_cli_args,
 };
 
-#[cfg(not(feature = "build"))]
-const USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|json | --json] [--preset recommended|strict|pedantic] [--rule <id>=blocking|off]";
-#[cfg(feature = "build")]
-const USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|json | --json] [--preset recommended|strict|pedantic] [--rule <id>=blocking|off]\n       ruvek cargo [--] <check|test|build> [CARGO_ARGS...]";
 const CHECK_HELP: &str = "\
 Scan Rust source files in DIRECTORY (default: current directory).
 Loads ruvek.toml from DIRECTORY when present and resolves built-in rules before discovery.
@@ -31,30 +27,43 @@ Exit codes:
   1  Scan completed with a violation.
   2  Scan incomplete (input missing, unreadable, invalid, or empty), or invalid usage.";
 
+fn top_usage() -> String {
+    #[cfg(not(feature = "build"))]
+    {
+        CHECK_USAGE.to_owned()
+    }
+    #[cfg(feature = "build")]
+    {
+        let cargo_clause = ruvek::sdk::contract::CARGO_USAGE
+            .strip_prefix("Usage: ")
+            .unwrap_or(ruvek::sdk::contract::CARGO_USAGE);
+        format!("{CHECK_USAGE}\n       {cargo_clause}")
+    }
+}
+
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref() {
+    match parse_cli_args(std::env::args_os().skip(1)) {
+        Ok(ParsedCliCommand::Help) => help(),
         #[cfg(feature = "build")]
-        Some(command) if command == OsStr::new("cargo") => cargo_cli::run(args),
-        Some(command) if command == OsStr::new("check") => match parse_check_args(args) {
-            Ok(ParsedCheckCommand::Help) => help(),
-            Ok(ParsedCheckCommand::Run(parsed)) => run(&parsed),
-            Err(CheckParseError::Message(message)) => {
-                eprintln!("{message}");
-                ExitCode::from(2)
-            }
-            Ok(_) | Err(_) => usage_error(),
-        },
-        Some(command) if command == OsStr::new("init") => {
-            let code = ruvek::sdk::init::cli::run_args(
-                args,
+        Ok(ParsedCliCommand::Cargo(command)) => cargo_cli::run(command),
+        Ok(ParsedCliCommand::Check(ParsedCheckCommand::Help)) => help(),
+        Ok(ParsedCliCommand::Check(ParsedCheckCommand::Run(parsed))) => run(&parsed),
+        Ok(ParsedCliCommand::Init(command)) => {
+            let code = ruvek::sdk::init::cli::run_parsed(
+                command,
                 &mut io::stdout().lock(),
                 &mut io::stderr().lock(),
             );
             ExitCode::from(code)
         }
-        Some(flag) if flag == OsStr::new("--help") && args.next().is_none() => help(),
-        _ => usage_error(),
+        Err(CliParseError::Check(CheckParseError::Message(message)))
+        | Err(CliParseError::Init(message)) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+        #[cfg(feature = "build")]
+        Err(CliParseError::Cargo(_)) => cargo_cli::usage_error(),
+        Ok(_) | Err(_) => usage_error(),
     }
 }
 
@@ -99,11 +108,15 @@ fn run(args: &ParsedCheckArgs) -> ExitCode {
 }
 
 fn help() -> ExitCode {
-    println!("{USAGE}\n{}\n\n{CHECK_HELP}", ruvek::sdk::init::cli::USAGE);
+    println!(
+        "{}\n{}\n\n{CHECK_HELP}",
+        top_usage(),
+        ruvek::sdk::init::cli::USAGE
+    );
     ExitCode::SUCCESS
 }
 
 fn usage_error() -> ExitCode {
-    eprintln!("{USAGE}");
+    eprintln!("{}", top_usage());
     ExitCode::from(2)
 }

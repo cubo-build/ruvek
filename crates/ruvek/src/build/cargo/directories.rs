@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{Error, json};
+use crate::build::process::{CancellationToken, ProcessPolicy};
+
+use super::{Error, SupervisedPlanError, json};
 
 pub(super) struct Workspace {
     pub(super) root: PathBuf,
@@ -16,7 +18,24 @@ impl Workspace {
             .args(["metadata", "--no-deps", "--format-version", "1"])
             .args(args);
         let output = super::probe(command, "metadata")?;
-        let data = std::str::from_utf8(&output)
+        Self::parse_metadata(&output)
+    }
+
+    pub(super) fn discover_supervised(
+        mut command: Command,
+        args: &[&OsStr],
+        policy: &ProcessPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Self, SupervisedPlanError> {
+        command
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .args(args);
+        let output = super::probe_supervised(command, "metadata", policy, cancel)?;
+        Self::parse_metadata(&output).map_err(SupervisedPlanError::Cargo)
+    }
+
+    fn parse_metadata(output: &[u8]) -> Result<Self, Error> {
+        let data = std::str::from_utf8(output)
             .ok()
             .and_then(json::parse)
             .filter(|value| value.field("version").and_then(json::JsonValue::as_u64) == Some(1))
@@ -37,7 +56,21 @@ impl Workspace {
 pub(super) fn locate_manifest(mut command: Command) -> Result<PathBuf, Error> {
     command.arg("locate-project");
     let output = super::probe(command, "locate-project")?;
-    let data = std::str::from_utf8(&output).ok().and_then(json::parse);
+    parse_manifest_path(&output)
+}
+
+pub(super) fn locate_manifest_supervised(
+    mut command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, SupervisedPlanError> {
+    command.arg("locate-project");
+    let output = super::probe_supervised(command, "locate-project", policy, cancel)?;
+    parse_manifest_path(&output).map_err(SupervisedPlanError::Cargo)
+}
+
+fn parse_manifest_path(output: &[u8]) -> Result<PathBuf, Error> {
+    let data = std::str::from_utf8(output).ok().and_then(json::parse);
     data.as_ref()
         .and_then(|data| data.field("root"))
         .and_then(json::JsonValue::as_str)

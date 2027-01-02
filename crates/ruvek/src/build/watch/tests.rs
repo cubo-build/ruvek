@@ -192,7 +192,7 @@ fn coalescer_debounces_burst_and_caps_pending_to_one() {
         .fingerprint();
 
     let (sender, channel) = WatchEventSender::new(16);
-    let mut coalescer = Coalescer::new(Duration::from_millis(50));
+    let mut coalescer = Coalescer::new(Duration::from_millis(50), 16);
     let t0 = Instant::now();
 
     sender.notify_changed("src/lib.rs");
@@ -235,7 +235,7 @@ fn coalescer_debounces_burst_and_caps_pending_to_one() {
 #[test]
 fn coalescer_overflow_forces_full_rescan() {
     let (sender, channel) = WatchEventSender::new(8);
-    let mut coalescer = Coalescer::new(Duration::from_millis(10));
+    let mut coalescer = Coalescer::new(Duration::from_millis(10), 8);
     let t0 = Instant::now();
 
     sender.notify_changed("src/a.rs");
@@ -247,6 +247,68 @@ fn coalescer_overflow_forces_full_rescan() {
         .take_settled(t0 + Duration::from_millis(20))
         .expect("overflow settled");
     assert_eq!(settled, SettledScan::FullRescan);
+}
+
+#[test]
+fn coalescer_caps_dirty_paths_and_folds_to_full_rescan() {
+    let (sender, channel) = WatchEventSender::new(8);
+    let mut coalescer = Coalescer::new(Duration::from_millis(50), 2);
+    let t0 = Instant::now();
+
+    sender.notify_changed("src/a.rs");
+    sender.notify_changed("src/b.rs");
+    let inbox1 = channel.drain_or_wait(Some(t0));
+    coalescer.record_inbox(&inbox1, t0);
+
+    // Third distinct path within the sliding debounce window exceeds max_dirty_paths (2)
+    // and must fold into a full workspace rescan.
+    sender.notify_changed("src/c.rs");
+    let t1 = t0 + Duration::from_millis(10);
+    let inbox2 = channel.drain_or_wait(Some(t1));
+    coalescer.record_inbox(&inbox2, t1);
+
+    let settled = coalescer
+        .take_settled(t1 + Duration::from_millis(60))
+        .expect("debounce settled");
+    assert_eq!(settled, SettledScan::FullRescan);
+}
+
+#[test]
+fn fingerprint_refresh_paths_aligns_parent_dir_and_symlink_ancestor_with_scan() {
+    let ws = TempWorkspace::new("fp-norm");
+    ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    ws.write("src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+    let policy = FingerprintPolicy::new();
+    let base = WorkspaceSnapshot::scan(&ws.root, &policy).expect("base scan");
+
+    // Path containing `..` must fall back to canonical scan rather than inserting a non-canonical key.
+    ws.write("Cargo.toml", "[package]\nname = \"demo2\"\n");
+    let refreshed_dotdot = base
+        .refresh_paths(&ws.root, &[PathBuf::from("src/../Cargo.toml")], &policy)
+        .expect("refresh with ..");
+    let full = WorkspaceSnapshot::scan(&ws.root, &policy).expect("full scan");
+    assert_eq!(refreshed_dotdot.fingerprint(), full.fingerprint());
+    assert_eq!(refreshed_dotdot.file_count(), full.file_count());
+
+    #[cfg(unix)]
+    {
+        let external = TempWorkspace::new("fp-ext");
+        external.write("secret.rs", "pub fn ext() {}\n");
+        std::os::unix::fs::symlink(&external.root, ws.root.join("linked_dir"))
+            .expect("create symlink dir");
+        let refreshed_symlink = full
+            .refresh_paths(&ws.root, &[PathBuf::from("linked_dir/secret.rs")], &policy)
+            .expect("refresh under symlink ancestor");
+        let full_after_symlink = WorkspaceSnapshot::scan(&ws.root, &policy).expect("full scan");
+        assert_eq!(
+            refreshed_symlink.fingerprint(),
+            full_after_symlink.fingerprint()
+        );
+        assert_eq!(
+            refreshed_symlink.file_count(),
+            full_after_symlink.file_count()
+        );
+    }
 }
 
 #[test]

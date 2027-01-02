@@ -137,6 +137,8 @@ pub enum GenerationStatus {
     Succeeded,
     /// Ordinary Cargo rebuild failed; no child run was started.
     BuildFailed { exit_code: Option<i32> },
+    /// Build succeeded, but the supervised child run exited with a non-zero status.
+    RunFailed { exit_code: Option<i32> },
     /// Generation was cancelled and reaped to make room for a newer pending generation.
     Superseded,
     /// Generation was cancelled and reaped due to watch session shutdown.

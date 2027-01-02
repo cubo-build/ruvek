@@ -8,7 +8,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::build::cargo::{self, Mode, Request};
+use crate::build::cargo::{self, Mode, Request, SupervisedPlanError};
 use crate::build::process::{
     CancellationToken, ProcessOutcome, ProcessPolicy, TerminalRecord, run_supervised,
 };
@@ -39,6 +39,14 @@ impl BuildExecution {
         Self {
             succeeded: terminal.is_complete_success(),
             exit_code: outcome.status.code(),
+            terminal,
+        }
+    }
+
+    pub(crate) fn from_failed_terminal(terminal: TerminalRecord) -> Self {
+        Self {
+            succeeded: false,
+            exit_code: terminal.exit_code(),
             terminal,
         }
     }
@@ -136,9 +144,19 @@ impl WatchRunner for CargoWatchRunner {
         policy: &ProcessPolicy,
         cancel: &CancellationToken,
     ) -> Result<BuildExecution, WatchError> {
-        let plan = Request::new(&self.root, self.mode)
+        let plan = match Request::new(&self.root, self.mode)
             .args(self.cargo_args.iter().cloned())
-            .plan()?;
+            .plan_supervised(policy, cancel)
+        {
+            Ok(plan) => plan,
+            Err(SupervisedPlanError::Supervision(outcome)) => {
+                return Ok(BuildExecution::from_process_outcome(&outcome));
+            }
+            Err(SupervisedPlanError::DiscoveryFailed { terminal, .. }) => {
+                return Ok(BuildExecution::from_failed_terminal(terminal));
+            }
+            Err(SupervisedPlanError::Cargo(error)) => return Err(WatchError::Cargo(error)),
+        };
         match plan.execute_supervised(policy, cancel) {
             Ok(outcome) => Ok(BuildExecution::from_cargo_outcome(&outcome)),
             Err(cargo::Error::Supervision(outcome)) => {

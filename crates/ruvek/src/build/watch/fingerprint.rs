@@ -153,43 +153,52 @@ impl WorkspaceSnapshot {
             } else {
                 canonical.join(raw_path)
             };
-            let Ok(relative) = full.strip_prefix(&canonical) else {
+            let Ok(raw_relative) = full.strip_prefix(&canonical) else {
+                return Self::scan(&canonical, policy);
+            };
+            let Some(relative) = normalize_relative(raw_relative) else {
                 return Self::scan(&canonical, policy);
             };
             if relative.as_os_str().is_empty() {
                 return Self::scan(&canonical, policy);
             }
-            if policy.is_excluded(relative) {
+            if policy.is_excluded(&relative) {
                 continue;
             }
-            match fs::symlink_metadata(&full) {
+            if has_symlink_ancestor(&canonical, &relative)? {
+                entries.remove(&relative);
+                entries.retain(|existing, _| !existing.starts_with(&relative));
+                continue;
+            }
+            let normalized_full = canonical.join(&relative);
+            match fs::symlink_metadata(&normalized_full) {
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    entries.remove(relative);
+                    entries.remove(&relative);
                 }
                 Ok(meta) if meta.is_dir() => {
                     return Self::scan(&canonical, policy);
                 }
                 Ok(meta) if meta.is_file() => {
-                    if !entries.contains_key(relative) && entries.len() >= policy.max_files {
+                    if !entries.contains_key(&relative) && entries.len() >= policy.max_files {
                         return Err(WatchError::FingerprintLimit(format!(
                             "workspace file count exceeds limit of {}",
                             policy.max_files
                         )));
                     }
-                    let digest = hash_file(&full, meta.len(), policy.max_file_bytes)?;
-                    entries.insert(relative.to_path_buf(), digest);
+                    let digest = hash_file(&normalized_full, meta.len(), policy.max_file_bytes)?;
+                    entries.insert(relative, digest);
                 }
                 Ok(_) => {
-                    entries.remove(relative);
+                    entries.remove(&relative);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let had_nested = entries
                         .keys()
-                        .any(|existing| existing != relative && existing.starts_with(relative));
+                        .any(|existing| existing != &relative && existing.starts_with(&relative));
                     if had_nested {
                         return Self::scan(&canonical, policy);
                     }
-                    entries.remove(relative);
+                    entries.remove(&relative);
                 }
                 Err(error) => return Err(WatchError::Io(error)),
             }
@@ -215,6 +224,36 @@ impl WorkspaceSnapshot {
     pub fn contains(&self, relative: &Path) -> bool {
         self.entries.contains_key(relative)
     }
+}
+
+fn normalize_relative(relative: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(normalized)
+}
+
+fn has_symlink_ancestor(canonical_root: &Path, relative: &Path) -> Result<bool, WatchError> {
+    let mut current = canonical_root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    if components.len() <= 1 {
+        return Ok(false);
+    }
+    for component in &components[..components.len() - 1] {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(WatchError::Io(error)),
+        }
+    }
+    Ok(false)
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, WatchError> {

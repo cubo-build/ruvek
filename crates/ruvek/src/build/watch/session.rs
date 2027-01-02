@@ -86,7 +86,7 @@ impl<R: WatchRunner> WatchSession<R> {
     /// active supervised process tree is cleanly reaped.
     pub fn run(mut self) -> Result<WatchReport, WatchError> {
         let mut snapshot = WorkspaceSnapshot::scan(&self.root, self.policy.fingerprint())?;
-        let mut coalescer = Coalescer::new(self.policy.debounce());
+        let mut coalescer = Coalescer::new(self.policy.debounce(), self.policy.max_event_queue());
         let mut generations: Vec<GenerationRecord> = Vec::new();
         let mut overflow_rescans: usize = 0;
         let mut next_generation: u64 = 1;
@@ -125,7 +125,13 @@ impl<R: WatchRunner> WatchSession<R> {
             if inbox.active_done
                 && let Some(current) = active.take()
             {
-                let (runner, outcome) = join_active(current)?;
+                let (runner, outcome) = match join_active(current) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        self.channel.close();
+                        return Err(error);
+                    }
+                };
                 self.runner = Some(runner);
                 let record = outcome.into_record(shutting_down);
                 let reaped_cleanly = record.is_reaped_cleanly();
@@ -155,30 +161,36 @@ impl<R: WatchRunner> WatchSession<R> {
             }
 
             if !shutting_down && let Some(scan_kind) = coalescer.take_settled(Instant::now()) {
-                let (new_snapshot, trigger) = match scan_kind {
+                let scan_result = match scan_kind {
                     SettledScan::FullRescan => {
                         overflow_rescans += 1;
-                        let rescanned =
-                            WorkspaceSnapshot::scan(&self.root, self.policy.fingerprint())?;
-                        let changed = rescanned.fingerprint() != last_launched_fingerprint;
-                        self.emit(WatchNotification::OverflowRescan {
-                            fingerprint: rescanned.fingerprint(),
-                            changed,
-                        });
-                        (rescanned, RestartTrigger::OverflowRescan)
+                        WorkspaceSnapshot::scan(&self.root, self.policy.fingerprint()).map(
+                            |rescanned| {
+                                let changed = rescanned.fingerprint() != last_launched_fingerprint
+                                    || coalescer.has_pending();
+                                self.emit(WatchNotification::OverflowRescan {
+                                    fingerprint: rescanned.fingerprint(),
+                                    changed,
+                                });
+                                (rescanned, RestartTrigger::OverflowRescan)
+                            },
+                        )
                     }
-                    SettledScan::Incremental(paths) => {
-                        let updated = snapshot.refresh_paths(
-                            &self.root,
-                            &paths,
-                            self.policy.fingerprint(),
-                        )?;
-                        (updated, RestartTrigger::SourceChange)
+                    SettledScan::Incremental(paths) => snapshot
+                        .refresh_paths(&self.root, &paths, self.policy.fingerprint())
+                        .map(|updated| (updated, RestartTrigger::SourceChange)),
+                };
+                let (new_snapshot, trigger) = match scan_result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        stop_and_reap_active(&mut active);
+                        self.channel.close();
+                        return Err(error);
                     }
                 };
                 snapshot = new_snapshot;
                 let fp = snapshot.fingerprint();
-                if fp != last_launched_fingerprint {
+                if fp != last_launched_fingerprint || coalescer.has_pending() {
                     coalescer.set_pending(PendingGeneration {
                         fingerprint: fp,
                         trigger,
@@ -197,6 +209,7 @@ impl<R: WatchRunner> WatchSession<R> {
             }
 
             if active.is_none()
+                && coalescer.debounce_deadline().is_none()
                 && let Some(pending) = coalescer.take_pending()
             {
                 active = Some(self.spawn_generation(next_generation, pending, last_reaped)?);
@@ -250,6 +263,7 @@ impl<R: WatchRunner> WatchSession<R> {
         let handle = thread::Builder::new()
             .name(format!("ruvek-watch-gen-{generation}"))
             .spawn(move || {
+                let _done_guard = ActiveDoneGuard { channel };
                 let execution = execute_generation(
                     &mut runner,
                     generation,
@@ -261,7 +275,6 @@ impl<R: WatchRunner> WatchSession<R> {
                     &cancel_worker,
                     &observer,
                 );
-                channel.mark_active_done();
                 (runner, execution)
             })
             .map_err(WatchError::Io)?;
@@ -290,9 +303,26 @@ struct ReapedContext {
     proof: TerminationProof,
 }
 
+struct ActiveDoneGuard {
+    channel: Arc<EventChannel>,
+}
+
+impl Drop for ActiveDoneGuard {
+    fn drop(&mut self) {
+        self.channel.mark_active_done();
+    }
+}
+
 struct ActiveRun<R: WatchRunner> {
     cancel: CancellationToken,
     handle: JoinHandle<(R, Result<ExecutedGeneration, WatchError>)>,
+}
+
+fn stop_and_reap_active<R: WatchRunner>(active: &mut Option<ActiveRun<R>>) {
+    if let Some(current) = active.take() {
+        current.cancel.cancel();
+        let _ = current.handle.join();
+    }
 }
 
 fn join_active<R: WatchRunner>(
@@ -339,6 +369,12 @@ impl ExecutedGeneration {
         } else if !self.build.succeeded() {
             GenerationStatus::BuildFailed {
                 exit_code: self.build.exit_code(),
+            }
+        } else if let Some(run_outcome) = self.run.as_ref()
+            && !run_outcome.is_success()
+        {
+            GenerationStatus::RunFailed {
+                exit_code: run_outcome.exit_code(),
             }
         } else {
             GenerationStatus::Succeeded

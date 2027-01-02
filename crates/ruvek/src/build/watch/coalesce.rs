@@ -232,6 +232,7 @@ pub(crate) enum SettledScan {
 #[derive(Debug)]
 pub(crate) struct Coalescer {
     debounce: Duration,
+    max_dirty_paths: usize,
     dirty_paths: BTreeSet<PathBuf>,
     rescan_required: bool,
     debounce_deadline: Option<Instant>,
@@ -242,9 +243,10 @@ pub(crate) struct Coalescer {
 }
 
 impl Coalescer {
-    pub(crate) fn new(debounce: Duration) -> Self {
+    pub(crate) fn new(debounce: Duration, max_dirty_paths: usize) -> Self {
         Self {
             debounce,
+            max_dirty_paths: max_dirty_paths.max(1),
             dirty_paths: BTreeSet::new(),
             rescan_required: false,
             debounce_deadline: None,
@@ -271,7 +273,16 @@ impl Coalescer {
             self.rescan_required = true;
             self.dirty_paths.clear();
         } else if !self.rescan_required {
-            self.dirty_paths.extend(inbox.paths.iter().cloned());
+            for path in &inbox.paths {
+                if !self.dirty_paths.contains(path)
+                    && self.dirty_paths.len() >= self.max_dirty_paths
+                {
+                    self.rescan_required = true;
+                    self.dirty_paths.clear();
+                    break;
+                }
+                self.dirty_paths.insert(path.clone());
+            }
         }
         self.debounce_deadline = Some(now + self.debounce);
     }

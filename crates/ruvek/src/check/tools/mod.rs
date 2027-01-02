@@ -124,6 +124,8 @@ pub struct ToolSummary {
     pub invocations: Vec<String>,
     pub coverage: TargetCoverage,
     pub diagnostics: Vec<NormalizedDiagnostic>,
+    #[cfg(test)]
+    pub(crate) checked_slots: BTreeSet<clippy::SlotKey>,
 }
 
 /// Configuration for running stable Cargo quality tools.
@@ -229,6 +231,8 @@ pub(crate) struct ToolRunResult {
     pub(crate) coverage: TargetCoverage,
     pub(crate) diagnostics: Vec<NormalizedDiagnostic>,
     pub(crate) issues: Vec<ToolIssue>,
+    #[cfg(test)]
+    pub(crate) checked_slots: BTreeSet<clippy::SlotKey>,
 }
 
 impl ToolRunResult {
@@ -240,6 +244,8 @@ impl ToolRunResult {
             coverage: TargetCoverage::default(),
             diagnostics: Vec::new(),
             issues: Vec::new(),
+            #[cfg(test)]
+            checked_slots: BTreeSet::new(),
         }
     }
 
@@ -255,6 +261,8 @@ impl ToolRunResult {
             },
             diagnostics: Vec::new(),
             issues: Vec::new(),
+            #[cfg(test)]
+            checked_slots: BTreeSet::new(),
         }
     }
 }
@@ -433,6 +441,8 @@ fn into_summary(result: ToolRunResult) -> ToolSummary {
         invocations: result.invocations,
         coverage: result.coverage,
         diagnostics: result.diagnostics,
+        #[cfg(test)]
+        checked_slots: result.checked_slots,
     }
 }
 

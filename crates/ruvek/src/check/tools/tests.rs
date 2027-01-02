@@ -10,7 +10,7 @@ use super::json::Json;
 use super::runner::fake::FakeCommandRunner;
 use super::{
     ClippyConfig, DiagnosticLevel, FormatConfig, RequiredRule, RuleLevel, RuleSelection,
-    TargetRequest, ToolId, ToolStatus, ToolsConfig, check_tools_with_runner,
+    TargetIdentity, TargetRequest, ToolId, ToolStatus, ToolsConfig, check_tools_with_runner,
     normalize_path_with_roots, strip_windows_verbatim,
 };
 use crate::check::{CheckErrorKind, CheckOutcome};
@@ -1895,4 +1895,601 @@ fn summary_distinguishes_identical_diagnostics_by_target_and_invocation_and_matc
             "{clean_out}"
         );
     }
+}
+
+#[test]
+fn format_passes_color_never_and_parses_only_valid_ansi_sgr_diffs_with_escaped_diagnostics() {
+    let xterm_diff = concat!(
+        "Diff in /repo/crates/beta/src/lib.rs:1:\n",
+        "\x1b[31m-pub fn greet()->&'static str{\"ok\"}\n",
+        "\x1b(B\x1b[m\x1b[32m+pub fn greet() -> &'static str {\n",
+        "\x1b(B\x1b[m\x1b[32m+    \"ok\"\n",
+        "\x1b(B\x1b[m\x1b[32m+}\n",
+        "\x1b(B\x1b[m \n",
+    );
+    let cygwin_crlf_diff = concat!(
+        "Diff in C:\\repo\\crates\\beta\\src\\lib.rs:1:\r\n",
+        "\x1b[31m-pub fn greet()->&'static str{\"ok\"}\r\n",
+        "\x1b[0;10m\x1b[32m+pub fn greet() -> &'static str {\r\n",
+        "\x1b[0;10m\x1b[32m+    \"ok\"\r\n",
+        "\x1b[0;10m\x1b[32m+}\r\n",
+        "\x1b[0;10m \r\n",
+    );
+
+    for (root, stdout, expected_path) in [
+        ("/repo", xterm_diff, "crates/beta/src/lib.rs"),
+        (
+            "C:\\repo",
+            cygwin_crlf_diff,
+            "C:\\repo\\crates\\beta\\src\\lib.rs",
+        ),
+    ] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .output(
+                "cargo fmt --all -- --check --color=never",
+                Some(1),
+                stdout,
+                "",
+            );
+        let res = check_tools_with_runner(Path::new(root), &format_only_config(), &runner);
+        assert_eq!(res.outcome(), CheckOutcome::Violation, "{res:?}");
+        assert_eq!(res.exit_code(), 1);
+        assert!(
+            runner
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call == "cargo fmt --all -- --check --color=never")
+        );
+        let fmt = res
+            .tools()
+            .iter()
+            .find(|tool| tool.tool == ToolId::Rustfmt)
+            .unwrap();
+        assert_eq!(fmt.diagnostics.len(), 1);
+        assert_eq!(fmt.diagnostics[0].line, Some(1));
+        let expected_on_host = if cfg!(windows) {
+            "crates/beta/src/lib.rs"
+        } else {
+            expected_path
+        };
+        assert_eq!(fmt.diagnostics[0].path, Path::new(expected_on_host));
+    }
+
+    // Negative controls: arbitrary text wrapped in SGR, non-SGR CSI control codes, and
+    // header-only SGR reset without `+`/`-` body must all fail closed as ToolMalformed (exit 2).
+    for (bad_stdout, expected_snippet) in [
+        (
+            "Diff in /repo/src/lib.rs:1:\r\n\x1b[31mnot a diff line\r\n",
+            "\\u{1b}[31mnot a diff line",
+        ),
+        (
+            "Diff in /repo/src/lib.rs:1:\n\x1b[2J-fn a(){}\n+fn a() {}\n",
+            "\\u{1b}[2J-fn a(){}",
+        ),
+        (
+            "Diff in /repo/src/lib.rs:1:\r\n\x1b[0;10m\r\n",
+            "diff header ended without diff body",
+        ),
+    ] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .output(
+                "cargo fmt --all -- --check --color=never",
+                Some(1),
+                bad_stdout,
+                "",
+            );
+        let res = check_tools_with_runner(Path::new("/repo"), &format_only_config(), &runner);
+        assert_eq!(res.outcome(), CheckOutcome::Incomplete, "{res:?}");
+        assert_eq!(res.exit_code(), 2);
+        let fmt = res
+            .tools()
+            .iter()
+            .find(|tool| tool.tool == ToolId::Rustfmt)
+            .unwrap();
+        assert!(fmt.coverage.checked.is_empty());
+        assert!(res.report().diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::ToolMalformed)
+                && item.message().contains(expected_snippet)
+        }));
+    }
+}
+
+#[test]
+fn warnings_pseudo_group_resolves_on_final_warn_rules_without_freezing_earlier_promotion() {
+    let clean_stream = format!("{LIB_ARTIFACT}\n{BUILD_OK}\n");
+
+    for (configured, extra_args, expected_outcome, expected_code) in [
+        // `-W` followed by `-Dwarnings` then `-Awarnings` resolves `warnings` to `Allow` on final `Warn` -> Incomplete (2).
+        (
+            None,
+            vec!["-Wclippy::needless_return", "-Dwarnings", "-Awarnings"],
+            CheckOutcome::Incomplete,
+            2u8,
+        ),
+        // Official rustc control: `-Dwarnings` followed by `-Wclippy::needless_return` promotes final `Warn` to `Deny` -> Passed (0).
+        (
+            None,
+            vec!["-Dwarnings", "-Wclippy::needless_return"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        // `-Dwarnings` does not promote an explicitly allowed rule (`-A`) -> Incomplete (2).
+        (
+            None,
+            vec!["-Dwarnings", "-Aclippy::needless_return"],
+            CheckOutcome::Incomplete,
+            2u8,
+        ),
+        // `--force-warn` locks the rule at warning level even when `-Dwarnings` is present -> Incomplete (2).
+        (
+            None,
+            vec!["-Dwarnings", "--force-warn", "clippy::needless_return"],
+            CheckOutcome::Incomplete,
+            2u8,
+        ),
+        // Configured `Warn` with `-Dwarnings -Awarnings` -> Incomplete (2); with `-Dwarnings` -> Passed (0).
+        (
+            Some(RuleLevel::Warn),
+            vec!["-Dwarnings", "-Awarnings"],
+            CheckOutcome::Incomplete,
+            2u8,
+        ),
+        (
+            Some(RuleLevel::Warn),
+            vec!["-Dwarnings"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+    ] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo clippy --message-format=json", 0, &clean_stream);
+        let mut active_rules = BTreeMap::new();
+        if let Some(level) = configured {
+            active_rules.insert("clippy::needless_return".to_owned(), level);
+        }
+        let config = ToolsConfig {
+            format: FormatConfig { enabled: false },
+            clippy: ClippyConfig { enabled: true },
+            targets: TargetRequest {
+                locked: Some(false),
+                ..TargetRequest::default()
+            },
+            rules: RuleSelection {
+                required_rules: vec![RequiredRule {
+                    id: "clippy::needless_return".to_owned(),
+                    level: RuleLevel::Deny,
+                }],
+                active_rules,
+                extra_args: extra_args.iter().copied().map(str::to_owned).collect(),
+            },
+        };
+        let res = check_tools_with_runner(Path::new("."), &config, &runner);
+        assert_eq!(res.outcome(), expected_outcome, "{extra_args:?}");
+        assert_eq!(res.exit_code(), expected_code, "{extra_args:?}");
+    }
+}
+
+#[test]
+fn format_scope_proves_selected_explicit_src_path_outside_manifest_dir_and_excludes_foreign_package()
+ {
+    let external_src_metadata = r#"{
+      "workspace_root": "/repo",
+      "workspace_members": ["a 0.1.0", "b 0.1.0", "c 0.1.0"],
+      "packages": [
+        {
+          "id": "a 0.1.0",
+          "name": "a",
+          "manifest_path": "/repo/crates/a/Cargo.toml",
+          "targets": [
+            {"name": "a", "kind": ["lib"], "src_path": "/repo/shared/a_ext/custom_lib.rs"}
+          ]
+        },
+        {
+          "id": "b 0.1.0",
+          "name": "b",
+          "manifest_path": "/repo/crates/b/Cargo.toml",
+          "targets": [
+            {"name": "b", "kind": ["lib"], "src_path": "/repo/crates/b/src/lib.rs"}
+          ]
+        },
+        {
+          "id": "c 0.1.0",
+          "name": "c",
+          "manifest_path": "/repo/crates/c/Cargo.toml",
+          "targets": [
+            {"name": "c", "kind": ["lib"], "src_path": "/repo/shared/c_ext/lib.rs"}
+          ]
+        }
+      ]
+    }"#;
+
+    let only_a_cfg = ToolsConfig {
+        format: FormatConfig { enabled: true },
+        clippy: ClippyConfig { enabled: false },
+        targets: TargetRequest {
+            packages: BTreeSet::from(["a".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+
+    // 1. Single diff in `a`'s explicit external `src_path` outside `crates/a/` must NOT be discarded.
+    let single_ext_diff =
+        "Diff in /repo/shared/a_ext/custom_lib.rs:3:\n-pub fn a(){}\n+pub fn a() {}\n";
+    let runner_a_only = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, external_src_metadata)
+        .output(
+            "cargo fmt --package a -- --check",
+            Some(1),
+            single_ext_diff,
+            "",
+        );
+    let res_a = check_tools_with_runner(Path::new("/repo"), &only_a_cfg, &runner_a_only);
+    assert_eq!(res_a.outcome(), CheckOutcome::Violation, "{res_a:?}");
+    assert_eq!(res_a.exit_code(), 1);
+    let fmt_a = res_a
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Rustfmt)
+        .unwrap();
+    assert_eq!(fmt_a.diagnostics.len(), 1);
+    assert_eq!(
+        fmt_a.diagnostics[0].path,
+        Path::new("shared/a_ext/custom_lib.rs")
+    );
+    assert_eq!(fmt_a.diagnostics[0].line, Some(3));
+
+    // 2. Mixed diffs across `a`'s external source and foreign packages `b` and `c`: only `a` is reported.
+    let mixed_diffs = concat!(
+        "Diff in /repo/shared/a_ext/custom_lib.rs:3:\n-pub fn a(){}\n+pub fn a() {}\n",
+        "Diff in /repo/crates/b/src/lib.rs:1:\n-pub fn b(){}\n+pub fn b() {}\n",
+        "Diff in /repo/shared/c_ext/lib.rs:2:\n-pub fn c(){}\n+pub fn c() {}\n",
+    );
+    let runner_mixed = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, external_src_metadata)
+        .output("cargo fmt --package a -- --check", Some(1), mixed_diffs, "");
+    let res_mixed = check_tools_with_runner(Path::new("/repo"), &only_a_cfg, &runner_mixed);
+    assert_eq!(res_mixed.outcome(), CheckOutcome::Violation);
+    let fmt_mixed = res_mixed
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Rustfmt)
+        .unwrap();
+    assert_eq!(fmt_mixed.diagnostics.len(), 1);
+    assert_eq!(
+        fmt_mixed.diagnostics[0].path,
+        Path::new("shared/a_ext/custom_lib.rs")
+    );
+
+    // 3. Requesting foreign package `b` excludes `a`'s external source and reports only `b`.
+    let only_b_cfg = ToolsConfig {
+        format: FormatConfig { enabled: true },
+        clippy: ClippyConfig { enabled: false },
+        targets: TargetRequest {
+            packages: BTreeSet::from(["b".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+    let runner_b = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, external_src_metadata)
+        .output("cargo fmt --package b -- --check", Some(1), mixed_diffs, "");
+    let res_b = check_tools_with_runner(Path::new("/repo"), &only_b_cfg, &runner_b);
+    assert_eq!(res_b.outcome(), CheckOutcome::Violation);
+    let fmt_b = res_b
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Rustfmt)
+        .unwrap();
+    assert_eq!(fmt_b.diagnostics.len(), 1);
+    assert_eq!(fmt_b.diagnostics[0].path, Path::new("crates/b/src/lib.rs"));
+
+    // 4. An unmapped diff path outside all known package/target sources on a scoped check fails closed (exit 2).
+    let unmapped_diff = "Diff in /repo/unmapped_unknown/mystery.rs:1:\n-fn m(){}\n+fn m() {}\n";
+    let runner_unmapped = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, external_src_metadata)
+        .output(
+            "cargo fmt --package a -- --check",
+            Some(1),
+            unmapped_diff,
+            "",
+        );
+    let res_unmapped = check_tools_with_runner(Path::new("/repo"), &only_a_cfg, &runner_unmapped);
+    assert_eq!(res_unmapped.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(res_unmapped.exit_code(), 2);
+    let fmt_unmapped = res_unmapped
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Rustfmt)
+        .unwrap();
+    assert!(fmt_unmapped.coverage.checked.is_empty());
+}
+
+#[test]
+fn unrequested_dependency_unknown_lints_does_not_fail_clean_example_while_requested_unknown_rule_fails()
+ {
+    let dep_unknown_lint_and_clean_example = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"unknown lint: `clippy::antigo`","code":{"code":"unknown_lints","explanation":null},"level":"warning","spans":[]}}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"features":["extra"]}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"},"features":["extra"]}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":true}"#,
+        "\n",
+    );
+
+    let base_targets = TargetRequest {
+        target_names: BTreeSet::from(["feature_demo".to_owned()]),
+        features: BTreeSet::from(["extra".to_owned()]),
+        locked: Some(false),
+        ..TargetRequest::default()
+    };
+
+    // 1. Out-of-scope dependency (`demo` lib) emitting `unknown_lints` for unrequested `clippy::antigo`
+    // does NOT make the clean `feature_demo` example incomplete.
+    let runner_clean = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            dep_unknown_lint_and_clean_example,
+        );
+    let clean_cfg = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: base_targets.clone(),
+        rules: RuleSelection::default(),
+    };
+    let passed = check_tools_with_runner(Path::new("."), &clean_cfg, &runner_clean);
+    assert_eq!(passed.outcome(), CheckOutcome::Passed, "{passed:?}");
+    assert_eq!(passed.exit_code(), 0);
+
+    // 2. If `clippy::antigo` IS required or requested via CLI, it still fails closed (Incomplete, exit 2).
+    for rules in [
+        RuleSelection {
+            required_rules: vec![RequiredRule {
+                id: "clippy::antigo".to_owned(),
+                level: RuleLevel::Deny,
+            }],
+            active_rules: BTreeMap::new(),
+            extra_args: Vec::new(),
+        },
+        RuleSelection {
+            required_rules: Vec::new(),
+            active_rules: BTreeMap::new(),
+            extra_args: vec!["-Dclippy::antigo".to_owned()],
+        },
+    ] {
+        let runner_req = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond(
+                "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+                0,
+                dep_unknown_lint_and_clean_example,
+            );
+        let cfg = ToolsConfig {
+            format: FormatConfig { enabled: false },
+            clippy: ClippyConfig { enabled: true },
+            targets: base_targets.clone(),
+            rules,
+        };
+        let failed = check_tools_with_runner(Path::new("."), &cfg, &runner_req);
+        assert_eq!(failed.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(failed.exit_code(), 2);
+        assert!(failed.report().diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+                && item.rule() == "clippy::antigo"
+        }));
+    }
+
+    // 3. In-scope target (`feature_demo` itself) emitting `unknown_lints` for `clippy::antigo` still fails closed.
+    let in_scope_unknown = dep_unknown_lint_and_clean_example.replace(
+        r#""target":{"kind":["lib"],"name":"demo"},"message""#,
+        r#""target":{"kind":["example"],"name":"feature_demo"},"message""#,
+    );
+    let runner_in_scope = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &in_scope_unknown,
+        );
+    let in_scope_res = check_tools_with_runner(Path::new("."), &clean_cfg, &runner_in_scope);
+    assert_eq!(in_scope_res.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(in_scope_res.exit_code(), 2);
+}
+
+#[test]
+fn custom_build_present_in_first_invocation_and_missing_in_second_points_to_second_invocation() {
+    let metadata_with_build_script = r#"{
+      "workspace_root": ".",
+      "workspace_members": ["demo 0.1.0"],
+      "packages": [
+        {
+          "id": "demo 0.1.0",
+          "name": "demo",
+          "manifest_path": "Cargo.toml",
+          "features": {"extra": []},
+          "targets": [
+            {"name": "build-script-build", "kind": ["custom-build"]},
+            {"name": "demo", "kind": ["lib"]},
+            {"name": "feature_demo", "kind": ["example"], "required-features": ["extra"]}
+          ]
+        }
+      ]
+    }"#;
+    let build_script_artifact = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["custom-build"],"name":"build-script-build"},"features":["extra"]}"#;
+
+    // `build-script-build` is present in the first invocation (`--lib`) and absent in the second (`--example feature_demo`).
+    let runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, metadata_with_build_script)
+        .respond(
+            "cargo clippy --message-format=json --package demo --lib --features extra",
+            0,
+            &format!("{build_script_artifact}\n{LIB_EXTRA_ARTIFACT}\n{BUILD_OK}\n"),
+        )
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &format!("{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+        );
+
+    let config = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            features: BTreeSet::from(["extra".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection::default(),
+    };
+
+    let result = check_tools_with_runner(Path::new("."), &config, &runner);
+    assert_eq!(result.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(result.exit_code(), 2);
+
+    let inv0 = "clippy:0:pkg=demo:target=demo:kind=lib:features=extra";
+    let inv1 = "clippy:1:pkg=demo:target=feature_demo:kind=example:features=extra";
+    let clippy = result
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+
+    // Exact `checked_slots` identity: `(inv0, build-script-build)`, `(inv0, demo)`, `(inv1, feature_demo)` — without `(inv1, build-script-build)`.
+    let expected_checked_slots = BTreeSet::from([
+        (
+            inv0.to_owned(),
+            TargetIdentity {
+                package_id: "demo 0.1.0".to_owned(),
+                name: "build-script-build".to_owned(),
+                kinds: vec!["custom-build".to_owned()],
+            },
+        ),
+        (
+            inv0.to_owned(),
+            TargetIdentity {
+                package_id: "demo 0.1.0".to_owned(),
+                name: "demo".to_owned(),
+                kinds: vec!["lib".to_owned()],
+            },
+        ),
+        (
+            inv1.to_owned(),
+            TargetIdentity {
+                package_id: "demo 0.1.0".to_owned(),
+                name: "feature_demo".to_owned(),
+                kinds: vec!["example".to_owned()],
+            },
+        ),
+    ]);
+    assert_eq!(clippy.checked_slots, expected_checked_slots);
+
+    // Diagnostic must point to the SECOND invocation (`inv1`), never the first (`inv0`).
+    assert_eq!(result.report().diagnostics().len(), 1);
+    let diag = &result.report().diagnostics()[0];
+    assert_eq!(diag.error_kind(), Some(CheckErrorKind::ToolCoverage));
+    assert_eq!(diag.invocation(), Some(inv1));
+    assert_eq!(
+        diag.target(),
+        Some("demo:build-script-build (custom-build)")
+    );
+
+    // Verify full parity across summary, text, and JSON outputs.
+    let mut summary_out = Vec::new();
+    let mut summary_err = Vec::new();
+    result
+        .report()
+        .write_summary(Path::new("."), &mut summary_out, &mut summary_err)
+        .unwrap();
+    assert!(summary_out.is_empty());
+    let summary_err = String::from_utf8(summary_err).unwrap();
+    assert!(
+        summary_err.contains(&format!(
+            "  tool: clippy, target: demo:build-script-build (custom-build), invocation: {inv1}\n"
+        )),
+        "{summary_err}"
+    );
+    assert!(
+        summary_err.contains(
+            "  tool clippy: incomplete (invocations: 2, targets: 2/3 checked, 1 missing) — checked: demo:demo (lib), demo:feature_demo (example) — missing: demo:build-script-build (custom-build)\n"
+        ),
+        "{summary_err}"
+    );
+
+    let mut text_bytes = Vec::new();
+    result.report().write_text(&mut text_bytes).unwrap();
+    let text = String::from_utf8(text_bytes).unwrap();
+    assert!(text.contains(&format!("  invocation: {inv1}\n")), "{text}");
+    assert!(
+        text.contains("  target: demo:build-script-build (custom-build)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    checked: demo:demo (lib), demo:feature_demo (example)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    missing: demo:build-script-build (custom-build)\n"),
+        "{text}"
+    );
+
+    let mut json_bytes = Vec::new();
+    result.report().write_json(&mut json_bytes).unwrap();
+    let parsed_json = Json::parse(&String::from_utf8(json_bytes).unwrap()).unwrap();
+    let json_diag = &parsed_json.get("diagnostics").unwrap().items()[0];
+    assert_eq!(json_diag.get("invocation").and_then(Json::text), Some(inv1));
+    assert_eq!(
+        json_diag.get("target").and_then(Json::text),
+        Some("demo:build-script-build (custom-build)")
+    );
+    let json_clippy = parsed_json
+        .get("tools")
+        .unwrap()
+        .items()
+        .iter()
+        .find(|entry| entry.get("name").and_then(Json::text) == Some("clippy"))
+        .unwrap();
+    let json_cov = json_clippy.get("coverage").unwrap();
+    let checked_labels: Vec<&str> = json_cov
+        .get("checked")
+        .unwrap()
+        .items()
+        .iter()
+        .filter_map(Json::text)
+        .collect();
+    let missing_labels: Vec<&str> = json_cov
+        .get("missing")
+        .unwrap()
+        .items()
+        .iter()
+        .filter_map(Json::text)
+        .collect();
+    assert_eq!(
+        checked_labels,
+        vec!["demo:demo (lib)", "demo:feature_demo (example)"]
+    );
+    assert_eq!(
+        missing_labels,
+        vec!["demo:build-script-build (custom-build)"]
+    );
 }

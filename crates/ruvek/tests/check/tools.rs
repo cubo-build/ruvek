@@ -11,7 +11,28 @@ use ruvek::check::tools::{
     ClippyConfig, FormatConfig, RuleSelection, TargetRequest, ToolId, ToolStatus, ToolsConfig,
     check_tools,
 };
-use ruvek::check::{CheckErrorKind, CheckOutcome};
+use ruvek::check::{CheckErrorKind, CheckOutcome, CheckReport};
+
+fn sanitized_diagnostics_preview(report: &CheckReport) -> String {
+    const MAX_CHARS: usize = 240;
+    let joined = report
+        .diagnostics()
+        .iter()
+        .map(|item| format!("[{}] {}", item.id(), item.message()))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut out = String::new();
+    for (count, ch) in joined.chars().enumerate() {
+        if count >= MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        for escaped in ch.escape_default() {
+            out.push(escaped);
+        }
+    }
+    out
+}
 
 struct DisposableWorkspace(PathBuf);
 
@@ -181,7 +202,8 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
     assert_eq!(
         fmt_violation.outcome(),
         CheckOutcome::Violation,
-        "{fmt_violation:?}"
+        "diagnostics={}",
+        sanitized_diagnostics_preview(fmt_violation.report())
     );
     assert_eq!(fmt_violation.exit_code(), 1);
     assert!(fmt_violation.report().diagnostics().iter().any(|item| {
@@ -214,7 +236,8 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
     assert_eq!(
         fmt_alpha_clean.outcome(),
         CheckOutcome::Passed,
-        "{fmt_alpha_clean:?}"
+        "diagnostics={}",
+        sanitized_diagnostics_preview(fmt_alpha_clean.report())
     );
     assert_eq!(fmt_alpha_clean.exit_code(), 0);
 
@@ -225,7 +248,8 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
     assert_eq!(
         fmt_incomplete.outcome(),
         CheckOutcome::Incomplete,
-        "{fmt_incomplete:?}"
+        "diagnostics={}",
+        sanitized_diagnostics_preview(fmt_incomplete.report())
     );
     assert_eq!(fmt_incomplete.exit_code(), 2);
     let fmt_summary = fmt_incomplete

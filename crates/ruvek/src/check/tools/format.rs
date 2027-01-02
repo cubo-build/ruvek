@@ -116,7 +116,11 @@ pub(crate) fn run_format_probed(
             args.push((*package).to_owned());
         }
     }
-    args.extend(["--".to_owned(), "--check".to_owned()]);
+    args.extend([
+        "--".to_owned(),
+        "--check".to_owned(),
+        "--color=never".to_owned(),
+    ]);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     result.invocations.push(invocation_id.clone());
 
@@ -176,6 +180,36 @@ pub(crate) fn run_format_probed(
                 "rustfmt",
                 PathBuf::from("."),
                 reason,
+            )
+            .with_invocation(invocation_id.clone()),
+        );
+        if stderr_has_error {
+            let detail = first_error_line(&output.stderr).unwrap_or("formatting check failed");
+            result.issues.push(
+                ToolIssue::new(
+                    CheckErrorKind::ToolExecution,
+                    "rustfmt",
+                    PathBuf::from("."),
+                    format!(
+                        "`cargo fmt --check` failed with status {}: {detail}",
+                        output.status.unwrap_or(-1)
+                    ),
+                )
+                .with_invocation(invocation_id),
+            );
+        }
+        result.status = ToolStatus::Incomplete;
+        return result;
+    }
+
+    if let Some(unmapped_path) = parsed.unmapped_path {
+        result.diagnostics = parsed.diagnostics;
+        result.issues.push(
+            ToolIssue::new(
+                CheckErrorKind::ToolCoverage,
+                "rustfmt",
+                unmapped_path,
+                "rustfmt reported a diff outside known workspace package and target sources for a scoped check",
             )
             .with_invocation(invocation_id.clone()),
         );
@@ -269,9 +303,18 @@ fn first_error_line(stderr: &str) -> Option<&str> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeDecision {
+    Included,
+    ExcludedKnown,
+    Unmapped,
+}
+
 struct FormatScope {
     use_all: bool,
     package_dirs: Vec<(PathBuf, bool)>,
+    included_sources: BTreeSet<PathBuf>,
+    included_external_dirs: Vec<PathBuf>,
     excluded_target_files: BTreeSet<PathBuf>,
     excluded_target_dirs: Vec<PathBuf>,
 }
@@ -296,6 +339,7 @@ impl FormatScope {
                 .and_modify(|flag| *flag |= included)
                 .or_insert(included);
         }
+        let package_dirs: Vec<(PathBuf, bool)> = pkg_map.into_iter().collect();
 
         let mut included_sources = BTreeSet::new();
         for target in required_targets {
@@ -334,45 +378,99 @@ impl FormatScope {
                 && !included_sources.iter().any(|src| src.starts_with(&dir))
             {
                 excluded_target_dirs.push(dir);
+            } else if longest_package_dir_match(&package_dirs, &norm_src).is_none()
+                && let Some(ext_dir) = external_target_source_dir(&norm_src)
+                && !included_sources.iter().any(|src| src.starts_with(&ext_dir))
+                && !package_dirs.iter().any(|(dir, inc)| {
+                    *inc && !dir.as_os_str().is_empty() && dir.starts_with(&ext_dir)
+                })
+            {
+                excluded_target_dirs.push(ext_dir);
             }
             excluded_target_files.insert(norm_src);
         }
 
+        let mut included_external_dirs = Vec::new();
+        for norm_src in &included_sources {
+            if longest_package_dir_match(&package_dirs, norm_src) != Some(true)
+                && let Some(ext_dir) = external_target_source_dir(norm_src)
+                && !excluded_target_files
+                    .iter()
+                    .any(|excl| excl.starts_with(&ext_dir))
+                && !package_dirs.iter().any(|(dir, inc)| {
+                    !*inc
+                        && !dir.as_os_str().is_empty()
+                        && (dir.starts_with(&ext_dir) || ext_dir.starts_with(dir))
+                })
+            {
+                included_external_dirs.push(ext_dir);
+            }
+        }
+
         Self {
             use_all,
-            package_dirs: pkg_map.into_iter().collect(),
+            package_dirs,
+            included_sources,
+            included_external_dirs,
             excluded_target_files,
             excluded_target_dirs,
         }
     }
 
-    fn allows(&self, path: &Path) -> bool {
+    fn classify(&self, path: &Path) -> ScopeDecision {
+        // 1. Direct target `src_path` proof takes precedence before any directory pruning.
+        if self.included_sources.contains(path) {
+            return ScopeDecision::Included;
+        }
         if self.excluded_target_files.contains(path)
             || self
                 .excluded_target_dirs
                 .iter()
                 .any(|dir| !dir.as_os_str().is_empty() && path.starts_with(dir))
         {
-            return false;
+            return ScopeDecision::ExcludedKnown;
+        }
+        if self
+            .included_external_dirs
+            .iter()
+            .any(|dir| !dir.as_os_str().is_empty() && path.starts_with(dir))
+        {
+            return ScopeDecision::Included;
         }
 
-        let longest_match = self
-            .package_dirs
-            .iter()
-            .filter(|(dir, _)| {
-                if dir.as_os_str().is_empty() {
-                    !path.has_root()
-                } else {
-                    path.starts_with(dir)
-                }
-            })
-            .max_by_key(|(dir, _)| dir.components().count());
-
-        match longest_match {
-            Some((_, included)) => *included,
-            None => self.use_all,
+        match longest_package_dir_match(&self.package_dirs, path) {
+            Some(true) => ScopeDecision::Included,
+            Some(false) => ScopeDecision::ExcludedKnown,
+            None if self.use_all => ScopeDecision::Included,
+            None => ScopeDecision::Unmapped,
         }
     }
+}
+
+fn longest_package_dir_match(package_dirs: &[(PathBuf, bool)], path: &Path) -> Option<bool> {
+    package_dirs
+        .iter()
+        .filter(|(dir, _)| {
+            if dir.as_os_str().is_empty() {
+                !path.has_root()
+            } else {
+                path.starts_with(dir)
+            }
+        })
+        .max_by_key(|(dir, _)| dir.components().count())
+        .map(|(_, included)| *included)
+}
+
+fn external_target_source_dir(norm_src: &Path) -> Option<PathBuf> {
+    let dir = if matches!(
+        norm_src.file_name().and_then(std::ffi::OsStr::to_str),
+        Some("lib.rs" | "main.rs" | "mod.rs")
+    ) {
+        package_dir_from_manifest(norm_src)
+    } else {
+        norm_src.with_extension("")
+    };
+    (!dir.as_os_str().is_empty() && dir != Path::new(".")).then_some(dir)
 }
 
 fn package_dir_from_manifest(manifest: &Path) -> PathBuf {
@@ -409,7 +507,8 @@ fn isolated_target_module_dir(norm_src: &Path, pkg_dir: &Path) -> Option<PathBuf
 struct ParsedDiffOutput {
     diagnostics: Vec<NormalizedDiagnostic>,
     saw_any_block: bool,
-    malformed_error: Option<&'static str>,
+    malformed_error: Option<String>,
+    unmapped_path: Option<PathBuf>,
 }
 
 fn parse_diff_output(
@@ -422,36 +521,49 @@ fn parse_diff_output(
     let mut seen = BTreeSet::new();
     let mut diagnostics = Vec::new();
     let mut saw_any_block = false;
-    let mut malformed_error: Option<&'static str> = None;
+    let mut malformed_error: Option<String> = None;
+    let mut unmapped_path: Option<PathBuf> = None;
     let mut current_header: Option<(&str, usize)> = None;
     let mut current_has_change = false;
 
     let mut emit_confirmed = |raw_path: &str, line_number: usize| {
         let path = normalize_path_with_roots(raw_path, workspace_roots, root);
-        if scope.allows(&path) && seen.insert((path.clone(), line_number)) {
-            diagnostics.push(NormalizedDiagnostic {
-                tool: ToolId::Rustfmt,
-                invocation_id: invocation_id.to_owned(),
-                target: None,
-                rule: "rustfmt::format".to_owned(),
-                level: DiagnosticLevel::Error,
-                path,
-                line: Some(line_number),
-                column: Some(1),
-                byte_range: None,
-                message: "file is not formatted according to rustfmt".to_owned(),
-            });
+        match scope.classify(&path) {
+            ScopeDecision::Included => {
+                if seen.insert((path.clone(), line_number)) {
+                    diagnostics.push(NormalizedDiagnostic {
+                        tool: ToolId::Rustfmt,
+                        invocation_id: invocation_id.to_owned(),
+                        target: None,
+                        rule: "rustfmt::format".to_owned(),
+                        level: DiagnosticLevel::Error,
+                        path,
+                        line: Some(line_number),
+                        column: Some(1),
+                        byte_range: None,
+                        message: "file is not formatted according to rustfmt".to_owned(),
+                    });
+                }
+            }
+            ScopeDecision::ExcludedKnown => {}
+            ScopeDecision::Unmapped => {
+                if unmapped_path.is_none() {
+                    unmapped_path = Some(path);
+                }
+            }
         }
     };
 
-    for line in output.stdout.lines() {
+    for raw_line in output.stdout.lines() {
+        let line = strip_leading_rustfmt_sgr(raw_line);
         if let Some((raw_path, line_number)) = parse_diff_header(line) {
             if let Some((prev_path, prev_line)) = current_header.take() {
                 if current_has_change {
                     emit_confirmed(prev_path, prev_line);
                 } else if malformed_error.is_none() {
-                    malformed_error =
-                        Some("truncated rustfmt diff output: diff header without diff body");
+                    malformed_error = Some(
+                        "truncated rustfmt diff output: diff header without diff body".to_owned(),
+                    );
                 }
             }
             saw_any_block = true;
@@ -465,18 +577,27 @@ fn parse_diff_output(
             }
             current_has_change = false;
             if malformed_error.is_none() {
-                malformed_error = Some("malformed or truncated rustfmt diff header");
+                malformed_error = Some(format!(
+                    "malformed or truncated rustfmt diff header: \"{}\"",
+                    sanitize_line_preview(raw_line)
+                ));
             }
         } else if current_header.is_some() {
             if line.starts_with('+') || line.starts_with('-') {
                 current_has_change = true;
             } else if line.starts_with(' ') || line.is_empty() || line.starts_with('⏎') {
-                // Valid context, blank, or no-trailing-newline indicator line.
+                // Valid context, blank/reset, or no-trailing-newline indicator line.
             } else if malformed_error.is_none() {
-                malformed_error = Some("unexpected non-diff line in rustfmt diff body");
+                malformed_error = Some(format!(
+                    "unexpected non-diff line in rustfmt diff body: \"{}\"",
+                    sanitize_line_preview(raw_line)
+                ));
             }
         } else if !line.trim().is_empty() && malformed_error.is_none() {
-            malformed_error = Some("unexpected output before rustfmt diff header");
+            malformed_error = Some(format!(
+                "unexpected output before rustfmt diff header: \"{}\"",
+                sanitize_line_preview(raw_line)
+            ));
         }
     }
 
@@ -484,8 +605,9 @@ fn parse_diff_output(
         if current_has_change {
             emit_confirmed(prev_path, prev_line);
         } else if malformed_error.is_none() {
-            malformed_error =
-                Some("truncated rustfmt diff output: diff header ended without diff body");
+            malformed_error = Some(
+                "truncated rustfmt diff output: diff header ended without diff body".to_owned(),
+            );
         }
     }
 
@@ -493,7 +615,45 @@ fn parse_diff_output(
         diagnostics,
         saw_any_block,
         malformed_error,
+        unmapped_path,
     }
+}
+
+/// Strips only proven `rustfmt` terminal SGR (`\x1b[[0-9;]*m`) and US-ASCII G0 charset
+/// reset (`\x1b(B`) prefixes emitted by `rustfmt`'s `term` backend when `TERM` is set.
+fn strip_leading_rustfmt_sgr(mut text: &str) -> &str {
+    loop {
+        if let Some(rest) = text.strip_prefix("\x1b(B") {
+            text = rest;
+            continue;
+        }
+        if let Some(after_csi) = text.strip_prefix("\x1b[") {
+            let param_len = after_csi
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit() || *byte == b';')
+                .count();
+            if after_csi.as_bytes().get(param_len) == Some(&b'm') {
+                text = &after_csi[param_len + 1..];
+                continue;
+            }
+        }
+        return text;
+    }
+}
+
+fn sanitize_line_preview(line: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let mut out = String::new();
+    for (count, ch) in line.chars().enumerate() {
+        if count >= MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        for escaped in ch.escape_default() {
+            out.push(escaped);
+        }
+    }
+    out
 }
 
 /// Parses both modern (`Diff in <path>:<line>:`) and legacy (`Diff in <path> at line <line>:`)

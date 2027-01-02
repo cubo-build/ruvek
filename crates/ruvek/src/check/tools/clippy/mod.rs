@@ -93,7 +93,7 @@ pub(crate) fn probe_failure(probe: Result<bool, String>) -> ToolRunResult {
     result
 }
 
-type SlotKey = (String, TargetIdentity);
+pub(crate) type SlotKey = (String, TargetIdentity);
 type SlotLevels = BTreeMap<SlotKey, BTreeMap<String, BTreeSet<DiagnosticLevel>>>;
 type WarningObservations = BTreeMap<String, (String, Option<CargoTarget>)>;
 
@@ -136,7 +136,6 @@ pub(crate) fn run_clippy_probed(
     let mut checked_slots: BTreeSet<SlotKey> = BTreeSet::new();
     let mut seen_per_target: BTreeSet<DedupKey> = BTreeSet::new();
     let mut expected_slots: Vec<(String, CargoTarget)> = Vec::new();
-    let mut target_invocation: BTreeMap<TargetIdentity, String> = BTreeMap::new();
     let mut observed_by_slot: SlotLevels = BTreeMap::new();
     let mut warning_observations: WarningObservations = BTreeMap::new();
 
@@ -146,9 +145,6 @@ pub(crate) fn run_clippy_probed(
             let identity = target.identity();
             if invocation.expected_targets.contains_key(&identity) {
                 expected_slots.push((invocation.id.clone(), target.clone()));
-                target_invocation
-                    .entry(identity)
-                    .or_insert_with(|| invocation.id.clone());
             }
         }
 
@@ -230,21 +226,29 @@ pub(crate) fn run_clippy_probed(
 
     let mut checked = BTreeSet::new();
     let mut missing = BTreeSet::new();
+    let mut missing_slots: Vec<(String, CargoTarget)> = Vec::new();
+    for (inv_id, target) in &expected_slots {
+        if !checked_slots.contains(&(inv_id.clone(), target.identity())) {
+            missing_slots.push((inv_id.clone(), target.clone()));
+        }
+    }
     for target in &required_targets {
         let identity = target.identity();
-        let mut had_slot = false;
-        let all_slots_checked = expected_slots
+        let target_has_slot = expected_slots
             .iter()
-            .filter(|(_, candidate)| candidate.identity() == identity)
-            .all(|(inv_id, _)| {
-                had_slot = true;
-                checked_slots.contains(&(inv_id.clone(), identity.clone()))
-            });
-        if had_slot && all_slots_checked {
+            .any(|(_, candidate)| candidate.identity() == identity);
+        let target_missing_slot = missing_slots
+            .iter()
+            .any(|(_, candidate)| candidate.identity() == identity);
+        if target_has_slot && !target_missing_slot {
             checked.insert(target.clone());
         } else {
             missing.insert(target.clone());
         }
+    }
+    #[cfg(test)]
+    {
+        result.checked_slots = checked_slots;
     }
     result.coverage = TargetCoverage {
         required: required_targets,
@@ -254,23 +258,19 @@ pub(crate) fn run_clippy_probed(
 
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|target| target.name.as_str()).collect();
-        let (single_inv, single_target) = if missing.len() == 1 {
-            let target = missing.iter().next().cloned();
-            let inv = target
-                .as_ref()
-                .and_then(|t| target_invocation.get(&t.identity()).cloned());
-            (inv, target)
+        let missing_invs: BTreeSet<&str> = missing_slots
+            .iter()
+            .map(|(inv_id, _)| inv_id.as_str())
+            .collect();
+        let single_inv = if missing_invs.len() == 1 {
+            missing_invs.into_iter().next().map(str::to_owned)
         } else {
-            let invs: BTreeSet<&str> = missing
-                .iter()
-                .filter_map(|t| target_invocation.get(&t.identity()).map(String::as_str))
-                .collect();
-            let inv = if invs.len() == 1 {
-                invs.into_iter().next().map(str::to_owned)
-            } else {
-                None
-            };
-            (inv, None)
+            None
+        };
+        let single_target = if missing.len() == 1 {
+            missing.iter().next().cloned()
+        } else {
+            None
         };
         result.issues.push(
             ToolIssue::new(

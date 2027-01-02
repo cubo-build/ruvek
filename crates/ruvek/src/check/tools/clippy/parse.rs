@@ -231,7 +231,12 @@ fn parse_compiler_message(
 
     let code = message.at(&["code", "code"]).and_then(Json::text);
     let Some(rule) = code.filter(|code| is_clippy_rule(code)) else {
-        if let Some(lint_issue_rule) = detect_unrecognized_lint_issue(code, text, ctx.rules) {
+        let in_expected_scope = TargetIdentity::from_record(record)
+            .ok()
+            .is_none_or(|identity| ctx.expected_targets.contains_key(&identity));
+        if let Some(lint_issue_rule) =
+            detect_unrecognized_lint_issue(code, text, ctx.rules, in_expected_scope)
+        {
             parsed.issues.push(
                 ToolIssue::new(
                     CheckErrorKind::ToolCoverage,
@@ -341,6 +346,7 @@ fn detect_unrecognized_lint_issue(
     code: Option<&str>,
     text: &str,
     rules: &RuleSelection,
+    in_expected_scope: bool,
 ) -> Option<String> {
     let code = code?;
     if !matches!(code, "unknown_lints" | "renamed_and_removed_lints") {
@@ -360,19 +366,24 @@ fn detect_unrecognized_lint_issue(
             || cli_lints.contains(lint)
     };
 
+    if let Some(lint) = &extracted
+        && is_requested_or_configured(lint)
+    {
+        return Some(lint.clone());
+    }
+
+    if !in_expected_scope {
+        return None;
+    }
+
     match code {
         "unknown_lints" => match extracted {
-            Some(lint) if lint.starts_with("clippy::") || is_requested_or_configured(&lint) => {
-                Some(lint)
-            }
+            Some(lint) if lint.starts_with("clippy::") => Some(lint),
             None => Some("unknown_lints".to_owned()),
             _ => None,
         },
         "renamed_and_removed_lints" => match extracted {
-            Some(lint)
-                if is_requested_or_configured(&lint)
-                    || (lint.starts_with("clippy::") && text.contains("has been removed")) =>
-            {
+            Some(lint) if lint.starts_with("clippy::") && text.contains("has been removed") => {
                 Some(lint)
             }
             _ => None,

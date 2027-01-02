@@ -64,8 +64,15 @@ pub(super) fn normalize_lint_name(name: &str) -> String {
     name.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedCliFlag {
+    Level(CliLintLevel),
+    ForceWarn,
+}
+
 /// Evaluates `configured` (`active_rules`) followed by `extra_args` in left-to-right `rustc`
-/// CLI precedence order, considering only lint flags and groups actually pertinent to `rule_id`.
+/// CLI precedence order, considering only lint flags and groups actually pertinent to `rule_id`,
+/// and resolving the special `warnings` pseudo-group separately on final `Warn`-level rules.
 pub(super) fn resolve_effective_rule_state(
     rule_id: &str,
     configured: Option<RuleLevel>,
@@ -84,63 +91,57 @@ pub(super) fn resolve_effective_rule_state(
         None => EffectiveRuleState::Unset,
     };
     let mut forbid_locked = false;
+    let mut force_warn_locked = false;
+    let mut warnings_level: Option<CliLintLevel> = None;
+    let mut warnings_forbid_locked = false;
+    let mut unknown_lints_allowed = false;
+    let mut unknown_lints_forbid_locked = false;
 
-    for (flag_level, raw_target) in cli_lint_flags(extra_args) {
+    for (flag, raw_target) in cli_lint_flags(extra_args) {
         let target = normalize_lint_name(raw_target);
 
-        if target == normalized_rule {
-            if flag_level == CliLintLevel::Forbid {
-                forbid_locked = true;
-                state = EffectiveRuleState::Known {
-                    level: CliLintLevel::Forbid,
-                    weakened_by_cli: false,
-                };
-            } else if !forbid_locked {
-                state = EffectiveRuleState::Known {
-                    level: flag_level,
-                    weakened_by_cli: matches!(flag_level, CliLintLevel::Allow | CliLintLevel::Warn),
-                };
+        if target == "unknown_lints" {
+            match flag {
+                ParsedCliFlag::Level(CliLintLevel::Forbid) => {
+                    unknown_lints_forbid_locked = true;
+                    unknown_lints_allowed = false;
+                }
+                ParsedCliFlag::Level(level) if !unknown_lints_forbid_locked => {
+                    unknown_lints_allowed = level == CliLintLevel::Allow;
+                }
+                ParsedCliFlag::ForceWarn => {
+                    unknown_lints_allowed = false;
+                }
+                ParsedCliFlag::Level(_) => {}
+            }
+        }
+
+        // In `rustc`, `warnings` ignores CLI order relative to individual lints/groups and
+        // applies after normal level resolution to all lints whose final level would be `Warn`.
+        if target == "warnings" {
+            match flag {
+                ParsedCliFlag::Level(CliLintLevel::Forbid) => {
+                    warnings_forbid_locked = true;
+                    warnings_level = Some(CliLintLevel::Forbid);
+                }
+                ParsedCliFlag::Level(level) if !warnings_forbid_locked => {
+                    warnings_level = Some(level);
+                }
+                ParsedCliFlag::ForceWarn => {
+                    warnings_level = Some(CliLintLevel::Warn);
+                }
+                ParsedCliFlag::Level(_) => {}
             }
             continue;
         }
 
-        // In `rustc`, `warnings` only transforms lints currently at `Warn` level; it never
-        // lowers an explicit `Deny`/`Forbid` or enables an `Allow`-by-default lint.
-        if target == "warnings" {
-            if forbid_locked {
-                continue;
-            }
-            match state {
-                EffectiveRuleState::Known {
-                    level: CliLintLevel::Warn,
-                    ..
-                } => match flag_level {
-                    CliLintLevel::Allow => {
-                        state = EffectiveRuleState::Known {
-                            level: CliLintLevel::Allow,
-                            weakened_by_cli: true,
-                        };
-                    }
-                    CliLintLevel::Deny => {
-                        state = EffectiveRuleState::Known {
-                            level: CliLintLevel::Deny,
-                            weakened_by_cli: false,
-                        };
-                    }
-                    CliLintLevel::Forbid => {
-                        forbid_locked = true;
-                        state = EffectiveRuleState::Known {
-                            level: CliLintLevel::Forbid,
-                            weakened_by_cli: false,
-                        };
-                    }
-                    CliLintLevel::Warn => {}
-                },
-                EffectiveRuleState::Unset if flag_level == CliLintLevel::Allow => {
-                    state = EffectiveRuleState::AmbiguousWeakened;
-                }
-                _ => {}
-            }
+        if target == normalized_rule {
+            apply_direct_or_member_flag(
+                flag,
+                &mut state,
+                &mut forbid_locked,
+                &mut force_warn_locked,
+            );
             continue;
         }
 
@@ -148,25 +149,21 @@ pub(super) fn resolve_effective_rule_state(
             match membership {
                 GroupMembership::NotMember => {}
                 GroupMembership::Member => {
-                    if flag_level == CliLintLevel::Forbid {
-                        forbid_locked = true;
-                        state = EffectiveRuleState::Known {
-                            level: CliLintLevel::Forbid,
-                            weakened_by_cli: false,
-                        };
-                    } else if !forbid_locked {
-                        state = EffectiveRuleState::Known {
-                            level: flag_level,
-                            weakened_by_cli: matches!(
-                                flag_level,
-                                CliLintLevel::Allow | CliLintLevel::Warn
-                            ),
-                        };
-                    }
+                    apply_direct_or_member_flag(
+                        flag,
+                        &mut state,
+                        &mut forbid_locked,
+                        &mut force_warn_locked,
+                    );
                 }
                 GroupMembership::Unknown => {
-                    if !forbid_locked
-                        && matches!(flag_level, CliLintLevel::Allow | CliLintLevel::Warn)
+                    if !force_warn_locked
+                        && !forbid_locked
+                        && matches!(
+                            flag,
+                            ParsedCliFlag::ForceWarn
+                                | ParsedCliFlag::Level(CliLintLevel::Allow | CliLintLevel::Warn)
+                        )
                     {
                         state = EffectiveRuleState::AmbiguousWeakened;
                     }
@@ -175,7 +172,78 @@ pub(super) fn resolve_effective_rule_state(
         }
     }
 
+    if !force_warn_locked && let Some(w_level) = warnings_level {
+        match state {
+            EffectiveRuleState::Known {
+                level: CliLintLevel::Warn,
+                ..
+            } => match w_level {
+                CliLintLevel::Allow => {
+                    state = EffectiveRuleState::Known {
+                        level: CliLintLevel::Allow,
+                        weakened_by_cli: true,
+                    };
+                }
+                CliLintLevel::Deny => {
+                    state = EffectiveRuleState::Known {
+                        level: CliLintLevel::Deny,
+                        weakened_by_cli: false,
+                    };
+                }
+                CliLintLevel::Forbid => {
+                    state = EffectiveRuleState::Known {
+                        level: CliLintLevel::Forbid,
+                        weakened_by_cli: false,
+                    };
+                }
+                CliLintLevel::Warn => {}
+            },
+            EffectiveRuleState::Unset if w_level == CliLintLevel::Allow => {
+                state = EffectiveRuleState::AmbiguousWeakened;
+            }
+            _ => {}
+        }
+    }
+
+    if (unknown_lints_allowed || warnings_level == Some(CliLintLevel::Allow))
+        && let Some(lint) = normalized_rule.strip_prefix("clippy::")
+        && classify_clippy_lint(lint).is_none()
+    {
+        return EffectiveRuleState::AmbiguousWeakened;
+    }
+
     state
+}
+
+fn apply_direct_or_member_flag(
+    flag: ParsedCliFlag,
+    state: &mut EffectiveRuleState,
+    forbid_locked: &mut bool,
+    force_warn_locked: &mut bool,
+) {
+    match flag {
+        ParsedCliFlag::ForceWarn => {
+            *force_warn_locked = true;
+            *state = EffectiveRuleState::Known {
+                level: CliLintLevel::Warn,
+                weakened_by_cli: true,
+            };
+        }
+        ParsedCliFlag::Level(CliLintLevel::Forbid) if !*force_warn_locked => {
+            *forbid_locked = true;
+            *state = EffectiveRuleState::Known {
+                level: CliLintLevel::Forbid,
+                weakened_by_cli: false,
+            };
+        }
+        ParsedCliFlag::Level(level) if !*force_warn_locked && !*forbid_locked => {
+            *state = EffectiveRuleState::Known {
+                level,
+                weakened_by_cli: matches!(level, CliLintLevel::Allow | CliLintLevel::Warn),
+            };
+        }
+        ParsedCliFlag::Level(_) => {}
+    }
 }
 
 pub(super) fn referenced_cli_lints(extra_args: &[String]) -> BTreeSet<String> {
@@ -185,7 +253,7 @@ pub(super) fn referenced_cli_lints(extra_args: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-fn cli_lint_flags(extra_args: &[String]) -> Vec<(CliLintLevel, &str)> {
+fn cli_lint_flags(extra_args: &[String]) -> Vec<(ParsedCliFlag, &str)> {
     let mut out = Vec::new();
     let mut index = 0;
     while index < extra_args.len() {
@@ -195,39 +263,48 @@ fn cli_lint_flags(extra_args: &[String]) -> Vec<(CliLintLevel, &str)> {
                 index += 1;
                 extra_args
                     .get(index)
-                    .map(|val| (CliLintLevel::Allow, val.as_str()))
+                    .map(|val| (ParsedCliFlag::Level(CliLintLevel::Allow), val.as_str()))
             }
             "-W" | "--warn" => {
                 index += 1;
                 extra_args
                     .get(index)
-                    .map(|val| (CliLintLevel::Warn, val.as_str()))
+                    .map(|val| (ParsedCliFlag::Level(CliLintLevel::Warn), val.as_str()))
             }
             "-D" | "--deny" => {
                 index += 1;
                 extra_args
                     .get(index)
-                    .map(|val| (CliLintLevel::Deny, val.as_str()))
+                    .map(|val| (ParsedCliFlag::Level(CliLintLevel::Deny), val.as_str()))
             }
             "-F" | "--forbid" => {
                 index += 1;
                 extra_args
                     .get(index)
-                    .map(|val| (CliLintLevel::Forbid, val.as_str()))
+                    .map(|val| (ParsedCliFlag::Level(CliLintLevel::Forbid), val.as_str()))
+            }
+            "--force-warn" => {
+                index += 1;
+                extra_args
+                    .get(index)
+                    .map(|val| (ParsedCliFlag::ForceWarn, val.as_str()))
             }
             _ => strip_attached_lint_flag(arg),
         };
-        if let Some((level, target)) = parsed
+        if let Some((flag, target)) = parsed
             && !target.is_empty()
         {
-            out.push((level, target));
+            out.push((flag, target));
         }
         index += 1;
     }
     out
 }
 
-fn strip_attached_lint_flag(arg: &str) -> Option<(CliLintLevel, &str)> {
+fn strip_attached_lint_flag(arg: &str) -> Option<(ParsedCliFlag, &str)> {
+    if let Some(val) = arg.strip_prefix("--force-warn=") {
+        return Some((ParsedCliFlag::ForceWarn, val));
+    }
     for (short, long, level) in [
         ("-A", "--allow=", CliLintLevel::Allow),
         ("-W", "--warn=", CliLintLevel::Warn),
@@ -235,10 +312,13 @@ fn strip_attached_lint_flag(arg: &str) -> Option<(CliLintLevel, &str)> {
         ("-F", "--forbid=", CliLintLevel::Forbid),
     ] {
         if let Some(val) = arg.strip_prefix(long) {
-            return Some((level, val));
+            return Some((ParsedCliFlag::Level(level), val));
         }
         if let Some(val) = arg.strip_prefix(short) {
-            return Some((level, val.strip_prefix('=').unwrap_or(val)));
+            return Some((
+                ParsedCliFlag::Level(level),
+                val.strip_prefix('=').unwrap_or(val),
+            ));
         }
     }
     None

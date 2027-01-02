@@ -5,4 +5,5 @@
 
 pub mod changes;
 pub mod events;
+pub mod health;
 pub mod workflows;

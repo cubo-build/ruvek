@@ -572,8 +572,7 @@ fn proof_a_cannot_release_or_recover_run_b_in_same_generation_and_proofs_are_sin
                 )))
             },
         )
-        .err()
-        .expect("expected post-spawn failure");
+        .expect_err("expected post-spawn failure");
     let exec_b = match post_err {
         super::pool::SuperviseError::PostSpawn { execution_id, .. } => execution_id,
         super::pool::SuperviseError::PreSpawn(err) => panic!("unexpected pre-spawn: {err}"),

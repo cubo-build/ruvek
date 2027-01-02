@@ -209,6 +209,7 @@ struct BeginSupervise {
     held_fds: Vec<(usize, i32)>,
 }
 
+#[derive(Debug)]
 pub(crate) enum SuperviseError {
     PreSpawn(ResourceError),
     PostSpawn {

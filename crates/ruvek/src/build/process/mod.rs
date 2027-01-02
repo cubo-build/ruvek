@@ -213,23 +213,31 @@ pub struct StreamCapture {
     bytes: Vec<u8>,
     truncated: bool,
     total_bytes: u64,
+    eof_reached: bool,
 }
 
 impl StreamCapture {
+    #[cfg(test)]
     pub(crate) fn new(bytes: Vec<u8>, truncated: bool, total_bytes: u64) -> Self {
+        Self::with_eof(bytes, truncated, total_bytes, true)
+    }
+
+    pub(crate) fn with_eof(
+        bytes: Vec<u8>,
+        truncated: bool,
+        total_bytes: u64,
+        eof_reached: bool,
+    ) -> Self {
         Self {
             bytes,
             truncated,
             total_bytes,
+            eof_reached,
         }
     }
 
     pub(crate) fn empty() -> Self {
-        Self {
-            bytes: Vec::new(),
-            truncated: false,
-            total_bytes: 0,
-        }
+        Self::with_eof(Vec::new(), false, 0, true)
     }
 
     /// Captured bytes up to the configured stream limit.
@@ -245,6 +253,16 @@ impl StreamCapture {
     /// Total number of bytes drained from the stream, including bytes dropped after truncation.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// Returns `true` if the stream drained cleanly to EOF before any post-exit timeout or error.
+    pub fn eof_reached(&self) -> bool {
+        self.eof_reached
+    }
+
+    /// Returns `true` when the stream reached EOF without exceeding its configured byte cap.
+    pub fn is_complete(&self) -> bool {
+        self.eof_reached && !self.truncated
     }
 }
 
@@ -311,6 +329,8 @@ pub struct TerminalRecord {
     exit_code: Option<i32>,
     stdout_truncated: bool,
     stderr_truncated: bool,
+    stdout_eof_reached: bool,
+    stderr_eof_reached: bool,
     descendant_state: DescendantState,
     proof: TerminationProof,
 }
@@ -344,6 +364,25 @@ impl TerminalRecord {
     /// Whether standard error was truncated at the capture bound.
     pub fn stderr_truncated(self) -> bool {
         self.stderr_truncated
+    }
+
+    /// Whether standard output reached EOF before post-exit drain ended.
+    pub fn stdout_eof_reached(self) -> bool {
+        self.stdout_eof_reached
+    }
+
+    /// Whether standard error reached EOF before post-exit drain ended.
+    pub fn stderr_eof_reached(self) -> bool {
+        self.stderr_eof_reached
+    }
+
+    /// Returns `true` when both standard output and standard error drained to EOF
+    /// without truncation.
+    pub fn streams_complete(self) -> bool {
+        self.stdout_eof_reached
+            && self.stderr_eof_reached
+            && !self.stdout_truncated
+            && !self.stderr_truncated
     }
 
     /// Accounting state of descendant processes at completion.
@@ -424,6 +463,12 @@ impl ProcessOutcome {
         &self.transitions
     }
 
+    /// Returns `true` when both standard output and standard error drained to EOF
+    /// without truncation.
+    pub fn streams_complete(&self) -> bool {
+        self.stdout.is_complete() && self.stderr.is_complete()
+    }
+
     /// Compact terminal record for downstream completion-evidence consumers.
     pub fn terminal_record(&self) -> TerminalRecord {
         TerminalRecord {
@@ -433,6 +478,8 @@ impl ProcessOutcome {
             exit_code: self.exit_code,
             stdout_truncated: self.stdout.truncated(),
             stderr_truncated: self.stderr.truncated(),
+            stdout_eof_reached: self.stdout.eof_reached(),
+            stderr_eof_reached: self.stderr.eof_reached(),
             descendant_state: self.descendant_state,
             proof: self.proof,
         }
@@ -601,13 +648,14 @@ pub fn run_supervised(
         });
     }
 
+    let drain_deadline = Instant::now().checked_add(policy.reap_grace());
     let (stdout, stdout_eof) = stdout_drainer.map_or_else(
         || (StreamCapture::empty(), true),
-        |drainer| drainer.finish_within(policy.reap_grace()),
+        |drainer| drainer.finish_until(drain_deadline),
     );
     let (stderr, stderr_eof) = stderr_drainer.map_or_else(
         || (StreamCapture::empty(), true),
-        |drainer| drainer.finish_within(policy.reap_grace()),
+        |drainer| drainer.finish_until(drain_deadline),
     );
     let streams_drained = stdout_eof && stderr_eof;
 
@@ -873,5 +921,26 @@ mod tests {
             true,
         );
         assert_eq!(breakaway_proof, TerminationProof::Complete);
+
+        let now = SystemTime::now();
+        let breakaway_outcome = ProcessOutcome {
+            started_at: now,
+            finished_at: now,
+            reason: TerminationReason::Exited,
+            exit_status: None,
+            exit_code: Some(0),
+            stdout: StreamCapture::with_eof(b"ok\n".to_vec(), false, 3, false),
+            stderr: StreamCapture::empty(),
+            descendant_state: DescendantState::AccountedFor,
+            proof: breakaway_proof,
+            transitions: Vec::new(),
+        };
+        assert!(breakaway_outcome.is_success());
+        assert!(!breakaway_outcome.stdout().eof_reached());
+        assert!(!breakaway_outcome.stdout().is_complete());
+        assert!(!breakaway_outcome.streams_complete());
+        assert!(!breakaway_outcome.terminal_record().stdout_eof_reached());
+        assert!(breakaway_outcome.terminal_record().stderr_eof_reached());
+        assert!(!breakaway_outcome.terminal_record().streams_complete());
     }
 }

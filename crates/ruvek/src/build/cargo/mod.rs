@@ -402,10 +402,12 @@ impl fmt::Display for Error {
             Self::InvalidMetadata => formatter.write_str("Cargo returned invalid project metadata"),
             Self::Supervision(outcome) => write!(
                 formatter,
-                "supervised Cargo process did not complete cleanly (reason={:?}, stdout_truncated={}, stderr_truncated={}, descendants={:?}, proof={:?})",
+                "supervised Cargo process did not complete cleanly (reason={:?}, stdout_truncated={}, stderr_truncated={}, stdout_eof={}, stderr_eof={}, descendants={:?}, proof={:?})",
                 outcome.reason(),
                 outcome.stdout().truncated(),
                 outcome.stderr().truncated(),
+                outcome.stdout().eof_reached(),
+                outcome.stderr().eof_reached(),
                 outcome.descendant_state(),
                 outcome.proof()
             ),

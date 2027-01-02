@@ -218,6 +218,10 @@ fn assert_control_passes() {
     assert_eq!(outcome.exit_code(), Some(0));
     assert!(!outcome.stdout().truncated());
     assert!(!outcome.stderr().truncated());
+    assert!(outcome.stdout().eof_reached());
+    assert!(outcome.stderr().eof_reached());
+    assert!(outcome.streams_complete());
+    assert!(outcome.terminal_record().streams_complete());
     assert!(
         String::from_utf8_lossy(outcome.stdout().bytes()).contains("control-stdout-line"),
         "unexpected stdout: {:?}",
@@ -411,6 +415,10 @@ fn breakaway_grandchild_survives_normal_exit_when_permitted() {
         exit_started.elapsed()
     );
     assert!(outcome.is_success());
+    assert!(!outcome.stdout().eof_reached());
+    assert!(!outcome.stderr().eof_reached());
+    assert!(!outcome.streams_complete());
+    assert!(!outcome.terminal_record().streams_complete());
 
     grandchild_stream.write_all(b"?").unwrap();
     let mut response = [0_u8; 1];

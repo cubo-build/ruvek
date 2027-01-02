@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{
-    CleanupReport, ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy,
+    CleanupReport, ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy, SpawnError,
     TerminationProof,
 };
 use descendants::{
@@ -480,21 +480,21 @@ pub(super) struct UnixSupervisor {
 }
 
 impl UnixSupervisor {
-    pub(super) fn spawn(mut command: Command, policy: ProcessPolicy) -> io::Result<Self> {
+    pub(super) fn spawn(mut command: Command, policy: ProcessPolicy) -> Result<Self, SpawnError> {
         let containment = policy.containment();
         if containment == ContainmentMode::Isolated {
             command.process_group(0);
         }
-        let mut child = command.spawn()?;
+        let mut child = command.spawn().map_err(SpawnError::NotSpawned)?;
         let pid = match i32::try_from(child.id()) {
             Ok(pid) => pid,
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(io::Error::new(
+                return Err(SpawnError::AfterSpawn(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "child pid exceeds i32",
-                ));
+                )));
             }
         };
         let leader_started = if containment == ContainmentMode::Isolated {
@@ -511,6 +511,10 @@ impl UnixSupervisor {
             pre_reap_inspection_failed: false,
             containment,
         })
+    }
+
+    pub(super) fn is_contained(&self) -> bool {
+        self.containment == ContainmentMode::Isolated && self.leader_started.is_some()
     }
 
     pub(super) fn child_mut(&mut self) -> &mut Child {

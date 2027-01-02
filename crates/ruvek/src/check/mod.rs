@@ -13,6 +13,7 @@ pub mod layers;
 pub mod profiles;
 mod report;
 pub(crate) mod sources;
+pub mod suggestions;
 pub mod tools;
 
 use report::Snapshot;

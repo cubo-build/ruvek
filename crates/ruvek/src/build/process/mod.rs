@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+pub(crate) mod handle;
 mod state;
 mod stream;
 #[cfg(unix)]
@@ -578,6 +579,36 @@ pub(super) struct CleanupReport {
     pub(super) proof: TerminationProof,
 }
 
+#[derive(Debug)]
+pub(super) enum SpawnError {
+    NotSpawned(io::Error),
+    AfterSpawn(io::Error),
+}
+
+impl SpawnError {
+    pub(super) fn into_io(self) -> io::Error {
+        match self {
+            Self::NotSpawned(error) | Self::AfterSpawn(error) => error,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SupervisedRunError {
+    /// Process spawn itself failed; no child process was created.
+    SpawnFailed(io::Error),
+    /// A failure occurred after the child process had already been spawned.
+    PostSpawnFailed(io::Error),
+}
+
+impl SupervisedRunError {
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::SpawnFailed(error) | Self::PostSpawnFailed(error) => error,
+        }
+    }
+}
+
 /// Run `command` under process-tree supervision with bounded output and cancellation.
 ///
 /// # Errors
@@ -594,6 +625,26 @@ pub fn run_supervised(
         StreamDrainer::spawn,
         StreamDrainer::spawn,
         PlatformSupervisor::try_wait,
+    )
+}
+
+pub(crate) fn run_supervised_with_on_spawn<OnSpawn>(
+    command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+    on_spawn: OnSpawn,
+) -> Result<ProcessOutcome, SupervisedRunError>
+where
+    OnSpawn: FnOnce(u32, bool) -> io::Result<()>,
+{
+    run_supervised_core(
+        command,
+        policy,
+        cancel,
+        StreamDrainer::spawn,
+        StreamDrainer::spawn,
+        PlatformSupervisor::try_wait,
+        on_spawn,
     )
 }
 
@@ -642,12 +693,12 @@ impl Drop for ArmedSupervisor {
 }
 
 fn run_supervised_with<OutSpawn, ErrSpawn, WaitFn>(
-    mut command: Command,
+    command: Command,
     policy: &ProcessPolicy,
     cancel: &CancellationToken,
-    mut spawn_stdout: OutSpawn,
-    mut spawn_stderr: ErrSpawn,
-    mut try_wait: WaitFn,
+    spawn_stdout: OutSpawn,
+    spawn_stderr: ErrSpawn,
+    try_wait: WaitFn,
 ) -> io::Result<ProcessOutcome>
 where
     OutSpawn:
@@ -655,6 +706,35 @@ where
     ErrSpawn:
         FnMut(std::process::ChildStderr, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
     WaitFn: FnMut(&mut PlatformSupervisor) -> io::Result<Option<ExitStatus>>,
+{
+    run_supervised_core(
+        command,
+        policy,
+        cancel,
+        spawn_stdout,
+        spawn_stderr,
+        try_wait,
+        |_, _| Ok(()),
+    )
+    .map_err(SupervisedRunError::into_io)
+}
+
+fn run_supervised_core<OutSpawn, ErrSpawn, WaitFn, OnSpawn>(
+    mut command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+    mut spawn_stdout: OutSpawn,
+    mut spawn_stderr: ErrSpawn,
+    mut try_wait: WaitFn,
+    on_spawn: OnSpawn,
+) -> Result<ProcessOutcome, SupervisedRunError>
+where
+    OutSpawn:
+        FnMut(std::process::ChildStdout, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
+    ErrSpawn:
+        FnMut(std::process::ChildStderr, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
+    WaitFn: FnMut(&mut PlatformSupervisor) -> io::Result<Option<ExitStatus>>,
+    OnSpawn: FnOnce(u32, bool) -> io::Result<()>,
 {
     let mut state = ProcessStateMachine::new();
     let started_at = SystemTime::now();
@@ -681,12 +761,23 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut guard = ArmedSupervisor::new(
-        PlatformSupervisor::spawn(command, *policy)?,
-        policy.reap_grace(),
-    );
-    let pid = Some(guard.supervisor_mut().child_mut().id());
+    let supervisor = match PlatformSupervisor::spawn(command, *policy) {
+        Ok(supervisor) => supervisor,
+        Err(SpawnError::NotSpawned(error)) => return Err(SupervisedRunError::SpawnFailed(error)),
+        Err(SpawnError::AfterSpawn(error)) => {
+            return Err(SupervisedRunError::PostSpawnFailed(error));
+        }
+    };
+    let actually_contained = supervisor.is_contained();
+    let mut guard = ArmedSupervisor::new(supervisor, policy.reap_grace());
+    let child_pid = guard.supervisor_mut().child_mut().id();
+    let pid = Some(child_pid);
     let _ = state.apply(ProcessEvent::Start);
+
+    if let Err(error) = on_spawn(child_pid, actually_contained) {
+        guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
+        return Err(SupervisedRunError::PostSpawnFailed(error));
+    }
 
     let started = Instant::now();
     let monitor = Arc::new(StreamMonitor::new(started));
@@ -702,7 +793,7 @@ where
         Ok(drainer) => drainer,
         Err(error) => {
             guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
-            return Err(error);
+            return Err(SupervisedRunError::PostSpawnFailed(error));
         }
     };
     let stderr_drainer = match guard
@@ -717,7 +808,7 @@ where
         Err(error) => {
             guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
             let _ = StreamDrainer::finish_pair(stdout_drainer, None, policy.reap_grace());
-            return Err(error);
+            return Err(SupervisedRunError::PostSpawnFailed(error));
         }
     };
 
@@ -732,7 +823,7 @@ where
                 guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
                 let _ =
                     StreamDrainer::finish_pair(stdout_drainer, stderr_drainer, policy.reap_grace());
-                return Err(error);
+                return Err(SupervisedRunError::PostSpawnFailed(error));
             }
         };
         if let Some(status) = polled {
@@ -936,9 +1027,13 @@ struct PlatformSupervisor {
 
 #[cfg(not(any(unix, windows)))]
 impl PlatformSupervisor {
-    fn spawn(mut command: Command, _policy: ProcessPolicy) -> io::Result<Self> {
-        let child = command.spawn()?;
+    fn spawn(mut command: Command, _policy: ProcessPolicy) -> Result<Self, SpawnError> {
+        let child = command.spawn().map_err(SpawnError::NotSpawned)?;
         Ok(Self { child })
+    }
+
+    fn is_contained(&self) -> bool {
+        false
     }
 
     fn child_mut(&mut self) -> &mut Child {
@@ -1426,5 +1521,39 @@ mod tests {
         let outcome =
             run_supervised(control_command(), &policy, &CancellationToken::new()).unwrap();
         assert!(outcome.is_success());
+    }
+
+    #[test]
+    fn spawn_error_explicit_conversion_supports_supervised_handle_and_preserves_variants() {
+        let not_spawned =
+            SpawnError::NotSpawned(io::Error::new(io::ErrorKind::NotFound, "missing binary"));
+        assert_eq!(not_spawned.into_io().kind(), io::ErrorKind::NotFound);
+
+        let after_spawn = SpawnError::AfterSpawn(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "post-spawn failure",
+        ));
+        assert_eq!(after_spawn.into_io().kind(), io::ErrorKind::InvalidData);
+
+        let missing =
+            std::env::temp_dir().join("definitely-missing-ruvek-supervised-handle-binary");
+        let err =
+            match handle::SupervisedHandle::spawn(Command::new(&missing), ProcessPolicy::new()) {
+                Ok(_) => panic!("missing binary must fail SupervisedHandle::spawn"),
+                Err(err) => err,
+            };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let admission_err = run_supervised_with_on_spawn(
+            Command::new(&missing),
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+            |_, _| Ok(()),
+        )
+        .expect_err("missing binary must fail run_supervised_with_on_spawn");
+        assert!(matches!(
+            admission_err,
+            SupervisedRunError::SpawnFailed(ref inner) if inner.kind() == io::ErrorKind::NotFound
+        ));
     }
 }

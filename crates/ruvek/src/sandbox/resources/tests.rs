@@ -655,24 +655,49 @@ fn atomic_cleanup_failure_preserves_lease_and_recovers_via_retry_cleanup() {
         .unwrap();
     assert!(proof.is_complete());
 
-    // Induce deterministic `CleanupFailed` across all OSes without platform privilege quirks
-    // by moving the directory aside and placing a regular file at `run_dir`.
-    let aside = temp.0.join("parked-run-dir");
-    fs::rename(&run_dir, &aside).unwrap();
-    fs::write(&run_dir, "obstacle").unwrap();
+    // Induce deterministic `CleanupFailed` using OS-native obstacles:
+    // - On Unix, `flock` stays bound to the open inode across `rename`, so parking `run_dir`
+    //   aside and placing a regular file at `run_dir` triggers `CleanupFailed` even under root.
+    // - On Windows, an open file handle inside `scratch/` blocks directory rename/removal
+    //   in `atomic_remove_run_dir` and exercises `LeaseLock` re-acquisition on rollback.
+    #[cfg(not(windows))]
+    let aside = {
+        let parked = temp.0.join("parked-run-dir");
+        fs::rename(&run_dir, &parked).unwrap();
+        fs::write(&run_dir, "obstacle").unwrap();
+        parked
+    };
+    #[cfg(windows)]
+    let busy_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lease.scratch_dir().join("busy.bin"))
+        .unwrap();
 
     let err = pool.release_with_proof(&proof).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CleanupFailed);
     // Rollback invariants: proof remains unconsumed, lease remains active, socket remains bound.
     assert!(!proof.is_consumed());
     assert_eq!(pool.active_count(), 1);
+    #[cfg(windows)]
+    assert!(
+        super::pool::probe_lease_locked(&run_dir),
+        "Windows LeaseLock must be re-acquired when directory cleanup rolls back"
+    );
     assert!(
         TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))).is_err()
     );
 
     // Repair the filesystem obstacle and recover via `retry_cleanup_in`.
-    fs::remove_file(&run_dir).unwrap();
-    fs::rename(&aside, &run_dir).unwrap();
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(&run_dir).unwrap();
+        fs::rename(&aside, &run_dir).unwrap();
+    }
+    #[cfg(windows)]
+    drop(busy_file);
 
     let recovery = pool.lease_recovery(lease.token()).unwrap();
     let receipt = recovery.retry_cleanup_in(&pool).unwrap();

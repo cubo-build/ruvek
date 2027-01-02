@@ -61,6 +61,7 @@ pub(super) struct Descendants {
     leader_reaped: bool,
     leader_active: bool,
     leader_group_active: bool,
+    require_leader_group_witness: bool,
     saw_snapshot: bool,
     members: HashMap<Identity, TrackedMember>,
     active_subgroups: HashSet<Pid>,
@@ -92,6 +93,7 @@ impl Descendants {
             leader_reaped: leader.reaped,
             leader_active: !leader.reaped && !missing_identity,
             leader_group_active: !missing_identity,
+            require_leader_group_witness: false,
             saw_snapshot: false,
             members: HashMap::new(),
             active_subgroups: HashSet::new(),
@@ -106,6 +108,11 @@ impl Descendants {
     pub(super) fn mark_leader_reaped(&mut self) {
         self.leader_reaped = true;
         self.leader_active = false;
+        self.require_leader_group_witness = true;
+        if !self.saw_snapshot {
+            self.leader_group_active = false;
+            self.uncertain = true;
+        }
     }
 
     pub(super) fn capture_with<F>(leader: Leader, mut table_fn: F) -> Result<Self, TableError>
@@ -220,6 +227,8 @@ impl Descendants {
             pending.push(leader_row);
         }
 
+        let must_witness_leader_group = self.leader_reaped && self.require_leader_group_witness;
+
         for (_, member) in &rows {
             if member.pid == self.leader_pid || duplicate_pids.contains(&member.pid) {
                 continue;
@@ -237,7 +246,10 @@ impl Descendants {
                 }
                 continue;
             }
-            if self.leader_group_active && member.group == self.leader_pid {
+            if !must_witness_leader_group
+                && self.leader_group_active
+                && member.group == self.leader_pid
+            {
                 if !self.started_not_before_leader(&member.started) {
                     self.uncertain = true;
                     continue;
@@ -264,9 +276,30 @@ impl Descendants {
         );
 
         let mut confirmed_subgroups: HashSet<Pid> = HashSet::new();
-        let mut processed_subgroups: HashSet<Pid> = HashSet::new();
+        let mut processed_groups: HashSet<Pid> = HashSet::new();
+        let mut leader_group_witnessed = false;
         loop {
-            let mut next_subgroups = Vec::new();
+            let mut next_groups = Vec::new();
+            if must_witness_leader_group
+                && was_leader_group_active_prev
+                && !leader_recycled_now
+                && self.leader_pid > 1
+                && !duplicate_pids.contains(&self.leader_pid)
+                && !unique_by_pid.contains_key(&self.leader_pid)
+            {
+                let has_continuous_witness = seen_active.iter().any(|id| {
+                    was_active_prev.contains(id)
+                        && prev_groups.get(id) == Some(&self.leader_pid)
+                        && self
+                            .members
+                            .get(id)
+                            .is_some_and(|tracked| tracked.group == self.leader_pid)
+                });
+                if has_continuous_witness && processed_groups.insert(self.leader_pid) {
+                    leader_group_witnessed = true;
+                    next_groups.push(self.leader_pid);
+                }
+            }
             for id in &seen_active {
                 let candidate_from_leader = id.pid > 1
                     && id.pid != self.leader_pid
@@ -279,9 +312,9 @@ impl Descendants {
                     && unique_by_pid
                         .get(&id.pid)
                         .is_none_or(|row_g| seen_active.contains(&row_g.identity()))
-                    && processed_subgroups.insert(id.pid)
+                    && processed_groups.insert(id.pid)
                 {
-                    next_subgroups.push(id.pid);
+                    next_groups.push(id.pid);
                 }
             }
             for &prev_g in &prev_active_subgroups {
@@ -302,21 +335,23 @@ impl Descendants {
                             .get(id)
                             .is_some_and(|tracked| tracked.group == prev_g)
                 });
-                if has_continuous_witness && processed_subgroups.insert(prev_g) {
-                    next_subgroups.push(prev_g);
+                if has_continuous_witness && processed_groups.insert(prev_g) {
+                    next_groups.push(prev_g);
                 }
             }
 
-            if next_subgroups.is_empty() {
+            if next_groups.is_empty() {
                 break;
             }
-            for &subgroup in &next_subgroups {
-                confirmed_subgroups.insert(subgroup);
+            for &group in &next_groups {
+                if group != self.leader_pid {
+                    confirmed_subgroups.insert(group);
+                }
             }
             for (_, member) in &rows {
                 if member.pid == self.leader_pid
                     || duplicate_pids.contains(&member.pid)
-                    || !next_subgroups.contains(&member.group)
+                    || !next_groups.contains(&member.group)
                 {
                     continue;
                 }
@@ -350,6 +385,23 @@ impl Descendants {
                 &was_active_prev,
                 &mut seen_active,
             );
+        }
+
+        if must_witness_leader_group {
+            self.leader_group_active = leader_group_witnessed;
+            if was_leader_group_active_prev
+                && !leader_group_witnessed
+                && !leader_recycled_now
+                && !duplicate_pids.contains(&self.leader_pid)
+                && !unique_by_pid.contains_key(&self.leader_pid)
+                && rows.iter().any(|(_, member)| {
+                    member.pid != self.leader_pid
+                        && !seen_active.contains(&member.identity())
+                        && member.group == self.leader_pid
+                })
+            {
+                self.uncertain = true;
+            }
         }
 
         for &old_g in &prev_active_subgroups {
@@ -400,6 +452,9 @@ impl Descendants {
         });
         if !leader_in_own_group && !member_in_leader_group {
             self.leader_group_active = false;
+        }
+        if self.leader_reaped {
+            self.require_leader_group_witness = true;
         }
 
         for (id, tracked) in &mut self.members {
@@ -1345,7 +1400,8 @@ mod tests {
         }
 
         // 4. Sub-group without any continuous verified witness does not adopt or group-signal
-        // an unverified process in that group, while flagging uncertainty.
+        // an unverified process in that group, while flagging uncertainty; with a continuous
+        // witness, new members in that sub-group are adopted cleanly (inverse control).
         {
             let snap1 = vec![
                 (
@@ -1395,7 +1451,196 @@ mod tests {
                 .unwrap();
             assert!(killed_pids.is_empty());
             assert!(killed_groups.is_empty());
+            let alive = descendants
+                .alive_count_from(|| Ok(snap2.clone()), |_| Liveness::Alive)
+                .unwrap();
+            assert_eq!(alive, 0);
             assert!(descendants.is_uncertain());
+
+            // Inverse control for sub-group 200: continuous witness 201 from `snap1` keeps
+            // sub-group 200 verified after 200 exits, adopting 801 without uncertainty.
+            let witness_snap1 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 200,
+                        group: 200,
+                        started: sample_start_at(15),
+                    },
+                ),
+                (
+                    200,
+                    Member {
+                        pid: 201,
+                        group: 200,
+                        started: sample_start_at(16),
+                    },
+                ),
+            ];
+            let mut witnessed =
+                Descendants::capture_with(active_leader(100, 10), || Ok(witness_snap1.clone()))
+                    .unwrap();
+            witnessed.mark_leader_reaped();
+
+            let witness_snap2 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 201,
+                        group: 200,
+                        started: sample_start_at(16),
+                    },
+                ),
+                (
+                    1,
+                    Member {
+                        pid: 801,
+                        group: 200,
+                        started: sample_start_at(25),
+                    },
+                ),
+            ];
+            let mut witness_pids = Vec::new();
+            let mut witness_groups = Vec::new();
+            witnessed
+                .send_from(
+                    Signal::Kill,
+                    || Ok(witness_snap2.clone()),
+                    |pid, sig| {
+                        witness_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        witness_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(witness_pids.is_empty());
+            assert_eq!(witness_groups, vec![(200, Signal::Kill)]);
+            let witness_alive = witnessed
+                .alive_count_from(|| Ok(witness_snap2.clone()), |_| Liveness::Alive)
+                .unwrap();
+            assert_eq!(witness_alive, 2);
+            assert!(!witnessed.is_uncertain());
+        }
+
+        // 5. Original leader group 100 requires the same post-reap continuous-witness proof:
+        // when leader 100 is reaped, last member 150 disappears between readings, and PID/PGID
+        // 100 are reused leaving only 801 without a continuous witness, 801 is never adopted
+        // or signaled and cleanup marks `is_uncertain()` (`Incomplete`); when continuous
+        // witness 150 remains in group 100 (inverse control), 801 is adopted and group 100
+        // is signaled without uncertainty.
+        {
+            let snap1 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 150,
+                        group: 100,
+                        started: sample_start_at(15),
+                    },
+                ),
+            ];
+            let mut descendants =
+                Descendants::capture_with(active_leader(100, 10), || Ok(snap1.clone())).unwrap();
+            descendants.mark_leader_reaped();
+
+            let snap2 = vec![(
+                1,
+                Member {
+                    pid: 801,
+                    group: 100,
+                    started: sample_start_at(25),
+                },
+            )];
+            let mut killed_pids = Vec::new();
+            let mut killed_groups = Vec::new();
+            descendants
+                .send_from(
+                    Signal::Kill,
+                    || Ok(snap2.clone()),
+                    |pid, sig| {
+                        killed_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        killed_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(killed_pids.is_empty());
+            assert!(killed_groups.is_empty());
+            let alive = descendants
+                .alive_count_from(|| Ok(snap2.clone()), |_| Liveness::Alive)
+                .unwrap();
+            assert_eq!(alive, 0);
+            assert!(descendants.is_uncertain());
+
+            // Inverse control for original group 100: continuous witness 150 remains alive
+            // in group 100 after leader 100 is reaped, adopting 801 and signaling group 100.
+            let mut witnessed =
+                Descendants::capture_with(active_leader(100, 10), || Ok(snap1.clone())).unwrap();
+            witnessed.mark_leader_reaped();
+
+            let witness_snap2 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 150,
+                        group: 100,
+                        started: sample_start_at(15),
+                    },
+                ),
+                (
+                    1,
+                    Member {
+                        pid: 801,
+                        group: 100,
+                        started: sample_start_at(25),
+                    },
+                ),
+            ];
+            let mut witness_pids = Vec::new();
+            let mut witness_groups = Vec::new();
+            witnessed
+                .send_from(
+                    Signal::Kill,
+                    || Ok(witness_snap2.clone()),
+                    |pid, sig| {
+                        witness_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        witness_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(witness_pids.is_empty());
+            assert_eq!(witness_groups, vec![(100, Signal::Kill)]);
+            let witness_alive = witnessed
+                .alive_count_from(|| Ok(witness_snap2.clone()), |_| Liveness::Alive)
+                .unwrap();
+            assert_eq!(witness_alive, 2);
+            assert!(!witnessed.is_uncertain());
         }
     }
 }

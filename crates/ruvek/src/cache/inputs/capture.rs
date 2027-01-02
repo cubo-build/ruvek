@@ -4,12 +4,12 @@
 //! Workspace-contained path capture, symlink escape guard, execution-bound
 //! tracked process runner, and settled-stat / content revalidation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Seek, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -31,8 +31,11 @@ const LISTING_DOMAIN: &str = "ruvek-cache-path-listing-v1";
 const TREE_DOMAIN: &str = "ruvek-cache-path-tree-v1";
 const CLOCK_FENCE_TIMEOUT: Duration = Duration::from_millis(1200);
 const CLOCK_FENCE_POLL: Duration = Duration::from_millis(2);
+const MAX_SYMLINK_HOPS: usize = 40;
 
 static WITNESS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+type EntryStampMap = BTreeMap<Vec<Vec<u8>>, ChainStep>;
 
 /// Error returned while capturing or validating workspace inputs.
 #[derive(Debug)]
@@ -55,8 +58,9 @@ pub enum InputError {
     /// Post-spawn tool settings did not match the pre-spawn tool settings bound
     /// during process capture, or a captured snapshot had no bound processes.
     ToolSettingsMismatch,
-    /// Process supervision policy or terminal color policy did not match the
-    /// bound [`ToolSettings`].
+    /// Process supervision policy, terminal color policy, or explicit
+    /// `NO_COLOR` policy was missing or did not match the bound
+    /// [`ToolSettings`].
     PolicyMismatch,
     /// A tracked declared or observed path changed while the child process was
     /// running (including transient `A -> B -> A` writes or a previously absent
@@ -292,15 +296,18 @@ impl TrackedRunSpec {
 }
 
 /// Runs `command` through [`run_bound_target`] while atomically binding
-/// [`ToolSettings`] and [`ProcessPolicy`] before spawn, respecting `command`'s
-/// `NO_COLOR` configuration (including `env_remove`), proving stable input
-/// identity against transient `A -> B -> A` mid-run mutations, and recording an
-/// immutable [`CapturedProcessInputs`] bound to [`BoundProcessOutcome::run_id`].
+/// [`ToolSettings`] and [`ProcessPolicy`] before spawn, requiring an explicit
+/// `NO_COLOR` policy on `spec` or `command` (so `Command::env_clear` never has
+/// parent `NO_COLOR` re-injected), proving per-volume stable input and symlink
+/// chain identity against transient `A -> B -> A` mid-run mutations, and
+/// recording an immutable [`CapturedProcessInputs`] bound to
+/// [`BoundProcessOutcome::run_id`].
 ///
 /// # Errors
-/// Returns [`InputError`] if policy verification, path capture, symlink
-/// containment, environment unification, stability proof, mid-run mutation
-/// checks, or process supervision fails.
+/// Returns [`InputError`] if policy verification, explicit `NO_COLOR`
+/// configuration, path capture, symlink containment, environment unification,
+/// per-volume stability proof, mid-run mutation checks, or process supervision
+/// fails.
 pub fn run_tracked_target(
     invocation: InvocationId,
     target: TargetId,
@@ -318,8 +325,10 @@ pub fn run_tracked_target(
     let scan = spec.scan.as_ref();
 
     // 1. Unify effective environment before spawn, honoring explicit Command
-    //    environment overrides (including `command.env_remove("NO_COLOR")`) and
-    //    rejecting conflicting definitions.
+    //    environment overrides (including `command.env_remove("NO_COLOR")`),
+    //    rejecting conflicts, and requiring explicit `NO_COLOR` policy so a
+    //    `Command::env_clear()` call can never have parent `NO_COLOR`
+    //    re-injected.
     let mut effective_env: BTreeMap<String, Option<OsString>> = BTreeMap::new();
     for (name, val) in &spec.declared_env {
         let key = normalize_env_name(name);
@@ -375,15 +384,13 @@ pub fn run_tracked_target(
             cmd_val
         }
         (None, None) => {
-            let current = std::env::var_os("NO_COLOR");
-            effective_env.insert(no_color_key, current.clone());
-            current
+            return Err(InputError::PolicyMismatch);
         }
     };
 
-    // 2. Capture BOTH declared and observed paths with stability witnesses
-    //    BEFORE spawning, then advance past the pre-spawn filesystem ctime tick
-    //    so any transient A -> B -> A mutation during execution is detected.
+    // 2. Capture BOTH declared and observed paths with full symlink-chain
+    //    stability witnesses BEFORE spawning, then advance persistent
+    //    per-volume witness handles past every volume's pre-spawn ctime tick.
     let mut pre_declared = Vec::with_capacity(spec.declared_paths.len());
     for (rel, kind) in &spec.declared_paths {
         pre_declared.push(capture_path_with_stability(
@@ -403,31 +410,43 @@ pub fn run_tracked_target(
         )?);
     }
 
-    let witness_anchor = pre_declared
-        .first()
-        .or_else(|| pre_observed.first())
-        .map(|(tracked, _)| tracked.path().clone());
-    let mut witness = match &witness_anchor {
-        Some(anchor) => Some(WitnessGuard::new(anchor)?),
-        None => None,
-    };
-    let pre_fence_ctime = if let Some(anchor) = &witness_anchor {
-        let mut max_pre_ctime = Timestamp::default();
-        for (tracked, stability) in pre_declared.iter().chain(pre_observed.iter()) {
-            if !stability.has_stable_proof() {
-                return Err(InputError::UnstableInputProof {
-                    path: tracked.path().clone(),
-                });
-            }
-            if let Some(ts) = stability.max_ctime() {
-                max_pre_ctime = max_pre_ctime.max(ts);
-            }
+    let mut volume_targets: BTreeMap<u64, (RelativePath, Timestamp)> = BTreeMap::new();
+    for item in pre_declared.iter().chain(pre_observed.iter()) {
+        if !item.stability.has_stable_proof() {
+            return Err(InputError::UnstableInputProof {
+                path: item.tracked.path().clone(),
+            });
         }
-        let guard = witness.as_mut().expect("witness initialized for anchor");
-        Some(guard.advance_past(max_pre_ctime, anchor)?)
-    } else {
-        None
-    };
+        item.stability.for_each_stamp(|stamp| {
+            volume_targets
+                .entry(stamp.volume_or_dev)
+                .and_modify(|(_, max_ts)| *max_ts = (*max_ts).max(stamp.ctime))
+                .or_insert_with(|| (item.tracked.path().clone(), stamp.ctime));
+        });
+    }
+
+    let mut witnesses: BTreeMap<u64, (RelativePath, VolumeWitness)> = BTreeMap::new();
+    let mut pre_fences: BTreeMap<u64, Timestamp> = BTreeMap::new();
+    if !volume_targets.is_empty() {
+        let first_path = pre_declared
+            .first()
+            .or_else(|| pre_observed.first())
+            .expect("non-empty volume targets implies tracked path")
+            .tracked
+            .path()
+            .clone();
+        let canonical_root = fs::canonicalize(checkout_root).map_err(|source| InputError::Io {
+            path: first_path,
+            source,
+        })?;
+        for (vol_id, (anchor_path, max_pre_ctime)) in volume_targets {
+            let mut witness =
+                VolumeWitness::open_for_volume(vol_id, &canonical_root, &anchor_path)?;
+            let fence_ts = witness.advance_past(max_pre_ctime, &anchor_path)?;
+            pre_fences.insert(vol_id, fence_ts);
+            witnesses.insert(vol_id, (anchor_path, witness));
+        }
+    }
 
     // 3. Apply the single unified effective environment onto the child Command.
     for (name, val) in &effective_env {
@@ -445,48 +464,68 @@ pub fn run_tracked_target(
     let bound = run_bound_target(invocation, target, command, policy, cancel)
         .map_err(|source| InputError::ProcessIo { source })?;
 
-    // 5. Re-capture declared and observed paths after execution and refuse both
-    //    observed mutations (including A -> B -> A and Absent -> B -> Absent)
-    //    and any path lacking stable proof across the execution window.
-    let post_fence_ctime = match (&mut witness, &witness_anchor) {
-        (Some(guard), Some(anchor)) => Some(guard.sample_ctime(anchor)?),
-        _ => None,
-    };
-    for (pre, pre_stability) in &pre_declared {
-        let (post, post_stability) =
-            capture_path_with_stability(checkout_root, pre.path().clone(), pre.kind(), None)?;
-        let check = PreRunPathCheck {
-            path: pre.path(),
-            presence: pre.presence(),
-            stability: pre_stability,
-            pre_fence_ctime,
-        };
-        verify_stable_execution_window(&check, post.presence(), &post_stability, post_fence_ctime)?;
+    // 5. Sample persistent per-volume witness handles after execution,
+    //    re-capture declared and observed paths, and refuse any mutation
+    //    (including A -> B -> A, symlink swaps, or Absent -> B -> Absent) or
+    //    any path lacking per-volume stable proof across the execution window.
+    let mut post_fences: BTreeMap<u64, Timestamp> = BTreeMap::new();
+    for (vol_id, (anchor_path, witness)) in &mut witnesses {
+        let post_ts = witness.sample_ctime(anchor_path)?;
+        post_fences.insert(*vol_id, post_ts);
     }
-    for (pre, pre_stability) in &pre_observed {
-        let (post, post_stability) =
-            capture_path_with_stability(checkout_root, pre.path().clone(), pre.kind(), None)?;
+    for pre in &pre_declared {
+        let post = capture_path_with_stability(
+            checkout_root,
+            pre.tracked.path().clone(),
+            pre.tracked.kind(),
+            None,
+        )?;
         let check = PreRunPathCheck {
-            path: pre.path(),
-            presence: pre.presence(),
-            stability: pre_stability,
-            pre_fence_ctime,
+            path: pre.tracked.path(),
+            presence: pre.tracked.presence(),
+            stability: &pre.stability,
+            pre_fences: &pre_fences,
         };
-        verify_stable_execution_window(&check, post.presence(), &post_stability, post_fence_ctime)?;
+        verify_stable_execution_window(
+            &check,
+            post.tracked.presence(),
+            &post.stability,
+            &post_fences,
+        )?;
+    }
+    for pre in &pre_observed {
+        let post = capture_path_with_stability(
+            checkout_root,
+            pre.tracked.path().clone(),
+            pre.tracked.kind(),
+            None,
+        )?;
+        let check = PreRunPathCheck {
+            path: pre.tracked.path(),
+            presence: pre.tracked.presence(),
+            stability: &pre.stability,
+            pre_fences: &pre_fences,
+        };
+        verify_stable_execution_window(
+            &check,
+            post.tracked.presence(),
+            &post.stability,
+            &post_fences,
+        )?;
     }
 
     // 6. Construct immutable execution-bound CapturedProcessInputs carrying the
     //    pre-spawn ToolSettings and ProcessPolicy.
     let binding = ExecutionBinding::from_bound(&bound, bound_tool);
     let mut record = ProcessInputRecord::for_lookup(bound.target().clone());
-    for (tracked, _) in pre_declared {
-        let rel_str = tracked.path().as_str().to_owned();
-        record.record_declared_path(tracked)?;
+    for item in pre_declared {
+        let rel_str = item.tracked.path().as_str().to_owned();
+        record.record_declared_path(item.tracked)?;
         record.record_effect(ObservedEffect::new(EffectKind::DeclaredRead, rel_str));
     }
-    for (tracked, _) in pre_observed {
-        let rel_str = tracked.path().as_str().to_owned();
-        record.record_observed_path(tracked)?;
+    for item in pre_observed {
+        let rel_str = item.tracked.path().as_str().to_owned();
+        record.record_observed_path(item.tracked)?;
         record.record_effect(ObservedEffect::new(EffectKind::ObservedRead, rel_str));
     }
     for (name, val) in &spec.declared_env {
@@ -555,32 +594,76 @@ impl Eq for EntryStamp {}
 
 impl EntryStamp {
     pub(crate) fn has_stable_proof(&self) -> bool {
-        self.has_identity && self.ctime != Timestamp::default()
+        self.has_identity && self.volume_or_dev != 0 && self.ctime != Timestamp::default()
     }
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ChainStep {
+    stamp: EntryStamp,
+    link_target: Option<Vec<u8>>,
+}
+
+impl PartialEq for ChainStep {
+    fn eq(&self, other: &Self) -> bool {
+        self.stamp == other.stamp && self.link_target == other.link_target
+    }
+}
+
+impl Eq for ChainStep {}
+
+#[derive(Clone, Debug)]
 pub(crate) enum PathStability {
-    Single(EntryStamp),
-    AbsentAncestor { depth: usize, ancestor: EntryStamp },
-    Multi(BTreeMap<Vec<Vec<u8>>, EntryStamp>),
+    Single {
+        chain: Vec<ChainStep>,
+        target: EntryStamp,
+    },
+    Absent {
+        chain: Vec<ChainStep>,
+        remaining_depth: usize,
+        ancestor: EntryStamp,
+    },
+    Multi {
+        chain: Vec<ChainStep>,
+        entries: EntryStampMap,
+    },
 }
 
 impl PartialEq for PathStability {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Single(a), Self::Single(b)) => a == b,
             (
-                Self::AbsentAncestor {
-                    depth: da,
+                Self::Single {
+                    chain: ca,
+                    target: ta,
+                },
+                Self::Single {
+                    chain: cb,
+                    target: tb,
+                },
+            ) => ca == cb && ta == tb,
+            (
+                Self::Absent {
+                    chain: ca,
+                    remaining_depth: da,
                     ancestor: aa,
                 },
-                Self::AbsentAncestor {
-                    depth: db,
+                Self::Absent {
+                    chain: cb,
+                    remaining_depth: db,
                     ancestor: ab,
                 },
-            ) => da == db && aa == ab,
-            (Self::Multi(a), Self::Multi(b)) => a == b,
+            ) => ca == cb && da == db && aa == ab,
+            (
+                Self::Multi {
+                    chain: ca,
+                    entries: ea,
+                },
+                Self::Multi {
+                    chain: cb,
+                    entries: eb,
+                },
+            ) => ca == cb && ea == eb,
             _ => false,
         }
     }
@@ -589,26 +672,43 @@ impl PartialEq for PathStability {
 impl Eq for PathStability {}
 
 impl PathStability {
-    pub(crate) fn has_stable_proof(&self) -> bool {
+    pub(crate) fn for_each_stamp(&self, mut visit: impl FnMut(&EntryStamp)) {
         match self {
-            Self::Single(stamp)
-            | Self::AbsentAncestor {
-                ancestor: stamp, ..
-            } => stamp.has_stable_proof(),
-            Self::Multi(stamps) => {
-                !stamps.is_empty() && stamps.values().all(EntryStamp::has_stable_proof)
+            Self::Single { chain, target } => {
+                for step in chain {
+                    visit(&step.stamp);
+                }
+                visit(target);
+            }
+            Self::Absent {
+                chain, ancestor, ..
+            } => {
+                for step in chain {
+                    visit(&step.stamp);
+                }
+                visit(ancestor);
+            }
+            Self::Multi { chain, entries } => {
+                for step in chain {
+                    visit(&step.stamp);
+                }
+                for step in entries.values() {
+                    visit(&step.stamp);
+                }
             }
         }
     }
 
-    pub(crate) fn max_ctime(&self) -> Option<Timestamp> {
-        match self {
-            Self::Single(stamp)
-            | Self::AbsentAncestor {
-                ancestor: stamp, ..
-            } => Some(stamp.ctime),
-            Self::Multi(stamps) => stamps.values().map(|stamp| stamp.ctime).max(),
-        }
+    pub(crate) fn has_stable_proof(&self) -> bool {
+        let mut count = 0_usize;
+        let mut all_valid = true;
+        self.for_each_stamp(|stamp| {
+            count += 1;
+            if !stamp.has_stable_proof() {
+                all_valid = false;
+            }
+        });
+        count > 0 && all_valid
     }
 }
 
@@ -616,14 +716,14 @@ struct PreRunPathCheck<'a> {
     path: &'a RelativePath,
     presence: PathPresence,
     stability: &'a PathStability,
-    pre_fence_ctime: Option<Timestamp>,
+    pre_fences: &'a BTreeMap<u64, Timestamp>,
 }
 
 fn verify_stable_execution_window(
     pre: &PreRunPathCheck<'_>,
     post_presence: PathPresence,
     post_stability: &PathStability,
-    post_fence_ctime: Option<Timestamp>,
+    post_fences: &BTreeMap<u64, Timestamp>,
 ) -> Result<(), InputError> {
     if post_presence != pre.presence || post_stability != pre.stability {
         return Err(InputError::InputMutatedDuringRun {
@@ -635,19 +735,24 @@ fn verify_stable_execution_window(
             path: pre.path.clone(),
         });
     }
-    let (Some(pre_fence), Some(post_fence), Some(max_pre)) = (
-        pre.pre_fence_ctime,
-        post_fence_ctime,
-        pre.stability.max_ctime(),
-    ) else {
-        return Err(InputError::UnstableInputProof {
-            path: pre.path.clone(),
-        });
-    };
-    if !ctime_strictly_after(pre_fence, max_pre)
-        || post_fence < pre_fence
-        || !ctime_strictly_after(post_fence, max_pre)
-    {
+    let mut verified_all = true;
+    pre.stability.for_each_stamp(|stamp| {
+        let Some(&pre_fence) = pre.pre_fences.get(&stamp.volume_or_dev) else {
+            verified_all = false;
+            return;
+        };
+        let Some(&post_fence) = post_fences.get(&stamp.volume_or_dev) else {
+            verified_all = false;
+            return;
+        };
+        if !ctime_strictly_after(pre_fence, stamp.ctime)
+            || post_fence < pre_fence
+            || !ctime_strictly_after(post_fence, stamp.ctime)
+        {
+            verified_all = false;
+        }
+    });
+    if !verified_all {
         return Err(InputError::UnstableInputProof {
             path: pre.path.clone(),
         });
@@ -666,40 +771,63 @@ fn ctime_strictly_after(fence_ctime: Timestamp, pre_ctime: Timestamp) -> bool {
     }
 }
 
-struct WitnessGuard {
+struct VolumeWitness {
+    file: Option<File>,
     path: PathBuf,
-    counter: u8,
+    volume_id: u64,
+    inode_id: u128,
+    toggle: u8,
 }
 
-impl WitnessGuard {
-    fn new(err_path: &RelativePath) -> Result<Self, InputError> {
-        let base = std::env::temp_dir();
+impl VolumeWitness {
+    fn open_for_volume(
+        required_volume: u64,
+        canonical_root: &Path,
+        err_path: &RelativePath,
+    ) -> Result<Self, InputError> {
+        let mut candidate_dirs = vec![std::env::temp_dir()];
+        if let Some(parent) = canonical_root.parent()
+            && parent != canonical_root
+        {
+            candidate_dirs.push(parent.to_path_buf());
+        }
         let pid = std::process::id();
-        for _ in 0..64 {
-            let seq = WITNESS_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = base.join(format!("ruvek-input-witness-{pid}-{seq}"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(mut file) => {
-                    file.write_all(&[0]).map_err(|source| InputError::Io {
-                        path: err_path.clone(),
-                        source,
-                    })?;
+        for dir in candidate_dirs {
+            for _ in 0..32 {
+                let seq = WITNESS_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate = dir.join(format!(".ruvek-input-witness-{pid}-{seq}"));
+                let mut file = match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                };
+                if file.write_all(&[0]).is_err() {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    break;
+                }
+                let Ok(stamp) = entry_stamp_from_file(&file) else {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    break;
+                };
+                if stamp.has_stable_proof() && stamp.volume_or_dev == required_volume {
                     return Ok(Self {
+                        file: Some(file),
                         path: candidate,
-                        counter: 1,
+                        volume_id: required_volume,
+                        inode_id: stamp.inode_or_id,
+                        toggle: 0,
                     });
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(source) => {
-                    return Err(InputError::Io {
-                        path: err_path.clone(),
-                        source,
-                    });
-                }
+                drop(file);
+                let _ = fs::remove_file(&candidate);
+                break;
             }
         }
         Err(InputError::UnstableInputProof {
@@ -708,29 +836,36 @@ impl WitnessGuard {
     }
 
     fn sample_ctime(&mut self, err_path: &RelativePath) -> Result<Timestamp, InputError> {
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)
-                .map_err(|source| InputError::Io {
-                    path: err_path.clone(),
-                    source,
-                })?;
-            let byte = self.counter;
-            self.counter = self.counter.wrapping_add(1);
-            file.write_all(&[byte]).map_err(|source| InputError::Io {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| InputError::UnstableInputProof {
                 path: err_path.clone(),
-                source,
             })?;
-        }
-        let meta = fs::metadata(&self.path).map_err(|source| InputError::Io {
+        self.toggle ^= 1;
+        let next_len = u64::from(self.toggle) + 1;
+        file.rewind().map_err(|source| InputError::Io {
             path: err_path.clone(),
             source,
         })?;
-        let stamp = entry_stamp(&self.path, &meta);
-        if !stamp.has_stable_proof() {
+        let payload = [self.toggle, self.toggle ^ 0x5a];
+        file.write_all(&payload[..usize::from(self.toggle) + 1])
+            .map_err(|source| InputError::Io {
+                path: err_path.clone(),
+                source,
+            })?;
+        file.set_len(next_len).map_err(|source| InputError::Io {
+            path: err_path.clone(),
+            source,
+        })?;
+        let stamp = entry_stamp_from_file(file).map_err(|source| InputError::Io {
+            path: err_path.clone(),
+            source,
+        })?;
+        if !stamp.has_stable_proof()
+            || stamp.volume_or_dev != self.volume_id
+            || stamp.inode_or_id != self.inode_id
+        {
             return Err(InputError::UnstableInputProof {
                 path: err_path.clone(),
             });
@@ -759,8 +894,9 @@ impl WitnessGuard {
     }
 }
 
-impl Drop for WitnessGuard {
+impl Drop for VolumeWitness {
     fn drop(&mut self) {
+        drop(self.file.take());
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -776,14 +912,25 @@ fn entry_stamp(_path: &Path, meta: &Metadata) -> EntryStamp {
         mtime: stat.mtime(),
         ctime: stat.ctime(),
         creation_time: Timestamp::default(),
-        has_identity: stat.inode() != 0,
+        has_identity: stat.device() != 0 && stat.inode() != 0,
     }
+}
+
+#[cfg(unix)]
+fn symlink_entry_stamp(path: &Path, sym_meta: &Metadata) -> EntryStamp {
+    entry_stamp(path, sym_meta)
+}
+
+#[cfg(unix)]
+fn entry_stamp_from_file(file: &File) -> io::Result<EntryStamp> {
+    let meta = file.metadata()?;
+    Ok(entry_stamp(Path::new(""), &meta))
 }
 
 #[cfg(windows)]
 mod win_stamp {
     use std::ffi::c_void;
-    use std::fs::OpenOptions;
+    use std::fs::{File, OpenOptions};
     use std::mem::{MaybeUninit, size_of};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, RawHandle};
@@ -792,6 +939,7 @@ mod win_stamp {
     use crate::cache::inputs::settled_stat::Timestamp;
 
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_BASIC_INFO: i32 = 0;
     const FILE_ID_INFO: i32 = 18;
     const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
@@ -831,18 +979,26 @@ mod win_stamp {
         pub(super) creation_time: Option<Timestamp>,
     }
 
-    pub(super) fn query(path: &Path) -> Option<WinEntryInfo> {
+    pub(super) fn query_path(path: &Path, follow_symlinks: bool) -> Option<WinEntryInfo> {
+        let flags = if follow_symlinks {
+            BACKUP_SEMANTICS
+        } else {
+            BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        };
         let handle = OpenOptions::new()
             .read(true)
-            .custom_flags(BACKUP_SEMANTICS)
+            .custom_flags(flags)
             .open(path)
             .ok()?;
+        query_handle(&handle)
+    }
 
+    pub(super) fn query_handle(file: &File) -> Option<WinEntryInfo> {
         let mut basic = MaybeUninit::<FileBasicInfo>::uninit();
         // SAFETY: FILE_BASIC_INFO writes a fixed C struct to a properly aligned buffer.
         let basic_ok = unsafe {
             GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
+                file.as_raw_handle(),
                 FILE_BASIC_INFO,
                 basic.as_mut_ptr().cast(),
                 u32::try_from(size_of::<FileBasicInfo>()).ok()?,
@@ -858,7 +1014,7 @@ mod win_stamp {
         // SAFETY: FILE_ID_INFO writes volume serial and 128-bit file ID to id.
         let id_ok = unsafe {
             GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
+                file.as_raw_handle(),
                 FILE_ID_INFO,
                 id.as_mut_ptr().cast(),
                 u32::try_from(size_of::<FileIdInfo>()).ok()?,
@@ -895,9 +1051,9 @@ mod win_stamp {
 }
 
 #[cfg(windows)]
-fn entry_stamp(path: &Path, meta: &Metadata) -> EntryStamp {
+fn entry_stamp_from_win(meta: &Metadata, win: Option<win_stamp::WinEntryInfo>) -> EntryStamp {
     let stat = stat_of(meta);
-    if let Some(win) = win_stamp::query(path) {
+    if let Some(win) = win {
         EntryStamp {
             volume_or_dev: win.volume,
             inode_or_id: u128::from_le_bytes(win.file_id),
@@ -906,7 +1062,7 @@ fn entry_stamp(path: &Path, meta: &Metadata) -> EntryStamp {
             mtime: win.write_time.unwrap_or(stat.mtime()),
             ctime: win.change_time.unwrap_or_default(),
             creation_time: win.creation_time.unwrap_or_default(),
-            has_identity: true,
+            has_identity: win.volume != 0,
         }
     } else {
         EntryStamp {
@@ -920,6 +1076,22 @@ fn entry_stamp(path: &Path, meta: &Metadata) -> EntryStamp {
             has_identity: false,
         }
     }
+}
+
+#[cfg(windows)]
+fn entry_stamp(path: &Path, meta: &Metadata) -> EntryStamp {
+    entry_stamp_from_win(meta, win_stamp::query_path(path, true))
+}
+
+#[cfg(windows)]
+fn symlink_entry_stamp(path: &Path, sym_meta: &Metadata) -> EntryStamp {
+    entry_stamp_from_win(sym_meta, win_stamp::query_path(path, false))
+}
+
+#[cfg(windows)]
+fn entry_stamp_from_file(file: &File) -> io::Result<EntryStamp> {
+    let meta = file.metadata()?;
+    Ok(entry_stamp_from_win(&meta, win_stamp::query_handle(file)))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -937,12 +1109,62 @@ fn entry_stamp(_path: &Path, meta: &Metadata) -> EntryStamp {
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+fn symlink_entry_stamp(path: &Path, sym_meta: &Metadata) -> EntryStamp {
+    entry_stamp(path, sym_meta)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn entry_stamp_from_file(file: &File) -> io::Result<EntryStamp> {
+    let meta = file.metadata()?;
+    Ok(entry_stamp(Path::new(""), &meta))
+}
+
 /// Result of revalidating one recorded [`TrackedPath`] against a checkout root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PathValidation {
     Unchanged,
     Changed(&'static str),
     SymlinkEscape,
+}
+
+struct CapturedPath {
+    tracked: TrackedPath,
+    stability: PathStability,
+}
+
+struct PresentCapture {
+    presence: PathPresence,
+    local_meta: Option<LocalFileMeta>,
+    stability: PathStability,
+}
+
+struct DirectoryCapture {
+    digest: InputDigest,
+    stamps: EntryStampMap,
+}
+
+#[derive(Clone)]
+enum PathStep {
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+struct ResolvedPresent {
+    resolved_path: PathBuf,
+    meta: Metadata,
+    target_stamp: EntryStamp,
+    chain: Vec<ChainStep>,
+}
+
+enum ResolvedChain {
+    Present(ResolvedPresent),
+    Absent {
+        remaining_depth: usize,
+        ancestor_stamp: EntryStamp,
+        chain: Vec<ChainStep>,
+    },
 }
 
 /// Captures a checkout-relative path (present or absent) without storing the
@@ -958,8 +1180,8 @@ pub fn capture_path(
     kind: PathKind,
     scan: Option<&Scan>,
 ) -> Result<TrackedPath, InputError> {
-    let (tracked, _) = capture_path_with_stability(checkout_root, relative, kind, scan)?;
-    Ok(tracked)
+    let captured = capture_path_with_stability(checkout_root, relative, kind, scan)?;
+    Ok(captured.tracked)
 }
 
 fn capture_path_with_stability(
@@ -967,73 +1189,267 @@ fn capture_path_with_stability(
     relative: RelativePath,
     kind: PathKind,
     scan: Option<&Scan>,
-) -> Result<(TrackedPath, PathStability), InputError> {
+) -> Result<CapturedPath, InputError> {
     let canonical_root = fs::canonicalize(checkout_root).map_err(|source| InputError::Io {
         path: relative.clone(),
         source,
     })?;
-    check_symlink_containment(&canonical_root, &relative)?;
-    let full = canonical_root.join(relative.to_path_buf());
-    match fs::metadata(&full) {
-        Ok(meta) => {
-            let (presence, local_meta, stability) = capture_present_with_stability(
+    let segments: Vec<OsString> = relative.as_str().split('/').map(OsString::from).collect();
+    match resolve_contained_chain(&canonical_root, &segments, &relative)? {
+        ResolvedChain::Present(present_target) => {
+            let present = capture_present_with_stability(
                 &canonical_root,
-                &full,
                 &relative,
                 kind,
-                &meta,
+                present_target,
                 scan,
             )?;
-            Ok((
-                TrackedPath::new(relative, kind, presence, local_meta),
-                stability,
-            ))
+            Ok(CapturedPath {
+                tracked: TrackedPath::new(relative, kind, present.presence, present.local_meta),
+                stability: present.stability,
+            })
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let stability = capture_absent_stability(&canonical_root, &relative)?;
-            Ok((
-                TrackedPath::new(relative, kind, PathPresence::Absent, None),
-                stability,
-            ))
-        }
-        Err(source) => Err(InputError::Io {
-            path: relative,
-            source,
+        ResolvedChain::Absent {
+            remaining_depth,
+            ancestor_stamp,
+            chain,
+        } => Ok(CapturedPath {
+            tracked: TrackedPath::new(relative, kind, PathPresence::Absent, None),
+            stability: PathStability::Absent {
+                chain,
+                remaining_depth,
+                ancestor: ancestor_stamp,
+            },
         }),
     }
 }
 
-fn capture_absent_stability(
+fn resolve_contained_chain(
     canonical_root: &Path,
-    relative: &RelativePath,
-) -> Result<PathStability, InputError> {
-    let mut deepest = canonical_root.to_path_buf();
-    let mut depth = 0_usize;
-    let segments: Vec<&str> = relative.as_str().split('/').collect();
-    for seg in segments.iter().take(segments.len().saturating_sub(1)) {
-        let candidate = deepest.join(seg);
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.is_dir() => {
-                deepest = candidate;
-                depth += 1;
+    segments: &[OsString],
+    report_rel: &RelativePath,
+) -> Result<ResolvedChain, InputError> {
+    let root_meta = fs::metadata(canonical_root).map_err(|source| InputError::Io {
+        path: report_rel.clone(),
+        source,
+    })?;
+    let root_stamp = entry_stamp(canonical_root, &root_meta);
+    let mut current_dir = canonical_root.to_path_buf();
+    let mut current_dir_stamp = root_stamp;
+    let mut current_depth = 0_usize;
+    let mut chain = vec![ChainStep {
+        stamp: root_stamp,
+        link_target: None,
+    }];
+    let mut queue: VecDeque<PathStep> = segments.iter().cloned().map(PathStep::Normal).collect();
+    let mut hops = 0_usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::CurDir => {}
+            PathStep::ParentDir => {
+                if current_dir == canonical_root || current_depth == 0 {
+                    return Err(InputError::SymlinkEscape {
+                        path: report_rel.clone(),
+                    });
+                }
+                current_dir.pop();
+                current_depth -= 1;
+                let parent_meta =
+                    fs::symlink_metadata(&current_dir).map_err(|source| InputError::Io {
+                        path: report_rel.clone(),
+                        source,
+                    })?;
+                current_dir_stamp = entry_stamp(&current_dir, &parent_meta);
+                chain.push(ChainStep {
+                    stamp: current_dir_stamp,
+                    link_target: None,
+                });
             }
-            Ok(_) => break,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-            Err(source) => {
-                return Err(InputError::Io {
-                    path: relative.clone(),
-                    source,
+            PathStep::Normal(name) => {
+                let candidate = current_dir.join(&name);
+                match fs::symlink_metadata(&candidate) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        let mut sim_depth = current_depth + 1;
+                        let mut remaining_steps = 1_usize;
+                        for rem in &queue {
+                            match rem {
+                                PathStep::CurDir => {}
+                                PathStep::ParentDir => {
+                                    if sim_depth == 0 {
+                                        return Err(InputError::SymlinkEscape {
+                                            path: report_rel.clone(),
+                                        });
+                                    }
+                                    sim_depth -= 1;
+                                    remaining_steps += 1;
+                                }
+                                PathStep::Normal(_) => {
+                                    sim_depth += 1;
+                                    remaining_steps += 1;
+                                }
+                            }
+                        }
+                        return Ok(ResolvedChain::Absent {
+                            remaining_depth: remaining_steps,
+                            ancestor_stamp: current_dir_stamp,
+                            chain,
+                        });
+                    }
+                    Err(source) => {
+                        return Err(InputError::Io {
+                            path: report_rel.clone(),
+                            source,
+                        });
+                    }
+                    Ok(sym_meta) if sym_meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(InputError::Io {
+                                path: report_rel.clone(),
+                                source: io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "symlink loop or excessive symlink chain depth",
+                                ),
+                            });
+                        }
+                        let raw_target =
+                            fs::read_link(&candidate).map_err(|source| InputError::Io {
+                                path: report_rel.clone(),
+                                source,
+                            })?;
+                        let link_stamp = symlink_entry_stamp(&candidate, &sym_meta);
+                        chain.push(ChainStep {
+                            stamp: link_stamp,
+                            link_target: Some(raw_target.as_os_str().as_encoded_bytes().to_vec()),
+                        });
+                        let new_steps = if is_absolute_or_prefixed(&raw_target) {
+                            let tail = strip_absolute_target_under_root(
+                                canonical_root,
+                                &raw_target,
+                                report_rel,
+                            )?;
+                            current_dir = canonical_root.to_path_buf();
+                            current_dir_stamp = root_stamp;
+                            current_depth = 0;
+                            chain.push(ChainStep {
+                                stamp: root_stamp,
+                                link_target: None,
+                            });
+                            tail
+                        } else {
+                            components_to_steps(&raw_target, report_rel)?
+                        };
+                        for next in new_steps.into_iter().rev() {
+                            queue.push_front(next);
+                        }
+                    }
+                    Ok(reg_meta) => {
+                        let stamp = entry_stamp(&candidate, &reg_meta);
+                        let has_more_real_steps =
+                            queue.iter().any(|rem| !matches!(rem, PathStep::CurDir));
+                        if !has_more_real_steps {
+                            queue.clear();
+                            return Ok(ResolvedChain::Present(ResolvedPresent {
+                                resolved_path: candidate,
+                                meta: reg_meta,
+                                target_stamp: stamp,
+                                chain,
+                            }));
+                        }
+                        if !reg_meta.is_dir() {
+                            return Err(InputError::Io {
+                                path: report_rel.clone(),
+                                source: io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "non-directory component encountered in path",
+                                ),
+                            });
+                        }
+                        current_dir = candidate;
+                        current_dir_stamp = stamp;
+                        current_depth += 1;
+                        chain.push(ChainStep {
+                            stamp,
+                            link_target: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let final_meta = fs::symlink_metadata(&current_dir).map_err(|source| InputError::Io {
+        path: report_rel.clone(),
+        source,
+    })?;
+    Ok(ResolvedChain::Present(ResolvedPresent {
+        resolved_path: current_dir,
+        meta: final_meta,
+        target_stamp: current_dir_stamp,
+        chain,
+    }))
+}
+
+fn is_absolute_or_prefixed(path: &Path) -> bool {
+    path.components()
+        .any(|comp| matches!(comp, Component::Prefix(_) | Component::RootDir))
+}
+
+fn components_to_steps(
+    path: &Path,
+    report_rel: &RelativePath,
+) -> Result<Vec<PathStep>, InputError> {
+    let mut steps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => steps.push(PathStep::CurDir),
+            Component::ParentDir => steps.push(PathStep::ParentDir),
+            Component::Normal(part) => steps.push(PathStep::Normal(part.to_os_string())),
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(InputError::SymlinkEscape {
+                    path: report_rel.clone(),
                 });
             }
         }
     }
-    let meta = fs::metadata(&deepest).map_err(|source| InputError::Io {
-        path: relative.clone(),
-        source,
-    })?;
-    Ok(PathStability::AbsentAncestor {
-        depth,
-        ancestor: entry_stamp(&deepest, &meta),
+    Ok(steps)
+}
+
+fn strip_absolute_target_under_root(
+    canonical_root: &Path,
+    abs_target: &Path,
+    report_rel: &RelativePath,
+) -> Result<Vec<PathStep>, InputError> {
+    if let Ok(tail) = abs_target.strip_prefix(canonical_root) {
+        return components_to_steps(tail, report_rel);
+    }
+    let mut prefix = PathBuf::new();
+    let comps: Vec<Component<'_>> = abs_target.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if fs::canonicalize(&prefix).is_ok_and(|canon| canon == canonical_root) {
+            let mut steps = Vec::new();
+            for rem in &comps[idx + 1..] {
+                match rem {
+                    Component::CurDir => steps.push(PathStep::CurDir),
+                    Component::ParentDir => steps.push(PathStep::ParentDir),
+                    Component::Normal(part) => steps.push(PathStep::Normal(part.to_os_string())),
+                    Component::Prefix(_) | Component::RootDir => {
+                        return Err(InputError::SymlinkEscape {
+                            path: report_rel.clone(),
+                        });
+                    }
+                }
+            }
+            return Ok(steps);
+        }
+    }
+    Err(InputError::SymlinkEscape {
+        path: report_rel.clone(),
     })
 }
 
@@ -1044,43 +1460,66 @@ pub(crate) fn revalidate_path(
     recorded: &TrackedPath,
     mode: ValidationMode,
 ) -> PathValidation {
-    if check_symlink_containment(canonical_root, recorded.path()).is_err() {
-        return PathValidation::SymlinkEscape;
-    }
-    let full = canonical_root.join(recorded.path().to_path_buf());
-    match recorded.presence() {
-        PathPresence::Absent => match fs::symlink_metadata(&full) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => PathValidation::Unchanged,
-            Ok(_) => PathValidation::Changed("previously absent path now exists"),
-            Err(_) => PathValidation::Changed("absent path could not be inspected"),
-        },
-        PathPresence::Present {
-            content_digest,
-            mode: recorded_mode,
-            size: recorded_size,
-        } => {
-            let Ok(meta) = fs::metadata(&full) else {
-                return PathValidation::Changed("recorded path is now absent or unreadable");
+    let segments: Vec<OsString> = recorded
+        .path()
+        .as_str()
+        .split('/')
+        .map(OsString::from)
+        .collect();
+    let resolved = match resolve_contained_chain(canonical_root, &segments, recorded.path()) {
+        Ok(res) => res,
+        Err(InputError::SymlinkEscape { .. }) => return PathValidation::SymlinkEscape,
+        Err(_) => {
+            return match recorded.presence() {
+                PathPresence::Absent => {
+                    PathValidation::Changed("absent path could not be inspected")
+                }
+                PathPresence::Present { .. } => {
+                    PathValidation::Changed("recorded path is now absent or unreadable")
+                }
             };
+        }
+    };
+
+    match (recorded.presence(), resolved) {
+        (PathPresence::Absent, ResolvedChain::Absent { .. }) => PathValidation::Unchanged,
+        (PathPresence::Absent, ResolvedChain::Present { .. }) => {
+            PathValidation::Changed("previously absent path now exists")
+        }
+        (PathPresence::Present { .. }, ResolvedChain::Absent { .. }) => {
+            PathValidation::Changed("recorded path is now absent or unreadable")
+        }
+        (
+            PathPresence::Present {
+                content_digest,
+                mode: recorded_mode,
+                size: recorded_size,
+            },
+            ResolvedChain::Present(present_target),
+        ) => {
+            let has_symlinks_in_chain = present_target
+                .chain
+                .iter()
+                .any(|step| step.link_target.is_some());
             if mode == ValidationMode::SettledStatAccelerated
+                && !has_symlinks_in_chain
                 && recorded.kind() == PathKind::File
                 && let Some(local) = recorded.local_meta()
                 && local.settle().can_reuse()
-                && stat_of(&meta) == local.stat()
+                && stat_of(&present_target.meta) == local.stat()
             {
                 return PathValidation::Unchanged;
             }
-            let Ok((current_presence, _, _)) = capture_present_with_stability(
+            let Ok(present) = capture_present_with_stability(
                 canonical_root,
-                &full,
                 recorded.path(),
                 recorded.kind(),
-                &meta,
+                present_target,
                 None,
             ) else {
                 return PathValidation::Changed("recorded path could not be re-read");
             };
-            match current_presence {
+            match present.presence {
                 PathPresence::Present {
                     content_digest: cur_digest,
                     mode: cur_mode,
@@ -1104,15 +1543,21 @@ pub(crate) fn revalidate_path(
 
 fn capture_present_with_stability(
     canonical_root: &Path,
-    full: &Path,
     relative: &RelativePath,
     kind: PathKind,
-    meta: &Metadata,
+    resolved: ResolvedPresent,
     scan: Option<&Scan>,
-) -> Result<(PathPresence, Option<LocalFileMeta>, PathStability), InputError> {
-    let stat = stat_of(meta);
+) -> Result<PresentCapture, InputError> {
+    let ResolvedPresent {
+        resolved_path,
+        meta,
+        target_stamp,
+        chain,
+    } = resolved;
+    let has_symlinks_in_chain = chain.iter().any(|step| step.link_target.is_some());
+    let stat = stat_of(&meta);
     let settle = match (kind, scan) {
-        (PathKind::File, Some(scan)) => scan.settle(stat),
+        (PathKind::File, Some(scan)) if !has_symlinks_in_chain => scan.settle(stat),
         _ => Settle::Unsettled,
     };
     let (digest, size, mode, stability) = match kind {
@@ -1123,8 +1568,7 @@ fn capture_present_with_stability(
                     kind,
                 });
             }
-            let pre_open_stamp = entry_stamp(full, meta);
-            let file = File::open(full).map_err(|source| InputError::Io {
+            let file = File::open(&resolved_path).map_err(|source| InputError::Io {
                 path: relative.clone(),
                 source,
             })?;
@@ -1140,15 +1584,21 @@ fn capture_present_with_stability(
                 path: relative.clone(),
                 source,
             })?;
-            drop(file);
-            let path_meta_after = fs::metadata(full).map_err(|source| InputError::Io {
+            let fd_stamp_after = entry_stamp_from_file(&file).map_err(|source| InputError::Io {
                 path: relative.clone(),
                 source,
             })?;
-            let post_read_stamp = entry_stamp(full, &path_meta_after);
+            drop(file);
+            let path_meta_after =
+                fs::symlink_metadata(&resolved_path).map_err(|source| InputError::Io {
+                    path: relative.clone(),
+                    source,
+                })?;
+            let post_read_stamp = entry_stamp(&resolved_path, &path_meta_after);
             if stat_of(&fd_meta_before) != stat
                 || stat_of(&fd_meta_after) != stat
-                || post_read_stamp != pre_open_stamp
+                || fd_stamp_after != target_stamp
+                || post_read_stamp != target_stamp
             {
                 return Err(InputError::InputMutatedDuringRun {
                     path: relative.clone(),
@@ -1157,21 +1607,27 @@ fn capture_present_with_stability(
             (
                 digest,
                 meta.len(),
-                mode_of(meta),
-                PathStability::Single(pre_open_stamp),
+                mode_of(&meta),
+                PathStability::Single {
+                    chain,
+                    target: target_stamp,
+                },
             )
         }
         PathKind::Metadata => {
             let mut framer = Framer::new(METADATA_DOMAIN);
             framer
                 .number("size", meta.len())
-                .number("mode", u64::from(mode_of(meta)))
+                .number("mode", u64::from(mode_of(&meta)))
                 .number("is_dir", u64::from(meta.is_dir()));
             (
                 framer.finish(),
                 meta.len(),
-                mode_of(meta),
-                PathStability::Single(entry_stamp(full, meta)),
+                mode_of(&meta),
+                PathStability::Single {
+                    chain,
+                    target: target_stamp,
+                },
             )
         }
         PathKind::Listing => {
@@ -1181,9 +1637,23 @@ fn capture_present_with_stability(
                     kind,
                 });
             }
-            let (digest, mut stamps) = hash_listing(canonical_root, full, relative)?;
-            stamps.insert(Vec::new(), entry_stamp(full, meta));
-            (digest, 0, mode_of(meta), PathStability::Multi(stamps))
+            let mut captured = hash_listing(canonical_root, &resolved_path, relative)?;
+            captured.stamps.insert(
+                Vec::new(),
+                ChainStep {
+                    stamp: target_stamp,
+                    link_target: None,
+                },
+            );
+            (
+                captured.digest,
+                0,
+                mode_of(&meta),
+                PathStability::Multi {
+                    chain,
+                    entries: captured.stamps,
+                },
+            )
         }
         PathKind::Tree => {
             if !meta.is_dir() {
@@ -1192,76 +1662,92 @@ fn capture_present_with_stability(
                     kind,
                 });
             }
-            let (digest, mut stamps) = hash_tree(canonical_root, full, relative)?;
-            stamps.insert(Vec::new(), entry_stamp(full, meta));
-            (digest, 0, mode_of(meta), PathStability::Multi(stamps))
+            let mut captured = hash_tree(canonical_root, &resolved_path, target_stamp, relative)?;
+            captured.stamps.insert(
+                Vec::new(),
+                ChainStep {
+                    stamp: target_stamp,
+                    link_target: None,
+                },
+            );
+            (
+                captured.digest,
+                0,
+                mode_of(&meta),
+                PathStability::Multi {
+                    chain,
+                    entries: captured.stamps,
+                },
+            )
         }
     };
-    Ok((
-        PathPresence::Present {
+    Ok(PresentCapture {
+        presence: PathPresence::Present {
             content_digest: digest,
             mode,
             size,
         },
-        Some(LocalFileMeta::new(stat, settle)),
+        local_meta: Some(LocalFileMeta::new(stat, settle)),
         stability,
-    ))
+    })
 }
 
-fn check_symlink_containment(
-    canonical_root: &Path,
-    relative: &RelativePath,
-) -> Result<(), InputError> {
-    let mut current = canonical_root.to_path_buf();
-    for segment in relative.as_str().split('/') {
-        current.push(segment);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let inside = fs::canonicalize(&current)
-                    .is_ok_and(|target| target.starts_with(canonical_root));
-                if !inside {
-                    return Err(InputError::SymlinkEscape {
-                        path: relative.clone(),
-                    });
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(source) => {
-                return Err(InputError::Io {
-                    path: relative.clone(),
-                    source,
-                });
-            }
-        }
-    }
-    Ok(())
+struct ListingWalkState {
+    entries: BTreeSet<Vec<Vec<u8>>>,
+    stamps: EntryStampMap,
 }
 
 fn hash_listing(
     canonical_root: &Path,
     dir: &Path,
     relative: &RelativePath,
-) -> Result<(InputDigest, BTreeMap<Vec<Vec<u8>>, EntryStamp>), InputError> {
-    let mut entries: BTreeSet<Vec<Vec<u8>>> = BTreeSet::new();
-    let mut stamps: BTreeMap<Vec<Vec<u8>>, EntryStamp> = BTreeMap::new();
-    collect_listing_level(
-        canonical_root,
-        dir,
-        relative,
-        None,
-        &mut entries,
-        &mut stamps,
-    )?;
+) -> Result<DirectoryCapture, InputError> {
+    let mut state = ListingWalkState {
+        entries: BTreeSet::new(),
+        stamps: BTreeMap::new(),
+    };
+    collect_listing_level(canonical_root, dir, relative, None, &mut state)?;
     let mut framer = Framer::new(LISTING_DOMAIN);
-    framer.number("count", entries.len() as u64);
-    for segments in entries {
+    framer.number("count", state.entries.len() as u64);
+    for segments in state.entries {
         framer.number("segment_count", segments.len() as u64);
         for seg in segments {
             framer.bytes("segment", &seg);
         }
     }
-    Ok((framer.finish(), stamps))
+    Ok(DirectoryCapture {
+        digest: framer.finish(),
+        stamps: state.stamps,
+    })
+}
+
+fn relative_os_segments_under_root(
+    canonical_root: &Path,
+    entry_path: &Path,
+    report_rel: &RelativePath,
+) -> Result<Vec<OsString>, InputError> {
+    let stripped =
+        entry_path
+            .strip_prefix(canonical_root)
+            .map_err(|_| InputError::SymlinkEscape {
+                path: report_rel.clone(),
+            })?;
+    let mut out = Vec::new();
+    for comp in stripped.components() {
+        if let Component::Normal(part) = comp {
+            out.push(part.to_os_string());
+        }
+    }
+    Ok(out)
+}
+
+fn record_chain_hops(stamps: &mut EntryStampMap, base_key: &[Vec<u8>], chain: &[ChainStep]) {
+    for (idx, step) in chain.iter().enumerate() {
+        let mut hop_key = base_key.to_vec();
+        hop_key.push(b"\0hop".to_vec());
+        hop_key.push(idx.to_le_bytes().to_vec());
+        stamps.insert(hop_key, step.clone());
+    }
 }
 
 fn collect_listing_level(
@@ -1269,8 +1755,7 @@ fn collect_listing_level(
     dir: &Path,
     base_rel: &RelativePath,
     parent_name: Option<&[u8]>,
-    out: &mut BTreeSet<Vec<Vec<u8>>>,
-    stamps: &mut BTreeMap<Vec<Vec<u8>>, EntryStamp>,
+    state: &mut ListingWalkState,
 ) -> Result<(), InputError> {
     let read_dir = fs::read_dir(dir).map_err(|source| InputError::Io {
         path: base_rel.clone(),
@@ -1283,36 +1768,68 @@ fn collect_listing_level(
         })?;
         let raw_name = entry.file_name().as_encoded_bytes().to_vec();
         let entry_path = entry.path();
-        let meta = fs::symlink_metadata(&entry_path).map_err(|source| InputError::Io {
+        let sym_meta = fs::symlink_metadata(&entry_path).map_err(|source| InputError::Io {
             path: base_rel.clone(),
             source,
         })?;
-        if meta.file_type().is_symlink() {
-            let inside = fs::canonicalize(&entry_path)
-                .is_ok_and(|target| target.starts_with(canonical_root));
-            if !inside {
-                return Err(InputError::SymlinkEscape {
-                    path: base_rel.clone(),
-                });
-            }
-        }
         let key = match parent_name {
             None => vec![raw_name.clone()],
             Some(parent) => vec![parent.to_vec(), raw_name.clone()],
         };
-        out.insert(key.clone());
-        if parent_name.is_none()
-            && let Ok(dir_meta) = fs::metadata(&entry_path)
-            && dir_meta.is_dir()
-        {
-            stamps.insert(key, entry_stamp(&entry_path, &dir_meta));
+        state.entries.insert(key.clone());
+
+        if sym_meta.file_type().is_symlink() {
+            let rel_segs = relative_os_segments_under_root(canonical_root, &entry_path, base_rel)?;
+            let resolved = resolve_contained_chain(canonical_root, &rel_segs, base_rel)?;
+            match resolved {
+                ResolvedChain::Present(present_target) => {
+                    record_chain_hops(&mut state.stamps, &key, &present_target.chain);
+                    if parent_name.is_none() && present_target.meta.is_dir() {
+                        state.stamps.insert(
+                            key,
+                            ChainStep {
+                                stamp: present_target.target_stamp,
+                                link_target: None,
+                            },
+                        );
+                        collect_listing_level(
+                            canonical_root,
+                            &present_target.resolved_path,
+                            base_rel,
+                            Some(&raw_name),
+                            state,
+                        )?;
+                    }
+                }
+                ResolvedChain::Absent {
+                    ancestor_stamp,
+                    chain,
+                    ..
+                } => {
+                    record_chain_hops(&mut state.stamps, &key, &chain);
+                    state.stamps.insert(
+                        key,
+                        ChainStep {
+                            stamp: ancestor_stamp,
+                            link_target: None,
+                        },
+                    );
+                }
+            }
+        } else if parent_name.is_none() && sym_meta.is_dir() {
+            state.stamps.insert(
+                key,
+                ChainStep {
+                    stamp: entry_stamp(&entry_path, &sym_meta),
+                    link_target: None,
+                },
+            );
             collect_listing_level(
                 canonical_root,
                 &entry_path,
                 base_rel,
                 Some(&raw_name),
-                out,
-                stamps,
+                state,
             )?;
         }
     }
@@ -1332,25 +1849,33 @@ enum TreeEntry {
     },
 }
 
+struct TreeWalkState {
+    entries: Vec<TreeEntry>,
+    stamps: EntryStampMap,
+    active_dirs: BTreeSet<(u64, u128)>,
+}
+
 fn hash_tree(
     canonical_root: &Path,
     dir: &Path,
+    root_dir_stamp: EntryStamp,
     base_rel: &RelativePath,
-) -> Result<(InputDigest, BTreeMap<Vec<Vec<u8>>, EntryStamp>), InputError> {
-    let mut entries: Vec<TreeEntry> = Vec::new();
-    let mut stamps: BTreeMap<Vec<Vec<u8>>, EntryStamp> = BTreeMap::new();
-    collect_tree(
-        canonical_root,
-        dir,
-        base_rel,
-        &[],
-        &mut entries,
-        &mut stamps,
-    )?;
-    entries.sort();
+) -> Result<DirectoryCapture, InputError> {
+    let mut state = TreeWalkState {
+        entries: Vec::new(),
+        stamps: BTreeMap::new(),
+        active_dirs: BTreeSet::new(),
+    };
+    if root_dir_stamp.has_identity {
+        state
+            .active_dirs
+            .insert((root_dir_stamp.volume_or_dev, root_dir_stamp.inode_or_id));
+    }
+    collect_tree(canonical_root, dir, base_rel, &[], &mut state)?;
+    state.entries.sort();
     let mut framer = Framer::new(TREE_DOMAIN);
-    framer.number("count", entries.len() as u64);
-    for entry in entries {
+    framer.number("count", state.entries.len() as u64);
+    for entry in state.entries {
         match entry {
             TreeEntry::Dir { segments, mode } => {
                 framer
@@ -1378,7 +1903,10 @@ fn hash_tree(
             }
         }
     }
-    Ok((framer.finish(), stamps))
+    Ok(DirectoryCapture {
+        digest: framer.finish(),
+        stamps: state.stamps,
+    })
 }
 
 fn collect_tree(
@@ -1386,8 +1914,7 @@ fn collect_tree(
     dir: &Path,
     base_rel: &RelativePath,
     prefix: &[Vec<u8>],
-    out: &mut Vec<TreeEntry>,
-    stamps: &mut BTreeMap<Vec<Vec<u8>>, EntryStamp>,
+    state: &mut TreeWalkState,
 ) -> Result<(), InputError> {
     let read_dir = fs::read_dir(dir).map_err(|source| InputError::Io {
         path: base_rel.clone(),
@@ -1404,39 +1931,65 @@ fn collect_tree(
             path: base_rel.clone(),
             source,
         })?;
-        if sym_meta.file_type().is_symlink() {
-            let inside = fs::canonicalize(&entry_path)
-                .is_ok_and(|target| target.starts_with(canonical_root));
-            if !inside {
-                return Err(InputError::SymlinkEscape {
-                    path: base_rel.clone(),
-                });
-            }
-        }
         let mut segments = prefix.to_vec();
         segments.push(raw_name);
-        let meta = fs::metadata(&entry_path).map_err(|source| InputError::Io {
-            path: base_rel.clone(),
-            source,
-        })?;
+
+        let (resolved_path, meta, target_stamp) = if sym_meta.file_type().is_symlink() {
+            let rel_segs = relative_os_segments_under_root(canonical_root, &entry_path, base_rel)?;
+            match resolve_contained_chain(canonical_root, &rel_segs, base_rel)? {
+                ResolvedChain::Present(present_target) => {
+                    record_chain_hops(&mut state.stamps, &segments, &present_target.chain);
+                    (
+                        present_target.resolved_path,
+                        present_target.meta,
+                        present_target.target_stamp,
+                    )
+                }
+                ResolvedChain::Absent { .. } => {
+                    return Err(InputError::Io {
+                        path: base_rel.clone(),
+                        source: io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "dangling symlink inside tracked tree",
+                        ),
+                    });
+                }
+            }
+        } else {
+            let stamp = entry_stamp(&entry_path, &sym_meta);
+            (entry_path, sym_meta, stamp)
+        };
+
         if meta.is_dir() {
-            stamps.insert(segments.clone(), entry_stamp(&entry_path, &meta));
-            out.push(TreeEntry::Dir {
+            let dir_id = (target_stamp.volume_or_dev, target_stamp.inode_or_id);
+            if target_stamp.has_identity && !state.active_dirs.insert(dir_id) {
+                return Err(InputError::Io {
+                    path: base_rel.clone(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "directory symlink cycle in tracked tree",
+                    ),
+                });
+            }
+            state.stamps.insert(
+                segments.clone(),
+                ChainStep {
+                    stamp: target_stamp,
+                    link_target: None,
+                },
+            );
+            state.entries.push(TreeEntry::Dir {
                 segments: segments.clone(),
                 mode: mode_of(&meta),
             });
-            collect_tree(
-                canonical_root,
-                &entry_path,
-                base_rel,
-                &segments,
-                out,
-                stamps,
-            )?;
+            let res = collect_tree(canonical_root, &resolved_path, base_rel, &segments, state);
+            if target_stamp.has_identity {
+                state.active_dirs.remove(&dir_id);
+            }
+            res?;
         } else if meta.is_file() {
-            let pre_open_stamp = entry_stamp(&entry_path, &meta);
             let pre_stat = stat_of(&meta);
-            let file = File::open(&entry_path).map_err(|source| InputError::Io {
+            let file = File::open(&resolved_path).map_err(|source| InputError::Io {
                 path: base_rel.clone(),
                 source,
             })?;
@@ -1452,21 +2005,33 @@ fn collect_tree(
                 path: base_rel.clone(),
                 source,
             })?;
-            drop(file);
-            let path_after = fs::metadata(&entry_path).map_err(|source| InputError::Io {
+            let fd_stamp_after = entry_stamp_from_file(&file).map_err(|source| InputError::Io {
                 path: base_rel.clone(),
                 source,
             })?;
+            drop(file);
+            let path_after =
+                fs::symlink_metadata(&resolved_path).map_err(|source| InputError::Io {
+                    path: base_rel.clone(),
+                    source,
+                })?;
             if stat_of(&fd_before) != pre_stat
                 || stat_of(&fd_after) != pre_stat
-                || entry_stamp(&entry_path, &path_after) != pre_open_stamp
+                || fd_stamp_after != target_stamp
+                || entry_stamp(&resolved_path, &path_after) != target_stamp
             {
                 return Err(InputError::InputMutatedDuringRun {
                     path: base_rel.clone(),
                 });
             }
-            stamps.insert(segments.clone(), pre_open_stamp);
-            out.push(TreeEntry::File {
+            state.stamps.insert(
+                segments.clone(),
+                ChainStep {
+                    stamp: target_stamp,
+                    link_target: None,
+                },
+            );
+            state.entries.push(TreeEntry::File {
                 segments,
                 digest,
                 mode: mode_of(&meta),
@@ -1483,6 +2048,7 @@ fn collect_tree(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1543,9 +2109,10 @@ mod tests {
     }
 
     #[test]
-    fn refuses_transient_window_without_stable_identity_or_advanced_clock_fence() {
+    fn refuses_transient_window_without_stable_identity_per_volume_witness_or_advanced_clock() {
         use super::{
-            EntryStamp, InputError, PathStability, PreRunPathCheck, verify_stable_execution_window,
+            ChainStep, EntryStamp, InputError, PathStability, PreRunPathCheck,
+            verify_stable_execution_window,
         };
         use crate::cache::inputs::settled_stat::Timestamp;
 
@@ -1567,20 +2134,20 @@ mod tests {
             creation_time: Timestamp::default(),
             has_identity: false,
         };
-        let unstable = PathStability::Single(unstable_stamp);
+        let unstable = PathStability::Single {
+            chain: Vec::new(),
+            target: unstable_stamp,
+        };
+        let pre_fences_v1 = BTreeMap::from([(1_u64, Timestamp::new(101, 1))]);
+        let post_fences_v1 = BTreeMap::from([(1_u64, Timestamp::new(101, 5))]);
         let check_unstable = PreRunPathCheck {
             path: &rel,
             presence,
             stability: &unstable,
-            pre_fence_ctime: Some(Timestamp::new(101, 0)),
+            pre_fences: &pre_fences_v1,
         };
         assert!(matches!(
-            verify_stable_execution_window(
-                &check_unstable,
-                presence,
-                &unstable,
-                Some(Timestamp::new(101, 5)),
-            ),
+            verify_stable_execution_window(&check_unstable, presence, &unstable, &post_fences_v1),
             Err(InputError::UnstableInputProof { .. })
         ));
 
@@ -1595,20 +2162,22 @@ mod tests {
             creation_time: Timestamp::default(),
             has_identity: true,
         };
-        let fine = PathStability::Single(fine_stamp);
+        let fine = PathStability::Single {
+            chain: vec![ChainStep {
+                stamp: fine_stamp,
+                link_target: None,
+            }],
+            target: fine_stamp,
+        };
+        let same_tick_fences = BTreeMap::from([(1_u64, Timestamp::new(100, 500))]);
         let check_same_tick = PreRunPathCheck {
             path: &rel,
             presence,
             stability: &fine,
-            pre_fence_ctime: Some(Timestamp::new(100, 500)),
+            pre_fences: &same_tick_fences,
         };
         assert!(matches!(
-            verify_stable_execution_window(
-                &check_same_tick,
-                presence,
-                &fine,
-                Some(Timestamp::new(100, 600)),
-            ),
+            verify_stable_execution_window(&check_same_tick, presence, &fine, &post_fences_v1),
             Err(InputError::UnstableInputProof { .. })
         ));
 
@@ -1618,47 +2187,68 @@ mod tests {
             mtime: Timestamp::new(100, 0),
             ..fine_stamp
         };
-        let coarse = PathStability::Single(coarse_stamp);
+        let coarse = PathStability::Single {
+            chain: vec![ChainStep {
+                stamp: coarse_stamp,
+                link_target: None,
+            }],
+            target: coarse_stamp,
+        };
+        let coarse_same_sec = BTreeMap::from([(1_u64, Timestamp::new(100, 999_999_999))]);
         let check_coarse_same_sec = PreRunPathCheck {
             path: &rel,
             presence,
             stability: &coarse,
-            pre_fence_ctime: Some(Timestamp::new(100, 999_999_999)),
+            pre_fences: &coarse_same_sec,
         };
         assert!(matches!(
             verify_stable_execution_window(
                 &check_coarse_same_sec,
                 presence,
                 &coarse,
-                Some(Timestamp::new(101, 10)),
+                &post_fences_v1,
             ),
             Err(InputError::UnstableInputProof { .. })
         ));
 
-        // 4. Regressed post-exit clock fence fails closed; strictly monotonic fence succeeds.
+        // 4. Witness on volume 1 does NOT prove clock advance for an input on volume 2!
+        let vol2_stamp = EntryStamp {
+            volume_or_dev: 2,
+            ..coarse_stamp
+        };
+        let vol2 = PathStability::Single {
+            chain: vec![ChainStep {
+                stamp: coarse_stamp,
+                link_target: None,
+            }],
+            target: vol2_stamp,
+        };
+        let check_wrong_vol = PreRunPathCheck {
+            path: &rel,
+            presence,
+            stability: &vol2,
+            pre_fences: &pre_fences_v1,
+        };
+        assert!(matches!(
+            verify_stable_execution_window(&check_wrong_vol, presence, &vol2, &post_fences_v1),
+            Err(InputError::UnstableInputProof { .. })
+        ));
+
+        // 5. Regressed post-exit clock fence fails closed; matching per-volume monotonic fence succeeds.
         let check_valid = PreRunPathCheck {
             path: &rel,
             presence,
             stability: &coarse,
-            pre_fence_ctime: Some(Timestamp::new(101, 1)),
+            pre_fences: &pre_fences_v1,
         };
+        let regressed_post = BTreeMap::from([(1_u64, Timestamp::new(100, 900))]);
         assert!(matches!(
-            verify_stable_execution_window(
-                &check_valid,
-                presence,
-                &coarse,
-                Some(Timestamp::new(100, 900)),
-            ),
+            verify_stable_execution_window(&check_valid, presence, &coarse, &regressed_post),
             Err(InputError::UnstableInputProof { .. })
         ));
         assert!(
-            verify_stable_execution_window(
-                &check_valid,
-                presence,
-                &coarse,
-                Some(Timestamp::new(101, 2)),
-            )
-            .is_ok()
+            verify_stable_execution_window(&check_valid, presence, &coarse, &post_fences_v1)
+                .is_ok()
         );
     }
 }

@@ -1276,7 +1276,7 @@ fn validate_toml_value(tokens: &[Token]) -> Result<(), String> {
     if tokens.is_empty() {
         return Err("missing value in Cargo config assignment".to_owned());
     }
-    if matches!(tokens, [Token::Str(_)] | [Token::Bare(_)]) {
+    if matches!(tokens, [Token::Str(_) | Token::Bare(_)]) {
         return Ok(());
     }
     if is_outer_array(tokens) {
@@ -2162,7 +2162,7 @@ mod tests {
                 .rustflags
                 .as_ref()
                 .and_then(|s| s.resolve().ok())
-                .map(|v| v.len()),
+                .map(<[String]>::len),
             Some(2)
         );
 

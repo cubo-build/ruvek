@@ -664,7 +664,7 @@ impl Reconciler {
 
         if paged.truncated && !paged.corrupted {
             if let Some(oracle) = git {
-                return self.complete_files_with_local_git(
+                return Self::complete_files_with_local_git(
                     scope,
                     oracle,
                     paged.pages_fetched,
@@ -701,7 +701,7 @@ impl Reconciler {
         }
 
         if let Some(oracle) = git {
-            return self.verify_files_with_local_git(
+            return Self::verify_files_with_local_git(
                 scope,
                 oracle,
                 paged.pages_fetched,
@@ -792,7 +792,7 @@ impl Reconciler {
 
         if paged.truncated && !corrupted {
             if let Some(oracle) = git {
-                return self.complete_commits_with_local_git(
+                return Self::complete_commits_with_local_git(
                     scope,
                     oracle,
                     paged.pages_fetched,
@@ -834,7 +834,7 @@ impl Reconciler {
         }
 
         if let Some(oracle) = git {
-            return self.verify_commits_with_local_git(
+            return Self::verify_commits_with_local_git(
                 scope,
                 oracle,
                 paged.pages_fetched,
@@ -853,7 +853,6 @@ impl Reconciler {
     }
 
     fn verify_files_with_local_git(
-        &self,
         scope: &PullRequestScope,
         oracle: &dyn LocalGitOracle,
         pages_fetched: usize,
@@ -909,7 +908,6 @@ impl Reconciler {
     }
 
     fn complete_files_with_local_git(
-        &self,
         scope: &PullRequestScope,
         oracle: &dyn LocalGitOracle,
         pages_fetched: usize,
@@ -979,7 +977,6 @@ impl Reconciler {
     }
 
     fn verify_commits_with_local_git(
-        &self,
         scope: &PullRequestScope,
         oracle: &dyn LocalGitOracle,
         pages_fetched: usize,
@@ -1038,7 +1035,6 @@ impl Reconciler {
     }
 
     fn complete_commits_with_local_git(
-        &self,
         scope: &PullRequestScope,
         oracle: &dyn LocalGitOracle,
         pages_fetched: usize,

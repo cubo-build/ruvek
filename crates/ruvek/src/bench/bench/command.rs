@@ -648,6 +648,7 @@ impl ProcessTree {
 
         // Resume the suspended child's primary thread now that Job containment is active.
         let pid = child.id();
+        // SAFETY: Creating a system thread snapshot with `TH32CS_SNAPTHREAD` requires no pointers.
         let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if raw_snap == INVALID_HANDLE_VALUE || raw_snap.is_null() {
             let err = io::Error::last_os_error();
@@ -674,7 +675,9 @@ impl ProcessTree {
                 // SAFETY: Opening and resuming a thread of the suspended child we own.
                 let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
                 if !thread.is_null() {
+                    // SAFETY: `thread` is a valid non-null handle opened with `THREAD_SUSPEND_RESUME`.
                     let prev = unsafe { ResumeThread(thread) };
+                    // SAFETY: `thread` is owned by this scope and closed exactly once.
                     unsafe {
                         let _ = CloseHandle(thread);
                     }
@@ -684,6 +687,7 @@ impl ProcessTree {
                 }
             }
             entry.dw_size = entry_size;
+            // SAFETY: `snapshot.0` is valid and `entry.dw_size` was reset to `size_of::<ThreadEntry32>()`.
             has_entry = unsafe { Thread32Next(snapshot.0, &raw mut entry) } != 0;
         }
         if resumed == 0 {

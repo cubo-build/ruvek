@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ruvek::build::process::{CancellationToken, DescendantState, ProcessPolicy, TerminationProof};
 use ruvek::cache::completion::{
     ArtifactRecord, BoundProcessOutcome, CommitError, CompletionTracker, ExpectedTarget,
-    HarnessSignal, InvocationId, Libtest, LibtestCompletion, LibtestTarget, ReceiptStore,
-    RejectionReason, StoreError, TargetEventKind, TargetId, TargetKind, TargetPhase, TestCaseId,
-    Verification, run_bound_target,
+    HarnessKind, HarnessSignal, InvocationId, Libtest, LibtestCompletion, LibtestTarget,
+    ReceiptStore, RejectionReason, StoreError, TargetEventKind, TargetId, TargetKind, TargetPhase,
+    TestCaseId, Verification, run_bound_target,
 };
 
 const OBSERVER_LOG_ENV: &str = "RUVEK_COMPLETION_OBSERVER_LOG";
@@ -120,8 +120,7 @@ fn run_verified_bound_test(
     .expect("supervised child executes");
     assert!(bound.outcome().is_success());
     let sentinel_seen = fs::read_to_string(&sentinel_path)
-        .map(|text| text.trim() == format!("DONE:{test_name}"))
-        .unwrap_or(false);
+        .is_ok_and(|text| text.trim() == format!("DONE:{test_name}"));
     assert!(
         sentinel_seen,
         "expected independent sentinel for {test_name}"
@@ -156,9 +155,10 @@ fn run_verified_terse_two_tests(
         "DONE:synthetic_fixture_alpha".to_owned(),
         "DONE:synthetic_fixture_beta".to_owned(),
     ]);
-    let observed_sentinels: BTreeSet<String> = fs::read_to_string(&sentinel_path)
-        .map(|text| text.lines().map(str::to_owned).collect())
-        .unwrap_or_default();
+    let observed_sentinels: BTreeSet<String> = fs::read_to_string(&sentinel_path).map_or_else(
+        |_| BTreeSet::new(),
+        |text| text.lines().map(str::to_owned).collect(),
+    );
     let sentinel_seen = observed_sentinels == expected_sentinels;
     assert!(
         sentinel_seen,
@@ -1372,8 +1372,7 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         )
         .expect("supervised real Rust test executes");
         let sentinel_seen = fs::read_to_string(sentinel_path)
-            .map(|text| text.trim() == format!("DONE:{test_name}"))
-            .unwrap_or(false);
+            .is_ok_and(|text| text.trim() == format!("DONE:{test_name}"));
         let signal = HarnessSignal::from_bound_libtest(&bound, sentinel_seen);
         (bound, signal, sentinel_seen)
     };
@@ -1614,4 +1613,123 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
             .expect("read retry receipt"),
         Some(published)
     );
+}
+
+#[test]
+fn store_versions_v2_and_reads_legacy_v1_without_inferring_harness() {
+    let dir = TempDir::new("store-v1-v2-versioning");
+    let store = ReceiptStore::new(dir.path());
+    let invocation = inv("inv-v2-current");
+    let target = target_lib("demo", "demo");
+
+    let mut tracker = CompletionTracker::new(
+        invocation.clone(),
+        [ExpectedTarget::test(target.clone()).with_expected_tests(["synthetic_fixture_alpha"])],
+    )
+    .expect("tracker initializes");
+    complete_target(
+        &mut tracker,
+        &invocation,
+        &target,
+        "synthetic_fixture_alpha",
+    );
+    let published = tracker.commit(&store).expect("v2 commit succeeds");
+    assert_eq!(
+        published.targets()[&target].harness_kind(),
+        Some(HarnessKind::Libtest)
+    );
+
+    let v2_path = store.receipt_path(&invocation);
+    let valid_v2 = fs::read_to_string(&v2_path).expect("read committed v2 file");
+    assert!(valid_v2.starts_with("ruvek-completion-receipt-v2\n"));
+
+    // v2 requires the explicit `harness` line and 2-column target-qualified `passed` records.
+    let v2_without_harness: String = valid_v2
+        .lines()
+        .filter(|line| !line.starts_with("harness\t"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(&v2_path, &v2_without_harness).expect("write v2 without harness");
+    assert!(matches!(
+        store.read(&invocation),
+        Err(StoreError::CorruptReceipt { detail, .. }) if detail.contains("missing harness line")
+    ));
+
+    let v2_one_col_passed: String = valid_v2
+        .lines()
+        .map(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["passed", _target_hex, name_hex] => format!("passed\t{name_hex}\n"),
+                _ => format!("{line}\n"),
+            }
+        })
+        .collect();
+    fs::write(&v2_path, &v2_one_col_passed).expect("write v2 with 1-col passed");
+    assert!(matches!(
+        store.read(&invocation),
+        Err(StoreError::CorruptReceipt { .. })
+    ));
+
+    // Restore valid v2 file and verify clean round-trip.
+    fs::write(&v2_path, &valid_v2).expect("restore valid v2");
+    assert_eq!(store.read(&invocation).expect("read v2"), Some(published));
+
+    // Build an authentic legacy v1 receipt (v1 header, no `harness` line, 1-column `passed`).
+    let hex = |s: &str| -> String { s.bytes().map(|b| format!("{b:02x}")).collect() };
+    let legacy_inv = inv("inv-v1-legacy");
+    let legacy_path = store.receipt_path(&legacy_inv);
+    let valid_v1: String = valid_v2
+        .lines()
+        .filter_map(|line| {
+            if line == "ruvek-completion-receipt-v2" {
+                return Some("ruvek-completion-receipt-v1\n".to_owned());
+            }
+            if line.starts_with("invocation\t") {
+                return Some(format!("invocation\t{}\n", hex(legacy_inv.as_str())));
+            }
+            if line.starts_with("harness\t") {
+                return None;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["passed", _target_hex, name_hex] => Some(format!("passed\t{name_hex}\n")),
+                _ => Some(format!("{line}\n")),
+            }
+        })
+        .collect();
+    fs::write(&legacy_path, &valid_v1).expect("write legacy v1 receipt");
+
+    let decoded_v1 = ReceiptStore::new(dir.path())
+        .read(&legacy_inv)
+        .expect("legacy v1 receipt reads cleanly")
+        .expect("legacy v1 receipt exists");
+    assert_eq!(decoded_v1.invocation(), &legacy_inv);
+    assert_eq!(decoded_v1.targets()[&target].harness_kind(), None);
+    assert_eq!(
+        decoded_v1.targets()[&target].completed_tests(),
+        &BTreeSet::from(["synthetic_fixture_alpha".to_owned()])
+    );
+    assert_eq!(
+        decoded_v1.targets()[&target].completed_cases(),
+        &BTreeSet::from([TestCaseId {
+            target: target.to_string(),
+            name: "synthetic_fixture_alpha".to_owned(),
+        }])
+    );
+
+    // Truncated legacy v1 receipts (missing END) still fail with `TruncatedReceipt`.
+    fs::write(&legacy_path, valid_v1.trim_end_matches("END\n")).expect("write truncated v1");
+    assert!(matches!(
+        store.read(&legacy_inv),
+        Err(StoreError::TruncatedReceipt { .. })
+    ));
+
+    // Injecting a v2 `harness` record into a v1 receipt is rejected as corrupt.
+    let hybrid_v1 = valid_v1.replace("END\n", "harness\tlibtest\nEND\n");
+    fs::write(&legacy_path, &hybrid_v1).expect("write hybrid v1");
+    assert!(matches!(
+        store.read(&legacy_inv),
+        Err(StoreError::CorruptReceipt { .. })
+    ));
 }

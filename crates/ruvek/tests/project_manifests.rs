@@ -1175,17 +1175,16 @@ fn parse_cargo_metadata_packages(
             .field("description")
             .and_then(Json::as_str)
             .map(str::to_owned);
-        let authors = pkg
-            .field("authors")
-            .and_then(Json::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Json::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let authors =
+            pkg.field("authors")
+                .and_then(Json::as_array)
+                .map_or_else(Vec::new, |items| {
+                    items
+                        .iter()
+                        .filter_map(Json::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                });
         let manifest_path =
             PathBuf::from(pkg.field("manifest_path").and_then(Json::as_str).unwrap())
                 .canonicalize()
@@ -1197,8 +1196,9 @@ fn parse_cargo_metadata_packages(
         let features = pkg
             .field("features")
             .and_then(Json::as_object)
-            .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
-            .unwrap_or_default();
+            .map_or_else(BTreeSet::new, |entries| {
+                entries.iter().map(|(k, _)| k.clone()).collect()
+            });
 
         out.insert(
             name,

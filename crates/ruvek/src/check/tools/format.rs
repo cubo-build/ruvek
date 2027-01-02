@@ -368,12 +368,11 @@ impl FormatScope {
             let pkg_dir = target
                 .manifest_path
                 .as_ref()
-                .map(|m| {
+                .map_or_else(PathBuf::new, |m| {
                     let norm_m =
                         normalize_path_with_roots(&m.to_string_lossy(), workspace_roots, root);
                     package_dir_from_manifest(&norm_m)
-                })
-                .unwrap_or_default();
+                });
             if let Some(dir) = isolated_target_module_dir(&norm_src, &pkg_dir)
                 && !included_sources.iter().any(|src| src.starts_with(&dir))
             {

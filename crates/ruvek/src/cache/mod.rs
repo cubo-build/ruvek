@@ -5,3 +5,4 @@
 
 pub mod completion;
 pub mod inputs;
+pub mod leases;

@@ -557,11 +557,11 @@ impl TimingSummary {
         let control_total = control
             .iter()
             .copied()
-            .fold(Duration::ZERO, |acc, d| acc.saturating_add(d));
+            .fold(Duration::ZERO, Duration::saturating_add);
         let candidate_total = candidate
             .iter()
             .copied()
-            .fold(Duration::ZERO, |acc, d| acc.saturating_add(d));
+            .fold(Duration::ZERO, Duration::saturating_add);
 
         Some(Self {
             rounds: samples.len(),

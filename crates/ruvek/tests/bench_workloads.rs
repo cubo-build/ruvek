@@ -31,7 +31,7 @@ impl TempFixture {
             ));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("cannot create temp dir {}: {error}", path.display()),
             }
         }
@@ -855,6 +855,7 @@ fn concurrent_cli_run_parsed_calls_never_mutate_process_sigint_handler() {
     struct RestoreGuard(usize);
     impl Drop for RestoreGuard {
         fn drop(&mut self) {
+            // SAFETY: Restores the original SIGINT disposition captured earlier in this test.
             unsafe {
                 let _ = signal(SIGINT, self.0);
             }
@@ -862,6 +863,7 @@ fn concurrent_cli_run_parsed_calls_never_mutate_process_sigint_handler() {
     }
 
     let sentinel_addr = sentinel_handler as *const () as usize;
+    // SAFETY: Installs a no-op async-signal-safe `extern "C"` handler to verify isolation.
     let original = unsafe { signal(SIGINT, sentinel_addr) };
     let _restore = RestoreGuard(original);
 
@@ -893,6 +895,7 @@ fn concurrent_cli_run_parsed_calls_never_mutate_process_sigint_handler() {
     assert_eq!(t1.join().unwrap(), 0);
     assert_eq!(t2.join().unwrap(), 0);
 
+    // SAFETY: Re-installs the same no-op handler to read back the current SIGINT disposition.
     let after = unsafe { signal(SIGINT, sentinel_addr) };
     assert_eq!(
         after, sentinel_addr,

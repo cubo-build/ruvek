@@ -926,6 +926,8 @@ where
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::ffi::c_int;
+    use std::io;
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -935,18 +937,70 @@ mod tests {
         ChildPeek, ContainmentMode, DescendantState, IncompleteReason, Liveness, Member, Pid,
         ProcessPolicy, ReapContext, Signal, StartTime, TableError, TerminationProof,
         UnixSupervisor, evaluate_ps_stat_with, kill_group, kill_pid, peek_child_fallback_with,
-        process_start_time,
+        process_alive, process_start_time,
     };
 
-    struct ChildKillGuard(Child);
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+    const SIG_ERR: usize = usize::MAX;
+    #[cfg(target_os = "linux")]
+    const SIG_UNBLOCK: c_int = 1;
+    #[cfg(not(target_os = "linux"))]
+    const SIG_UNBLOCK: c_int = 2;
+
+    #[repr(C)]
+    struct RawSigSet([u64; 16]);
+
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+        fn sigemptyset(set: *mut RawSigSet) -> c_int;
+        fn sigaddset(set: *mut RawSigSet, signum: c_int) -> c_int;
+        fn sigprocmask(how: c_int, set: *const RawSigSet, oldset: *mut RawSigSet) -> c_int;
+    }
+
+    struct ChildKillGuard {
+        child: Child,
+        reaped: bool,
+    }
+
+    impl ChildKillGuard {
+        fn new(child: Child) -> Self {
+            Self {
+                child,
+                reaped: false,
+            }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            let status = self.child.try_wait()?;
+            if status.is_some() {
+                self.reaped = true;
+            }
+            Ok(status)
+        }
+
+        fn wait_and_disarm(&mut self) -> io::Result<ExitStatus> {
+            let status = self.child.wait()?;
+            self.reaped = true;
+            Ok(status)
+        }
+    }
 
     impl Drop for ChildKillGuard {
         fn drop(&mut self) {
-            if let Ok(pid) = i32::try_from(self.0.id()) {
+            if self.reaped {
+                return;
+            }
+            if let Ok(pid) = i32::try_from(self.child.id()) {
                 let _ = kill_group(pid, Signal::Kill);
             }
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
         }
     }
 
@@ -961,17 +1015,49 @@ mod tests {
         }
     }
 
-    fn spawn_pipe_free_orphan(script: &str) -> (ChildKillGuard, Pid, StartTime) {
+    fn spawn_pipe_free_orphan_with_term_disposition(
+        script: &str,
+        ignore_term: bool,
+    ) -> (ChildKillGuard, Pid, StartTime) {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);
-        let child = ChildKillGuard(cmd.spawn().unwrap());
-        let pid = i32::try_from(child.0.id()).unwrap();
+        // SAFETY: `signal`, `sigemptyset`, `sigaddset`, and `sigprocmask` are async-signal-safe
+        // per POSIX and run exclusively in the child after `fork` and before `execve`. Both
+        // `SIG_IGN`/`SIG_DFL` and the signal mask are preserved across `execve`, so the child
+        // starts with the exact requested `SIGTERM` disposition and unblocked mask regardless of
+        // inherited parent signal state before `Command::spawn` returns.
+        unsafe {
+            cmd.pre_exec(move || {
+                let handler = if ignore_term { SIG_IGN } else { SIG_DFL };
+                if signal(Signal::Term as c_int, handler) == SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut set = RawSigSet([0; 16]);
+                if sigemptyset(&raw mut set) != 0
+                    || sigaddset(&raw mut set, Signal::Term as c_int) != 0
+                    || sigprocmask(SIG_UNBLOCK, &raw const set, std::ptr::null_mut()) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = ChildKillGuard::new(cmd.spawn().unwrap());
+        let pid = i32::try_from(child.id()).unwrap();
         let started = process_start_time(pid).expect("spawned child start time");
         (child, pid, started)
+    }
+
+    fn spawn_pipe_free_orphan(script: &str) -> (ChildKillGuard, Pid, StartTime) {
+        spawn_pipe_free_orphan_with_term_disposition(script, false)
+    }
+
+    fn spawn_term_ignoring_pipe_free_orphan(script: &str) -> (ChildKillGuard, Pid, StartTime) {
+        spawn_pipe_free_orphan_with_term_disposition(script, true)
     }
 
     #[test]
@@ -1057,8 +1143,8 @@ mod tests {
             leader_cmd.args(["-c", "exit 0"]);
             let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
             let leader_pid = sup.pid;
-            let (term_resistant, orphan_pid, orphan_started) =
-                spawn_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
+            let (mut term_resistant, orphan_pid, orphan_started) =
+                spawn_term_ignoring_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
             let status = reap_via_try_wait_with(&mut sup, || {
                 Ok(vec![(
                     leader_pid,
@@ -1102,6 +1188,11 @@ mod tests {
             );
             assert_eq!(report.descendants, DescendantState::AccountedFor);
             assert_eq!(report.proof, TerminationProof::Complete);
+            assert_eq!(
+                term_resistant.wait_and_disarm().unwrap().signal(),
+                Some(Signal::Kill as i32)
+            );
+            assert!(term_resistant.reaped);
             drop(term_resistant);
         }
 
@@ -1231,7 +1322,7 @@ mod tests {
                 },
             );
             assert!(group_signals.borrow().is_empty());
-            assert!(standin.0.try_wait().unwrap().is_none());
+            assert!(standin.try_wait().unwrap().is_none());
             assert_eq!(report.descendants, DescendantState::Unknown);
             assert_eq!(
                 report.proof,
@@ -1322,6 +1413,176 @@ mod tests {
     }
 
     #[test]
+    fn post_exit_grace_honors_pre_exec_term_ignoring_orphan_and_inverse_term_responsive_control() {
+        // 1. Repeated pre-exec `SIG_IGN` grace verification: `SIGTERM` is ignored before
+        // `Command::spawn` returns, so `verify_after_exit_with_signals` always honors the
+        // post-exit grace window and escalates `SIGKILL` only after grace expires.
+        for _ in 0..3 {
+            let mut leader_cmd = Command::new("/bin/sh");
+            leader_cmd.args(["-c", "exit 0"]);
+            let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
+            let leader_pid = sup.pid;
+            let (mut term_resistant, orphan_pid, orphan_started) =
+                spawn_term_ignoring_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
+            let status = reap_via_try_wait_with(&mut sup, || {
+                Ok(vec![(
+                    leader_pid,
+                    Member {
+                        pid: orphan_pid,
+                        group: leader_pid,
+                        started: clone_started(&orphan_started),
+                    },
+                )])
+            });
+
+            let step = AtomicUsize::new(0);
+            let group_signals = RefCell::new(Vec::new());
+            let grace = Duration::from_millis(80);
+            let timer = Instant::now();
+            let report = sup.verify_after_exit_with_signals(
+                Some(status),
+                grace,
+                Duration::from_millis(400),
+                || {
+                    if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(vec![(
+                            1,
+                            Member {
+                                pid: orphan_pid,
+                                group: leader_pid,
+                                started: clone_started(&orphan_started),
+                            },
+                        )])
+                    } else {
+                        Ok(vec![(
+                            1,
+                            Member {
+                                pid: orphan_pid,
+                                group: orphan_pid,
+                                started: clone_started(&orphan_started),
+                            },
+                        )])
+                    }
+                },
+                kill_pid,
+                |group, sig| {
+                    group_signals.borrow_mut().push((group, sig));
+                    kill_group(group, sig)
+                },
+            );
+            assert!(
+                timer.elapsed() >= Duration::from_millis(60),
+                "post-exit descendant grace window cut short: {:?}",
+                timer.elapsed()
+            );
+            assert_eq!(
+                *group_signals.borrow(),
+                vec![(orphan_pid, Signal::Term), (orphan_pid, Signal::Kill)]
+            );
+            assert_eq!(report.descendants, DescendantState::AccountedFor);
+            assert_eq!(report.proof, TerminationProof::Complete);
+            assert_eq!(
+                term_resistant.wait_and_disarm().unwrap().signal(),
+                Some(Signal::Kill as i32)
+            );
+            assert!(term_resistant.reaped);
+            drop(term_resistant);
+        }
+
+        // 2. Repeated zero-delay `SIGTERM` immunity check on the pre-exec `SIG_IGN` fixture.
+        for _ in 0..10 {
+            let (mut term_resistant, orphan_pid, _) =
+                spawn_term_ignoring_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
+            kill_group(orphan_pid, Signal::Term).unwrap();
+            assert!(process_alive(orphan_pid));
+            assert!(term_resistant.try_wait().unwrap().is_none());
+            kill_group(orphan_pid, Signal::Kill).unwrap();
+            assert_eq!(
+                term_resistant.wait_and_disarm().unwrap().signal(),
+                Some(Signal::Kill as i32)
+            );
+            assert!(term_resistant.reaped);
+            drop(term_resistant);
+        }
+
+        // 3. Inverse control: a pipe-free orphan with default `SIGTERM` disposition exits on
+        // `SIGTERM` during the grace window without escalating to `SIGKILL`.
+        for _ in 0..3 {
+            let mut leader_cmd = Command::new("/bin/sh");
+            leader_cmd.args(["-c", "exit 0"]);
+            let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
+            let leader_pid = sup.pid;
+            let (mut term_responsive, orphan_pid, orphan_started) =
+                spawn_pipe_free_orphan("exec sleep 10");
+            let status = reap_via_try_wait_with(&mut sup, || {
+                Ok(vec![(
+                    leader_pid,
+                    Member {
+                        pid: orphan_pid,
+                        group: leader_pid,
+                        started: clone_started(&orphan_started),
+                    },
+                )])
+            });
+
+            let step = AtomicUsize::new(0);
+            let pid_signals = RefCell::new(Vec::new());
+            let group_signals = RefCell::new(Vec::new());
+            let report = sup.verify_after_exit_with_signals(
+                Some(status),
+                Duration::from_millis(300),
+                Duration::from_millis(400),
+                || {
+                    if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(vec![(
+                            1,
+                            Member {
+                                pid: orphan_pid,
+                                group: leader_pid,
+                                started: clone_started(&orphan_started),
+                            },
+                        )])
+                    } else {
+                        Ok(vec![(
+                            1,
+                            Member {
+                                pid: orphan_pid,
+                                group: orphan_pid,
+                                started: clone_started(&orphan_started),
+                            },
+                        )])
+                    }
+                },
+                |pid, sig| {
+                    pid_signals.borrow_mut().push((pid, sig));
+                    kill_pid(pid, sig)
+                },
+                |group, sig| {
+                    group_signals.borrow_mut().push((group, sig));
+                    kill_group(group, sig)
+                },
+            );
+            assert_eq!(*group_signals.borrow(), vec![(orphan_pid, Signal::Term)]);
+            assert!(
+                !pid_signals
+                    .borrow()
+                    .iter()
+                    .any(|(_, sig)| *sig == Signal::Kill),
+                "responsive orphan must not escalate to SIGKILL: {:?}",
+                pid_signals.borrow()
+            );
+            assert_eq!(report.descendants, DescendantState::AccountedFor);
+            assert_eq!(report.proof, TerminationProof::Complete);
+            assert_eq!(
+                term_responsive.wait_and_disarm().unwrap().signal(),
+                Some(Signal::Term as i32)
+            );
+            assert!(term_responsive.reaped);
+            drop(term_responsive);
+        }
+    }
+
+    #[test]
     fn terminate_and_reap_never_signals_reaped_leader_pid_or_reused_leader_tree() {
         let mut leader_cmd = Command::new("/bin/sh");
         leader_cmd.args(["-c", "exit 0"]);
@@ -1332,7 +1593,7 @@ mod tests {
         // Spawn an owned `SIGTERM`-ignoring descendant and an owned stand-in representing a
         // child of a recycled leader PID so zero unowned host PIDs ever appear in the table.
         let (orphan, orphan_pid, orphan_started) =
-            spawn_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
+            spawn_term_ignoring_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
         let (mut reused_child, reused_child_pid, reused_child_started) =
             spawn_pipe_free_orphan("sleep 10");
 
@@ -1452,7 +1713,7 @@ mod tests {
             "expected SIGKILL escalation on orphan sub-group: {:?}",
             group_signals.borrow()
         );
-        assert!(reused_child.0.try_wait().unwrap().is_none());
+        assert!(reused_child.try_wait().unwrap().is_none());
         assert_eq!(report.descendants, DescendantState::Unknown);
         assert_eq!(
             report.proof,

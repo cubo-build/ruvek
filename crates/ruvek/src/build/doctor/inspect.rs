@@ -43,9 +43,19 @@ enum ListSetting {
 }
 
 impl ListSetting {
-    fn merge_layer(&mut self, next: Self, ambiguous_reason: &'static str) {
+    fn merge_cli_layer(&mut self, next: Self, ambiguous_reason: &'static str) {
         match (&mut *self, next) {
             (Self::Array(existing), Self::Array(more)) => existing.extend(more),
+            (Self::Ambiguous(_), _) => {}
+            (_, Self::Ambiguous(reason)) => *self = Self::Ambiguous(reason),
+            _ => *self = Self::Ambiguous(ambiguous_reason),
+        }
+    }
+
+    fn merge_file_layer(&mut self, higher: Self, ambiguous_reason: &'static str) {
+        match (&mut *self, higher) {
+            (Self::Array(outer), Self::Array(inner)) => outer.extend(inner),
+            (Self::Scalar(_), Self::Scalar(inner)) => *self = Self::Scalar(inner),
             (Self::Ambiguous(_), _) => {}
             (_, Self::Ambiguous(reason)) => *self = Self::Ambiguous(reason),
             _ => *self = Self::Ambiguous(ambiguous_reason),
@@ -83,7 +93,7 @@ impl ConfigValues {
                 .iter_mut()
                 .find(|(candidate, _)| *candidate == expr)
             {
-                existing.merge_layer(
+                existing.merge_cli_layer(
                     setting,
                     "mixed string and array target cfg rustflags in Cargo config",
                 );
@@ -100,7 +110,7 @@ impl ConfigValues {
     fn merge_cli_doc(&mut self, doc: Self, workspace: &Path) {
         if let Some(next) = doc.targets {
             match &mut self.targets {
-                Some(existing) => existing.merge_layer(
+                Some(existing) => existing.merge_cli_layer(
                     next,
                     "mixed string and array build.target across --config overrides",
                 ),
@@ -109,7 +119,7 @@ impl ConfigValues {
         }
         if let Some(next) = doc.rustflags {
             match &mut self.rustflags {
-                Some(existing) => existing.merge_layer(
+                Some(existing) => existing.merge_cli_layer(
                     next,
                     "mixed string and array build.rustflags across --config overrides",
                 ),
@@ -119,7 +129,7 @@ impl ConfigValues {
         for (raw_spec, next) in doc.exact_target_rustflags {
             let key = exact_target_lookup_key(&raw_spec, workspace);
             if let Some(existing) = self.exact_target_rustflags.get_mut(&key) {
-                existing.merge_layer(
+                existing.merge_cli_layer(
                     next,
                     "mixed string and array target rustflags across --config overrides",
                 );
@@ -133,7 +143,7 @@ impl ConfigValues {
                 .iter_mut()
                 .find(|(candidate, _)| *candidate == expr)
             {
-                existing.merge_layer(
+                existing.merge_cli_layer(
                     next,
                     "mixed string and array target cfg rustflags across --config overrides",
                 );
@@ -149,10 +159,12 @@ impl ConfigValues {
         }
     }
 
+    /// Merges a higher-precedence (more local) disk config file onto previously
+    /// loaded outer (`CARGO_HOME` / ancestor) disk config files.
     fn merge_file_doc(&mut self, doc: Self, workspace: &Path) {
         if let Some(next) = doc.targets {
             match &mut self.targets {
-                Some(existing) => existing.merge_layer(
+                Some(existing) => existing.merge_file_layer(
                     next,
                     "mixed string and array build.target across Cargo config files",
                 ),
@@ -161,7 +173,7 @@ impl ConfigValues {
         }
         if let Some(next) = doc.rustflags {
             match &mut self.rustflags {
-                Some(existing) => existing.merge_layer(
+                Some(existing) => existing.merge_file_layer(
                     next,
                     "mixed string and array build.rustflags across Cargo config files",
                 ),
@@ -171,7 +183,7 @@ impl ConfigValues {
         for (raw_spec, next) in doc.exact_target_rustflags {
             let key = exact_target_lookup_key(&raw_spec, workspace);
             if let Some(existing) = self.exact_target_rustflags.get_mut(&key) {
-                existing.merge_layer(
+                existing.merge_file_layer(
                     next,
                     "mixed string and array target rustflags across Cargo config files",
                 );
@@ -185,7 +197,7 @@ impl ConfigValues {
                 .iter_mut()
                 .find(|(candidate, _)| *candidate == expr)
             {
-                existing.merge_layer(
+                existing.merge_file_layer(
                     next,
                     "mixed string and array target cfg rustflags across Cargo config files",
                 );
@@ -193,10 +205,10 @@ impl ConfigValues {
                 self.cfg_target_rustflags.push((expr, next));
             }
         }
-        if self.rustc_wrapper.is_none() {
+        if doc.rustc_wrapper.is_some() {
             self.rustc_wrapper = doc.rustc_wrapper;
         }
-        if self.rustc_workspace_wrapper.is_none() {
+        if doc.rustc_workspace_wrapper.is_some() {
             self.rustc_workspace_wrapper = doc.rustc_workspace_wrapper;
         }
     }
@@ -812,7 +824,11 @@ fn read_config_files(
     {
         dirs.push(home_dir);
     }
-    for dir in &dirs {
+    // Walk from lowest precedence (`CARGO_HOME`, then outer ancestors) to
+    // highest precedence (local `cwd/.cargo`) so list settings concatenate in
+    // Cargo's `[CARGO_HOME..., ancestor..., local...]` order while local
+    // scalar values and wrappers overwrite outer files.
+    for dir in dirs.iter().rev() {
         for filename in ["config", "config.toml"] {
             let file = dir.join(filename);
             let label = path_label(&file, workspace);
@@ -1838,8 +1854,8 @@ mod tests {
 
     use super::{
         CfgEval, CfgExpr, ConfigValues, EffectiveRustflags, ListSetting, eval_target_cfg,
-        parse_build_config, parse_cfg_expr, read_cli_config_overrides, resolve_effective_rustflags,
-        resolve_selected_targets,
+        parse_build_config, parse_cfg_expr, read_cli_config_overrides, read_config_files,
+        resolve_effective_rustflags, resolve_selected_targets,
     };
 
     #[test]
@@ -2039,6 +2055,82 @@ mod tests {
             ]))
         );
         assert!(clean_unknowns.is_empty());
+    }
+
+    #[test]
+    fn file_hierarchy_concatenates_cargo_home_ancestor_local_arrays_and_keeps_local_scalars() {
+        let dir = PrivateDir::create(&std::env::temp_dir()).unwrap();
+        let root = dir.path();
+        let cargo_home = root.join("synthetic-cargo-home");
+        let ancestor = root.join("ancestor");
+        let local = ancestor.join("workspace");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::create_dir_all(ancestor.join(".cargo")).unwrap();
+        std::fs::create_dir_all(local.join(".cargo")).unwrap();
+
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            "[build]\nrustflags = [\"-Ccodegen-units=1\"]\nrustc-wrapper = \"outer-home-wrapper\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ancestor.join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"-Copt-level=1\"]\nrustc-wrapper = \"ancestor-wrapper\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"-Copt-level=2\"]\nrustc-wrapper = \"local-wrapper\"\n",
+        )
+        .unwrap();
+
+        let env = [(
+            OsString::from("CARGO_HOME"),
+            cargo_home.clone().into_os_string(),
+        )];
+        let mut unknowns = Vec::new();
+        let values = read_config_files(&local, &local, &env, None, &mut unknowns);
+        assert!(unknowns.is_empty());
+        assert_eq!(
+            values.rustflags.as_ref().and_then(|s| s.resolve().ok()),
+            Some(
+                &[
+                    "-Ccodegen-units=1".to_owned(),
+                    "-Copt-level=1".to_owned(),
+                    "-Copt-level=2".to_owned(),
+                ][..]
+            )
+        );
+        assert_eq!(
+            values.rustc_wrapper.as_ref().map(|(w, _)| w.as_str()),
+            Some("local-wrapper")
+        );
+
+        // Scalar strings across `CARGO_HOME`, ancestor, and local keep the local scalar.
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            "[build]\nrustflags = \"-Ccodegen-units=1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ancestor.join(".cargo/config.toml"),
+            "[build]\nrustflags = \"-Copt-level=1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local.join(".cargo/config.toml"),
+            "[build]\nrustflags = \"-Copt-level=2\"\n",
+        )
+        .unwrap();
+        let scalar_values = read_config_files(&local, &local, &env, None, &mut unknowns);
+        assert!(unknowns.is_empty());
+        assert_eq!(
+            scalar_values
+                .rustflags
+                .as_ref()
+                .and_then(|s| s.resolve().ok()),
+            Some(&["-Copt-level=2".to_owned()][..])
+        );
     }
 
     #[test]

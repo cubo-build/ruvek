@@ -1524,3 +1524,268 @@ fn repeated_cli_config_arrays_preserve_order_and_over255_inline_values_never_lea
         assert!(!unknown.detail().contains("<workspace>/"));
     }
 }
+
+#[test]
+fn config_file_hierarchy_concatenates_cargo_home_ancestor_and_local_in_cargo_order() {
+    let fixture = WorktreeFixture::new();
+    let anc_a = fixture.root.join("hier-a");
+    let anc_b = fixture.root.join("hier-b");
+    fs::create_dir_all(anc_a.join(".cargo")).unwrap();
+    fs::create_dir_all(anc_b.join(".cargo")).unwrap();
+
+    let wt_a = anc_a.join("ws");
+    let wt_b = anc_b.join("ws");
+    git(
+        &fixture.main_wt,
+        &["worktree", "add", "-q", "-b", "hier-wt-a", "../hier-a/ws"],
+    );
+    git(
+        &fixture.main_wt,
+        &["worktree", "add", "-q", "-b", "hier-wt-b", "../hier-b/ws"],
+    );
+    fs::create_dir_all(wt_a.join(".cargo")).unwrap();
+    fs::create_dir_all(wt_b.join(".cargo")).unwrap();
+
+    let home_a = fixture.root.join("synthetic-home-a");
+    let home_b = fixture.root.join("synthetic-home-b");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+    let env_a = [("CARGO_HOME", home_a.as_os_str().to_os_string())];
+    let env_b = [("CARGO_HOME", home_b.as_os_str().to_os_string())];
+
+    // 1. Ancestor `[-Copt-level=1]` + local `[-Copt-level=2]` equals combined `[-Copt-level=1, -Copt-level=2]`
+    //    and diverges from both `[2, 1]` and the opposite hierarchy (ancestor `[2]` + local `[1]`).
+    fs::write(
+        anc_a.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-Copt-level=1\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_a.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-Copt-level=2\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_b.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-Copt-level=1\", \"-Copt-level=2\"]\n",
+    )
+    .unwrap();
+
+    let left_hier = fixture.plan(&wt_a, Mode::Check, &["--offline"], &env_a);
+    let right_combined_12 = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+    let same_12_report = compare(&left_hier, &right_combined_12);
+    fixture.assert_redacted(&same_12_report);
+    assert_no_incompatible_fields(&same_12_report);
+
+    // Diverges from reversed combined list `[-Copt-level=2, -Copt-level=1]`.
+    fs::write(
+        wt_b.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-Copt-level=2\", \"-Copt-level=1\"]\n",
+    )
+    .unwrap();
+    let right_combined_21 = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+    let rev_21_report = compare(&left_hier, &right_combined_21);
+    fixture.assert_redacted(&rev_21_report);
+    assert_eq!(rev_21_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        rev_21_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    assert!(!rev_21_report.to_string().contains("opt-level"));
+
+    // Diverges from opposite file hierarchy (ancestor `[-Copt-level=2]` + local `[-Copt-level=1]`).
+    fs::write(
+        anc_b.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-Copt-level=2\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_b.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-Copt-level=1\"]\n",
+    )
+    .unwrap();
+    let right_opposite_hier = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+    let opposite_hier_report = compare(&left_hier, &right_opposite_hier);
+    fixture.assert_redacted(&opposite_hier_report);
+    assert_eq!(
+        opposite_hier_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        opposite_hier_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+
+    // 2. Synthetic `CARGO_HOME` + ancestor + local concatenates as `[home, ancestor, local]`
+    //    and diverges if `CARGO_HOME` is placed after local.
+    fs::remove_file(anc_b.join(".cargo/config.toml")).unwrap();
+    fs::write(
+        home_a.join("config.toml"),
+        "[build]\nrustflags = [\"-Ccodegen-units=1\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_b.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-Ccodegen-units=1\", \"-Copt-level=1\", \"-Copt-level=2\"]\n",
+    )
+    .unwrap();
+    let left_with_home = fixture.plan(&wt_a, Mode::Check, &["--offline"], &env_a);
+    let right_home_12 = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+    let home_same_report = compare(&left_with_home, &right_home_12);
+    fixture.assert_redacted(&home_same_report);
+    assert_no_incompatible_fields(&home_same_report);
+
+    fs::write(
+        wt_b.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-Copt-level=1\", \"-Copt-level=2\", \"-Ccodegen-units=1\"]\n",
+    )
+    .unwrap();
+    let right_home_last = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+    let home_last_report = compare(&left_with_home, &right_home_last);
+    fixture.assert_redacted(&home_last_report);
+    assert_eq!(
+        home_last_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        home_last_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+
+    // 3. Scalar `rustflags` across `CARGO_HOME`, ancestor, and local preserve local-wins precedence.
+    fs::write(
+        home_a.join("config.toml"),
+        "[build]\nrustflags = \"-Ccodegen-units=1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        anc_a.join(".cargo/config.toml"),
+        "[build]\nrustflags = \"-Copt-level=1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_a.join(".cargo/config.toml"),
+        "[build]\nrustflags = \"-Copt-level=2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_b.join(".cargo/config.toml"),
+        "[build]\nrustflags = \"-Copt-level=2\"\n",
+    )
+    .unwrap();
+    let left_scalar = fixture.plan(&wt_a, Mode::Check, &["--offline"], &env_a);
+    let right_scalar_same = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+    let scalar_same_report = compare(&left_scalar, &right_scalar_same);
+    fixture.assert_redacted(&scalar_same_report);
+    assert_no_incompatible_fields(&scalar_same_report);
+
+    fs::write(
+        wt_b.join(".cargo/config.toml"),
+        "[build]\nrustflags = \"-Copt-level=1\"\n",
+    )
+    .unwrap();
+    let right_scalar_diff = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+    let scalar_diff_report = compare(&left_scalar, &right_scalar_diff);
+    fixture.assert_redacted(&scalar_diff_report);
+    assert_eq!(
+        scalar_diff_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        scalar_diff_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+
+    // 4. Local wrapper overrides ancestor and `CARGO_HOME` wrappers without ever executing them.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let marker = fixture.root.join("hier-wrapper-executed");
+        let outer_wrapper = fixture.root.join("outer-wrapper");
+        let local_wrapper = fixture.root.join("local-wrapper");
+        for script in [&outer_wrapper, &local_wrapper] {
+            fs::write(
+                script,
+                format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            )
+            .unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(
+            home_a.join("config.toml"),
+            format!("[build]\nrustc-wrapper = '{}'\n", outer_wrapper.display()),
+        )
+        .unwrap();
+        fs::write(
+            anc_a.join(".cargo/config.toml"),
+            format!("[build]\nrustc-wrapper = '{}'\n", outer_wrapper.display()),
+        )
+        .unwrap();
+        fs::write(
+            wt_a.join(".cargo/config.toml"),
+            format!("[build]\nrustc-wrapper = '{}'\n", local_wrapper.display()),
+        )
+        .unwrap();
+        fs::write(
+            wt_b.join(".cargo/config.toml"),
+            format!("[build]\nrustc-wrapper = '{}'\n", local_wrapper.display()),
+        )
+        .unwrap();
+
+        let left_wrap = fixture.plan(&wt_a, Mode::Check, &["--offline"], &env_a);
+        let right_wrap_same = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+        let wrap_same_report = compare(&left_wrap, &right_wrap_same);
+        assert!(
+            !marker.exists(),
+            "doctor must never execute project wrappers"
+        );
+        fixture.assert_redacted(&wrap_same_report);
+        assert_no_incompatible_fields(&wrap_same_report);
+
+        fs::write(
+            wt_b.join(".cargo/config.toml"),
+            format!("[build]\nrustc-wrapper = '{}'\n", outer_wrapper.display()),
+        )
+        .unwrap();
+        let right_wrap_diff = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+        let wrap_diff_report = compare(&left_wrap, &right_wrap_diff);
+        assert!(
+            !marker.exists(),
+            "doctor must never execute project wrappers"
+        );
+        fixture.assert_redacted(&wrap_diff_report);
+        assert_eq!(
+            wrap_diff_report.compatibility(),
+            Compatibility::Incompatible
+        );
+        assert!(
+            wrap_diff_report
+                .incompatible()
+                .iter()
+                .any(|m| m.field() == Field::Wrappers)
+        );
+    }
+
+    // 5. Clean up temporary hierarchy configs and repeat the positive control.
+    let _ = fs::remove_file(home_a.join("config.toml"));
+    let _ = fs::remove_file(home_b.join("config.toml"));
+    let _ = fs::remove_dir_all(anc_a.join(".cargo"));
+    let _ = fs::remove_dir_all(anc_b.join(".cargo"));
+    let _ = fs::remove_dir_all(wt_a.join(".cargo"));
+    let _ = fs::remove_dir_all(wt_b.join(".cargo"));
+
+    let control_left = fixture.plan(&wt_a, Mode::Check, &["--offline"], &env_a);
+    let control_right = fixture.plan(&wt_b, Mode::Check, &["--offline"], &env_b);
+    let control_report = compare(&control_left, &control_right);
+    fixture.assert_redacted(&control_report);
+    assert_no_incompatible_fields(&control_report);
+}

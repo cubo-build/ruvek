@@ -1,3 +1,6 @@
+#[cfg(feature = "build")]
+mod cargo_cli;
+
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
@@ -8,7 +11,10 @@ use ruvek::check::profiles::{
 };
 use ruvek::sdk::init::{InvocationOverrides as ConfigInvocationOverrides, Preset};
 
+#[cfg(not(feature = "build"))]
 const USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|json | --json] [--preset recommended|strict|pedantic] [--rule <id>=blocking|off]";
+#[cfg(feature = "build")]
+const USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|json | --json] [--preset recommended|strict|pedantic] [--rule <id>=blocking|off]\n       ruvek cargo [--] <check|test|build> [CARGO_ARGS...]";
 const CHECK_HELP: &str = "\
 Scan Rust source files in DIRECTORY (default: current directory).
 Loads ruvek.toml from DIRECTORY when present and resolves built-in rules before discovery.
@@ -41,6 +47,8 @@ struct CheckArgs {
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     match args.next().as_deref() {
+        #[cfg(feature = "build")]
+        Some(command) if command == OsStr::new("cargo") => cargo_cli::run(args),
         Some(command) if command == OsStr::new("check") => {
             if args.peek().is_some_and(|arg| arg == "--help") {
                 args.next();

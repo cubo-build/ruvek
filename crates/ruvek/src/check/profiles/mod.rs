@@ -26,8 +26,8 @@ pub use registry::{
 pub use resolve::{diff_plans, load_and_resolve, resolve, resolve_with_config};
 pub use runner::{
     AnalysisIdentity, ExecutionResult, PlanCache, ProjectCheckError, ProjectCheckOutcome,
-    check_project, check_with_profile, execute_plan, load_and_run, resolve_and_run,
-    resolve_and_run_with_config,
+    check_project, check_project_roots, check_roots_with_profile, check_with_profile, execute_plan,
+    load_and_run, resolve_and_run, resolve_and_run_with_config,
 };
 
 #[cfg(test)]

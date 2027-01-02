@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::check::sources::validate_requested_root;
 use crate::sdk::init::{
-    EffectiveConfig, InvocationOverrides as ConfigInvocationOverrides, LoadedProject, Module,
-    ProjectConfig, ValueSource, load_project, resolve_effective,
+    EffectiveConfig, InitError, InvocationOverrides as ConfigInvocationOverrides, LoadedProject,
+    Module, ProjectConfig, ValueSource, load_project, resolve_effective,
 };
 
 use super::plan::{
@@ -74,6 +75,12 @@ pub fn load_and_resolve(
     project_rules: &ProjectProfile,
     invocation_rules: &InvocationOverrides,
 ) -> Result<(LoadedProject, EffectiveConfig, EffectivePlan), ProjectCheckError> {
+    validate_requested_root(root).map_err(|source| {
+        ProjectCheckError::Config(InitError::Read {
+            path: root.to_path_buf(),
+            source,
+        })
+    })?;
     let loaded = load_project(root)?;
     let config = resolve_effective(project_config_ref(&loaded), config_overrides);
     let combined_project = combine_project_rules(&loaded, project_rules)?;

@@ -3,16 +3,20 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::check::report::PolicySummary;
-use crate::check::sources::collect_verifiable_sources;
+use crate::check::sources::{
+    DiscoveredFile, collect_verifiable_roots, collect_verifiable_single_root,
+    validate_requested_root,
+};
 use crate::check::{CheckOutcome, CheckReport};
 use crate::sdk::init::{
-    EffectiveConfig, InitError, InvocationOverrides as ConfigInvocationOverrides, LoadedProject,
-    load_project, resolve_effective,
+    CONFIG_FILE_NAME, EffectiveConfig, InitError, InvocationOverrides as ConfigInvocationOverrides,
+    LoadedProject, load_project, resolve_effective,
 };
 
 use super::plan::{
@@ -285,6 +289,32 @@ pub fn check_project(
         || !invocation_rules.rules.is_empty()
         || !invocation_rules.settings.is_empty();
 
+    if let Err(root_error) = validate_requested_root(root) {
+        let config = resolve_effective(None, config_overrides);
+        let plan = resolve_with_config(&registry, &config, project_rules, invocation_rules)?;
+        return if plan
+            .rule(TEST_CONDITIONAL_ASSERTION_ID)
+            .is_some_and(EffectiveRule::is_blocking)
+        {
+            let mut report = crate::check::check(root);
+            if has_explicit_overrides {
+                report = report.with_policy(policy_summary(&plan));
+            }
+            Ok(ProjectCheckOutcome {
+                loaded: None,
+                config,
+                plan,
+                report,
+                scanned: true,
+            })
+        } else {
+            Err(ProjectCheckError::Config(InitError::Read {
+                path: root.to_path_buf(),
+                source: root_error,
+            }))
+        };
+    }
+
     match load_project(root) {
         Ok(loaded) => {
             let config = resolve_effective(project_config_ref(&loaded), config_overrides);
@@ -312,7 +342,7 @@ pub fn check_project(
                 scanned,
             })
         }
-        Err(error) if is_root_discovery_error(&error, root) => {
+        Err(error) if is_unreadable_root_dir(&error, root) => {
             let config = resolve_effective(None, config_overrides);
             let plan = resolve_with_config(&registry, &config, project_rules, invocation_rules)?;
             if plan
@@ -352,6 +382,149 @@ pub fn check_with_profile(
     check_project(root, &ConfigInvocationOverrides::new(), project, invocation)
 }
 
+/// Loads `ruvek.toml` from `workspace`, resolves rule profiles before discovery, and scans
+/// multiple source `roots` independently via [`crate::check::check_roots`] only when
+/// [`TEST_CONDITIONAL_ASSERTION_ID`] is blocking.
+///
+/// When all rules are disabled, zero directory walks and zero source reads are performed inside
+/// `roots`, while empty or invalid root directory arguments still fail closed with exit code 2.
+///
+/// # Errors
+/// Returns [`ProjectCheckError`] (exit code 2) if `workspace` or `ruvek.toml` is invalid, if rule
+/// profile resolution fails, or if all rules are disabled and any requested root is invalid.
+pub fn check_project_roots<I, P>(
+    workspace: &Path,
+    roots: I,
+    config_overrides: &ConfigInvocationOverrides,
+    project_rules: &ProjectProfile,
+    invocation_rules: &InvocationOverrides,
+) -> Result<ProjectCheckOutcome, ProjectCheckError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let registry = RuleRegistry::builtin();
+    let has_explicit_overrides = config_overrides.preset().is_some()
+        || !config_overrides.modules().is_empty()
+        || project_rules.preset.is_some()
+        || !project_rules.rule_tables.is_empty()
+        || !project_rules.rules.is_empty()
+        || !project_rules.settings.is_empty()
+        || invocation_rules.preset.is_some()
+        || !invocation_rules.rules.is_empty()
+        || !invocation_rules.settings.is_empty();
+
+    validate_requested_root(workspace).map_err(|source| {
+        ProjectCheckError::Config(InitError::Read {
+            path: workspace.to_path_buf(),
+            source,
+        })
+    })?;
+    let loaded = load_project(workspace)?;
+    let config = resolve_effective(project_config_ref(&loaded), config_overrides);
+    let combined_project = combine_project_rules(&loaded, project_rules)?;
+    let plan = resolve_with_config(&registry, &config, &combined_project, invocation_rules)?;
+    let requested_roots: Vec<PathBuf> = roots
+        .into_iter()
+        .map(|root| root.as_ref().to_path_buf())
+        .collect();
+    let attach_policy = loaded.exists() || has_explicit_overrides;
+    let blocking = plan
+        .rule(TEST_CONDITIONAL_ASSERTION_ID)
+        .is_some_and(EffectiveRule::is_blocking);
+    let (report, scanned) = if blocking {
+        let mut report = crate::check::check_roots(&requested_roots);
+        if attach_policy {
+            report = report.with_policy(policy_summary(&plan));
+        }
+        (report, true)
+    } else {
+        validate_disabled_root_arguments(&requested_roots)?;
+        (CheckReport::disabled(policy_summary(&plan)), false)
+    };
+    Ok(ProjectCheckOutcome {
+        loaded: Some(loaded),
+        config,
+        plan,
+        report,
+        scanned,
+    })
+}
+
+/// Resolves the built-in framework profile before discovery and scans multiple source `roots`
+/// independently via [`crate::check::check_roots`] only when [`TEST_CONDITIONAL_ASSERTION_ID`]
+/// is blocking.
+///
+/// # Errors
+/// Returns [`ProjectCheckError`] (exit code 2) if rule resolution fails or if all rules are
+/// disabled and any requested root argument is empty or invalid.
+pub fn check_roots_with_profile<I, P>(
+    roots: I,
+    project: &ProjectProfile,
+    invocation: &InvocationOverrides,
+) -> Result<ProjectCheckOutcome, ProjectCheckError>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let registry = RuleRegistry::builtin();
+    let config = resolve_effective(None, &ConfigInvocationOverrides::new());
+    let plan = resolve_with_config(&registry, &config, project, invocation)?;
+    let has_explicit_overrides = project.preset.is_some()
+        || !project.rule_tables.is_empty()
+        || !project.rules.is_empty()
+        || !project.settings.is_empty()
+        || invocation.preset.is_some()
+        || !invocation.rules.is_empty()
+        || !invocation.settings.is_empty();
+    let requested_roots: Vec<PathBuf> = roots
+        .into_iter()
+        .map(|root| root.as_ref().to_path_buf())
+        .collect();
+    let blocking = plan
+        .rule(TEST_CONDITIONAL_ASSERTION_ID)
+        .is_some_and(EffectiveRule::is_blocking);
+    let (report, scanned) = if blocking {
+        let mut report = crate::check::check_roots(&requested_roots);
+        if has_explicit_overrides {
+            report = report.with_policy(policy_summary(&plan));
+        }
+        (report, true)
+    } else {
+        validate_disabled_root_arguments(&requested_roots)?;
+        (CheckReport::disabled(policy_summary(&plan)), false)
+    };
+    Ok(ProjectCheckOutcome {
+        loaded: None,
+        config,
+        plan,
+        report,
+        scanned,
+    })
+}
+
+fn validate_disabled_root_arguments(roots: &[PathBuf]) -> Result<Vec<PathBuf>, ProjectCheckError> {
+    if roots.is_empty() {
+        return Err(ProjectCheckError::Config(InitError::InvalidRoot {
+            path: PathBuf::new(),
+            reason: "no source roots were requested",
+        }));
+    }
+    let mut canonical_roots = Vec::with_capacity(roots.len());
+    for root in roots {
+        let canonical = validate_requested_root(root).map_err(|source| {
+            ProjectCheckError::Config(InitError::Read {
+                path: root.clone(),
+                source,
+            })
+        })?;
+        canonical_roots.push(canonical);
+    }
+    canonical_roots.sort();
+    canonical_roots.dedup();
+    Ok(canonical_roots)
+}
+
 fn policy_summary(plan: &EffectivePlan) -> PolicySummary {
     let preset = plan
         .framework_preset()
@@ -366,43 +539,74 @@ fn policy_summary(plan: &EffectivePlan) -> PolicySummary {
     )
 }
 
-fn is_root_discovery_error(error: &InitError, root: &Path) -> bool {
+fn is_unreadable_root_dir(error: &InitError, root: &Path) -> bool {
     match error {
-        InitError::Read { path, .. } | InitError::NotDirectory(path) => path.as_path() == root,
+        InitError::Read { path, .. } | InitError::NotDirectory(path) if path.as_path() == root => {
+            true
+        }
+        InitError::Read { path, .. } if path.file_name() == Some(OsStr::new(CONFIG_FILE_NAME)) => {
+            fs::read_dir(root).is_err()
+        }
         _ => false,
     }
 }
 
-/// Explicit, content-verified identity of a project root and rule inputs.
+/// Explicit, content-verified identity of one or more project roots and rule inputs.
 ///
 /// [`PlanCache`] reuses cached per-rule [`CheckOutcome`] values only when an
 /// [`AnalysisIdentity`] is supplied (or derived from verified project sources by
-/// [`PlanCache::run_project`]) and both the canonical project root and the rule's
-/// input content digest match the cached run. When identity is absent or cannot be
-/// established reliably, [`PlanCache`] preserves plan-resolution caching while
-/// re-executing blocking rules.
+/// [`PlanCache::run_project`] / [`PlanCache::run_roots`]) and both the canonical root set
+/// and the rule's input content digest match the cached run. When identity is absent or
+/// cannot be established reliably (including when any requested root fails discovery or is
+/// empty), [`PlanCache`] preserves plan-resolution caching while re-executing blocking rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnalysisIdentity {
-    canonical_root: PathBuf,
+    canonical_roots: Vec<PathBuf>,
     workspace_digest: Option<[u8; 32]>,
     rule_digests: BTreeMap<&'static str, [u8; 32]>,
 }
 
 impl AnalysisIdentity {
     /// Builds an identity by validating `root` and hashing all discovered regular Rust (`.rs`)
-    /// source files under `root` using the same scope rules as `ruvek check`.
+    /// source files under `root` through the shared discovery engine (honoring `.gitignore`,
+    /// nested `.git` boundaries, excluded directories, and symbolic link exclusions).
     ///
-    /// Returns `None` if `root` is missing, is not a directory, traverses symbolic links or
-    /// excluded scope directories, or contains unreadable/non-regular `.rs` entries.
+    /// Returns `None` if `root` is missing, is not a directory, is empty, traverses symbolic links,
+    /// escapes the workspace, is excluded/gitignored, or encounters any discovery or read error.
     #[must_use]
     pub fn from_rust_sources(root: impl AsRef<Path>) -> Option<Self> {
-        let root = root.as_ref();
-        let normalized_root: PathBuf = root.components().collect();
-        let (canonical_root, files) = collect_verifiable_sources(root)?;
-        let digest =
-            hash_relative_files(&normalized_root, &canonical_root, b"rust-sources", &files)?;
+        let verified = collect_verifiable_single_root(root.as_ref())?;
+        let digest = hash_discovered_files(
+            &verified.canonical_roots,
+            b"rust-single-root",
+            &verified.files,
+        )?;
         Some(Self {
-            canonical_root,
+            canonical_roots: verified.canonical_roots,
+            workspace_digest: Some(digest),
+            rule_digests: BTreeMap::new(),
+        })
+    }
+
+    /// Builds an identity across one or more source `roots` through the shared multi-root
+    /// discovery engine, requiring every requested root to be independently valid and non-empty.
+    ///
+    /// Returns `None` if no roots were requested, if any root fails discovery or is empty, or if
+    /// any selected `.rs` file cannot be read.
+    #[must_use]
+    pub fn from_rust_roots<I, P>(roots: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let verified = collect_verifiable_roots(roots)?;
+        let digest = hash_discovered_files(
+            &verified.canonical_roots,
+            b"rust-multi-root",
+            &verified.files,
+        )?;
+        Some(Self {
+            canonical_roots: verified.canonical_roots,
             workspace_digest: Some(digest),
             rule_digests: BTreeMap::new(),
         })
@@ -410,19 +614,25 @@ impl AnalysisIdentity {
 
     /// Builds an identity from an explicit set of relative regular input files under `root`.
     ///
-    /// Returns `None` if `root` is not a readable directory or if any path is absolute, traverses
-    /// `..`, is a symlink or directory, or cannot be read.
+    /// Returns `None` if `root` fails scope validation or if any path is absolute, traverses `..`,
+    /// is a symlink or directory, or cannot be read.
     #[must_use]
     pub fn from_input_files<I, P>(root: impl AsRef<Path>, relative_files: I) -> Option<Self>
     where
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
-        let canonical_root = canonical_directory(root.as_ref())?;
+        let canonical_root = validate_requested_root(root.as_ref()).ok()?;
         let files = normalize_relative_file_list(relative_files)?;
-        let digest = hash_relative_files(&canonical_root, &canonical_root, b"input-files", &files)?;
+        let canonical_roots = vec![canonical_root];
+        let digest = hash_relative_files(
+            &canonical_roots[0],
+            &canonical_roots,
+            b"input-files",
+            &files,
+        )?;
         Some(Self {
-            canonical_root,
+            canonical_roots,
             workspace_digest: Some(digest),
             rule_digests: BTreeMap::new(),
         })
@@ -431,22 +641,24 @@ impl AnalysisIdentity {
     /// Builds an identity from a verified project directory `root` and an explicit in-memory
     /// input payload.
     ///
-    /// Returns `None` if `root` is empty, missing, a symbolic link, or not a directory.
+    /// Returns `None` if `root` fails directory scope validation.
     #[must_use]
     pub fn from_root_and_bytes(root: impl AsRef<Path>, input_bytes: &[u8]) -> Option<Self> {
-        let canonical_root = canonical_directory(root.as_ref())?;
-        let digest = hash_root_and_bytes(&canonical_root, b"workspace-bytes", input_bytes);
+        let canonical_root = validate_requested_root(root.as_ref()).ok()?;
+        let canonical_roots = vec![canonical_root];
+        let digest = hash_roots_and_bytes(&canonical_roots, b"workspace-bytes", input_bytes);
         Some(Self {
-            canonical_root,
+            canonical_roots,
             workspace_digest: Some(digest),
             rule_digests: BTreeMap::new(),
         })
     }
 
     /// Attaches a rule-specific content digest computed from relative regular input files under
-    /// [`Self::canonical_root`].
+    /// [`Self::canonical_root`] (requires a single-root identity).
     ///
-    /// Returns `None` if any specified file is missing, unreadable, non-regular, or escapes root.
+    /// Returns `None` if this identity spans multiple roots or if any specified file is missing,
+    /// unreadable, non-regular, or escapes root.
     #[must_use]
     pub fn with_rule_input_files<I, P>(
         mut self,
@@ -457,10 +669,13 @@ impl AnalysisIdentity {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
+        if self.canonical_roots.len() != 1 {
+            return None;
+        }
         let files = normalize_relative_file_list(relative_files)?;
         let digest = hash_relative_files(
-            &self.canonical_root,
-            &self.canonical_root,
+            &self.canonical_roots[0],
+            &self.canonical_roots,
             rule_id.as_bytes(),
             &files,
         )?;
@@ -469,18 +684,24 @@ impl AnalysisIdentity {
     }
 
     /// Attaches a rule-specific content digest computed from an explicit in-memory payload bound
-    /// to [`Self::canonical_root`].
+    /// to [`Self::canonical_roots`].
     #[must_use]
     pub fn with_rule_bytes(mut self, rule_id: &'static str, input_bytes: &[u8]) -> Self {
-        let digest = hash_root_and_bytes(&self.canonical_root, rule_id.as_bytes(), input_bytes);
+        let digest = hash_roots_and_bytes(&self.canonical_roots, rule_id.as_bytes(), input_bytes);
         self.rule_digests.insert(rule_id, digest);
         self
     }
 
-    /// Canonical project root bound to this identity.
+    /// Primary canonical project root bound to this identity.
     #[must_use]
     pub fn canonical_root(&self) -> &Path {
-        &self.canonical_root
+        &self.canonical_roots[0]
+    }
+
+    /// Sorted, deduplicated canonical roots bound to this identity.
+    #[must_use]
+    pub fn canonical_roots(&self) -> &[PathBuf] {
+        &self.canonical_roots
     }
 
     fn digest_for_rule(&self, rule_id: &str) -> Option<[u8; 32]> {
@@ -519,7 +740,7 @@ struct CachedRuleOutcome {
 #[derive(Clone, Debug, Default)]
 pub struct PlanCache {
     last_plan: Option<CachedPlan>,
-    last_root: Option<PathBuf>,
+    last_roots: Option<Vec<PathBuf>>,
     rule_outcomes: BTreeMap<&'static str, CachedRuleOutcome>,
 }
 
@@ -537,12 +758,12 @@ impl PlanCache {
     }
 
     /// Aggregated cached outcome across the blocking rules of the last valid plan when backed by a
-    /// verified root and per-rule input digests, or `None` if no verified run is cached or if any
-    /// blocking rule lacks a verified cached outcome.
+    /// verified root set and per-rule input digests, or `None` if no verified run is cached or if
+    /// any blocking rule lacks a verified cached outcome.
     #[must_use]
     pub fn cached_outcome(&self) -> Option<CheckOutcome> {
         let plan = self.last_plan()?;
-        self.last_root.as_ref()?;
+        self.last_roots.as_ref()?;
         let mut outcome = CheckOutcome::Passed;
         for rule in plan.blocking_rules() {
             let entry = self.rule_outcomes.get(rule.id())?;
@@ -553,7 +774,7 @@ impl PlanCache {
 
     fn invalidate_all(&mut self) {
         self.last_plan = None;
-        self.last_root = None;
+        self.last_roots = None;
         self.rule_outcomes.clear();
     }
 
@@ -660,13 +881,13 @@ impl PlanCache {
     {
         match identity {
             Some(id) => {
-                if self.last_root.as_deref() != Some(id.canonical_root()) {
-                    self.last_root = Some(id.canonical_root().to_path_buf());
+                if self.last_roots.as_deref() != Some(id.canonical_roots()) {
+                    self.last_roots = Some(id.canonical_roots().to_vec());
                     self.rule_outcomes.clear();
                 }
             }
             None => {
-                self.last_root = None;
+                self.last_roots = None;
                 self.rule_outcomes.clear();
             }
         }
@@ -816,6 +1037,13 @@ impl PlanCache {
         project_rules: &ProjectProfile,
         invocation_rules: &InvocationOverrides,
     ) -> Result<(LoadedProject, EffectiveConfig, EffectivePlan, PlanDiff), ProjectCheckError> {
+        if let Err(source) = validate_requested_root(root) {
+            self.invalidate_all();
+            return Err(ProjectCheckError::Config(InitError::Read {
+                path: root.to_path_buf(),
+                source,
+            }));
+        }
         let loaded = match load_project(root) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -895,10 +1123,44 @@ impl PlanCache {
             project_rules,
             invocation_rules,
         )?;
-        let verified_identity =
-            (Some(identity.canonical_root()) == loaded.path().parent()).then_some(identity);
+        let verified_identity = (identity.canonical_roots().len() == 1
+            && Some(identity.canonical_root()) == loaded.path().parent())
+        .then_some(identity);
         let (execution, diff) = self.execute_cached(plan, diff, verified_identity, run_rule);
         Ok((loaded, config, execution, diff))
+    }
+
+    /// Recomputes (or reuses) the plan across one or more source `roots`, deriving verified root
+    /// and `.rs` content digests through the shared multi-root discovery engine only when
+    /// [`TEST_CONDITIONAL_ASSERTION_ID`] is blocking.
+    ///
+    /// When rules are disabled, zero directory walks and zero file reads occur inside `roots`.
+    /// When any requested root fails discovery or is empty, identity is absent and blocking rules
+    /// re-execute so `Incomplete` takes precedence.
+    ///
+    /// # Errors
+    /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
+    pub fn run_roots<I, P, F>(
+        &mut self,
+        roots: I,
+        registry: &RuleRegistry,
+        project: &ProjectProfile,
+        invocation: &InvocationOverrides,
+        run_rule: F,
+    ) -> Result<(ExecutionResult, PlanDiff), ResolutionError>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+        F: FnMut(&EffectiveRule) -> CheckOutcome,
+    {
+        let (plan, diff) = self.recompute(registry, project, invocation)?;
+        let plan = plan.clone();
+        let requested_roots: Vec<PathBuf> = roots
+            .into_iter()
+            .map(|root| root.as_ref().to_path_buf())
+            .collect();
+        let derived_identity = derive_builtin_roots_identity(&requested_roots, &plan);
+        Ok(self.execute_cached(plan, diff, derived_identity.as_ref(), run_rule))
     }
 }
 
@@ -912,27 +1174,47 @@ fn derive_builtin_project_identity(
     if plan
         .rule(TEST_CONDITIONAL_ASSERTION_ID)
         .is_some_and(EffectiveRule::is_blocking)
-        && let Some(rust_identity) = AnalysisIdentity::from_rust_sources(root)
-        && rust_identity.canonical_root == canonical_root
-        && let Some(digest) = rust_identity.workspace_digest
     {
-        rule_digests.insert(TEST_CONDITIONAL_ASSERTION_ID, digest);
+        let rust_identity = AnalysisIdentity::from_rust_sources(root)?;
+        if rust_identity.canonical_roots.as_slice() != std::slice::from_ref(&canonical_root) {
+            return None;
+        }
+        if let Some(digest) = rust_identity.workspace_digest {
+            rule_digests.insert(TEST_CONDITIONAL_ASSERTION_ID, digest);
+        }
     }
     Some(AnalysisIdentity {
-        canonical_root,
+        canonical_roots: vec![canonical_root],
         workspace_digest: None,
         rule_digests,
     })
 }
 
-fn canonical_directory(root: &Path) -> Option<PathBuf> {
-    if root.as_os_str().is_empty() {
-        return None;
+fn derive_builtin_roots_identity(
+    roots: &[PathBuf],
+    plan: &EffectivePlan,
+) -> Option<AnalysisIdentity> {
+    if plan
+        .rule(TEST_CONDITIONAL_ASSERTION_ID)
+        .is_some_and(EffectiveRule::is_blocking)
+    {
+        let rust_identity = AnalysisIdentity::from_rust_roots(roots)?;
+        let mut rule_digests = BTreeMap::new();
+        if let Some(digest) = rust_identity.workspace_digest {
+            rule_digests.insert(TEST_CONDITIONAL_ASSERTION_ID, digest);
+        }
+        return Some(AnalysisIdentity {
+            canonical_roots: rust_identity.canonical_roots,
+            workspace_digest: None,
+            rule_digests,
+        });
     }
-    if !fs::symlink_metadata(root).ok()?.is_dir() {
-        return None;
-    }
-    fs::canonicalize(root).ok()
+    let canonical_roots = validate_disabled_root_arguments(roots).ok()?;
+    Some(AnalysisIdentity {
+        canonical_roots,
+        workspace_digest: None,
+        rule_digests: BTreeMap::new(),
+    })
 }
 
 fn normalize_relative_file_list<I, P>(relative_files: I) -> Option<Vec<PathBuf>>
@@ -964,16 +1246,38 @@ where
     Some(files)
 }
 
+fn hash_discovered_files(
+    canonical_roots: &[PathBuf],
+    domain: &[u8],
+    files: &[DiscoveredFile],
+) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ruvek:discovered-sources:v1\0");
+    hasher.update_framed(domain);
+    hash_canonical_roots(&mut hasher, canonical_roots);
+    hasher.update_u64(files.len() as u64);
+    for file in files {
+        if !fs::symlink_metadata(&file.disk_path).ok()?.is_file() {
+            return None;
+        }
+        let bytes = fs::read(&file.disk_path).ok()?;
+        hasher.update_framed(file.display_path.as_os_str().as_encoded_bytes());
+        hasher.update_framed(file.disk_path.as_os_str().as_encoded_bytes());
+        hasher.update_framed(&bytes);
+    }
+    Some(hasher.finalize())
+}
+
 fn hash_relative_files(
     read_root: &Path,
-    canonical_root: &Path,
+    canonical_roots: &[PathBuf],
     domain: &[u8],
     files: &[PathBuf],
 ) -> Option<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(b"ruvek:analysis-identity:v1\0");
     hasher.update_framed(domain);
-    hasher.update_framed(canonical_root.as_os_str().as_encoded_bytes());
+    hash_canonical_roots(&mut hasher, canonical_roots);
     hasher.update_u64(files.len() as u64);
     for rel_path in files {
         let mut cursor = read_root.to_path_buf();
@@ -996,13 +1300,20 @@ fn hash_relative_files(
     Some(hasher.finalize())
 }
 
-fn hash_root_and_bytes(canonical_root: &Path, domain: &[u8], payload: &[u8]) -> [u8; 32] {
+fn hash_roots_and_bytes(canonical_roots: &[PathBuf], domain: &[u8], payload: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"ruvek:analysis-bytes:v1\0");
     hasher.update_framed(domain);
-    hasher.update_framed(canonical_root.as_os_str().as_encoded_bytes());
+    hash_canonical_roots(&mut hasher, canonical_roots);
     hasher.update_framed(payload);
     hasher.finalize()
+}
+
+fn hash_canonical_roots(hasher: &mut Sha256, canonical_roots: &[PathBuf]) {
+    hasher.update_u64(canonical_roots.len() as u64);
+    for root in canonical_roots {
+        hasher.update_framed(root.as_os_str().as_encoded_bytes());
+    }
 }
 
 struct Sha256 {

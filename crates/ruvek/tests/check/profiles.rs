@@ -3,14 +3,14 @@
 
 use std::fs;
 
-use ruvek::check::CheckOutcome;
 use ruvek::check::profiles::{
     AnalysisIdentity, DuplicateRuleError, InvocationOverrides as RuleInvocationOverrides,
     PlanCache, Precedence, ProfileError, ProjectCheckError, ProjectProfile, RuleAlias,
     RuleDescriptor, RuleExamples, RuleModule, RuleRegistry, RuleState, SetupRequirement,
-    TEST_CONDITIONAL_ASSERTION_ID, check_project, load_and_resolve, load_and_run,
-    resolve_with_config,
+    TEST_CONDITIONAL_ASSERTION_ID, check_project, check_project_roots, check_roots_with_profile,
+    load_and_resolve, load_and_run, resolve_with_config,
 };
+use ruvek::check::{CheckOutcome, check, check_roots};
 use ruvek::sdk::init::{
     InvocationOverrides as ConfigInvocationOverrides, Preset, ProjectConfig, ValueSource,
 };
@@ -736,4 +736,201 @@ fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_sele
     assert_eq!(exec_after_edit.exit_code(), 1);
     assert_eq!(builtin_runs, 4);
     assert_eq!(layer_runs, 1);
+}
+
+#[test]
+fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomplete_precedence() {
+    let workspace = Project::new();
+    workspace.write("ruvek.toml", "version = 1\npreset = \"recommended\"\n");
+    workspace.write(".gitignore", "ignored/\n*.gen.rs\n");
+    workspace.write("ignored/unreadable.rs", [0xff, 0xfe, 0x00]);
+    workspace.write("extra.gen.rs", BYPASS);
+    workspace.write(
+        "src/lib.rs",
+        "#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n",
+    );
+
+    let registry = RuleRegistry::builtin();
+    let mut cache = PlanCache::new();
+    let mut callbacks = 0usize;
+
+    // 1. Common `.gitignore` discovery skips `ignored/unreadable.rs` and `extra.gen.rs` and caches clean pass.
+    let (_, _, first_exec, _) = cache
+        .run_project(
+            &workspace.0,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                callbacks += 1;
+                check(&workspace.0).outcome()
+            },
+        )
+        .unwrap();
+    assert_eq!(first_exec.exit_code(), 0);
+    assert_eq!(callbacks, 1);
+
+    let (_, _, repeat_exec, repeat_diff) = cache
+        .run_project(
+            &workspace.0,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                callbacks += 1;
+                CheckOutcome::Incomplete
+            },
+        )
+        .unwrap();
+    assert!(repeat_diff.is_empty());
+    assert!(repeat_exec.executed_rules().is_empty());
+    assert_eq!(repeat_exec.exit_code(), 0);
+    assert_eq!(callbacks, 1);
+
+    // 2. Editing `.gitignore` (without editing any `.rs` file or plan) changes discovered inputs and invalidates cache.
+    workspace.write(".gitignore", "ignored/\n!extra.gen.rs\n");
+    let (_, _, unignored_exec, unignored_diff) = cache
+        .run_project(
+            &workspace.0,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                callbacks += 1;
+                check(&workspace.0).outcome()
+            },
+        )
+        .unwrap();
+    assert!(unignored_diff.is_empty());
+    assert_eq!(unignored_exec.outcome(), CheckOutcome::Violation);
+    assert_eq!(unignored_exec.exit_code(), 1);
+    assert_eq!(callbacks, 2);
+
+    // 3. Multi-root independent verification: `[sub]` passes and caches, while `[parent, sub]`
+    //    (where `parent` ignores nested `.git` child `/sub/` and has no `.rs` of its own)
+    //    never reuses `[sub]`'s pass and reports `Incomplete` (exit 2).
+    let multi = Project::new();
+    let parent = multi.0.join("parent");
+    let sub = parent.join("sub");
+    let violating_sibling = multi.0.join("violating_sibling");
+    fs::create_dir_all(sub.join(".git")).unwrap();
+    fs::create_dir_all(&violating_sibling).unwrap();
+    multi.write("parent/.gitignore", "/sub/\n");
+    multi.write(
+        "parent/sub/lib.rs",
+        "#[test]\nfn sub_clean() {\n    assert_eq!(1, 1);\n}\n",
+    );
+    multi.write("violating_sibling/lib.rs", BYPASS);
+
+    let mut roots_cache = PlanCache::new();
+    let mut root_callbacks = 0usize;
+    let (sub_run, _) = roots_cache
+        .run_roots(
+            [&sub],
+            &registry,
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                root_callbacks += 1;
+                check_roots([&sub]).outcome()
+            },
+        )
+        .unwrap();
+    assert_eq!(sub_run.exit_code(), 0);
+    assert_eq!(root_callbacks, 1);
+
+    let (sub_cached, sub_cached_diff) = roots_cache
+        .run_roots(
+            [&sub],
+            &registry,
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                root_callbacks += 1;
+                CheckOutcome::Incomplete
+            },
+        )
+        .unwrap();
+    assert!(sub_cached_diff.is_empty());
+    assert!(sub_cached.executed_rules().is_empty());
+    assert_eq!(sub_cached.exit_code(), 0);
+    assert_eq!(root_callbacks, 1);
+
+    // Adding empty `parent` alongside clean `sub` must invalidate `[sub]` and report `Incomplete`.
+    assert!(AnalysisIdentity::from_rust_roots([&parent, &sub]).is_none());
+    let (parent_and_sub, parent_sub_diff) = roots_cache
+        .run_roots(
+            [&parent, &sub],
+            &registry,
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                root_callbacks += 1;
+                check_roots([&parent, &sub]).outcome()
+            },
+        )
+        .unwrap();
+    assert!(parent_sub_diff.is_empty());
+    assert_eq!(parent_and_sub.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(parent_and_sub.exit_code(), 2);
+    assert_eq!(root_callbacks, 2);
+
+    // 4. Precedence of `Incomplete` over `Violation` across roots (`violating_sibling` + empty `parent`).
+    let (violation_plus_incomplete, _) = roots_cache
+        .run_roots(
+            [&violating_sibling, &parent],
+            &registry,
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                root_callbacks += 1;
+                check_roots([&violating_sibling, &parent]).outcome()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        violation_plus_incomplete.outcome(),
+        CheckOutcome::Incomplete
+    );
+    assert_eq!(violation_plus_incomplete.exit_code(), 2);
+    assert_eq!(root_callbacks, 3);
+
+    let profile_multi = check_roots_with_profile(
+        [&violating_sibling, &parent],
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    assert!(profile_multi.scanned());
+    assert_eq!(profile_multi.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(profile_multi.exit_code(), 2);
+
+    // 5. Disabled rules perform zero discovery/reads across roots while preserving invalid-root guards.
+    multi.write("ruvek.toml", "version = 1\n\n[modules]\ncheck = false\n");
+    multi.write("violating_sibling/broken.rs", "fn broken(\n");
+    let disabled_roots = check_project_roots(
+        &multi.0,
+        [&violating_sibling, &parent],
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    assert!(!disabled_roots.scanned());
+    assert_eq!(disabled_roots.exit_code(), 0);
+    assert_eq!(disabled_roots.outcome(), CheckOutcome::Passed);
+
+    let missing_root = multi.0.join("missing-root");
+    let invalid_disabled = check_project_roots(
+        &multi.0,
+        [&violating_sibling, &missing_root],
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap_err();
+    assert_eq!(invalid_disabled.exit_code(), 2);
 }

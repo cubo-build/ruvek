@@ -473,33 +473,40 @@ pub fn run_tracked_target(
         let post_ts = witness.sample_ctime(anchor_path)?;
         post_fences.insert(*vol_id, post_ts);
     }
+    let mut post_declared = Vec::with_capacity(pre_declared.len());
     for pre in &pre_declared {
-        let post = capture_path_with_stability(
+        post_declared.push(capture_path_with_stability(
             checkout_root,
             pre.tracked.path().clone(),
             pre.tracked.kind(),
             None,
-        )?;
-        let check = PreRunPathCheck {
-            path: pre.tracked.path(),
-            presence: pre.tracked.presence(),
-            stability: &pre.stability,
-            pre_fences: &pre_fences,
-        };
-        verify_stable_execution_window(
-            &check,
-            post.tracked.presence(),
-            &post.stability,
-            &post_fences,
-        )?;
+        )?);
     }
+    let mut post_observed = Vec::with_capacity(pre_observed.len());
     for pre in &pre_observed {
-        let post = capture_path_with_stability(
+        post_observed.push(capture_path_with_stability(
             checkout_root,
             pre.tracked.path().clone(),
             pre.tracked.kind(),
             None,
-        )?;
+        )?);
+    }
+    for (pre, post) in pre_declared
+        .iter()
+        .zip(post_declared.iter())
+        .chain(pre_observed.iter().zip(post_observed.iter()))
+    {
+        if post.tracked.presence() != pre.tracked.presence() {
+            return Err(InputError::InputMutatedDuringRun {
+                path: pre.tracked.path().clone(),
+            });
+        }
+    }
+    for (pre, post) in pre_declared
+        .iter()
+        .zip(post_declared.iter())
+        .chain(pre_observed.iter().zip(post_observed.iter()))
+    {
         let check = PreRunPathCheck {
             path: pre.tracked.path(),
             presence: pre.tracked.presence(),
@@ -596,17 +603,67 @@ impl EntryStamp {
     pub(crate) fn has_stable_proof(&self) -> bool {
         self.has_identity && self.volume_or_dev != 0 && self.ctime != Timestamp::default()
     }
+
+    fn same_identity(&self, other: &Self) -> bool {
+        self.volume_or_dev == other.volume_or_dev
+            && self.inode_or_id == other.inode_or_id
+            && self.creation_time == other.creation_time
+            && self.has_identity == other.has_identity
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ChainStepKind {
+    TraversedDir,
+    Symlink { target: Vec<u8> },
+    TrackedEntry,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ChainStep {
     stamp: EntryStamp,
-    link_target: Option<Vec<u8>>,
+    kind: ChainStepKind,
+}
+
+impl ChainStep {
+    fn traversed_dir(stamp: EntryStamp) -> Self {
+        Self {
+            stamp,
+            kind: ChainStepKind::TraversedDir,
+        }
+    }
+
+    fn symlink(stamp: EntryStamp, target: Vec<u8>) -> Self {
+        Self {
+            stamp,
+            kind: ChainStepKind::Symlink { target },
+        }
+    }
+
+    fn tracked_entry(stamp: EntryStamp) -> Self {
+        Self {
+            stamp,
+            kind: ChainStepKind::TrackedEntry,
+        }
+    }
+
+    fn is_symlink(&self) -> bool {
+        matches!(self.kind, ChainStepKind::Symlink { .. })
+    }
 }
 
 impl PartialEq for ChainStep {
     fn eq(&self, other: &Self) -> bool {
-        self.stamp == other.stamp && self.link_target == other.link_target
+        match (&self.kind, &other.kind) {
+            (ChainStepKind::TraversedDir, ChainStepKind::TraversedDir) => {
+                self.stamp.same_identity(&other.stamp)
+            }
+            (ChainStepKind::Symlink { target: ta }, ChainStepKind::Symlink { target: tb }) => {
+                self.stamp == other.stamp && ta == tb
+            }
+            (ChainStepKind::TrackedEntry, ChainStepKind::TrackedEntry) => self.stamp == other.stamp,
+            _ => false,
+        }
     }
 }
 
@@ -1237,10 +1294,7 @@ fn resolve_contained_chain(
     let mut current_dir = canonical_root.to_path_buf();
     let mut current_dir_stamp = root_stamp;
     let mut current_depth = 0_usize;
-    let mut chain = vec![ChainStep {
-        stamp: root_stamp,
-        link_target: None,
-    }];
+    let mut chain = vec![ChainStep::traversed_dir(root_stamp)];
     let mut queue: VecDeque<PathStep> = segments.iter().cloned().map(PathStep::Normal).collect();
     let mut hops = 0_usize;
 
@@ -1261,10 +1315,7 @@ fn resolve_contained_chain(
                         source,
                     })?;
                 current_dir_stamp = entry_stamp(&current_dir, &parent_meta);
-                chain.push(ChainStep {
-                    stamp: current_dir_stamp,
-                    link_target: None,
-                });
+                chain.push(ChainStep::traversed_dir(current_dir_stamp));
             }
             PathStep::Normal(name) => {
                 let candidate = current_dir.join(&name);
@@ -1319,10 +1370,10 @@ fn resolve_contained_chain(
                                 source,
                             })?;
                         let link_stamp = symlink_entry_stamp(&candidate, &sym_meta);
-                        chain.push(ChainStep {
-                            stamp: link_stamp,
-                            link_target: Some(raw_target.as_os_str().as_encoded_bytes().to_vec()),
-                        });
+                        chain.push(ChainStep::symlink(
+                            link_stamp,
+                            raw_target.as_os_str().as_encoded_bytes().to_vec(),
+                        ));
                         let new_steps = if is_absolute_or_prefixed(&raw_target) {
                             let tail = strip_absolute_target_under_root(
                                 canonical_root,
@@ -1332,10 +1383,7 @@ fn resolve_contained_chain(
                             current_dir = canonical_root.to_path_buf();
                             current_dir_stamp = root_stamp;
                             current_depth = 0;
-                            chain.push(ChainStep {
-                                stamp: root_stamp,
-                                link_target: None,
-                            });
+                            chain.push(ChainStep::traversed_dir(root_stamp));
                             tail
                         } else {
                             components_to_steps(&raw_target, report_rel)?
@@ -1369,10 +1417,7 @@ fn resolve_contained_chain(
                         current_dir = candidate;
                         current_dir_stamp = stamp;
                         current_depth += 1;
-                        chain.push(ChainStep {
-                            stamp,
-                            link_target: None,
-                        });
+                        chain.push(ChainStep::traversed_dir(stamp));
                     }
                 }
             }
@@ -1497,10 +1542,7 @@ pub(crate) fn revalidate_path(
             },
             ResolvedChain::Present(present_target),
         ) => {
-            let has_symlinks_in_chain = present_target
-                .chain
-                .iter()
-                .any(|step| step.link_target.is_some());
+            let has_symlinks_in_chain = present_target.chain.iter().any(ChainStep::is_symlink);
             if mode == ValidationMode::SettledStatAccelerated
                 && !has_symlinks_in_chain
                 && recorded.kind() == PathKind::File
@@ -1554,7 +1596,7 @@ fn capture_present_with_stability(
         target_stamp,
         chain,
     } = resolved;
-    let has_symlinks_in_chain = chain.iter().any(|step| step.link_target.is_some());
+    let has_symlinks_in_chain = chain.iter().any(ChainStep::is_symlink);
     let stat = stat_of(&meta);
     let settle = match (kind, scan) {
         (PathKind::File, Some(scan)) if !has_symlinks_in_chain => scan.settle(stat),
@@ -1638,13 +1680,9 @@ fn capture_present_with_stability(
                 });
             }
             let mut captured = hash_listing(canonical_root, &resolved_path, relative)?;
-            captured.stamps.insert(
-                Vec::new(),
-                ChainStep {
-                    stamp: target_stamp,
-                    link_target: None,
-                },
-            );
+            captured
+                .stamps
+                .insert(Vec::new(), ChainStep::tracked_entry(target_stamp));
             (
                 captured.digest,
                 0,
@@ -1663,13 +1701,9 @@ fn capture_present_with_stability(
                 });
             }
             let mut captured = hash_tree(canonical_root, &resolved_path, target_stamp, relative)?;
-            captured.stamps.insert(
-                Vec::new(),
-                ChainStep {
-                    stamp: target_stamp,
-                    link_target: None,
-                },
-            );
+            captured
+                .stamps
+                .insert(Vec::new(), ChainStep::tracked_entry(target_stamp));
             (
                 captured.digest,
                 0,
@@ -1785,13 +1819,9 @@ fn collect_listing_level(
                 ResolvedChain::Present(present_target) => {
                     record_chain_hops(&mut state.stamps, &key, &present_target.chain);
                     if parent_name.is_none() && present_target.meta.is_dir() {
-                        state.stamps.insert(
-                            key,
-                            ChainStep {
-                                stamp: present_target.target_stamp,
-                                link_target: None,
-                            },
-                        );
+                        state
+                            .stamps
+                            .insert(key, ChainStep::tracked_entry(present_target.target_stamp));
                         collect_listing_level(
                             canonical_root,
                             &present_target.resolved_path,
@@ -1807,22 +1837,15 @@ fn collect_listing_level(
                     ..
                 } => {
                     record_chain_hops(&mut state.stamps, &key, &chain);
-                    state.stamps.insert(
-                        key,
-                        ChainStep {
-                            stamp: ancestor_stamp,
-                            link_target: None,
-                        },
-                    );
+                    state
+                        .stamps
+                        .insert(key, ChainStep::tracked_entry(ancestor_stamp));
                 }
             }
         } else if parent_name.is_none() && sym_meta.is_dir() {
             state.stamps.insert(
                 key,
-                ChainStep {
-                    stamp: entry_stamp(&entry_path, &sym_meta),
-                    link_target: None,
-                },
+                ChainStep::tracked_entry(entry_stamp(&entry_path, &sym_meta)),
             );
             collect_listing_level(
                 canonical_root,
@@ -1971,13 +1994,9 @@ fn collect_tree(
                     ),
                 });
             }
-            state.stamps.insert(
-                segments.clone(),
-                ChainStep {
-                    stamp: target_stamp,
-                    link_target: None,
-                },
-            );
+            state
+                .stamps
+                .insert(segments.clone(), ChainStep::tracked_entry(target_stamp));
             state.entries.push(TreeEntry::Dir {
                 segments: segments.clone(),
                 mode: mode_of(&meta),
@@ -2024,13 +2043,9 @@ fn collect_tree(
                     path: base_rel.clone(),
                 });
             }
-            state.stamps.insert(
-                segments.clone(),
-                ChainStep {
-                    stamp: target_stamp,
-                    link_target: None,
-                },
-            );
+            state
+                .stamps
+                .insert(segments.clone(), ChainStep::tracked_entry(target_stamp));
             state.entries.push(TreeEntry::File {
                 segments,
                 digest,
@@ -2163,10 +2178,7 @@ mod tests {
             has_identity: true,
         };
         let fine = PathStability::Single {
-            chain: vec![ChainStep {
-                stamp: fine_stamp,
-                link_target: None,
-            }],
+            chain: vec![ChainStep::traversed_dir(fine_stamp)],
             target: fine_stamp,
         };
         let same_tick_fences = BTreeMap::from([(1_u64, Timestamp::new(100, 500))]);
@@ -2188,10 +2200,7 @@ mod tests {
             ..fine_stamp
         };
         let coarse = PathStability::Single {
-            chain: vec![ChainStep {
-                stamp: coarse_stamp,
-                link_target: None,
-            }],
+            chain: vec![ChainStep::traversed_dir(coarse_stamp)],
             target: coarse_stamp,
         };
         let coarse_same_sec = BTreeMap::from([(1_u64, Timestamp::new(100, 999_999_999))]);
@@ -2217,10 +2226,7 @@ mod tests {
             ..coarse_stamp
         };
         let vol2 = PathStability::Single {
-            chain: vec![ChainStep {
-                stamp: coarse_stamp,
-                link_target: None,
-            }],
+            chain: vec![ChainStep::traversed_dir(coarse_stamp)],
             target: vol2_stamp,
         };
         let check_wrong_vol = PreRunPathCheck {

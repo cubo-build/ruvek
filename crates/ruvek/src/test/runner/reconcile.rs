@@ -339,8 +339,9 @@ pub enum ReconciliationIssue {
 /// Policy knobs controlling how reconciliation classifies optional edge cases.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReconciliationPolicy {
-    /// When `false` (default), any ignored test in the selected set is flagged as an
-    /// unexpected skip and marks the run [`RunStatus::Incomplete`].
+    /// When `true`, selected tests genuinely marked `#[ignore]` in the originating
+    /// [`SelectedPlan`] are permitted to resolve as [`NormalizedOutcome::Ignored`].
+    /// Active non-ignored tests that are skipped remain [`RunStatus::Incomplete`].
     pub allow_ignored: bool,
 }
 
@@ -475,7 +476,7 @@ pub fn reconcile(
                 NormalizedOutcome::Failed
             }
             ObservedOutcome::Ignored => {
-                if !policy.allow_ignored {
+                if !policy.allow_ignored || !plan.is_catalog_ignored(&observation.id) {
                     issues.push(ReconciliationIssue::UnexpectedSkip {
                         id: observation.id.clone(),
                     });

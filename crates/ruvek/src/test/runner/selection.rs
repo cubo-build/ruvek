@@ -122,6 +122,7 @@ impl SelectionSpec {
     pub fn select(&self, catalog: &TestCatalog) -> Result<SelectedPlan, SelectionError> {
         let mut selected = Vec::new();
         let mut excluded = Vec::new();
+        let mut catalog_ignored = BTreeSet::new();
 
         for entry in catalog.entries() {
             let explicitly_requested = self
@@ -146,6 +147,9 @@ impl SelectionSpec {
                 && matches_doctest
                 && matches_ignored
             {
+                if entry.ignored {
+                    catalog_ignored.insert(entry.id.clone());
+                }
                 selected.push(entry.id.clone());
             } else {
                 excluded.push(entry.id.clone());
@@ -180,6 +184,7 @@ impl SelectionSpec {
             excluded,
             missing_requested,
             catalog_duplicates: catalog.duplicates().to_vec(),
+            catalog_ignored,
             target_metadata,
         })
     }
@@ -204,6 +209,7 @@ pub struct SelectedPlan {
     excluded: Vec<TestId>,
     missing_requested: Vec<TestId>,
     catalog_duplicates: Vec<TestId>,
+    catalog_ignored: BTreeSet<TestId>,
     target_metadata: BTreeMap<TargetId, DiscoveredTarget>,
 }
 
@@ -226,6 +232,18 @@ impl SelectedPlan {
     #[must_use]
     pub fn catalog_duplicates(&self) -> &[TestId] {
         &self.catalog_duplicates
+    }
+
+    /// Selected test identities that were marked `#[ignore]` in the originating [`TestCatalog`].
+    #[must_use]
+    pub fn catalog_ignored(&self) -> &BTreeSet<TestId> {
+        &self.catalog_ignored
+    }
+
+    /// Returns `true` when `id` was selected from a catalog entry marked `#[ignore]`.
+    #[must_use]
+    pub fn is_catalog_ignored(&self, id: &TestId) -> bool {
+        self.catalog_ignored.contains(id)
     }
 
     #[must_use]

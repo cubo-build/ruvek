@@ -152,11 +152,18 @@ pub fn execute_plan(
     let selected_targets = plan.selected_targets();
 
     let mut expected_by_target: BTreeMap<TargetId, BTreeSet<String>> = BTreeMap::new();
+    let mut catalog_ignored_by_target: BTreeMap<TargetId, BTreeSet<String>> = BTreeMap::new();
     for id in plan.selected() {
         expected_by_target
             .entry(id.target().clone())
             .or_default()
             .insert(id.name().to_owned());
+        if plan.is_catalog_ignored(id) {
+            catalog_ignored_by_target
+                .entry(id.target().clone())
+                .or_default()
+                .insert(id.name().to_owned());
+        }
     }
 
     let mut filtered_siblings_by_target: BTreeMap<TargetId, BTreeSet<String>> = BTreeMap::new();
@@ -212,10 +219,19 @@ pub fn execute_plan(
             } => {
                 for target in targets {
                     let selected_set = expected_by_target.get(target).unwrap_or(&empty_names);
+                    let catalog_ignored_set = catalog_ignored_by_target
+                        .get(target)
+                        .unwrap_or(&empty_names);
                     let filtered_siblings = filtered_siblings_by_target
                         .get(target)
                         .unwrap_or(&empty_names);
-                    run_nextest_target(&mut ctx, target, selected_set, filtered_siblings)?;
+                    run_nextest_target(
+                        &mut ctx,
+                        target,
+                        selected_set,
+                        catalog_ignored_set,
+                        filtered_siblings,
+                    )?;
                 }
             }
             Phase::Doctest { targets, .. } => {
@@ -548,14 +564,8 @@ fn record_libtest_bound(
         .any(|line| line.trim_start().starts_with("test result: "));
     let final_sentinel_seen = clean_termination && has_summary;
     let signal = HarnessSignal::from_bound_libtest(bound, final_sentinel_seen);
-    let harness_corroborated =
-        final_sentinel_seen && signal.libtest_completion().is_complete() && !signal.is_truncated();
 
-    if let Some(tracker) = ctx.tracker.as_mut() {
-        let _ = tracker.record_supervisor_outcome(ct, bound);
-        let _ = tracker.record_harness_signal(signal.clone());
-    }
-
+    let mut unauthorized_ignore = None;
     let mut certified_outcomes = BTreeMap::new();
     for case in signal.completed_cases() {
         if let Ok(id) = TestId::new(target.clone(), case.name.clone()) {
@@ -577,11 +587,31 @@ fn record_libtest_bound(
     }
     for case in signal.ignored_cases() {
         if let Ok(id) = TestId::new(target.clone(), case.name.clone()) {
+            if !ctx.plan.is_catalog_ignored(&id) {
+                unauthorized_ignore.get_or_insert_with(|| {
+                    format!(
+                        "libtest reported active non-ignored test '{}' as ignored in target '{target}'",
+                        case.name
+                    )
+                });
+            }
             certified_outcomes.insert(case.name.clone(), NormalizedOutcome::Ignored);
             ctx.observations.push(ObservedTest {
                 id,
                 outcome: ObservedOutcome::Ignored,
             });
+        }
+    }
+
+    let harness_corroborated = final_sentinel_seen
+        && signal.libtest_completion().is_complete()
+        && !signal.is_truncated()
+        && unauthorized_ignore.is_none();
+
+    if let Some(tracker) = ctx.tracker.as_mut() {
+        let _ = tracker.record_supervisor_outcome(ct, bound);
+        if unauthorized_ignore.is_none() {
+            let _ = tracker.record_harness_signal(signal);
         }
     }
 
@@ -595,7 +625,7 @@ fn record_libtest_bound(
             clean_termination,
             harness_corroborated,
             certified_outcomes,
-            detail: None,
+            detail: unauthorized_ignore,
         },
     );
 }
@@ -604,6 +634,7 @@ fn run_nextest_target(
     ctx: &mut ExecutionContext<'_>,
     target: &TargetId,
     selected_set: &BTreeSet<String>,
+    catalog_ignored_set: &BTreeSet<String>,
     filtered_siblings: &BTreeSet<String>,
 ) -> Result<(), ExecutionError> {
     let ct = target.to_completion_target();
@@ -682,7 +713,13 @@ fn run_nextest_target(
         && record.stderr_eof_reached();
 
     let stderr = String::from_utf8_lossy(bound.outcome().stderr().bytes());
-    let parsed = parse_nextest_output(target, selected_set, filtered_siblings, &stderr);
+    let parsed = parse_nextest_output(
+        target,
+        selected_set,
+        catalog_ignored_set,
+        filtered_siblings,
+        &stderr,
+    );
     let mut detail = parsed.validation_error(selected_set, filtered_siblings);
     if detail.is_none() && observed_executable.is_none() {
         detail = Some(format!(
@@ -916,6 +953,7 @@ impl ParsedNextest {
 pub(super) fn parse_nextest_output(
     target: &TargetId,
     selected_names: &BTreeSet<String>,
+    catalog_ignored_names: &BTreeSet<String>,
     filtered_siblings: &BTreeSet<String>,
     stderr: &str,
 ) -> ParsedNextest {
@@ -1057,11 +1095,19 @@ pub(super) fn parse_nextest_output(
             }
             NextestStatusKind::Skipped => {
                 if selected_names.contains(test_name) {
-                    observed_selected_skipped += 1;
-                    observations.push(ObservedTest {
-                        id,
-                        outcome: ObservedOutcome::Ignored,
-                    });
+                    if catalog_ignored_names.contains(test_name) {
+                        observed_selected_skipped += 1;
+                        observations.push(ObservedTest {
+                            id,
+                            outcome: ObservedOutcome::Ignored,
+                        });
+                    } else {
+                        line_error.get_or_insert_with(|| {
+                            format!(
+                                "nextest skipped active non-ignored test '{test_name}' in target '{target}'"
+                            )
+                        });
+                    }
                 } else if filtered_siblings.contains(test_name) {
                     observed_filtered_skipped += 1;
                 } else {
@@ -1157,6 +1203,9 @@ fn parse_raw_nextest_summary(summary: &str) -> Option<(u64, u64, u64, u64)> {
     let mut seen_flaky = false;
 
     for raw_segment in counts_part.split(',') {
+        if skipped.is_some() {
+            return None;
+        }
         let segment = raw_segment.trim();
         if segment.is_empty() {
             return None;
@@ -1164,6 +1213,9 @@ fn parse_raw_nextest_summary(summary: &str) -> Option<(u64, u64, u64, u64)> {
         let mut words = segment.split_whitespace();
         let count = parse_strict_u64(words.next()?)?;
         let word = words.next()?;
+        if word != "passed" && passed.is_none() {
+            return None;
+        }
         match word {
             "passed" => {
                 if words.next().is_some() || passed.replace(count).is_some() {
@@ -1204,7 +1256,7 @@ fn parse_raw_nextest_summary(summary: &str) -> Option<(u64, u64, u64, u64)> {
 
     let passed = passed?;
     let total_failed = failed.unwrap_or(0).checked_add(timed_out.unwrap_or(0))?;
-    let skipped = skipped.unwrap_or(0);
+    let skipped = skipped?;
     Some((executed, passed, total_failed, skipped))
 }
 

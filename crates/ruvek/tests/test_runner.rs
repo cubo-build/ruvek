@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ruvek::build::process::{CancellationToken, ProcessPolicy};
 use ruvek::cache::completion::{HarnessKind, InvocationId, ReceiptStore, TestCaseId};
 use ruvek::test::runner::{
-    CompletionProof, ExecutionOptions, NormalizedOutcome, Phase, ReconciliationIssue,
-    ReconciliationPolicy, RunStatus, RunnerAvailability, RunnerEnvironment, RunnerKind,
-    SelectionSpec, TargetId, TestId, discover_catalog, execute_plan, reconcile_completion_receipt,
-    route_plan,
+    CatalogBuilder, CompletionProof, ExecutionOptions, NormalizedOutcome, Phase,
+    ReconciliationIssue, ReconciliationPolicy, RunStatus, RunnerAvailability, RunnerEnvironment,
+    RunnerKind, SelectionSpec, TargetId, TestId, discover_catalog, execute_plan,
+    reconcile_completion_receipt, route_plan,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -633,7 +633,7 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
             .summary()
             .issues()
             .contains(&ReconciliationIssue::MissingTest {
-                id: lib_alpha,
+                id: lib_alpha.clone(),
                 exit_code: Some(0),
             })
     );
@@ -759,7 +759,7 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
     // `SKIP` line under `--status-level=all`) reconciles cleanly before and after persistence.
     let mut shim_partial_opts =
         ExecutionOptions::new(fixture.root(), inv("nextest-shim-partial-1"));
-    shim_partial_opts.cargo = shim_bin;
+    shim_partial_opts.cargo.clone_from(&shim_bin);
     shim_partial_opts.target_dir = Some(fixture.target_dir().to_path_buf());
     shim_partial_opts.runner = RunnerKind::Nextest;
     let shim_partial = execute_plan(&partial_plan, &shim_probed, &shim_partial_opts, &cancel)
@@ -787,6 +787,54 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
     assert_eq!(partial_revalidated.status(), RunStatus::Passed);
     assert!(partial_revalidated.issues().is_empty());
     assert_eq!(partial_revalidated.counts().completed, 1);
+
+    // Negative case under `allow_ignored: true`: two selected active tests (`tests::alpha` and
+    // `tests::smoke`) where an extra Nextest filter causes `PASS alpha` + `SKIP smoke`
+    // (`1 test run: 1 passed, 0 failed, 1 skipped`). Must NEVER be accepted as `Ignored`/`Passed`
+    // or produce a `CompletionReceipt`.
+    let two_active_plan = SelectionSpec::all()
+        .with_tests([lib_alpha.clone(), lib_smoke.clone()])
+        .select(&catalog)
+        .unwrap();
+    assert!(two_active_plan.catalog_ignored().is_empty());
+    let mut filtered_active_opts =
+        ExecutionOptions::new(fixture.root(), inv("nextest-filtered-active-allow-ignored"));
+    filtered_active_opts.cargo = shim_bin;
+    filtered_active_opts.target_dir = Some(fixture.target_dir().to_path_buf());
+    filtered_active_opts.runner = RunnerKind::Nextest;
+    filtered_active_opts.reconciliation_policy = ReconciliationPolicy {
+        allow_ignored: true,
+    };
+    filtered_active_opts.extra_harness_args =
+        vec!["-E".to_owned(), "test(=tests::alpha)".to_owned()];
+    let filtered_active = execute_plan(
+        &two_active_plan,
+        &shim_probed,
+        &filtered_active_opts,
+        &cancel,
+    )
+    .expect("execute nextest with filtered active test under allow_ignored");
+    assert_eq!(filtered_active.summary().status(), RunStatus::Incomplete);
+    assert_eq!(
+        filtered_active.summary().outcome_of(&lib_alpha),
+        Some(NormalizedOutcome::Completed)
+    );
+    assert_eq!(
+        filtered_active.summary().outcome_of(&lib_smoke),
+        Some(NormalizedOutcome::Missing)
+    );
+    assert_eq!(filtered_active.summary().counts().ignored, 0);
+    assert!(filtered_active.completion_receipt().is_none());
+    assert!(filtered_active.completion_rejection().is_some());
+    assert!(
+        filtered_active
+            .summary()
+            .issues()
+            .contains(&ReconciliationIssue::MissingTest {
+                id: lib_smoke,
+                exit_code: Some(0),
+            })
+    );
 
     // 9. Also exercise host `cargo-nextest` directly when installed in the environment.
     let probed = RunnerEnvironment::probe(cargo, &policy(), &cancel);
@@ -984,7 +1032,36 @@ fn regression_ignored_discovery_explicit_request_unexpected_skip_and_unavailable
     assert_eq!(revalidated_disallow.status(), RunStatus::Incomplete);
     assert_eq!(
         revalidated_disallow.issues(),
-        std::slice::from_ref(&ReconciliationIssue::UnexpectedSkip { id: skipped })
+        std::slice::from_ref(&ReconciliationIssue::UnexpectedSkip {
+            id: skipped.clone(),
+        })
+    );
+
+    // Post-persistence reconstruction against a catalog where `tests::skipped_unit` is active
+    // (no longer marked `#[ignore]`) must reject the persisted `Ignored` outcome even when
+    // `allow_ignored: true`.
+    let mut rebuilt_active_builder = CatalogBuilder::default();
+    rebuilt_active_builder.add(alpha).add(skipped.clone());
+    if let Some(meta) = catalog.target_metadata(skipped.target()) {
+        rebuilt_active_builder.register_target(meta.clone());
+    }
+    let rebuilt_active_plan = SelectionSpec::all()
+        .select(&rebuilt_active_builder.build())
+        .unwrap();
+    assert!(rebuilt_active_plan.catalog_ignored().is_empty());
+    let reconstructed_active_skip = reconcile_completion_receipt(
+        &rebuilt_active_plan,
+        nextest_allow_report.routing(),
+        &loaded_allow,
+        ReconciliationPolicy {
+            allow_ignored: true,
+        },
+    );
+    assert_eq!(reconstructed_active_skip.status(), RunStatus::Incomplete);
+    assert!(
+        reconstructed_active_skip
+            .issues()
+            .contains(&ReconciliationIssue::UnexpectedSkip { id: skipped })
     );
 
     // Unavailable nextest runner is recorded explicitly without silently falling back to Cargo.

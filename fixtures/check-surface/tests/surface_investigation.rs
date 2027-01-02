@@ -6,8 +6,8 @@ use std::time::Instant;
 use ruvek_surface_fixture::oracle::materialize_revision;
 use ruvek_surface_fixture::{
     ConsumerSpec, ControlVerdict, CountOnlySurface, CoverageGapKind, CrateRevision,
-    SemanticCompatibility, StableSurfaceManifest, SurfaceConfig, SurfaceDiff, SurfaceVerdict,
-    check_pair, compare_count_only, compare_manifests,
+    ExpectedDiagnostic, OracleOutcome, SemanticCompatibility, StableSurfaceManifest, SurfaceConfig,
+    SurfaceDiff, SurfaceVerdict, check_pair, compare_count_only, compare_manifests,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -39,6 +39,7 @@ struct Scenario {
     before: CrateRevision,
     after: CrateRevision,
     consumer: ConsumerSpec,
+    expected_after_diagnostic: Option<ExpectedDiagnostic>,
 }
 
 struct ScenarioRun {
@@ -51,27 +52,25 @@ struct ScenarioRun {
     candidate: SurfaceDiff,
     candidate_us: u128,
     oracle_before_compiles: bool,
-    oracle_after_compiles: bool,
+    oracle_after: OracleOutcome,
     oracle_before_us: u128,
-    oracle_after_us: u128,
-    oracle_after_diag: String,
 }
 
 impl ScenarioRun {
     fn control_false_positive(&self) -> bool {
-        self.control == ControlVerdict::Changed && self.oracle_after_compiles
+        self.control == ControlVerdict::Changed && self.oracle_after.compiles
     }
 
     fn control_miss(&self) -> bool {
-        self.control == ControlVerdict::Unchanged && !self.oracle_after_compiles
+        self.control == ControlVerdict::Unchanged && !self.oracle_after.compiles
     }
 
     fn candidate_false_positive(&self) -> bool {
-        self.candidate.verdict == SurfaceVerdict::Changed && self.oracle_after_compiles
+        self.candidate.verdict == SurfaceVerdict::Changed && self.oracle_after.compiles
     }
 
     fn candidate_miss(&self) -> bool {
-        self.candidate.verdict == SurfaceVerdict::Unchanged && !self.oracle_after_compiles
+        self.candidate.verdict == SurfaceVerdict::Unchanged && !self.oracle_after.compiles
     }
 }
 
@@ -111,8 +110,32 @@ fn evaluate(scenario: &Scenario) -> ScenarioRun {
     assert!(
         oracle.before.compiles,
         "scenario `{}` before revision must compile: {}",
-        scenario.id, oracle.before.diagnostic_excerpt
+        scenario.id, oracle.before.stderr
     );
+
+    match &scenario.expected_after_diagnostic {
+        Some(expected) => {
+            assert!(
+                oracle.after.matches_expected_break(expected),
+                "scenario `{}` expected consumer rustc diagnostic {} containing {:?} (extra {:?}), got compiles={} consumer_compile_failed={} codes={:?}\nstderr:\n{}",
+                scenario.id,
+                expected.code,
+                expected.snippet,
+                expected.extra_snippet,
+                oracle.after.compiles,
+                oracle.after.consumer_compile_failed,
+                oracle.after.error_codes,
+                oracle.after.stderr
+            );
+        }
+        None => {
+            assert!(
+                oracle.after.compiles,
+                "scenario `{}` after revision must compile, got:\n{}",
+                scenario.id, oracle.after.stderr
+            );
+        }
+    }
 
     ScenarioRun {
         id: scenario.id,
@@ -124,10 +147,8 @@ fn evaluate(scenario: &Scenario) -> ScenarioRun {
         candidate,
         candidate_us,
         oracle_before_compiles: oracle.before.compiles,
-        oracle_after_compiles: oracle.after.compiles,
+        oracle_after: oracle.after,
         oracle_before_us: oracle.before.elapsed_us,
-        oracle_after_us: oracle.after.elapsed_us,
-        oracle_after_diag: oracle.after.diagnostic_excerpt,
     }
 }
 
@@ -159,6 +180,26 @@ fn scenario_internal_only_control(id: &'static str) -> Scenario {
                  c.get()\n\
              }\n",
         ),
+        expected_after_diagnostic: None,
+    }
+}
+
+fn scenario_internal_only_with_persistent_leak() -> Scenario {
+    Scenario {
+        id: "01b-internal-persistent-leak",
+        description: "Internal-only edit shifting lines with pre-existing ext_dep exposure (no new leak)",
+        features: vec![],
+        before: CrateRevision::single_lib(
+            "pub fn token() -> ext_dep::ExternalToken { ext_dep::ExternalToken::new(1) }\n",
+        )
+        .with_ext_dep(),
+        after: CrateRevision::single_lib(
+            "fn private_seed() -> u32 { 2 }\n\
+             pub fn token() -> ext_dep::ExternalToken { ext_dep::ExternalToken::new(private_seed()) }\n",
+        )
+        .with_ext_dep(),
+        consumer: ConsumerSpec::new("pub fn check() { let _ = target_lib::token(); }\n"),
+        expected_after_diagnostic: None,
     }
 }
 
@@ -189,6 +230,10 @@ fn scenario_removed_reexport_same_count() -> Scenario {
                  target_lib::Alpha\n\
              }\n",
         ),
+        expected_after_diagnostic: Some(ExpectedDiagnostic::new(
+            "E0425",
+            "cannot find type `Alpha`",
+        )),
     }
 }
 
@@ -203,6 +248,9 @@ fn scenario_leaked_external_type_breaking() -> Scenario {
         )
         .with_ext_dep(),
         consumer: ConsumerSpec::new("pub fn read() -> u32 { target_lib::token() }\n"),
+        expected_after_diagnostic: Some(
+            ExpectedDiagnostic::new("E0308", "mismatched types").with_extra("ExternalToken"),
+        ),
     }
 }
 
@@ -218,6 +266,7 @@ fn scenario_leaked_external_type_additive() -> Scenario {
         )
         .with_ext_dep(),
         consumer: ConsumerSpec::new("pub fn read() -> u32 { target_lib::stable_api() }\n"),
+        expected_after_diagnostic: None,
     }
 }
 
@@ -239,6 +288,10 @@ fn scenario_generated_macro_export() -> Scenario {
              export_api!(Beta);\n",
         ),
         consumer: ConsumerSpec::new("pub fn make() -> target_lib::Alpha { target_lib::Alpha }\n"),
+        expected_after_diagnostic: Some(ExpectedDiagnostic::new(
+            "E0425",
+            "cannot find type `Alpha`",
+        )),
     }
 }
 
@@ -260,6 +313,10 @@ fn scenario_glob_reexport_ambiguous() -> Scenario {
              pub use inner::*;\n",
         ),
         consumer: ConsumerSpec::new("pub fn make() -> target_lib::Alpha { target_lib::Alpha }\n"),
+        expected_after_diagnostic: Some(ExpectedDiagnostic::new(
+            "E0425",
+            "cannot find type `Alpha`",
+        )),
     }
 }
 
@@ -291,6 +348,7 @@ fn scenario_feature_set_alpha() -> Scenario {
         after,
         consumer: ConsumerSpec::new("pub fn call() -> u32 { target_lib::alpha_api() }\n")
             .with_features(["alpha"]),
+        expected_after_diagnostic: None,
     }
 }
 
@@ -304,6 +362,10 @@ fn scenario_feature_set_beta() -> Scenario {
         after,
         consumer: ConsumerSpec::new("pub fn call() -> u32 { target_lib::beta_api() }\n")
             .with_features(["beta"]),
+        expected_after_diagnostic: Some(ExpectedDiagnostic::new(
+            "E0425",
+            "cannot find function `beta_api`",
+        )),
     }
 }
 
@@ -341,6 +403,7 @@ fn scenario_receiver_copy_direct_call() -> Scenario {
                  w.read() + w.read()\n\
              }\n",
         ),
+        expected_after_diagnostic: None,
     }
 }
 
@@ -369,6 +432,7 @@ fn scenario_receiver_noncopy_direct_call() -> Scenario {
                  b.len() + b.len()\n\
              }\n",
         ),
+        expected_after_diagnostic: Some(ExpectedDiagnostic::new("E0382", "use of moved value")),
     }
 }
 
@@ -386,6 +450,10 @@ fn scenario_receiver_copy_fn_pointer() -> Scenario {
                  let f: fn(&target_lib::Widget) -> u32 = target_lib::Widget::read;\n\
                  f(&w)\n\
              }\n",
+        ),
+        expected_after_diagnostic: Some(
+            ExpectedDiagnostic::new("E0308", "mismatched types")
+                .with_extra("found fn item `fn(Widget)"),
         ),
     }
 }
@@ -414,6 +482,10 @@ fn scenario_semantic_auto_trait_send_loss() -> Scenario {
                  let _ = target_lib::Handle::new();\n\
              }\n",
         ),
+        expected_after_diagnostic: Some(
+            ExpectedDiagnostic::new("E0277", "cannot be sent between threads safely")
+                .with_extra("Send"),
+        ),
     }
 }
 
@@ -425,9 +497,37 @@ fn control_internal_only_edits_leave_manifest_unchanged() {
     assert!(run.candidate.removed.is_empty());
     assert!(run.candidate.added.is_empty());
     assert!(run.candidate.changed.is_empty());
-    assert!(run.candidate.leaked_types.is_empty());
+    assert!(run.candidate.added_leaked_types.is_empty());
+    assert!(run.candidate.removed_leaked_types.is_empty());
+    assert!(run.candidate.persistent_leaked_types.is_empty());
     assert!(run.candidate.coverage_gaps.is_empty());
-    assert!(run.oracle_after_compiles);
+    assert!(run.oracle_after.compiles);
+
+    let persistent = evaluate(&scenario_internal_only_with_persistent_leak());
+    assert_eq!(persistent.control, ControlVerdict::Unchanged);
+    assert_eq!(
+        persistent.candidate.verdict,
+        SurfaceVerdict::Unchanged,
+        "internal-only edit with pre-existing exposure must not report SurfaceVerdict::Changed"
+    );
+    assert!(persistent.candidate.removed.is_empty());
+    assert!(persistent.candidate.added.is_empty());
+    assert!(persistent.candidate.changed.is_empty());
+    assert!(persistent.candidate.added_leaked_types.is_empty());
+    assert!(persistent.candidate.removed_leaked_types.is_empty());
+    assert_eq!(persistent.candidate.persistent_leaked_types.len(), 1);
+    assert_eq!(
+        persistent.candidate.persistent_leaked_types[0].external_crate,
+        "ext_dep"
+    );
+    assert_eq!(
+        persistent.candidate.persistent_leaked_types[0]
+            .location
+            .line,
+        2
+    );
+    assert!(persistent.oracle_after.compiles);
+    assert!(!persistent.candidate_false_positive());
 }
 
 #[test]
@@ -446,7 +546,7 @@ fn negative_removed_reexport_and_leaked_external_type_produce_located_deltas() {
     assert!(reexport.candidate.removed[0].location.line >= 1);
     assert_eq!(reexport.candidate.added.len(), 1);
     assert_eq!(reexport.candidate.added[0].path, "Beta");
-    assert!(!reexport.oracle_after_compiles);
+    assert!(!reexport.oracle_after.compiles);
 
     let leak = evaluate(&scenario_leaked_external_type_breaking());
     assert_eq!(leak.control, ControlVerdict::Unchanged);
@@ -454,19 +554,27 @@ fn negative_removed_reexport_and_leaked_external_type_produce_located_deltas() {
     assert_eq!(leak.candidate.verdict, SurfaceVerdict::Changed);
     assert_eq!(leak.candidate.changed.len(), 1);
     assert_eq!(leak.candidate.changed[0].path, "token");
-    assert_eq!(leak.candidate.leaked_types.len(), 1);
-    assert_eq!(leak.candidate.leaked_types[0].external_crate, "ext_dep");
-    assert_eq!(leak.candidate.leaked_types[0].location.file, "src/lib.rs");
-    assert!(!leak.oracle_after_compiles);
+    assert_eq!(leak.candidate.added_leaked_types.len(), 1);
+    assert!(leak.candidate.persistent_leaked_types.is_empty());
+    assert_eq!(
+        leak.candidate.added_leaked_types[0].external_crate,
+        "ext_dep"
+    );
+    assert_eq!(
+        leak.candidate.added_leaked_types[0].location.file,
+        "src/lib.rs"
+    );
+    assert!(!leak.oracle_after.compiles);
 
     let additive_leak = evaluate(&scenario_leaked_external_type_additive());
     assert_eq!(additive_leak.candidate.verdict, SurfaceVerdict::Changed);
-    assert_eq!(additive_leak.candidate.leaked_types.len(), 1);
+    assert_eq!(additive_leak.candidate.added_leaked_types.len(), 1);
+    assert!(additive_leak.candidate.persistent_leaked_types.is_empty());
     assert_eq!(
-        additive_leak.candidate.leaked_types[0].external_crate,
+        additive_leak.candidate.added_leaked_types[0].external_crate,
         "ext_dep"
     );
-    assert!(additive_leak.oracle_after_compiles);
+    assert!(additive_leak.oracle_after.compiles);
 }
 
 #[test]
@@ -482,7 +590,7 @@ fn regression_generated_and_ambiguous_exports_yield_incomplete_coverage() {
             .iter()
             .any(|gap| gap.kind == CoverageGapKind::GeneratedMacroItem)
     );
-    assert!(!generated.oracle_after_compiles);
+    assert!(!generated.oracle_after.compiles);
 
     let glob = evaluate(&scenario_glob_reexport_ambiguous());
     assert_eq!(glob.control, ControlVerdict::Unchanged);
@@ -494,7 +602,7 @@ fn regression_generated_and_ambiguous_exports_yield_incomplete_coverage() {
             .iter()
             .any(|gap| gap.kind == CoverageGapKind::GlobReexport)
     );
-    assert!(!glob.oracle_after_compiles);
+    assert!(!glob.oracle_after.compiles);
 }
 
 #[test]
@@ -507,13 +615,13 @@ fn regression_two_feature_sets_are_compared_independently() {
     );
     assert!(alpha.control_false_positive());
     assert_eq!(alpha.candidate.verdict, SurfaceVerdict::Unchanged);
-    assert!(alpha.oracle_after_compiles);
+    assert!(alpha.oracle_after.compiles);
 
     let beta = evaluate(&scenario_feature_set_beta());
     assert_eq!(beta.candidate.verdict, SurfaceVerdict::Changed);
     assert_eq!(beta.candidate.removed.len(), 1);
     assert_eq!(beta.candidate.removed[0].path, "beta_api");
-    assert!(!beta.oracle_after_compiles);
+    assert!(!beta.oracle_after.compiles);
 }
 
 #[test]
@@ -523,7 +631,7 @@ fn receiver_borrowed_to_owned_direct_calls_and_fn_pointers_report_fp_and_misses_
     assert_eq!(copy_direct.candidate.verdict, SurfaceVerdict::Changed);
     assert_eq!(copy_direct.candidate.changed.len(), 1);
     assert_eq!(copy_direct.candidate.changed[0].path, "Widget::read");
-    assert!(copy_direct.oracle_after_compiles);
+    assert!(copy_direct.oracle_after.compiles);
     assert!(
         copy_direct.candidate_false_positive(),
         "Copy direct call still compiles despite receiver syntax delta"
@@ -536,7 +644,7 @@ fn receiver_borrowed_to_owned_direct_calls_and_fn_pointers_report_fp_and_misses_
     assert_eq!(noncopy_direct.candidate.verdict, SurfaceVerdict::Changed);
     assert_eq!(noncopy_direct.candidate.changed.len(), 1);
     assert_eq!(noncopy_direct.candidate.changed[0].path, "Buffer::len");
-    assert!(!noncopy_direct.oracle_after_compiles);
+    assert!(!noncopy_direct.oracle_after.compiles);
     assert!(!noncopy_direct.candidate_false_positive());
     assert!(!noncopy_direct.candidate_miss());
 
@@ -546,7 +654,7 @@ fn receiver_borrowed_to_owned_direct_calls_and_fn_pointers_report_fp_and_misses_
     assert_eq!(fn_ptr.candidate.verdict, SurfaceVerdict::Changed);
     assert_eq!(fn_ptr.candidate.changed.len(), 1);
     assert_eq!(fn_ptr.candidate.changed[0].path, "Widget::read");
-    assert!(!fn_ptr.oracle_after_compiles);
+    assert!(!fn_ptr.oracle_after.compiles);
     assert!(!fn_ptr.candidate_false_positive());
     assert!(!fn_ptr.candidate_miss());
 }
@@ -561,7 +669,17 @@ fn matching_manifest_never_infers_semantic_compatibility_and_post_failure_contro
         semantic.candidate.semantic_compatibility,
         SemanticCompatibility::NotInferred
     );
-    assert!(!semantic.oracle_after_compiles);
+    assert!(!semantic.oracle_after.compiles);
+    assert!(semantic.oracle_after.consumer_compile_failed);
+    assert!(
+        semantic
+            .oracle_after
+            .error_codes
+            .iter()
+            .any(|c| c == "E0277"),
+        "must verify exact E0277 Send diagnostic, got {:?}",
+        semantic.oracle_after.error_codes
+    );
     assert!(
         semantic.candidate_miss(),
         "auto-trait Send loss via private field must be reported as an explicit syntactic miss"
@@ -571,15 +689,39 @@ fn matching_manifest_never_infers_semantic_compatibility_and_post_failure_contro
     let repeat = evaluate(&scenario_internal_only_control("10-post-failure-control"));
     assert_eq!(repeat.control, ControlVerdict::Unchanged);
     assert_eq!(repeat.candidate.verdict, SurfaceVerdict::Unchanged);
-    assert!(repeat.oracle_after_compiles);
+    assert!(repeat.oracle_after.compiles);
     assert!(!repeat.candidate_false_positive());
     assert!(!repeat.candidate_miss());
+}
+
+#[test]
+fn generic_cargo_failure_is_not_treated_as_consumer_break() {
+    let generic_cargo_error = OracleOutcome::from_output(
+        false,
+        100,
+        "error: failed to parse manifest at `/tmp/consumer/Cargo.toml`\n".to_owned(),
+    );
+    assert!(!generic_cargo_error.compiles);
+    assert!(!generic_cargo_error.consumer_compile_failed);
+    assert!(generic_cargo_error.error_codes.is_empty());
+    let expected = ExpectedDiagnostic::new("E0277", "cannot be sent between threads safely")
+        .with_extra("Send");
+    assert!(!generic_cargo_error.matches_expected_break(&expected));
+
+    let wrong_code = OracleOutcome::from_output(
+        false,
+        100,
+        "error[E0425]: cannot find value `x`\nerror: could not compile `consumer` (lib) due to 1 previous error\n".to_owned(),
+    );
+    assert!(wrong_code.consumer_compile_failed);
+    assert!(!wrong_code.matches_expected_break(&expected));
 }
 
 #[test]
 fn observed_comparison_summary() {
     let scenarios = vec![
         scenario_internal_only_control("01-internal-only"),
+        scenario_internal_only_with_persistent_leak(),
         scenario_removed_reexport_same_count(),
         scenario_leaked_external_type_breaking(),
         scenario_leaked_external_type_additive(),
@@ -601,7 +743,7 @@ fn observed_comparison_summary() {
     let mut cand_incomplete = 0usize;
 
     println!(
-        "| ID | Description | Control (cnt b->a) | Candidate (rem/add/chg/leak/gap) | Oracle (before -> after) | Ctrl_us | Cand_us | Oracle_b_us | Oracle_a_us |"
+        "| ID | Description | Control (cnt b->a) | Candidate (rem/add/chg/new_leak/pers_leak/gap) | Oracle (before -> after) | Ctrl_us | Cand_us | Oracle_b_us | Oracle_a_us |"
     );
     println!("| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |");
 
@@ -623,7 +765,7 @@ fn observed_comparison_summary() {
             cand_incomplete += 1;
         }
         println!(
-            "| `{}` | {} | `{:?}` ({}->{}) | `{:?}` ({}/{}/{}/{}/{}) | `{}` -> `{}`{} | {} | {} | {} | {} |",
+            "| `{}` | {} | `{:?}` ({}->{}) | `{:?}` ({}/{}/{}/{}/{}/{}) | `{}` -> `{}`{} | {} | {} | {} | {} |",
             run.id,
             run.description,
             run.control,
@@ -633,27 +775,28 @@ fn observed_comparison_summary() {
             run.candidate.removed.len(),
             run.candidate.added.len(),
             run.candidate.changed.len(),
-            run.candidate.leaked_types.len(),
+            run.candidate.added_leaked_types.len(),
+            run.candidate.persistent_leaked_types.len(),
             run.candidate.coverage_gaps.len(),
             if run.oracle_before_compiles {
                 "Compiles"
             } else {
                 "Fails"
             },
-            if run.oracle_after_compiles {
+            if run.oracle_after.compiles {
                 "Compiles"
             } else {
                 "Fails"
             },
-            if run.oracle_after_diag.is_empty() {
+            if run.oracle_after.diagnostic_excerpt.is_empty() {
                 String::new()
             } else {
-                format!(" (`{}`)", run.oracle_after_diag)
+                format!(" (`{}`)", run.oracle_after.diagnostic_excerpt)
             },
             run.control_us,
             run.candidate_us,
             run.oracle_before_us,
-            run.oracle_after_us,
+            run.oracle_after.elapsed_us,
         );
     }
 

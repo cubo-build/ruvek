@@ -71,11 +71,86 @@ impl ConsumerSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedDiagnostic {
+    pub code: &'static str,
+    pub snippet: &'static str,
+    pub extra_snippet: Option<&'static str>,
+}
+
+impl ExpectedDiagnostic {
+    pub const fn new(code: &'static str, snippet: &'static str) -> Self {
+        Self {
+            code,
+            snippet,
+            extra_snippet: None,
+        }
+    }
+
+    pub const fn with_extra(mut self, extra: &'static str) -> Self {
+        self.extra_snippet = Some(extra);
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OracleOutcome {
     pub compiles: bool,
+    pub consumer_compile_failed: bool,
+    pub error_codes: Vec<String>,
     pub elapsed_us: u128,
     pub diagnostic_excerpt: String,
+    pub stderr: String,
+}
+
+impl OracleOutcome {
+    pub fn from_output(success: bool, elapsed_us: u128, stderr: String) -> Self {
+        let error_codes = extract_rustc_error_codes(&stderr);
+        let consumer_compile_failed =
+            !success && !error_codes.is_empty() && stderr.contains("could not compile `consumer`");
+        let diagnostic_excerpt = stderr
+            .lines()
+            .find(|line| line.starts_with("error[E"))
+            .or_else(|| stderr.lines().find(|line| line.starts_with("error")))
+            .unwrap_or("")
+            .to_owned();
+        Self {
+            compiles: success,
+            consumer_compile_failed,
+            error_codes,
+            elapsed_us,
+            diagnostic_excerpt,
+            stderr,
+        }
+    }
+
+    pub fn matches_expected_break(&self, expected: &ExpectedDiagnostic) -> bool {
+        if self.compiles || !self.consumer_compile_failed {
+            return false;
+        }
+        let has_code = self.error_codes.iter().any(|code| code == expected.code);
+        let has_snippet = self.stderr.contains(expected.snippet);
+        let has_extra = expected
+            .extra_snippet
+            .is_none_or(|extra| self.stderr.contains(extra));
+        has_code && has_snippet && has_extra
+    }
+}
+
+fn extract_rustc_error_codes(stderr: &str) -> Vec<String> {
+    let mut codes = Vec::new();
+    for line in stderr.lines() {
+        if let Some(rest) = line.strip_prefix("error[")
+            && let Some((code, _)) = rest.split_once("]:")
+            && code.starts_with('E')
+            && code.len() == 5
+            && code[1..].bytes().all(|b| b.is_ascii_digit())
+            && !codes.iter().any(|existing| existing == code)
+        {
+            codes.push(code.to_owned());
+        }
+    }
+    codes
 }
 
 #[derive(Debug, Clone)]
@@ -222,16 +297,10 @@ fn check_single(
         .map_err(|err| format!("spawn cargo +stable check --offline: {err}"))?;
     let elapsed_us = started.elapsed().as_micros();
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let diagnostic_excerpt = stderr
-        .lines()
-        .find(|line| line.starts_with("error"))
-        .unwrap_or("")
-        .to_owned();
-
-    Ok(OracleOutcome {
-        compiles: output.status.success(),
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok(OracleOutcome::from_output(
+        output.status.success(),
         elapsed_us,
-        diagnostic_excerpt,
-    })
+        stderr,
+    ))
 }

@@ -12,7 +12,9 @@ pub use manifest::{
     StableSurfaceManifest, SurfaceConfig, SurfaceDiff, SurfaceVerdict, compare_count_only,
     compare_manifests, is_test_only,
 };
-pub use oracle::{ConsumerSpec, CrateRevision, OracleOutcome, PairOracleReport, check_pair};
+pub use oracle::{
+    ConsumerSpec, CrateRevision, ExpectedDiagnostic, OracleOutcome, PairOracleReport, check_pair,
+};
 
 #[cfg(test)]
 mod tests {

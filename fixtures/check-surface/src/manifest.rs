@@ -712,10 +712,20 @@ pub struct SurfaceDiff {
     pub removed: Vec<ManifestEntry>,
     pub added: Vec<ManifestEntry>,
     pub changed: Vec<ChangedEntry>,
-    pub leaked_types: Vec<LeakedType>,
+    pub added_leaked_types: Vec<LeakedType>,
+    pub removed_leaked_types: Vec<LeakedType>,
+    pub persistent_leaked_types: Vec<LeakedType>,
     pub coverage_gaps: Vec<CoverageGap>,
     pub verdict: SurfaceVerdict,
     pub semantic_compatibility: SemanticCompatibility,
+}
+
+fn leak_identity(leak: &LeakedType) -> (&str, &str, &str) {
+    (
+        leak.item_path.as_str(),
+        leak.external_crate.as_str(),
+        leak.type_path.as_str(),
+    )
 }
 
 pub fn compare_manifests(
@@ -750,7 +760,27 @@ pub fn compare_manifests(
         }
     }
 
-    let leaked_types = after.leaked_types.clone();
+    let before_leak_keys: BTreeSet<(&str, &str, &str)> =
+        before.leaked_types.iter().map(leak_identity).collect();
+    let after_leak_keys: BTreeSet<(&str, &str, &str)> =
+        after.leaked_types.iter().map(leak_identity).collect();
+
+    let mut added_leaked_types = Vec::new();
+    let mut persistent_leaked_types = Vec::new();
+    for leak in &after.leaked_types {
+        if before_leak_keys.contains(&leak_identity(leak)) {
+            persistent_leaked_types.push(leak.clone());
+        } else {
+            added_leaked_types.push(leak.clone());
+        }
+    }
+
+    let removed_leaked_types: Vec<LeakedType> = before
+        .leaked_types
+        .iter()
+        .filter(|leak| !after_leak_keys.contains(&leak_identity(leak)))
+        .cloned()
+        .collect();
 
     let mut coverage_gaps = before.coverage_gaps.clone();
     coverage_gaps.extend(after.coverage_gaps.iter().cloned());
@@ -762,7 +792,8 @@ pub fn compare_manifests(
     } else if !removed.is_empty()
         || !added.is_empty()
         || !changed.is_empty()
-        || !leaked_types.is_empty()
+        || !added_leaked_types.is_empty()
+        || !removed_leaked_types.is_empty()
     {
         SurfaceVerdict::Changed
     } else {
@@ -773,7 +804,9 @@ pub fn compare_manifests(
         removed,
         added,
         changed,
-        leaked_types,
+        added_leaked_types,
+        removed_leaked_types,
+        persistent_leaked_types,
         coverage_gaps,
         verdict,
         semantic_compatibility: SemanticCompatibility::NotInferred,

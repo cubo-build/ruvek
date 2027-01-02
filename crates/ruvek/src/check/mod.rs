@@ -7,12 +7,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+pub mod comments;
 mod conditional_assertion;
 pub mod profiles;
 mod report;
 mod sources;
+pub mod tools;
 
 use report::Snapshot;
+pub(crate) use report::wire_path;
 pub use report::{
     CheckDiagnostic, CheckErrorKind, CheckOutcome, CheckReport, Coverage, Excerpt, Location,
     PolicySummary, SCHEMA_VERSION,

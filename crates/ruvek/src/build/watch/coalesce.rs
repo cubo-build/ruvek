@@ -62,7 +62,8 @@ impl WatchEventSender {
         }
         let outcome = match event {
             WatchEvent::Shutdown => {
-                guard.shutdown = true;
+                guard.shutdown_requested = true;
+                guard.shutdown_pending = true;
                 SendOutcome::Accepted
             }
             WatchEvent::Overflow => {
@@ -118,7 +119,8 @@ pub(crate) struct ChannelState {
     pub(crate) pending_paths: Vec<PathBuf>,
     pub(crate) overflow: bool,
     pub(crate) dropped_while_overflow: usize,
-    pub(crate) shutdown: bool,
+    pub(crate) shutdown_requested: bool,
+    pub(crate) shutdown_pending: bool,
     pub(crate) closed: bool,
     pub(crate) last_event_at: Option<Instant>,
     pub(crate) active_done: bool,
@@ -160,6 +162,10 @@ impl EventChannel {
         self.notify.notify_all();
     }
 
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.lock_state().shutdown_requested
+    }
+
     pub(crate) fn close(&self) {
         let mut guard = self.lock_state();
         guard.closed = true;
@@ -169,7 +175,7 @@ impl EventChannel {
     pub(crate) fn drain_or_wait(&self, deadline: Option<Instant>) -> DrainedInbox {
         let mut guard = self.lock_state();
         loop {
-            let ready = guard.shutdown
+            let ready = guard.shutdown_pending
                 || guard.overflow
                 || !guard.pending_paths.is_empty()
                 || guard.active_done;
@@ -205,11 +211,12 @@ fn take_inbox(guard: &mut ChannelState) -> DrainedInbox {
         paths: std::mem::take(&mut guard.pending_paths),
         overflow: guard.overflow,
         dropped_while_overflow: guard.dropped_while_overflow,
-        shutdown: guard.shutdown,
+        shutdown: guard.shutdown_pending,
         active_done: guard.active_done,
     };
     guard.overflow = false;
     guard.dropped_while_overflow = 0;
+    guard.shutdown_pending = false;
     guard.active_done = false;
     drained
 }

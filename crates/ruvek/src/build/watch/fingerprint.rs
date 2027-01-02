@@ -174,6 +174,7 @@ impl WorkspaceSnapshot {
             match fs::symlink_metadata(&normalized_full) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     entries.remove(&relative);
+                    entries.retain(|existing, _| !existing.starts_with(&relative));
                 }
                 Ok(meta) if meta.is_dir() => {
                     return Self::scan(&canonical, policy);
@@ -190,6 +191,7 @@ impl WorkspaceSnapshot {
                 }
                 Ok(_) => {
                     entries.remove(&relative);
+                    entries.retain(|existing, _| !existing.starts_with(&relative));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let had_nested = entries

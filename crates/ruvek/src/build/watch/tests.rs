@@ -308,7 +308,45 @@ fn fingerprint_refresh_paths_aligns_parent_dir_and_symlink_ancestor_with_scan() 
             refreshed_symlink.file_count(),
             full_after_symlink.file_count()
         );
+
+        // Replacing a real directory with a symlink must drop all previously tracked children.
+        ws.write("sub/child.rs", "pub fn c() {}\n");
+        let with_sub = WorkspaceSnapshot::scan(&ws.root, &policy).expect("scan with sub");
+        assert!(with_sub.contains(std::path::Path::new("sub/child.rs")));
+        fs::remove_dir_all(ws.root.join("sub")).expect("remove real dir");
+        std::os::unix::fs::symlink(&external.root, ws.root.join("sub"))
+            .expect("replace dir with symlink");
+        let refreshed_replaced = with_sub
+            .refresh_paths(&ws.root, &[PathBuf::from("sub")], &policy)
+            .expect("refresh replaced dir");
+        let full_after_replace = WorkspaceSnapshot::scan(&ws.root, &policy).expect("full scan");
+        assert!(!refreshed_replaced.contains(std::path::Path::new("sub/child.rs")));
+        assert_eq!(
+            refreshed_replaced.fingerprint(),
+            full_after_replace.fingerprint()
+        );
+        assert_eq!(
+            refreshed_replaced.file_count(),
+            full_after_replace.file_count()
+        );
     }
+}
+
+#[test]
+fn event_channel_shutdown_does_not_busy_spin_on_repeated_drain() {
+    let (sender, channel) = WatchEventSender::new(4);
+    assert_eq!(sender.shutdown(), SendOutcome::Accepted);
+    assert!(channel.is_shutdown());
+
+    let first = channel.drain_or_wait(Some(Instant::now() + Duration::from_secs(1)));
+    assert!(first.shutdown);
+
+    // Second drain while waiting for active_done must sleep until deadline instead of spinning.
+    let start = Instant::now();
+    let second = channel.drain_or_wait(Some(start + Duration::from_millis(25)));
+    assert!(!second.shutdown);
+    assert!(start.elapsed() >= Duration::from_millis(20));
+    assert!(channel.is_shutdown());
 }
 
 #[test]

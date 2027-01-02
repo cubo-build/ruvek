@@ -183,8 +183,9 @@ impl<R: WatchRunner> WatchSession<R> {
                 let (new_snapshot, trigger) = match scan_result {
                     Ok(pair) => pair,
                     Err(error) => {
-                        stop_and_reap_active(&mut active);
+                        let reap_check = stop_and_reap_active(&mut active);
                         self.channel.close();
+                        reap_check?;
                         return Err(error);
                     }
                 };
@@ -198,6 +199,14 @@ impl<R: WatchRunner> WatchSession<R> {
                     if let Some(current) = active.as_ref() {
                         current.cancel.cancel();
                     }
+                }
+            }
+
+            if self.channel.is_shutdown() {
+                shutting_down = true;
+                coalescer.clear_pending_for_shutdown();
+                if let Some(current) = active.as_ref() {
+                    current.cancel.cancel();
                 }
             }
 
@@ -254,12 +263,6 @@ impl<R: WatchRunner> WatchSession<R> {
         let observer = Arc::clone(&self.observer);
         let started_at = SystemTime::now();
 
-        self.emit(WatchNotification::GenerationStarted {
-            generation,
-            trigger: pending.trigger,
-            fingerprint: pending.fingerprint,
-        });
-
         let handle = thread::Builder::new()
             .name(format!("ruvek-watch-gen-{generation}"))
             .spawn(move || {
@@ -279,7 +282,17 @@ impl<R: WatchRunner> WatchSession<R> {
             })
             .map_err(WatchError::Io)?;
 
-        Ok(ActiveRun { cancel, handle })
+        let active = ActiveRun {
+            cancel,
+            handle: Some(handle),
+        };
+        self.emit(WatchNotification::GenerationStarted {
+            generation,
+            trigger: pending.trigger,
+            fingerprint: pending.fingerprint,
+        });
+
+        Ok(active)
     }
 
     fn emit(&self, notification: WatchNotification) {
@@ -315,21 +328,42 @@ impl Drop for ActiveDoneGuard {
 
 struct ActiveRun<R: WatchRunner> {
     cancel: CancellationToken,
-    handle: JoinHandle<(R, Result<ExecutedGeneration, WatchError>)>,
+    handle: Option<JoinHandle<(R, Result<ExecutedGeneration, WatchError>)>>,
 }
 
-fn stop_and_reap_active<R: WatchRunner>(active: &mut Option<ActiveRun<R>>) {
-    if let Some(current) = active.take() {
-        current.cancel.cancel();
-        let _ = current.handle.join();
+impl<R: WatchRunner> Drop for ActiveRun<R> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
+fn stop_and_reap_active<R: WatchRunner>(
+    active: &mut Option<ActiveRun<R>>,
+) -> Result<(), WatchError> {
+    if let Some(current) = active.take() {
+        current.cancel.cancel();
+        let (_, outcome) = join_active(current)?;
+        let record = outcome.into_record(true);
+        if !record.is_reaped_cleanly() {
+            return Err(WatchError::IncompleteReap {
+                generation: record.generation(),
+                proof: record.reap_proof(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn join_active<R: WatchRunner>(
-    active: ActiveRun<R>,
+    mut active: ActiveRun<R>,
 ) -> Result<(R, ExecutedGeneration), WatchError> {
-    let (runner, result) = active
-        .handle
+    let handle = active.handle.take().ok_or_else(|| {
+        WatchError::InvalidPolicy("watch generation worker thread already joined".into())
+    })?;
+    let (runner, result) = handle
         .join()
         .map_err(|_| WatchError::InvalidPolicy("watch generation worker thread panicked".into()))?;
     Ok((runner, result?))

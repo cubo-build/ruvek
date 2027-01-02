@@ -49,24 +49,27 @@ impl WorktreeFixture {
         fs::write(main_wt.join("src/lib.rs"), SOURCE).unwrap();
 
         git(&main_wt, &["init", "-q"]);
-        git(
-            &main_wt,
-            &["config", "user.email", "doctor@example.invalid"],
-        );
-        git(&main_wt, &["config", "user.name", "Doctor Fixture"]);
         git(&main_wt, &["add", "Cargo.toml", "src/lib.rs"]);
-        git(&main_wt, &["commit", "-q", "-m", "initial"]);
         git(
             &main_wt,
             &[
-                "worktree",
-                "add",
+                "-c",
+                "user.email=doctor@example.invalid",
+                "-c",
+                "user.name=Doctor Fixture",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
                 "-q",
-                "-b",
-                "linked",
-                linked_wt.to_str().unwrap(),
+                "-m",
+                "initial",
             ],
         );
+        git(
+            &main_wt,
+            &["worktree", "add", "-q", "-b", "linked", "../worktree-b"],
+        );
+        assert!(linked_wt.join(".git").is_file());
 
         let mut base_env: Vec<(OsString, OsString)> = env::vars_os().collect();
         base_env.retain(|(name, _)| {
@@ -104,22 +107,32 @@ impl WorktreeFixture {
     fn assert_redacted(&self, report: &Report) {
         let rendered = report.to_string();
         let root_str = self.root.to_string_lossy();
-        assert!(
-            !rendered.contains(root_str.as_ref()),
-            "report leaked absolute fixture root:\n{rendered}"
-        );
+        let plain_root = root_str.strip_prefix(r"\\?\");
+        let check_absent = |text: &str| {
+            assert!(
+                !text.contains(root_str.as_ref()),
+                "report leaked absolute fixture root:\n{rendered}"
+            );
+            if let Some(plain) = plain_root {
+                assert!(
+                    !text.contains(plain),
+                    "report leaked non-verbatim fixture root:\n{rendered}"
+                );
+            }
+        };
+        check_absent(&rendered);
         for path in report.normalized_paths() {
-            assert!(!path.left().contains(root_str.as_ref()));
-            assert!(!path.right().contains(root_str.as_ref()));
-            assert!(!path.reason().contains(root_str.as_ref()));
+            check_absent(path.left());
+            check_absent(path.right());
+            check_absent(path.reason());
         }
         for mismatch in report.incompatible() {
-            assert!(!mismatch.left().contains(root_str.as_ref()));
-            assert!(!mismatch.right().contains(root_str.as_ref()));
-            assert!(!mismatch.reason().contains(root_str.as_ref()));
+            check_absent(mismatch.left());
+            check_absent(mismatch.right());
+            check_absent(mismatch.reason());
         }
         for unknown in report.unknown() {
-            assert!(!unknown.detail().contains(root_str.as_ref()));
+            check_absent(unknown.detail());
         }
     }
 }

@@ -96,8 +96,11 @@ impl ClippyStableOracle {
             ));
         }
         let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        let clippy_driver = sysroot.join("bin").join("clippy-driver");
-        let rustc = sysroot.join("bin").join("rustc");
+        let exe_suffix = std::env::consts::EXE_SUFFIX;
+        let clippy_driver = sysroot
+            .join("bin")
+            .join(format!("clippy-driver{exe_suffix}"));
+        let rustc = sysroot.join("bin").join(format!("rustc{exe_suffix}"));
         if !clippy_driver.is_file() {
             return Err(format!(
                 "clippy-driver not found at {}",

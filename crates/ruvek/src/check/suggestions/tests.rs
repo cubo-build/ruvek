@@ -156,11 +156,11 @@ fn targeted_diagnostic_for_source(
     source: &str,
     rule: &str,
     file_name: &str,
-    byte_start: usize,
-    byte_end: usize,
+    span: (usize, usize),
     replacement: &str,
     applicability: &str,
 ) -> String {
+    let (byte_start, byte_end) = span;
     let (ls, cs) = line_col(source, byte_start);
     let (le, ce) = line_col(source, byte_end);
     let pkg_id = package_id_for(root, "sample@0.1.0");
@@ -373,8 +373,7 @@ fn refuses_changed_source_before_preview_and_during_validation_toctou() {
         source,
         "unused_mut",
         "src/lib.rs",
-        start,
-        end,
+        (start, end),
         "",
         "MachineApplicable",
     );
@@ -417,8 +416,7 @@ fn refuses_when_validation_is_interrupted_and_cleans_up_staging() {
         source,
         "unused_mut",
         "src/lib.rs",
-        start,
-        end,
+        (start, end),
         "",
         "MachineApplicable",
     );
@@ -495,8 +493,7 @@ fn refuses_when_originating_rule_still_fires_and_unknown_selection() {
         source,
         "unused_mut",
         "src/lib.rs",
-        start,
-        end,
+        (start, end),
         "",
         "MachineApplicable",
     );
@@ -1581,8 +1578,7 @@ fn refuses_staging_directory_inside_workspace_root() {
         source,
         "unused_mut",
         "src/lib.rs",
-        start,
-        end,
+        (start, end),
         "",
         "MachineApplicable",
     );
@@ -1909,8 +1905,7 @@ fn restricts_capture_and_validation_to_readonly_args_and_contained_manifests() {
         source,
         "unused_mut",
         "src/lib.rs",
-        start,
-        end,
+        (start, end),
         "",
         "MachineApplicable",
     );
@@ -2483,7 +2478,10 @@ fn refuses_undetermined_or_changed_target_src_path_and_post_cargo_staging_tamper
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = diff_preview;
+        assert_eq!(
+            sha256::to_hex(&sha256::digest(&seen_staged_bytes.borrow())),
+            diff_preview.proposed_sha256_hex()
+        );
         assert!(matches!(ok_res.unwrap_err(), SuggestionError::Io { .. }));
         assert_eq!(project.read_lib(), source);
     }

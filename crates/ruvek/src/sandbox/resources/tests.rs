@@ -3,16 +3,14 @@
 
 use std::fs;
 use std::io;
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use crate::build::process::{
-    CancellationToken, ContainmentMode, DescendantState, ProcessPolicy, run_supervised,
-};
+use crate::build::process::{CancellationToken, ContainmentMode, DescendantState, ProcessPolicy};
 
 use super::runner::run_in_pool_with;
 use super::*;
@@ -152,6 +150,7 @@ fn allocate_creates_private_dirs_metadata_and_loopback_ports_and_releases_cleanl
     assert!(meta.contains("isolation=non_hermetic_local_resources"));
     assert_eq!(pool.active_count(), 1);
 
+    // Idle lease (no child ever launched) may be released directly.
     let receipt = pool.release(lease.token()).unwrap();
     assert_eq!(receipt.pool_id(), pool.pool_id());
     assert_eq!(receipt.lease_id(), lease.lease_id());
@@ -271,7 +270,6 @@ fn taken_listener_preserves_slot_indices_blocks_handoff_and_avoids_false_release
     assert!(pool.is_port_held(lease.token(), 1).unwrap());
     assert!(pool.handoff_port(lease.token(), 0).unwrap().is_none());
 
-    // Inspect preserves slot indices 0 and 1 while marking slot 0 as HandedOff.
     let inspected = pool.inspect(lease.token()).unwrap();
     assert_eq!(inspected.ports(), &[port0, port1]);
     assert_eq!(
@@ -282,20 +280,17 @@ fn taken_listener_preserves_slot_indices_blocks_handoff_and_avoids_false_release
         ]
     );
 
-    // Attempting to hand off the lease to a new generation fails closed while a listener is detached.
     assert!(matches!(
         pool.handoff(lease.token(), OwnerId::new("next-gen").unwrap()),
         Err(ResourceError::PortAlreadyHandedOff { port, .. }) if port == port0
     ));
 
-    // The extracted listener remains usable over loopback.
     let listener = handoff.into_listener();
     let addr = listener.local_addr().unwrap();
     let _client = TcpStream::connect(addr).unwrap();
     let (_accepted, peer) = listener.accept().unwrap();
     assert!(peer.ip().is_loopback());
 
-    // Releasing the lease only reports port1 in `released_ports` and records port0 in `handed_off_ports`.
     let receipt = pool.release(lease.token()).unwrap();
     assert_eq!(receipt.released_ports(), &[port1]);
     assert_eq!(receipt.handed_off_ports(), &[port0]);
@@ -318,54 +313,168 @@ fn port_limit_exceeded_fails_closed_without_creating_dirs() {
 }
 
 #[test]
-fn release_after_supervised_blocks_when_termination_proof_is_incomplete() {
-    let temp = SyntheticRoot::new("incomplete-proof");
+fn direct_token_release_and_childless_cancel_are_blocked_when_awaiting_proof() {
+    let temp = SyntheticRoot::new("awaiting-proof-gate");
     let pool = ResourcePool::open(&temp.0).unwrap();
-    let owner = OwnerId::new("uncontained").unwrap();
-    let lease = pool.allocate(AllocationRequest::new(owner)).unwrap();
+    let lease_1 = pool
+        .allocate(AllocationRequest::new(OwnerId::new("uncontained-1").unwrap()).with_ports(1))
+        .unwrap();
+    let lease_2 = pool
+        .allocate(AllocationRequest::new(OwnerId::new("clean-2").unwrap()))
+        .unwrap();
 
     let exe = std::env::current_exe().unwrap();
-    let mut cmd = Command::new(exe);
-    cmd.arg("--list");
-    let policy = ProcessPolicy::new().with_containment(ContainmentMode::Uncontained);
-    let outcome = run_supervised(cmd, &policy, &CancellationToken::new()).unwrap();
+    let mut cmd_1 = Command::new(&exe);
+    cmd_1.arg("--list");
+    let (_, incomplete_proof) = pool
+        .supervise_lease(
+            lease_1.token(),
+            cmd_1,
+            &ProcessPolicy::new().with_containment(ContainmentMode::Uncontained),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(!incomplete_proof.is_complete());
 
-    let err = pool
-        .release_after_supervised(lease.token(), &outcome)
-        .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::ReleaseBlocked);
-    assert!(lease.run_dir().is_dir());
+    // Incomplete proof, direct token release, generation handoff, and childless pre-cancelled
+    // re-supervision must all fail closed on lease_1.
+    assert_eq!(
+        pool.release_with_proof(&incomplete_proof)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReleaseBlocked
+    );
+    assert_eq!(
+        pool.release(lease_1.token()).unwrap_err().kind(),
+        ErrorKind::ReleaseBlocked
+    );
+    assert_eq!(
+        pool.handoff(lease_1.token(), OwnerId::new("next").unwrap())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReleaseBlocked
+    );
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let mut dummy_cmd = Command::new(&exe);
+    dummy_cmd.arg("--list");
+    assert_eq!(
+        pool.supervise_lease(
+            lease_1.token(),
+            dummy_cmd,
+            &ProcessPolicy::new(),
+            &pre_cancelled,
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::ReleaseBlocked
+    );
+
+    // A complete proof from lease_2 only releases lease_2 and leaves lease_1 untouched.
+    let mut cmd_2 = Command::new(&exe);
+    cmd_2.arg("--list");
+    let (_, proof_2) = pool
+        .supervise_lease(
+            lease_2.token(),
+            cmd_2,
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(proof_2.is_complete());
+    pool.release_with_proof(&proof_2).unwrap();
+
     assert_eq!(pool.active_count(), 1);
-
-    pool.release(lease.token()).unwrap();
-    assert!(!lease.run_dir().exists());
+    assert!(lease_1.run_dir().is_dir());
 }
 
 #[test]
-fn separates_pre_spawn_and_post_spawn_failures_and_supports_local_recovery() {
+fn execute_run_retains_pool_sockets_and_lock_in_cleanup_incomplete() {
+    let temp = SyntheticRoot::new("retain-incomplete");
+    let exe = std::env::current_exe().unwrap();
+
+    let cfg = RunConfig::new(&temp.0, "retained-owner", &exe)
+        .with_ports(1)
+        .with_args(["--list"])
+        .with_policy(ProcessPolicy::new().with_containment(ContainmentMode::Uncontained));
+
+    let report = execute_run(&cfg, &CancellationToken::new());
+    assert_eq!(report.status(), RunStatus::CleanupIncomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(!report.released());
+    let recovery = report.recovery().expect("recovery handle retained");
+    assert!(recovery.holds_pool());
+    assert!(recovery.run_dir().is_dir());
+
+    // Bound loopback socket must still be held open by the retained pool while `report` lives.
+    let port = report.ports()[0];
+    let rebind = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    assert!(
+        rebind.is_err(),
+        "port {port} must remain bound while CleanupIncomplete report retains the pool"
+    );
+}
+
+#[test]
+fn distinguishes_missing_path_and_non_executable_pre_spawn_from_post_spawn() {
     let temp = SyntheticRoot::new("pre-vs-post-spawn");
     let pool = ResourcePool::open(&temp.0).unwrap();
 
-    // 1. Pre-spawn failure (non-existent explicit binary path) -> AllocationFailed, 0 active leases.
-    let missing_bin = temp.0.join("no-such-binary");
-    let pre_report = run_in_pool(
+    // 1. Bare program missing from PATH -> pre-spawn AllocationFailed, 0 active leases.
+    let missing_in_path = run_in_pool(
         &pool,
-        AllocationRequest::new(OwnerId::new("pre-spawn").unwrap()).with_ports(1),
-        Command::new(&missing_bin),
+        AllocationRequest::new(OwnerId::new("missing-path").unwrap()).with_ports(1),
+        Command::new("ruvek-nonexistent-program-xyz-99999"),
         &ProcessPolicy::new(),
         &CancellationToken::new(),
     );
-    assert_eq!(pre_report.status(), RunStatus::AllocationFailed);
-    assert_eq!(pre_report.exit_code(), 2);
-    assert_eq!(pre_report.error_kind(), Some(ErrorKind::SpawnFailed));
-    assert!(pre_report.recovery().is_none());
+    assert_eq!(missing_in_path.status(), RunStatus::AllocationFailed);
+    assert_eq!(missing_in_path.exit_code(), 2);
+    assert_eq!(missing_in_path.error_kind(), Some(ErrorKind::SpawnFailed));
+    assert!(missing_in_path.recovery().is_none());
     assert_eq!(pool.active_count(), 0);
 
-    // 2. Post-spawn failure -> CleanupIncomplete, lease + sockets retained, recovery handle usable locally.
+    // 2. Non-existent explicit path -> pre-spawn AllocationFailed, 0 active leases.
+    let missing_explicit = run_in_pool(
+        &pool,
+        AllocationRequest::new(OwnerId::new("missing-explicit").unwrap()).with_ports(1),
+        Command::new(temp.0.join("no-such-binary")),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    );
+    assert_eq!(missing_explicit.status(), RunStatus::AllocationFailed);
+    assert_eq!(missing_explicit.error_kind(), Some(ErrorKind::SpawnFailed));
+    assert_eq!(pool.active_count(), 0);
+
+    // 3. Non-executable file on Unix -> pre-spawn AllocationFailed, 0 active leases.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let non_exec = temp.0.join("not-executable");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let perm_report = run_in_pool(
+            &pool,
+            AllocationRequest::new(OwnerId::new("no-exec-perm").unwrap()).with_ports(1),
+            Command::new(&non_exec),
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+        );
+        assert_eq!(perm_report.status(), RunStatus::AllocationFailed);
+        assert_eq!(perm_report.error_kind(), Some(ErrorKind::SpawnFailed));
+        assert_eq!(pool.active_count(), 0);
+    }
+
+    // 4. Post-spawn error (after valid executable resolved) -> CleanupIncomplete, lease + socket retained.
+    let exe = std::env::current_exe().unwrap();
     let post_report = run_in_pool_with(
         &pool,
+        None,
         AllocationRequest::new(OwnerId::new("post-spawn").unwrap()).with_ports(1),
-        Command::new("unused-command"),
+        Command::new(&exe),
         &ProcessPolicy::new(),
         &CancellationToken::new(),
         |_cmd, _policy, _cancel| Err(io::Error::other("simulated post-spawn wait failure")),
@@ -379,50 +488,20 @@ fn separates_pre_spawn_and_post_spawn_failures_and_supports_local_recovery() {
     );
     assert!(!post_report.released());
     assert_eq!(pool.active_count(), 1);
-    let recovery = post_report.recovery().expect("recovery handle present");
-    assert!(recovery.run_dir().is_dir());
+    assert!(post_report.scratch_dir().unwrap().is_dir());
 
-    // Local recovery blocks on incomplete proof and succeeds on complete post-allocation proof.
-    let exe = std::env::current_exe().unwrap();
-    let mut uncontained_cmd = Command::new(&exe);
-    uncontained_cmd.arg("--list");
-    let incomplete = run_supervised(
-        uncontained_cmd,
-        &ProcessPolicy::new().with_containment(ContainmentMode::Uncontained),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert!(matches!(
-        pool.recover_lease(recovery, &incomplete),
-        Err(ResourceError::ReleaseBlockedByDescendants { .. })
-    ));
-    assert_eq!(pool.active_count(), 1);
-
-    let mut complete_cmd = Command::new(&exe);
-    complete_cmd.arg("--list");
-    let complete = run_supervised(
-        complete_cmd,
-        &ProcessPolicy::new(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let receipt = pool.recover_lease(recovery, &complete).unwrap();
-    assert_eq!(receipt.lease_id(), recovery.lease_id());
-    assert_eq!(receipt.released_ports(), post_report.ports());
-    assert!(!recovery.run_dir().exists());
-    assert_eq!(pool.active_count(), 0);
+    let port = post_report.ports()[0];
+    let rebind = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    assert!(
+        rebind.is_err(),
+        "port {port} must remain bound after post-spawn error without termination proof"
+    );
 }
 
 #[test]
-fn shared_root_recovery_enforces_inter_pool_lock_and_binds_lease_identity() {
+fn shared_root_orphan_recovery_requires_bound_proof_with_pid_and_unlocked_lease() {
     let temp = SyntheticRoot::new("shared-recovery");
     let exe = std::env::current_exe().unwrap();
-
-    // Capture an unrelated outcome BEFORE pool_a allocates.
-    let mut early_cmd = Command::new(&exe);
-    early_cmd.arg("--list");
-    let predating_outcome =
-        run_supervised(early_cmd, &ProcessPolicy::new(), &CancellationToken::new()).unwrap();
 
     let pool_a = ResourcePool::open(&temp.0).unwrap();
     let pool_b = ResourcePool::open(&temp.0).unwrap();
@@ -430,45 +509,59 @@ fn shared_root_recovery_enforces_inter_pool_lock_and_binds_lease_identity() {
     let lease_a = pool_a
         .allocate(AllocationRequest::new(OwnerId::new("owner-a").unwrap()).with_ports(1))
         .unwrap();
-    let stale_recovery = lease_a.recovery_handle();
-    let lease_a_gen2 = pool_a
-        .handoff(lease_a.token(), OwnerId::new("owner-a-gen2").unwrap())
+
+    // Supervise a real child bound to lease_a so we obtain a genuine ExecutionProof with a PID.
+    let mut cmd_a = Command::new(&exe);
+    cmd_a.arg("--list");
+    let (_, proof_a) = pool_a
+        .supervise_lease(
+            lease_a.token(),
+            cmd_a,
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+        )
         .unwrap();
-    let current_recovery = lease_a_gen2.recovery_handle();
+    assert!(proof_a.is_complete());
+    assert!(proof_a.pid().is_some());
 
-    let mut later_cmd = Command::new(&exe);
-    later_cmd.arg("--list");
-    let complete_outcome =
-        run_supervised(later_cmd, &ProcessPolicy::new(), &CancellationToken::new()).unwrap();
+    // Also mint a childless pre-cancelled proof on a separate lease to verify it is rejected for orphan recovery.
+    let lease_cancel = pool_a
+        .allocate(AllocationRequest::new(OwnerId::new("pre-cancel").unwrap()))
+        .unwrap();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let mut cmd_c = Command::new(&exe);
+    cmd_c.arg("--list");
+    let (_, childless_proof) = pool_a
+        .supervise_lease(
+            lease_cancel.token(),
+            cmd_c,
+            &ProcessPolicy::new(),
+            &cancelled,
+        )
+        .unwrap();
+    assert!(childless_proof.pid().is_none());
 
-    // While pool_a is still alive and holds `lease.lock`, pool_b CANNOT delete pool_a's active dir.
+    // While pool_a is still alive and holds `lease.lock`, pool_b CANNOT remove lease_a's directory.
     assert!(matches!(
-        pool_b.recover_orphaned_run(&current_recovery, &complete_outcome),
+        pool_b.recover_orphaned_run(&proof_a),
         Err(ResourceError::ReleaseBlockedByDescendants { .. })
     ));
-    assert!(current_recovery.run_dir().is_dir());
+    assert!(lease_a.run_dir().is_dir());
 
-    // Drop pool_a without releasing (simulating crash leaving an orphan run directory).
+    // Drop pool_a without releasing (simulating crash leaving orphan run directories on disk).
+    let orphan_dir = lease_a.run_dir().to_path_buf();
     drop(pool_a);
-    assert!(current_recovery.run_dir().is_dir());
+    assert!(orphan_dir.is_dir());
 
-    // 1. Predating outcome fails closed.
+    // Childless pre-cancelled proof is still refused for orphan recovery.
     assert!(matches!(
-        pool_b.recover_orphaned_run(&current_recovery, &predating_outcome),
+        pool_b.recover_orphaned_run(&childless_proof),
         Err(ResourceError::ReleaseBlockedByDescendants { .. })
     ));
 
-    // 2. Stale owner/generation handle fails closed against lease.meta.
-    assert!(matches!(
-        pool_b.recover_orphaned_run(&stale_recovery, &complete_outcome),
-        Err(ResourceError::StaleOwner { .. })
-    ));
-    assert!(current_recovery.run_dir().is_dir());
-
-    // 3. Matching handle + post-allocation complete proof recovers the orphan directory cleanly.
-    let recovered = pool_b
-        .recover_orphaned_run(&current_recovery, &complete_outcome)
-        .unwrap();
-    assert_eq!(recovered, current_recovery.run_dir());
-    assert!(!current_recovery.run_dir().exists());
+    // Bound execution proof with real PID recovers the unlocked orphan directory cleanly.
+    let recovered = pool_b.recover_orphaned_run(&proof_a).unwrap();
+    assert_eq!(recovered, orphan_dir);
+    assert!(!orphan_dir.exists());
 }

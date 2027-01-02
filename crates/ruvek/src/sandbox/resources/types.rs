@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Owned value types, identifiers, and errors for sandbox resource leases.
+//! Owned value types, identifiers, proofs, and errors for sandbox resource leases.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+
+use crate::build::process::{DescendantState, TerminationProof, TerminationReason};
+
+use super::pool::ResourcePool;
 
 /// Maximum length accepted for an [`OwnerId`].
 pub const MAX_OWNER_LEN: usize = 64;
@@ -150,7 +154,7 @@ impl fmt::Display for LeaseId {
 /// Capability token binding a pool ID and lease ID to a specific owner and generation.
 ///
 /// Only the holder of the current generation's token from the originating pool can
-/// inspect, hand off, or release the lease.
+/// inspect, hand off, or release an idle lease.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LeaseToken {
     pool_id: PoolId,
@@ -227,28 +231,139 @@ impl PortLeaseState {
     }
 }
 
-/// Recovery handle binding an unreleased run to its exact pool, lease, owner,
-/// generation, directory, and allocation timestamp.
+/// Unforgeable supervised termination proof bound to a specific lease execution.
+///
+/// Can only be minted by [`super::ResourcePool::supervise_lease`] (or [`super::run_in_pool`])
+/// for the exact `(pool_id, lease_id, owner, generation, run_dir)` that ran the supervised
+/// child, preventing unrelated commands or childless pre-cancelled outcomes from releasing
+/// an active lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LeaseRecovery {
+pub struct ExecutionProof {
     token: LeaseToken,
     run_dir: PathBuf,
-    allocated_at: SystemTime,
+    pid: Option<u32>,
+    reason: TerminationReason,
+    descendant_state: DescendantState,
+    proof: TerminationProof,
 }
 
-impl LeaseRecovery {
-    pub(crate) fn new(token: LeaseToken, run_dir: PathBuf, allocated_at: SystemTime) -> Self {
+impl ExecutionProof {
+    pub(crate) fn new(
+        token: LeaseToken,
+        run_dir: PathBuf,
+        pid: Option<u32>,
+        reason: TerminationReason,
+        descendant_state: DescendantState,
+        proof: TerminationProof,
+    ) -> Self {
         Self {
             token,
             run_dir,
-            allocated_at,
+            pid,
+            reason,
+            descendant_state,
+            proof,
         }
     }
 
-    /// Capability token for the unreleased lease.
+    /// Capability token of the lease this proof belongs to.
     #[must_use]
     pub fn token(&self) -> &LeaseToken {
         &self.token
+    }
+
+    /// Originating pool identifier.
+    #[must_use]
+    pub const fn pool_id(&self) -> PoolId {
+        self.token.pool_id()
+    }
+
+    /// Lease identifier.
+    #[must_use]
+    pub const fn lease_id(&self) -> LeaseId {
+        self.token.lease_id()
+    }
+
+    /// Owner recorded when the supervised run executed.
+    #[must_use]
+    pub fn owner(&self) -> &OwnerId {
+        self.token.owner()
+    }
+
+    /// Generation recorded when the supervised run executed.
+    #[must_use]
+    pub const fn generation(&self) -> Generation {
+        self.token.generation()
+    }
+
+    /// Private run directory bound to this execution.
+    #[must_use]
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    /// Direct child PID observed by the supervisor, or `None` if pre-cancelled before spawn.
+    #[must_use]
+    pub const fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Primary termination reason observed for this execution.
+    #[must_use]
+    pub const fn reason(&self) -> TerminationReason {
+        self.reason
+    }
+
+    /// Descendant state observed for this execution.
+    #[must_use]
+    pub const fn descendant_state(&self) -> DescendantState {
+        self.descendant_state
+    }
+
+    /// Termination proof observed for this execution.
+    #[must_use]
+    pub const fn termination_proof(&self) -> TerminationProof {
+        self.proof
+    }
+
+    /// Returns `true` only when descendants were accounted for and termination proof is complete.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self.descendant_state, DescendantState::AccountedFor)
+            && matches!(self.proof, TerminationProof::Complete)
+    }
+}
+
+/// Recovery handle retained when a supervised run ends in `CleanupIncomplete`.
+///
+/// When created by [`super::execute_run`], keeps the owning [`ResourcePool`] alive so
+/// bound loopback sockets and the OS `lease.lock` remain held until proven collection.
+#[derive(Clone, Debug)]
+pub struct LeaseRecovery {
+    token: LeaseToken,
+    run_dir: PathBuf,
+    retained_pool: Option<Arc<ResourcePool>>,
+}
+
+impl PartialEq for LeaseRecovery {
+    fn eq(&self, other: &Self) -> bool {
+        self.token == other.token && self.run_dir == other.run_dir
+    }
+}
+
+impl Eq for LeaseRecovery {}
+
+impl LeaseRecovery {
+    pub(crate) fn new(
+        token: LeaseToken,
+        run_dir: PathBuf,
+        retained_pool: Option<Arc<ResourcePool>>,
+    ) -> Self {
+        Self {
+            token,
+            run_dir,
+            retained_pool,
+        }
     }
 
     /// Originating pool identifier.
@@ -275,16 +390,16 @@ impl LeaseRecovery {
         self.token.generation()
     }
 
-    /// Private run directory path to recover once termination is proved.
+    /// Private run directory path retained pending proven collection.
     #[must_use]
     pub fn run_dir(&self) -> &Path {
         &self.run_dir
     }
 
-    /// Wall-clock timestamp recorded when this lease was allocated.
+    /// Returns `true` if this handle is actively holding the owning pool (sockets + lockfile).
     #[must_use]
-    pub const fn allocated_at(&self) -> SystemTime {
-        self.allocated_at
+    pub const fn holds_pool(&self) -> bool {
+        self.retained_pool.is_some()
     }
 }
 
@@ -417,7 +532,7 @@ pub enum ResourceError {
     PortAlreadyHandedOff { lease_id: LeaseId, port: u16 },
     /// Creating private scratch/target directories or metadata failed.
     AllocationFailed { path: PathBuf, reason: String },
-    /// A token minted by a different [`super::ResourcePool`] was presented.
+    /// A token or proof minted by a different [`super::ResourcePool`] was presented.
     ForeignPool {
         lease_id: LeaseId,
         expected_pool: PoolId,
@@ -435,7 +550,7 @@ pub enum ResourceError {
     UnknownLease { lease_id: LeaseId },
     /// Generation counter reached `u64::MAX`.
     GenerationOverflow { lease_id: LeaseId },
-    /// Release or recovery was refused because descendants or another pool still own the lease.
+    /// Release or recovery was refused because descendants were not proved stopped or another pool owns the lease.
     ReleaseBlockedByDescendants { lease_id: LeaseId, reason: String },
     /// Removing disposable directories failed during release.
     CleanupFailed { path: PathBuf, reason: String },

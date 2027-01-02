@@ -3,21 +3,24 @@
 
 //! Supervised execution inside an allocated resource lease and deterministic JSON reporting.
 
-use std::ffi::OsString;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use crate::build::process::{
-    CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, TerminationProof,
-    TerminationReason, run_supervised,
+    CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, TerminationReason,
+    run_supervised,
 };
 
 use super::pool::{LeaseSnapshot, ResourcePool};
 use super::types::{
-    AllocationRequest, ErrorKind, Generation, IsolationNotice, LeaseId, LeaseRecovery, OwnerId,
-    ResourceError,
+    AllocationRequest, ErrorKind, ExecutionProof, Generation, IsolationNotice, LeaseId,
+    LeaseRecovery, OwnerId, ResourceError,
 };
 
 /// Environment variable set to the lease's private disposable scratch directory.
@@ -51,7 +54,7 @@ pub enum RunStatus {
     CommandFailed,
     /// Run was cancelled or stopped by a supervision limit, descendants accounted for, resources released.
     Interrupted,
-    /// Resource allocation, validation, or pre-spawn check failed before any child started.
+    /// Resource allocation, validation, or pre-spawn executable check failed before any child started.
     AllocationFailed,
     /// Command ended or failed after spawn without complete descendant cleanup proof.
     CleanupIncomplete,
@@ -298,6 +301,9 @@ impl RunReport {
     }
 
     /// Recovery handle when a lease was retained due to incomplete cleanup or post-spawn error.
+    ///
+    /// For [`execute_run`], this handle keeps the owning [`ResourcePool`] alive so bound
+    /// loopback sockets and `lease.lock` remain held until proven collection.
     #[must_use]
     pub fn recovery(&self) -> Option<&LeaseRecovery> {
         self.recovery.as_ref()
@@ -441,8 +447,8 @@ pub fn apply_lease_env(command: &mut Command, lease: &LeaseSnapshot) {
 
 /// Executes a command inside an existing pool under an active lease, restricting
 /// listener FD inheritance strictly to this child via `pre_exec` on Unix, separating
-/// pre-spawn from post-spawn failures, and releasing the lease only after supervised
-/// descendants stop cleanly.
+/// proven pre-spawn executable errors from post-spawn failures, and releasing the lease
+/// only after supervised descendants stop cleanly.
 pub fn run_in_pool(
     pool: &ResourcePool,
     request: AllocationRequest,
@@ -450,13 +456,14 @@ pub fn run_in_pool(
     policy: &ProcessPolicy,
     cancel: &CancellationToken,
 ) -> RunReport {
-    run_in_pool_with(pool, request, command, policy, cancel, run_supervised)
+    run_in_pool_with(pool, None, request, command, policy, cancel, run_supervised)
 }
 
 pub(crate) fn run_in_pool_with<F>(
     pool: &ResourcePool,
+    retained_pool: Option<Arc<ResourcePool>>,
     request: AllocationRequest,
-    mut command: Command,
+    command: Command,
     policy: &ProcessPolicy,
     cancel: &CancellationToken,
     runner: F,
@@ -466,16 +473,10 @@ where
 {
     let owner_str = request.owner().as_str().to_owned();
 
-    // Pre-spawn validation: if the caller supplied an explicit path that does not exist,
-    // fail cleanly before allocating resources or spawning any process.
-    let program_path = Path::new(command.get_program());
-    if program_path.components().count() > 1 && !program_path.exists() {
-        return RunReport::from_resource_error(
-            owner_str,
-            ResourceError::SpawnFailed {
-                reason: format!("program `{}` does not exist", program_path.display()),
-            },
-        );
+    // Pre-spawn check: verify the program exists (explicit path or PATH lookup) and has
+    // execute permission before allocating resources or spawning any child.
+    if let Err(error) = verify_program_pre_spawn(command.get_program()) {
+        return RunReport::from_resource_error(owner_str, error);
     }
 
     let lease = match pool.allocate(request) {
@@ -483,52 +484,43 @@ where
         Err(error) => return RunReport::from_resource_error(owner_str, error),
     };
 
-    apply_lease_env(&mut command, &lease);
+    let (outcome, proof) =
+        match pool.supervise_lease_with(lease.token(), command, policy, cancel, runner) {
+            Ok(pair) => pair,
+            Err(error) => {
+                // Post-spawn or unproved failure: retain the lease, bound sockets, and
+                // `lease.lock` in `pool` (and keep `retained_pool` alive in `LeaseRecovery`).
+                return RunReport {
+                    status: RunStatus::CleanupIncomplete,
+                    owner: owner_str,
+                    lease_id: Some(lease.lease_id()),
+                    generation: Some(lease.generation()),
+                    isolation: lease.isolation(),
+                    scratch_dir: Some(lease.scratch_dir().to_path_buf()),
+                    target_dir: Some(lease.target_dir().to_path_buf()),
+                    ports: lease.ports().to_vec(),
+                    child_exit_code: None,
+                    descendant_state: Some(DescendantState::Unknown),
+                    termination_reason: None,
+                    released: false,
+                    recovery: Some(LeaseRecovery::new(
+                        lease.token().clone(),
+                        lease.run_dir().to_path_buf(),
+                        retained_pool,
+                    )),
+                    error_kind: Some(error.kind()),
+                    error_message: Some(error.to_string()),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                };
+            }
+        };
 
-    #[cfg(unix)]
-    if let Err(error) = configure_child_only_port_inheritance(pool, &lease, &mut command) {
-        // Pre-spawn failure: no child was started, so releasing the fresh lease is safe.
-        let _ = pool.release(lease.token());
-        return RunReport::from_resource_error(owner_str, error);
-    }
-
-    let outcome = match runner(command, policy, cancel) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // `run_supervised` can return `Err` after `fork`/`spawn` (e.g. stream-drainer
-            // or wait failure) without a `ProcessOutcome` proving descendant collection.
-            // Fail closed: retain the lease, sockets, and lockfile in `pool` and attach
-            // a `LeaseRecovery` handle so the caller can recover only after proven exit.
-            let spawn_err = ResourceError::SpawnFailed {
-                reason: error.to_string(),
-            };
-            return RunReport {
-                status: RunStatus::CleanupIncomplete,
-                owner: owner_str,
-                lease_id: Some(lease.lease_id()),
-                generation: Some(lease.generation()),
-                isolation: lease.isolation(),
-                scratch_dir: Some(lease.scratch_dir().to_path_buf()),
-                target_dir: Some(lease.target_dir().to_path_buf()),
-                ports: lease.ports().to_vec(),
-                child_exit_code: None,
-                descendant_state: Some(DescendantState::Unknown),
-                termination_reason: None,
-                released: false,
-                recovery: Some(lease.recovery_handle()),
-                error_kind: Some(spawn_err.kind()),
-                error_message: Some(spawn_err.to_string()),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            };
-        }
-    };
-
-    finalize_run(pool, &lease, outcome)
+    finalize_run(pool, retained_pool, &lease, outcome, proof)
 }
 
 #[cfg(unix)]
-fn configure_child_only_port_inheritance(
+pub(crate) fn configure_child_only_port_inheritance(
     pool: &ResourcePool,
     lease: &LeaseSnapshot,
     command: &mut Command,
@@ -566,6 +558,9 @@ fn configure_child_only_port_inheritance(
 
 /// Opens a [`ResourcePool`] at `config.root()`, allocates a private lease, runs the
 /// configured command under process supervision, and releases resources after descendants stop.
+///
+/// If the run ends in [`RunStatus::CleanupIncomplete`], the returned [`RunReport::recovery`]
+/// retains the owning [`ResourcePool`] so bound loopback sockets and `lease.lock` remain held.
 #[must_use]
 pub fn execute_run(config: &RunConfig, cancel: &CancellationToken) -> RunReport {
     let owner_str = config.owner().to_owned();
@@ -574,26 +569,37 @@ pub fn execute_run(config: &RunConfig, cancel: &CancellationToken) -> RunReport 
         Err(error) => return RunReport::from_resource_error(owner_str, error),
     };
     let pool = match ResourcePool::open(config.root()) {
-        Ok(pool) => pool,
+        Ok(pool) => Arc::new(pool),
         Err(error) => return RunReport::from_resource_error(owner_str, error),
     };
     let mut command = Command::new(config.program());
     command.args(config.args());
     let request = AllocationRequest::new(owner).with_ports(config.port_count());
-    run_in_pool(&pool, request, command, config.policy(), cancel)
+    run_in_pool_with(
+        &pool,
+        Some(Arc::clone(&pool)),
+        request,
+        command,
+        config.policy(),
+        cancel,
+        run_supervised,
+    )
 }
 
-fn finalize_run(pool: &ResourcePool, lease: &LeaseSnapshot, outcome: ProcessOutcome) -> RunReport {
-    let release_result = pool.release_after_supervised(lease.token(), &outcome);
+fn finalize_run(
+    pool: &ResourcePool,
+    retained_pool: Option<Arc<ResourcePool>>,
+    lease: &LeaseSnapshot,
+    outcome: ProcessOutcome,
+    proof: ExecutionProof,
+) -> RunReport {
+    let release_result = pool.release_with_proof(&proof);
     let (released, release_err) = match release_result {
         Ok(_) => (true, None),
         Err(error) => (false, Some(error)),
     };
 
-    let status = if release_err.is_some()
-        || outcome.descendant_state() != DescendantState::AccountedFor
-        || outcome.proof() != TerminationProof::Complete
-    {
+    let status = if release_err.is_some() || !proof.is_complete() {
         RunStatus::CleanupIncomplete
     } else if outcome.reason() != TerminationReason::Exited {
         RunStatus::Interrupted
@@ -607,7 +613,13 @@ fn finalize_run(pool: &ResourcePool, lease: &LeaseSnapshot, outcome: ProcessOutc
         Some(err) => (Some(err.kind()), Some(err.to_string())),
         None => (None, None),
     };
-    let recovery = (!released).then(|| lease.recovery_handle());
+    let recovery = (!released).then(|| {
+        LeaseRecovery::new(
+            lease.token().clone(),
+            lease.run_dir().to_path_buf(),
+            retained_pool,
+        )
+    });
 
     RunReport {
         status,
@@ -628,6 +640,88 @@ fn finalize_run(pool: &ResourcePool, lease: &LeaseSnapshot, outcome: ProcessOutc
         stdout: outcome.stdout().bytes().to_vec(),
         stderr: outcome.stderr().bytes().to_vec(),
     }
+}
+
+/// Validates before allocation/spawn that `program` resolves to an existing executable
+/// (via explicit path or `PATH`), distinguishing proven absence of spawn from post-spawn
+/// supervision errors.
+fn verify_program_pre_spawn(program: &OsStr) -> Result<(), ResourceError> {
+    if program.is_empty() {
+        return Err(ResourceError::SpawnFailed {
+            reason: "program name is empty".to_owned(),
+        });
+    }
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return check_executable_file(path);
+    }
+
+    let Some(path_var) = env::var_os("PATH") else {
+        return Err(ResourceError::SpawnFailed {
+            reason: format!("program `{}` not found (PATH is unset)", path.display()),
+        });
+    };
+
+    let mut saw_non_executable = None;
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            match check_executable_file(&candidate) {
+                Ok(()) => return Ok(()),
+                Err(err) => saw_non_executable = Some(err),
+            }
+        }
+        #[cfg(windows)]
+        if path.extension().is_none() {
+            let pathext =
+                env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".EXE;.CMD;.BAT;.COM"));
+            for ext in pathext.to_string_lossy().split(';') {
+                if ext.is_empty() {
+                    continue;
+                }
+                let mut with_ext = OsString::from(program);
+                with_ext.push(ext);
+                let ext_candidate = dir.join(with_ext);
+                if ext_candidate.is_file() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    if let Some(err) = saw_non_executable {
+        return Err(err);
+    }
+    Err(ResourceError::SpawnFailed {
+        reason: format!("program `{}` not found in PATH", path.display()),
+    })
+}
+
+fn check_executable_file(path: &Path) -> Result<(), ResourceError> {
+    let meta = fs::metadata(path).map_err(|error| ResourceError::SpawnFailed {
+        reason: format!("program `{}` is unavailable: {error}", path.display()),
+    })?;
+    if !meta.is_file() {
+        return Err(ResourceError::SpawnFailed {
+            reason: format!("program `{}` is not a regular file", path.display()),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(ResourceError::SpawnFailed {
+                reason: format!(
+                    "program `{}` is not executable (permission denied)",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 const fn descendant_state_str(state: DescendantState) -> &'static str {

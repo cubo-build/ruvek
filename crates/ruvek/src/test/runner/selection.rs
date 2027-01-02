@@ -124,6 +124,10 @@ impl SelectionSpec {
         let mut excluded = Vec::new();
 
         for entry in catalog.entries() {
+            let explicitly_requested = self
+                .tests
+                .as_ref()
+                .is_some_and(|tests| tests.contains(&entry.id));
             let matches_package = self
                 .packages
                 .as_ref()
@@ -132,12 +136,9 @@ impl SelectionSpec {
                 .targets
                 .as_ref()
                 .is_none_or(|targets| targets.contains(entry.id.target()));
-            let matches_test = self
-                .tests
-                .as_ref()
-                .is_none_or(|tests| tests.contains(&entry.id));
+            let matches_test = self.tests.as_ref().is_none() || explicitly_requested;
             let matches_doctest = self.include_doctests || !entry.id.is_doctest();
-            let matches_ignored = self.include_ignored || !entry.ignored;
+            let matches_ignored = self.include_ignored || !entry.ignored || explicitly_requested;
 
             if matches_package
                 && matches_target
@@ -151,10 +152,11 @@ impl SelectionSpec {
             }
         }
 
+        let selected_set: BTreeSet<&TestId> = selected.iter().collect();
         let mut missing_requested = Vec::new();
         if let Some(requested) = &self.tests {
             for id in requested {
-                if !catalog.contains(id) {
+                if !selected_set.contains(id) {
                     missing_requested.push(id.clone());
                 }
             }

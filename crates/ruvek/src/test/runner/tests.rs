@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use super::execute::parse_nextest_output;
 use super::{
@@ -34,26 +34,44 @@ fn mixed_fixture_catalog() -> (TestCatalog, TargetId, TargetId, TargetId, Target
     (builder.build(), lib, it, bin, doc)
 }
 
+fn verified_receipt_with(
+    invocation: &str,
+    target: TargetId,
+    runner: RunnerKind,
+    exit_code: i32,
+    certified: &[(&str, NormalizedOutcome)],
+) -> TargetReceipt {
+    let outcomes: BTreeMap<String, NormalizedOutcome> = certified
+        .iter()
+        .map(|&(name, outcome)| (name.to_owned(), outcome))
+        .collect();
+    TargetReceipt {
+        target: target.clone(),
+        runner,
+        exit_code: Some(exit_code),
+        completion: CompletionProof::verified_execution(
+            invocation.to_owned(),
+            target,
+            runner,
+            None,
+            Some(exit_code),
+            outcomes,
+            true,
+        ),
+    }
+}
+
 fn verified_receipt(
     target: TargetId,
     runner: RunnerKind,
     exit_code: i32,
     certified_tests: &[&str],
 ) -> TargetReceipt {
-    let names: BTreeSet<String> = certified_tests.iter().map(|&n| n.to_owned()).collect();
-    TargetReceipt {
-        target: target.clone(),
-        runner,
-        exit_code: Some(exit_code),
-        completion: CompletionProof::verified_execution(
-            "proof-1".to_owned(),
-            target,
-            runner,
-            None,
-            names,
-            true,
-        ),
-    }
+    let pairs: Vec<(&str, NormalizedOutcome)> = certified_tests
+        .iter()
+        .map(|&name| (name, NormalizedOutcome::Completed))
+        .collect();
+    verified_receipt_with("proof-1", target, runner, exit_code, &pairs)
 }
 
 fn completed(id: TestId) -> ObservedTest {
@@ -208,28 +226,31 @@ fn filtering_out_one_selected_test_with_zero_exit_marks_run_incomplete_and_contr
 }
 
 #[test]
-fn missing_or_mismatched_completion_proof_marks_run_incomplete_even_with_all_tests_passing() {
+fn opaque_proof_rejects_missing_mixed_invocation_wrong_route_and_outcome_tampering() {
     let (catalog, lib, it, bin, doc) = mixed_fixture_catalog();
     let plan = SelectionSpec::all().select(&catalog).unwrap();
     let routing = route_plan(
         &plan,
-        RunnerKind::Cargo,
+        RunnerKind::Nextest,
         &RunnerEnvironment::both_available(),
     );
-    let receipts = vec![
+    let observations: Vec<ObservedTest> = plan.selected().iter().cloned().map(completed).collect();
+
+    // 1. Missing completion proof.
+    let missing_receipts = vec![
         verified_receipt(
             lib.clone(),
-            RunnerKind::Cargo,
+            RunnerKind::Nextest,
             0,
             &["parser::parses_valid", "smoke"],
         ),
         TargetReceipt {
             target: it.clone(),
-            runner: RunnerKind::Cargo,
+            runner: RunnerKind::Nextest,
             exit_code: Some(0),
             completion: CompletionProof::missing("terminal completion signal absent"),
         },
-        verified_receipt(bin.clone(), RunnerKind::Cargo, 0, &["smoke"]),
+        verified_receipt(bin.clone(), RunnerKind::Nextest, 0, &["smoke"]),
         verified_receipt(
             doc.clone(),
             RunnerKind::Cargo,
@@ -237,19 +258,16 @@ fn missing_or_mismatched_completion_proof_marks_run_incomplete_even_with_all_tes
             &["crates/core/src/lib.rs - parse (line 12)"],
         ),
     ];
-    let observations: Vec<ObservedTest> = plan.selected().iter().cloned().map(completed).collect();
-
-    let summary = reconcile(
+    let missing = reconcile(
         &plan,
         &routing,
-        &receipts,
+        &missing_receipts,
         &observations,
         ReconciliationPolicy::default(),
     );
-    assert_eq!(summary.status(), RunStatus::Incomplete);
-    assert_eq!(summary.counts().completed, 5);
+    assert_eq!(missing.status(), RunStatus::Incomplete);
     assert!(
-        summary
+        missing
             .issues()
             .contains(&ReconciliationIssue::MissingCompletionProof {
                 target: it.clone(),
@@ -257,29 +275,109 @@ fn missing_or_mismatched_completion_proof_marks_run_incomplete_even_with_all_tes
             })
     );
 
-    // Proof bound to `lib` cannot certify `it` (opaque binding check).
-    let wrong_target_proof = CompletionProof::verified_execution(
-        "proof-lib".to_owned(),
-        lib.clone(),
-        RunnerKind::Cargo,
-        None,
-        BTreeSet::from(["smoke".to_owned()]),
-        true,
+    // 2. Mixed invocation IDs across targets must be rejected.
+    let mixed_inv_receipts = vec![
+        verified_receipt_with(
+            "inv-1",
+            lib.clone(),
+            RunnerKind::Nextest,
+            0,
+            &[
+                ("parser::parses_valid", NormalizedOutcome::Completed),
+                ("smoke", NormalizedOutcome::Completed),
+            ],
+        ),
+        verified_receipt_with(
+            "inv-2",
+            it.clone(),
+            RunnerKind::Nextest,
+            0,
+            &[("smoke", NormalizedOutcome::Completed)],
+        ),
+        verified_receipt_with(
+            "inv-1",
+            bin.clone(),
+            RunnerKind::Nextest,
+            0,
+            &[("smoke", NormalizedOutcome::Completed)],
+        ),
+        verified_receipt_with(
+            "inv-1",
+            doc.clone(),
+            RunnerKind::Cargo,
+            0,
+            &[(
+                "crates/core/src/lib.rs - parse (line 12)",
+                NormalizedOutcome::Completed,
+            )],
+        ),
+    ];
+    let mixed_inv = reconcile(
+        &plan,
+        &routing,
+        &mixed_inv_receipts,
+        &observations,
+        ReconciliationPolicy::default(),
     );
-    let mismatched_receipts = vec![
+    assert_eq!(mixed_inv.status(), RunStatus::Incomplete);
+    assert!(mixed_inv.issues().iter().any(|issue| matches!(
+        issue,
+        ReconciliationIssue::MissingCompletionProof { target, .. } if target == &it
+    )));
+
+    // 3. Receipt claiming Cargo when routing assigned Nextest must be rejected.
+    let wrong_route_receipts = vec![
+        verified_receipt(
+            lib.clone(),
+            RunnerKind::Nextest,
+            0,
+            &["parser::parses_valid", "smoke"],
+        ),
+        verified_receipt(it.clone(), RunnerKind::Cargo, 0, &["smoke"]),
+        verified_receipt(bin.clone(), RunnerKind::Nextest, 0, &["smoke"]),
+        verified_receipt(
+            doc.clone(),
+            RunnerKind::Cargo,
+            0,
+            &["crates/core/src/lib.rs - parse (line 12)"],
+        ),
+    ];
+    let wrong_route = reconcile(
+        &plan,
+        &routing,
+        &wrong_route_receipts,
+        &observations,
+        ReconciliationPolicy::default(),
+    );
+    assert_eq!(wrong_route.status(), RunStatus::Incomplete);
+    assert!(wrong_route.issues().iter().any(|issue| matches!(
+        issue,
+        ReconciliationIssue::MissingCompletionProof { target, .. } if target == &it
+    )));
+
+    // 4. Turning a bound Failed outcome into Completed with exit_code 0 must be rejected.
+    let tampered_receipts = vec![
         verified_receipt(
             lib,
-            RunnerKind::Cargo,
+            RunnerKind::Nextest,
             0,
             &["parser::parses_valid", "smoke"],
         ),
         TargetReceipt {
             target: it.clone(),
-            runner: RunnerKind::Cargo,
+            runner: RunnerKind::Nextest,
             exit_code: Some(0),
-            completion: wrong_target_proof,
+            completion: CompletionProof::verified_execution(
+                "proof-1".to_owned(),
+                it.clone(),
+                RunnerKind::Nextest,
+                None,
+                Some(101),
+                BTreeMap::from([("smoke".to_owned(), NormalizedOutcome::Failed)]),
+                true,
+            ),
         },
-        verified_receipt(bin, RunnerKind::Cargo, 0, &["smoke"]),
+        verified_receipt(bin, RunnerKind::Nextest, 0, &["smoke"]),
         verified_receipt(
             doc,
             RunnerKind::Cargo,
@@ -287,15 +385,15 @@ fn missing_or_mismatched_completion_proof_marks_run_incomplete_even_with_all_tes
             &["crates/core/src/lib.rs - parse (line 12)"],
         ),
     ];
-    let mismatched = reconcile(
+    let tampered = reconcile(
         &plan,
         &routing,
-        &mismatched_receipts,
+        &tampered_receipts,
         &observations,
         ReconciliationPolicy::default(),
     );
-    assert_eq!(mismatched.status(), RunStatus::Incomplete);
-    assert!(mismatched.issues().iter().any(|issue| matches!(
+    assert_eq!(tampered.status(), RunStatus::Incomplete);
+    assert!(tampered.issues().iter().any(|issue| matches!(
         issue,
         ReconciliationIssue::MissingCompletionProof { target, .. } if target == &it
     )));
@@ -313,7 +411,6 @@ fn duplicate_names_in_separate_targets_stay_distinct_while_exact_duplicates_are_
 
     let mut builder = CatalogBuilder::default();
     builder.add(lib_smoke.clone()).add(it_smoke.clone());
-    // Inject an exact duplicate in the catalog.
     builder.add(lib_smoke.clone());
     let catalog = builder.build();
     assert_eq!(catalog.len(), 2);
@@ -422,11 +519,15 @@ fn unavailable_runner_and_unexpected_skips_are_recorded_without_changing_scope()
         })
         .collect();
     let receipts = vec![
-        verified_receipt(
+        verified_receipt_with(
+            "proof-1",
             lib,
             RunnerKind::Cargo,
             0,
-            &["parser::parses_valid", "smoke"],
+            &[
+                ("parser::parses_valid", NormalizedOutcome::Completed),
+                ("smoke", NormalizedOutcome::Ignored),
+            ],
         ),
         verified_receipt(it, RunnerKind::Cargo, 0, &["smoke"]),
         verified_receipt(bin, RunnerKind::Cargo, 0, &["smoke"]),
@@ -499,11 +600,15 @@ fn failure_is_distinct_from_incomplete_and_contradictory_exits_are_incomplete() 
     let failed = reconcile(
         &plan,
         &routing,
-        &[verified_receipt(
+        &[verified_receipt_with(
+            "proof-1",
             lib.clone(),
             RunnerKind::Cargo,
             101,
-            &["ok", "bad"],
+            &[
+                ("ok", NormalizedOutcome::Completed),
+                ("bad", NormalizedOutcome::Failed),
+            ],
         )],
         &observations,
         ReconciliationPolicy::default(),
@@ -516,11 +621,15 @@ fn failure_is_distinct_from_incomplete_and_contradictory_exits_are_incomplete() 
     let zero_with_failure = reconcile(
         &plan,
         &routing,
-        &[verified_receipt(
+        &[verified_receipt_with(
+            "proof-1",
             lib.clone(),
             RunnerKind::Cargo,
             0,
-            &["ok", "bad"],
+            &[
+                ("ok", NormalizedOutcome::Completed),
+                ("bad", NormalizedOutcome::Failed),
+            ],
         )],
         &observations,
         ReconciliationPolicy::default(),
@@ -558,7 +667,7 @@ fn failure_is_distinct_from_incomplete_and_contradictory_exits_are_incomplete() 
 }
 
 #[test]
-fn nextest_parser_validates_binary_identity_counts_and_rejects_zero_executed() {
+fn nextest_parser_validates_binary_raw_counts_only_skip_and_zero_executed() {
     let it = TargetId::integration("core", "it").unwrap();
 
     // Valid nextest output for `core::it`.
@@ -570,12 +679,26 @@ fn nextest_parser_validates_binary_identity_counts_and_rejects_zero_executed() {
     assert_eq!(valid.observations.len(), 1);
     assert_eq!(valid.observations[0].id.name(), "smoke");
 
-    // Zero tests executed must be rejected when tests were expected.
+    // Zero tests executed must be rejected unconditionally.
     let zero = parse_nextest_output(
         &it,
         "     Summary [   0.001s] 0 tests run: 0 passed, 0 skipped\n",
     );
     assert!(zero.validation_error(1).is_some());
+
+    // Only SKIP (0 executed, 1 skipped) must also be rejected (no exception).
+    let only_skip = parse_nextest_output(
+        &it,
+        "        SKIP [   0.001s] (1/1) core::it smoke\n     Summary [   0.002s] 0 tests run: 0 passed, 1 skipped\n",
+    );
+    assert!(only_skip.validation_error(1).is_some());
+
+    // Contradictory raw summary `0 tests run: 1 passed` must be rejected (no max-clamping).
+    let deceptive_zero_run = parse_nextest_output(
+        &it,
+        "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 0 tests run: 1 passed, 0 skipped\n",
+    );
+    assert!(deceptive_zero_run.validation_error(1).is_some());
 
     // Mismatched binary label (`core` lib instead of `core::it`) must be rejected.
     let wrong_bin = parse_nextest_output(
@@ -594,7 +717,7 @@ fn nextest_parser_validates_binary_identity_counts_and_rejects_zero_executed() {
 }
 
 #[test]
-fn catalog_distinguishes_ignored_tests_during_discovery() {
+fn catalog_distinguishes_ignored_tests_and_explicit_requests_reconcile_both() {
     let lib = TargetId::lib("core").unwrap();
     let mut builder = CatalogBuilder::default();
     builder
@@ -611,9 +734,18 @@ fn catalog_distinguishes_ignored_tests_during_discovery() {
     assert!(!catalog.get(&alpha).unwrap().ignored);
     assert!(catalog.get(&skipped).unwrap().ignored);
 
+    // Default wildcard selection excludes `#[ignore]` tests.
     let default_plan = SelectionSpec::all().select(&catalog).unwrap();
     assert_eq!(default_plan.selected(), &[alpha.clone()]);
     assert_eq!(default_plan.excluded(), &[skipped.clone()]);
+
+    // Explicitly requesting both active and ignored tests keeps BOTH in `selected` for reconciliation.
+    let explicit_both = SelectionSpec::all()
+        .with_tests([alpha.clone(), skipped.clone()])
+        .select(&catalog)
+        .unwrap();
+    assert_eq!(explicit_both.selected(), &[alpha.clone(), skipped.clone()]);
+    assert!(explicit_both.missing_requested().is_empty());
 
     let with_ignored = SelectionSpec::all()
         .include_ignored(true)

@@ -8,7 +8,7 @@ use crate::build::process::{DescendantState, TerminationProof};
 use crate::cache::completion::CompletionReceipt;
 
 use super::identity::{TargetId, TestId};
-use super::routing::{RoutingPlan, RunnerKind};
+use super::routing::{Phase, RoutingPlan, RunnerKind};
 use super::selection::SelectedPlan;
 
 /// Opaque, execution-bound completion evidence for a single target.
@@ -33,7 +33,8 @@ struct VerifiedProof {
     target: TargetId,
     runner: RunnerKind,
     executable: Option<PathBuf>,
-    certified_tests: BTreeSet<String>,
+    exit_code: Option<i32>,
+    certified_outcomes: BTreeMap<String, NormalizedOutcome>,
     supervisor_complete: bool,
 }
 
@@ -69,13 +70,16 @@ impl CompletionProof {
                 "target '{target}' lacked complete supervisor termination proof"
             ));
         }
-        let certified_tests: BTreeSet<String> = target_receipt
-            .completed_tests()
-            .iter()
-            .chain(target_receipt.ignored_tests())
-            .chain(target_receipt.failed_tests())
-            .cloned()
-            .collect();
+        let mut certified_outcomes = BTreeMap::new();
+        for name in target_receipt.completed_tests() {
+            certified_outcomes.insert(name.clone(), NormalizedOutcome::Completed);
+        }
+        for name in target_receipt.ignored_tests() {
+            certified_outcomes.insert(name.clone(), NormalizedOutcome::Ignored);
+        }
+        for name in target_receipt.failed_tests() {
+            certified_outcomes.insert(name.clone(), NormalizedOutcome::Failed);
+        }
         let executable = target_receipt
             .artifact()
             .and_then(|artifact| artifact.executable().map(Path::to_path_buf));
@@ -84,7 +88,8 @@ impl CompletionProof {
             target.clone(),
             runner,
             executable,
-            certified_tests,
+            Some(target_receipt.exit_code()),
+            certified_outcomes,
             true,
         )
     }
@@ -94,7 +99,8 @@ impl CompletionProof {
         target: TargetId,
         runner: RunnerKind,
         executable: Option<PathBuf>,
-        certified_tests: BTreeSet<String>,
+        exit_code: Option<i32>,
+        certified_outcomes: BTreeMap<String, NormalizedOutcome>,
         supervisor_complete: bool,
     ) -> Self {
         if !supervisor_complete {
@@ -106,7 +112,8 @@ impl CompletionProof {
                 target,
                 runner,
                 executable,
-                certified_tests,
+                exit_code,
+                certified_outcomes,
                 supervisor_complete,
             }),
         }
@@ -327,6 +334,22 @@ pub fn reconcile(
         });
     }
 
+    let mut routed_runner_by_target: BTreeMap<&TargetId, RunnerKind> = BTreeMap::new();
+    for phase in routing.phases() {
+        match phase {
+            Phase::Harness {
+                runner, targets, ..
+            }
+            | Phase::Doctest {
+                runner, targets, ..
+            } => {
+                for target in targets {
+                    routed_runner_by_target.insert(target, *runner);
+                }
+            }
+        }
+    }
+
     let selected_targets = plan.selected_targets();
     for receipt in receipts {
         if target_receipts.contains_key(&receipt.target) {
@@ -341,7 +364,8 @@ pub fn reconcile(
     let selected_set: BTreeSet<&TestId> = plan.selected().iter().collect();
     let mut seen_observations = BTreeSet::new();
     let mut failures_by_target: BTreeMap<&TargetId, usize> = BTreeMap::new();
-    let mut observed_names_by_target: BTreeMap<&TargetId, BTreeSet<&str>> = BTreeMap::new();
+    let mut observed_by_target: BTreeMap<&TargetId, BTreeMap<&str, NormalizedOutcome>> =
+        BTreeMap::new();
 
     for observation in observations {
         if !seen_observations.insert(&observation.id) {
@@ -356,11 +380,6 @@ pub fn reconcile(
             });
             continue;
         }
-
-        observed_names_by_target
-            .entry(observation.id.target())
-            .or_default()
-            .insert(observation.id.name());
 
         let normalized = match &observation.outcome {
             ObservedOutcome::Completed => NormalizedOutcome::Completed,
@@ -379,9 +398,14 @@ pub fn reconcile(
                 NormalizedOutcome::Ignored
             }
         };
+        observed_by_target
+            .entry(observation.id.target())
+            .or_default()
+            .insert(observation.id.name(), normalized);
         outcomes.insert(observation.id.clone(), normalized);
     }
 
+    let mut expected_invocation: Option<String> = None;
     for target in &selected_targets {
         match target_receipts.get(target) {
             None => issues.push(ReconciliationIssue::MissingTargetReceipt {
@@ -391,7 +415,9 @@ pub fn reconcile(
                 plan,
                 target,
                 receipt,
-                observed_names_by_target.get(target),
+                routed_runner_by_target.get(&target).copied(),
+                observed_by_target.get(&target),
+                &mut expected_invocation,
                 &mut issues,
             ),
         }
@@ -460,9 +486,24 @@ fn validate_target_proof(
     plan: &SelectedPlan,
     target: &TargetId,
     receipt: &TargetReceipt,
-    observed_names: Option<&BTreeSet<&str>>,
+    routed_runner: Option<RunnerKind>,
+    observed: Option<&BTreeMap<&str, NormalizedOutcome>>,
+    expected_invocation: &mut Option<String>,
     issues: &mut Vec<ReconciliationIssue>,
 ) {
+    if let Some(expected_runner) = routed_runner
+        && receipt.runner != expected_runner
+    {
+        issues.push(ReconciliationIssue::MissingCompletionProof {
+            target: target.clone(),
+            reason: format!(
+                "receipt runner '{}' did not match routed runner '{expected_runner}'",
+                receipt.runner
+            ),
+        });
+        return;
+    }
+
     match &receipt.completion.inner {
         CompletionProofInner::Missing { reason } => {
             issues.push(ReconciliationIssue::MissingCompletionProof {
@@ -477,6 +518,22 @@ fn validate_target_proof(
                     reason: "supervisor termination proof was incomplete".to_owned(),
                 });
                 return;
+            }
+            match expected_invocation {
+                Some(inv) if inv.as_str() != proof.receipt_id => {
+                    issues.push(ReconciliationIssue::MissingCompletionProof {
+                        target: target.clone(),
+                        reason: format!(
+                            "completion proof invocation '{}' disagreed with invocation '{inv}'",
+                            proof.receipt_id
+                        ),
+                    });
+                    return;
+                }
+                None => {
+                    *expected_invocation = Some(proof.receipt_id.clone());
+                }
+                Some(_) => {}
             }
             if &proof.target != target {
                 issues.push(ReconciliationIssue::MissingCompletionProof {
@@ -498,6 +555,16 @@ fn validate_target_proof(
                 });
                 return;
             }
+            if proof.exit_code != receipt.exit_code {
+                issues.push(ReconciliationIssue::MissingCompletionProof {
+                    target: target.clone(),
+                    reason: format!(
+                        "completion proof exit code {:?} disagreed with receipt exit code {:?}",
+                        proof.exit_code, receipt.exit_code
+                    ),
+                });
+                return;
+            }
             if let Some(expected_exe) = plan
                 .target_metadata(target)
                 .and_then(|meta| meta.executable())
@@ -514,16 +581,28 @@ fn validate_target_proof(
                 });
                 return;
             }
-            if let Some(observed) = observed_names {
-                for name in observed {
-                    if !proof.certified_tests.contains(*name) {
-                        issues.push(ReconciliationIssue::MissingCompletionProof {
-                            target: target.clone(),
-                            reason: format!(
-                                "observed test '{name}' was not certified by the bound execution proof"
-                            ),
-                        });
-                        return;
+            if let Some(observed_map) = observed {
+                for (&name, &observed_outcome) in observed_map {
+                    match proof.certified_outcomes.get(name) {
+                        Some(&certified_outcome) if certified_outcome == observed_outcome => {}
+                        Some(certified_outcome) => {
+                            issues.push(ReconciliationIssue::MissingCompletionProof {
+                                target: target.clone(),
+                                reason: format!(
+                                    "observed outcome {observed_outcome:?} for '{name}' disagreed with bound proof outcome {certified_outcome:?}"
+                                ),
+                            });
+                            return;
+                        }
+                        None => {
+                            issues.push(ReconciliationIssue::MissingCompletionProof {
+                                target: target.clone(),
+                                reason: format!(
+                                    "observed test '{name}' was not certified by the bound execution proof"
+                                ),
+                            });
+                            return;
+                        }
                     }
                 }
             }

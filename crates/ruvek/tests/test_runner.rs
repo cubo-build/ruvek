@@ -82,9 +82,18 @@ pub fn add(a: i32, b: i32) -> i32 {{
     a + b
 }}
 
+/// Subtracts two numbers.
+///
+/// ```
+/// assert_eq!(fixture_pkg::sub(5, 2), 3);
+/// ```
+pub fn sub(a: i32, b: i32) -> i32 {{
+    a - b
+}}
+
 #[cfg(test)]
 mod tests {{
-    use super::add;
+    use super::{{add, sub}};
 
     #[test]
     fn alpha() {{
@@ -93,7 +102,7 @@ mod tests {{
 
     #[test]
     fn smoke() {{
-        assert_eq!(add(0, 0), 0);
+        assert_eq!(sub(2, 2), 0);
     }}
 {ignored_block}}}
 "#
@@ -160,7 +169,7 @@ fn policy() -> ProcessPolicy {
 }
 
 #[test]
-fn control_partial_selection_homonym_total_filter_and_repeat_control() {
+fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
     let fixture = TempFixture::new("control-partial-negative", false);
     let cancel = CancellationToken::new();
     let cargo = Path::new("cargo");
@@ -183,32 +192,35 @@ fn control_partial_selection_homonym_total_filter_and_repeat_control() {
     let bin_smoke = TestId::new(bin.clone(), "tests::smoke").unwrap();
     let it_smoke = TestId::new(it.clone(), "smoke").unwrap();
     let it_beta = TestId::new(it.clone(), "beta").unwrap();
+    let doctests: Vec<TestId> = catalog
+        .ids()
+        .filter(|id| id.target() == &doc)
+        .cloned()
+        .collect();
 
-    // Homonymous `smoke` tests across lib, bin, and integration targets remain distinct.
+    // Homonymous `smoke` tests across lib, bin, and integration targets remain distinct,
+    // and both doctests (`add` and `sub`) are discovered explicitly.
     assert!(catalog.contains(&lib_alpha));
     assert!(catalog.contains(&lib_smoke));
     assert!(catalog.contains(&bin_smoke));
     assert!(catalog.contains(&it_smoke));
     assert!(catalog.contains(&it_beta));
-    assert!(
-        catalog.ids().any(|id| id.target() == &doc),
-        "expected discovered doctest target in catalog"
-    );
-    assert_eq!(catalog.len(), 6);
+    assert_eq!(doctests.len(), 2, "expected two doctests in catalog");
+    assert_eq!(catalog.len(), 7);
     assert!(catalog.duplicates().is_empty());
 
     let env = RunnerEnvironment::both_available();
     let full_plan = SelectionSpec::all().select(&catalog).unwrap();
 
-    // 1. Control run: all mixed targets (lib, bin, integration, doctest) pass with #25 receipts.
+    // 1. Control run: all 7 mixed tests (lib, bin, integration, 2 doctests) pass with #25 receipts.
     let mut control_opts = ExecutionOptions::new(fixture.root(), inv("control-1"));
     control_opts.target_dir = Some(fixture.target_dir().to_path_buf());
     control_opts.runner = RunnerKind::Cargo;
     let control = execute_plan(&full_plan, &env, &control_opts, &cancel).expect("execute control");
     assert_eq!(control.summary().status(), RunStatus::Passed);
     assert!(control.summary().issues().is_empty());
-    assert_eq!(control.summary().counts().selected, 6);
-    assert_eq!(control.summary().counts().completed, 6);
+    assert_eq!(control.summary().counts().selected, 7);
+    assert_eq!(control.summary().counts().completed, 7);
     assert!(control.completion_receipt().is_some());
     assert!(control.completion_rejection().is_none());
 
@@ -232,7 +244,22 @@ fn control_partial_selection_homonym_total_filter_and_repeat_control() {
     );
     assert!(partial.completion_receipt().is_some());
 
-    // 3. Homonym selection: selecting ONLY `it::smoke` executes only the integration target's `smoke`.
+    // 3. Partial doctest selection: selecting 1 of 2 doctests executes only that doctest.
+    let one_doc_plan = SelectionSpec::all()
+        .with_tests([doctests[0].clone()])
+        .select(&catalog)
+        .unwrap();
+    let mut one_doc_opts = ExecutionOptions::new(fixture.root(), inv("one-doc-1"));
+    one_doc_opts.target_dir = Some(fixture.target_dir().to_path_buf());
+    one_doc_opts.runner = RunnerKind::Cargo;
+    let one_doc =
+        execute_plan(&one_doc_plan, &env, &one_doc_opts, &cancel).expect("execute single doctest");
+    assert_eq!(one_doc.summary().status(), RunStatus::Passed);
+    assert_eq!(one_doc.summary().counts().selected, 1);
+    assert_eq!(one_doc.summary().counts().completed, 1);
+    assert!(one_doc.completion_receipt().is_some());
+
+    // 4. Homonym selection: selecting ONLY `it::smoke` executes only the integration target's `smoke`.
     let homonym_plan = SelectionSpec::all()
         .with_tests([it_smoke.clone()])
         .select(&catalog)
@@ -247,7 +274,7 @@ fn control_partial_selection_homonym_total_filter_and_repeat_control() {
     assert_eq!(homonym.summary().counts().completed, 1);
     assert!(homonym.completion_receipt().is_some());
 
-    // 4. Negative case (total filter with zero exit): filtering out the selected test while
+    // 5. Negative case (total filter with zero exit): filtering out the selected test while
     //    preserving exit code 0 marks the run Incomplete and prevents a completion receipt.
     let mut total_filter_opts = ExecutionOptions::new(fixture.root(), inv("total-filter-1"));
     total_filter_opts.target_dir = Some(fixture.target_dir().to_path_buf());
@@ -271,7 +298,7 @@ fn control_partial_selection_homonym_total_filter_and_repeat_control() {
     );
     assert!(total_filter.completion_receipt().is_none());
 
-    // 5. Negative case (partial filter with zero exit on full plan): drops `tests::alpha`, exits 0.
+    // 6. Negative case (partial filter with zero exit on full plan): drops `tests::alpha`, exits 0.
     let mut negative_opts = ExecutionOptions::new(fixture.root(), inv("negative-1"));
     negative_opts.target_dir = Some(fixture.target_dir().to_path_buf());
     negative_opts.runner = RunnerKind::Cargo;
@@ -295,14 +322,14 @@ fn control_partial_selection_homonym_total_filter_and_repeat_control() {
     assert!(negative.completion_receipt().is_none());
     assert!(negative.completion_rejection().is_some());
 
-    // 6. Repeat control after negative cases to verify zero leaked state.
+    // 7. Repeat control after negative cases to verify zero leaked state.
     let mut repeat_opts = ExecutionOptions::new(fixture.root(), inv("control-2"));
     repeat_opts.target_dir = Some(fixture.target_dir().to_path_buf());
     repeat_opts.runner = RunnerKind::Cargo;
     let repeat = execute_plan(&full_plan, &env, &repeat_opts, &cancel).expect("repeat control");
     assert_eq!(repeat.summary().status(), RunStatus::Passed);
     assert!(repeat.summary().issues().is_empty());
-    assert_eq!(repeat.summary().counts().completed, 6);
+    assert_eq!(repeat.summary().counts().completed, 7);
     assert!(repeat.completion_receipt().is_some());
 
     // Shard contract compatibility for JUnit consumers (#38).
@@ -312,10 +339,10 @@ fn control_partial_selection_homonym_total_filter_and_repeat_control() {
     assert!(shard_ids.contains(&"fixture_pkg::bin/fixture_pkg::tests::smoke".to_owned()));
     assert!(shard_ids.contains(&"fixture_pkg::test/it::smoke".to_owned()));
 
-    // 7. Nextest path when cargo-nextest is already available in the environment.
+    // 8. Nextest full round-trip and Nextest partial selection when cargo-nextest is available.
     let probed = RunnerEnvironment::probe(cargo, &policy(), &cancel);
     if matches!(probed.nextest, RunnerAvailability::Available) {
-        let mut nextest_opts = ExecutionOptions::new(fixture.root(), inv("nextest-1"));
+        let mut nextest_opts = ExecutionOptions::new(fixture.root(), inv("nextest-full-1"));
         nextest_opts.target_dir = Some(fixture.target_dir().to_path_buf());
         nextest_opts.runner = RunnerKind::Nextest;
         let nextest =
@@ -335,13 +362,24 @@ fn control_partial_selection_homonym_total_filter_and_repeat_control() {
             }
         ));
         assert_eq!(nextest.summary().status(), RunStatus::Passed);
-        assert_eq!(nextest.summary().counts().completed, 6);
+        assert_eq!(nextest.summary().counts().completed, 7);
         assert!(nextest.completion_receipt().is_some());
+
+        let mut nextest_partial_opts =
+            ExecutionOptions::new(fixture.root(), inv("nextest-partial-1"));
+        nextest_partial_opts.target_dir = Some(fixture.target_dir().to_path_buf());
+        nextest_partial_opts.runner = RunnerKind::Nextest;
+        let nextest_partial = execute_plan(&partial_plan, &probed, &nextest_partial_opts, &cancel)
+            .expect("execute nextest partial");
+        assert_eq!(nextest_partial.summary().status(), RunStatus::Passed);
+        assert_eq!(nextest_partial.summary().counts().selected, 1);
+        assert_eq!(nextest_partial.summary().counts().completed, 1);
+        assert!(nextest_partial.completion_receipt().is_some());
     }
 }
 
 #[test]
-fn regression_ignored_discovery_unexpected_skip_and_unavailable_runner() {
+fn regression_ignored_discovery_explicit_request_unexpected_skip_and_unavailable_runner() {
     let fixture = TempFixture::new("ignored-and-unavailable", true);
     let cancel = CancellationToken::new();
     let cargo = Path::new("cargo");
@@ -354,9 +392,9 @@ fn regression_ignored_discovery_unexpected_skip_and_unavailable_runner() {
     )
     .expect("discover fixture with ignored test");
 
-    let skipped =
-        TestId::new(TargetId::lib("fixture_pkg").unwrap(), "tests::skipped_unit").unwrap();
-    // Discovery distinguishes `#[ignore]` tests.
+    let lib = TargetId::lib("fixture_pkg").unwrap();
+    let alpha = TestId::new(lib.clone(), "tests::alpha").unwrap();
+    let skipped = TestId::new(lib, "tests::skipped_unit").unwrap();
     assert!(
         catalog
             .get(&skipped)
@@ -364,29 +402,35 @@ fn regression_ignored_discovery_unexpected_skip_and_unavailable_runner() {
             .ignored
     );
 
-    // Default selection excludes `#[ignore]` tests so normal runs stay complete.
+    // Default selection excludes `#[ignore]` tests.
     let default_plan = SelectionSpec::all().select(&catalog).unwrap();
     assert!(!default_plan.selected().contains(&skipped));
     assert!(default_plan.excluded().contains(&skipped));
 
-    // Explicitly selecting the ignored test without `--ignored` triggers UnexpectedSkip -> Incomplete.
-    let include_ignored_plan = SelectionSpec::all()
-        .include_ignored(true)
+    // Explicitly requesting both an active and an ignored test reconciles BOTH and marks
+    // the run Incomplete when the ignored test is skipped.
+    let explicit_both_plan = SelectionSpec::all()
+        .with_tests([alpha.clone(), skipped.clone()])
         .select(&catalog)
         .unwrap();
-    assert!(include_ignored_plan.selected().contains(&skipped));
+    assert!(explicit_both_plan.selected().contains(&alpha));
+    assert!(explicit_both_plan.selected().contains(&skipped));
 
     let mut opts = ExecutionOptions::new(fixture.root(), inv("skip-1"));
     opts.target_dir = Some(fixture.target_dir().to_path_buf());
     opts.runner = RunnerKind::Cargo;
     let skip_report = execute_plan(
-        &include_ignored_plan,
+        &explicit_both_plan,
         &RunnerEnvironment::both_available(),
         &opts,
         &cancel,
     )
     .expect("execute skip regression");
     assert_eq!(skip_report.summary().status(), RunStatus::Incomplete);
+    assert_eq!(
+        skip_report.summary().outcome_of(&alpha),
+        Some(NormalizedOutcome::Completed)
+    );
     assert_eq!(
         skip_report.summary().outcome_of(&skipped),
         Some(NormalizedOutcome::Ignored)

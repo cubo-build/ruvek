@@ -265,6 +265,46 @@ pub fn discover_catalog(
     Ok(builder.build())
 }
 
+/// Extracts the actual compiled executable path for `target` from Cargo JSON artifact lines
+/// emitted on stdout (for example, by `cargo nextest run --cargo-message-format=json`).
+pub(super) fn extract_target_executable(stdout: &str, target: &TargetId) -> Option<PathBuf> {
+    for line in stdout.lines() {
+        let Some(value) = parse_json(line) else {
+            continue;
+        };
+        if value.field("reason").and_then(Json::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        let is_test_profile = value
+            .field("profile")
+            .and_then(|p| p.field("test"))
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        if !is_test_profile {
+            continue;
+        }
+        let Some(executable) = value.field("executable").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(target_obj) = value.field("target") else {
+            continue;
+        };
+        let Some(target_name) = target_obj.field("name").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(kinds) = target_obj.field("kind").and_then(Json::as_array) else {
+            continue;
+        };
+        let Some(kind) = map_target_kind(kinds, target_name) else {
+            continue;
+        };
+        if &kind == target.kind() {
+            return Some(PathBuf::from(executable));
+        }
+    }
+    None
+}
+
 fn load_workspace_info(
     manifest_dir: &Path,
     cargo: &Path,

@@ -19,6 +19,16 @@ pub(super) fn process_table() -> Result<Vec<(Pid, Member)>, TableError> {
     scan_proc_dir(Path::new("/proc"), self_pid)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn process_start_time(pid: Pid) -> Option<super::StartTime> {
+    if pid <= 1 {
+        return None;
+    }
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let (_, member) = parse_stat_entry(pid, &String::from_utf8_lossy(&stat)).ok()??;
+    Some(member.started)
+}
+
 fn scan_proc_dir(
     proc_root: &Path,
     expected_self_pid: Option<Pid>,

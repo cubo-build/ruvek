@@ -188,14 +188,27 @@ fn run_fixture(mode: &str) -> i32 {
                 #[cfg(unix)]
                 {
                     unsafe extern "C" {
+                        fn getpid() -> std::ffi::c_int;
+                        fn getpgrp() -> std::ffi::c_int;
                         fn setpgid(pid: std::ffi::c_int, pgid: std::ffi::c_int) -> std::ffi::c_int;
                     }
-                    // SAFETY: Moving the isolated fixture grandchild into its own process group.
-                    unsafe {
-                        let _ = setpgid(0, 0);
+                    // SAFETY: `getpid`, `getpgrp`, and `setpgid(0, 0)` are standard POSIX
+                    // syscalls inspecting and updating this isolated fixture child's PGID.
+                    let (before, rc, after, self_pid) = unsafe {
+                        let before = getpgrp();
+                        let rc = setpgid(0, 0);
+                        let after = getpgrp();
+                        let self_pid = getpid();
+                        (before, rc, after, self_pid)
+                    };
+                    if rc != 0 || after != self_pid || after == before {
+                        let _ = stream.write_all(b"E");
+                        return 8;
                     }
                 }
-                let _ = stream.write_all(b"!");
+                if stream.write_all(b"!").is_err() {
+                    return 9;
+                }
                 let _ = stream.read_exact(&mut buf);
             }
             0

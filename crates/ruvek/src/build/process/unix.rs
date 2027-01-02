@@ -16,7 +16,9 @@ use super::{
     CleanupReport, ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy,
     TerminationProof,
 };
-use descendants::{Descendants, Member, TableError, process_table};
+use descendants::{
+    Descendants, Leader, Member, StartTime, TableError, process_start_time, process_table,
+};
 
 mod descendants;
 
@@ -144,6 +146,8 @@ fn process_run_state(pid: Pid) -> Liveness {
 pub(super) struct UnixSupervisor {
     child: Child,
     pid: Pid,
+    leader_started: Option<StartTime>,
+    leader_reaped: bool,
     containment: ContainmentMode,
 }
 
@@ -165,9 +169,16 @@ impl UnixSupervisor {
                 ));
             }
         };
+        let leader_started = if containment == ContainmentMode::Isolated {
+            process_start_time(pid)
+        } else {
+            None
+        };
         Ok(Self {
             child,
             pid,
+            leader_started,
+            leader_reaped: false,
             containment,
         })
     }
@@ -177,7 +188,23 @@ impl UnixSupervisor {
     }
 
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        let polled = self.child.try_wait()?;
+        if polled.is_some() {
+            self.leader_reaped = true;
+        }
+        Ok(polled)
+    }
+
+    fn leader_info(&self) -> Leader {
+        #[cfg(target_os = "linux")]
+        let started = self.leader_started;
+        #[cfg(not(target_os = "linux"))]
+        let started = self.leader_started.clone();
+        Leader {
+            pid: self.pid,
+            started,
+            reaped: self.leader_reaped,
+        }
     }
 
     pub(super) fn verify_after_exit(
@@ -194,11 +221,37 @@ impl UnixSupervisor {
         status: Option<ExitStatus>,
         grace_period: Duration,
         reap_grace: Duration,
-        mut table_fn: F,
+        table_fn: F,
     ) -> CleanupReport
     where
         F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
     {
+        self.verify_after_exit_with_signals(
+            status,
+            grace_period,
+            reap_grace,
+            table_fn,
+            kill_pid,
+            kill_group,
+        )
+    }
+
+    fn verify_after_exit_with_signals<F, KP, KG>(
+        &mut self,
+        status: Option<ExitStatus>,
+        grace_period: Duration,
+        reap_grace: Duration,
+        mut table_fn: F,
+        mut kill_pid_fn: KP,
+        mut kill_group_fn: KG,
+    ) -> CleanupReport
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+        KP: FnMut(Pid, Signal) -> io::Result<()>,
+        KG: FnMut(Pid, Signal) -> io::Result<()>,
+    {
+        self.leader_reaped = true;
+
         if self.containment != ContainmentMode::Isolated {
             return CleanupReport {
                 status,
@@ -210,20 +263,19 @@ impl UnixSupervisor {
         }
 
         let mut inspection_failed = false;
-        let mut descendants = match Descendants::capture_with(self.pid, &mut table_fn) {
+        let leader = self.leader_info();
+        let mut descendants = match Descendants::capture_with(leader.clone(), &mut table_fn) {
             Ok(descendants) => descendants,
             Err(TableError) => {
                 inspection_failed = true;
-                let _ = kill_group(self.pid, Signal::Kill);
-                Descendants::default()
+                Descendants::new(leader)
             }
         };
 
-        let initial_alive = match descendants.alive_count_with(self.pid, &mut table_fn) {
+        let initial_alive = match descendants.alive_count_with(&mut table_fn) {
             Ok(count) => count,
             Err(TableError) => {
                 inspection_failed = true;
-                let _ = kill_group(self.pid, Signal::Kill);
                 0
             }
         };
@@ -231,17 +283,22 @@ impl UnixSupervisor {
         if initial_alive > 0 || descendants.is_uncertain() {
             // Respect the soft-termination grace window for surviving descendants before
             // escalating to `SIGKILL`, including when cancellation and leader exit coincided.
+            // Never directly signal `self.pid` or `kill_group(self.pid)` without table-verified
+            // continuity because the direct leader has already been reaped.
             let grace_deadline = Deadline::after(grace_period);
-            let _ = kill_group(self.pid, Signal::Term);
             if descendants
-                .send_with(self.pid, Signal::Term, &mut table_fn)
+                .send_from(
+                    Signal::Term,
+                    &mut table_fn,
+                    &mut kill_pid_fn,
+                    &mut kill_group_fn,
+                )
                 .is_err()
             {
                 inspection_failed = true;
             }
             let after_grace = wait_for_descendants_until(
                 &mut descendants,
-                self.pid,
                 grace_deadline,
                 &mut table_fn,
                 &mut inspection_failed,
@@ -249,19 +306,22 @@ impl UnixSupervisor {
             if after_grace > 0 || inspection_failed || descendants.is_uncertain() {
                 escalated = true;
                 let reap_deadline = Deadline::after(reap_grace);
-                if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+                if descendants.extend_with(&mut table_fn).is_err() {
                     inspection_failed = true;
                 }
                 if descendants
-                    .send_with(self.pid, Signal::Kill, &mut table_fn)
+                    .send_from(
+                        Signal::Kill,
+                        &mut table_fn,
+                        &mut kill_pid_fn,
+                        &mut kill_group_fn,
+                    )
                     .is_err()
                 {
                     inspection_failed = true;
                 }
-                let _ = kill_group(self.pid, Signal::Kill);
                 let remaining = wait_for_descendants_until(
                     &mut descendants,
-                    self.pid,
                     reap_deadline,
                     &mut table_fn,
                     &mut inspection_failed,
@@ -278,10 +338,10 @@ impl UnixSupervisor {
             }
         }
 
-        if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+        if descendants.extend_with(&mut table_fn).is_err() {
             inspection_failed = true;
         }
-        let mut remaining = match descendants.alive_count_with(self.pid, &mut table_fn) {
+        let mut remaining = match descendants.alive_count_with(&mut table_fn) {
             Ok(count) => count,
             Err(TableError) => {
                 inspection_failed = true;
@@ -291,15 +351,18 @@ impl UnixSupervisor {
         if remaining > 0 && !escalated {
             let reap_deadline = Deadline::after(reap_grace);
             if descendants
-                .send_with(self.pid, Signal::Kill, &mut table_fn)
+                .send_from(
+                    Signal::Kill,
+                    &mut table_fn,
+                    &mut kill_pid_fn,
+                    &mut kill_group_fn,
+                )
                 .is_err()
             {
                 inspection_failed = true;
             }
-            let _ = kill_group(self.pid, Signal::Kill);
             remaining = wait_for_descendants_until(
                 &mut descendants,
-                self.pid,
                 reap_deadline,
                 &mut table_fn,
                 &mut inspection_failed,
@@ -342,19 +405,52 @@ impl UnixSupervisor {
         &mut self,
         grace_period: Duration,
         reap_grace: Duration,
-        mut table_fn: F,
+        table_fn: F,
     ) -> CleanupReport
     where
         F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
     {
+        self.terminate_and_reap_with_signals(
+            grace_period,
+            reap_grace,
+            table_fn,
+            kill_pid,
+            kill_group,
+        )
+    }
+
+    fn terminate_and_reap_with_signals<F, KP, KG>(
+        &mut self,
+        grace_period: Duration,
+        reap_grace: Duration,
+        mut table_fn: F,
+        mut kill_pid_fn: KP,
+        mut kill_group_fn: KG,
+    ) -> CleanupReport
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+        KP: FnMut(Pid, Signal) -> io::Result<()>,
+        KG: FnMut(Pid, Signal) -> io::Result<()>,
+    {
         if self.containment != ContainmentMode::Isolated {
             let grace_deadline = Deadline::after(grace_period);
-            let _ = kill_pid(self.pid, Signal::Term);
-            let mut status = wait_child_until_deadline(&mut self.child, grace_deadline);
-            if status.is_none() {
+            if !self.leader_reaped {
+                let _ = kill_pid_fn(self.pid, Signal::Term);
+            }
+            let mut status = if self.leader_reaped {
+                None
+            } else {
+                wait_child_until_deadline(&mut self.child, grace_deadline)
+            };
+            if status.is_some() {
+                self.leader_reaped = true;
+            } else if !self.leader_reaped {
                 let reap_deadline = Deadline::after(reap_grace);
-                let _ = self.child.kill();
+                let _ = kill_pid_fn(self.pid, Signal::Kill);
                 status = wait_child_until_deadline(&mut self.child, reap_deadline);
+                if status.is_some() {
+                    self.leader_reaped = true;
+                }
             }
             return CleanupReport {
                 status,
@@ -367,17 +463,25 @@ impl UnixSupervisor {
 
         let grace_deadline = Deadline::after(grace_period);
         let mut inspection_failed = false;
-        let mut descendants = match Descendants::capture_with(self.pid, &mut table_fn) {
+        let leader = self.leader_info();
+        let mut descendants = match Descendants::capture_with(leader.clone(), &mut table_fn) {
             Ok(descendants) => descendants,
             Err(TableError) => {
                 inspection_failed = true;
-                Descendants::default()
+                Descendants::new(leader)
             }
         };
 
-        let _ = kill_group(self.pid, Signal::Term);
+        if !self.leader_reaped {
+            let _ = kill_group_fn(self.pid, Signal::Term);
+        }
         if descendants
-            .send_with(self.pid, Signal::Term, &mut table_fn)
+            .send_from(
+                Signal::Term,
+                &mut table_fn,
+                &mut kill_pid_fn,
+                &mut kill_group_fn,
+            )
             .is_err()
         {
             inspection_failed = true;
@@ -385,60 +489,86 @@ impl UnixSupervisor {
 
         // Wait within a single monotonic grace deadline across both the leader and
         // any discovered/group descendants so an early leader exit does not cut off
-        // the descendants' soft-termination grace window.
-        let mut status = wait_child_until_deadline(&mut self.child, grace_deadline);
-        if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+        // the descendants' soft-termination grace window. Once the leader has been
+        // reaped (`status.is_some()`), never directly signal its numeric PID or
+        // unverified group, since the OS may recycle that PID immediately.
+        let mut status = if self.leader_reaped {
+            None
+        } else {
+            wait_child_until_deadline(&mut self.child, grace_deadline)
+        };
+        if status.is_some() {
+            self.leader_reaped = true;
+            descendants.mark_leader_reaped();
+        }
+        if descendants.extend_with(&mut table_fn).is_err() {
             inspection_failed = true;
         }
-        let _ = kill_group(self.pid, Signal::Term);
+        if !self.leader_reaped {
+            let _ = kill_group_fn(self.pid, Signal::Term);
+        }
         if descendants
-            .send_with(self.pid, Signal::Term, &mut table_fn)
+            .send_from(
+                Signal::Term,
+                &mut table_fn,
+                &mut kill_pid_fn,
+                &mut kill_group_fn,
+            )
             .is_err()
         {
             inspection_failed = true;
         }
         let grace_remaining_descendants = wait_for_descendants_until(
             &mut descendants,
-            self.pid,
             grace_deadline,
             &mut table_fn,
             &mut inspection_failed,
         );
-        if status.is_none() {
+        if status.is_none() && !self.leader_reaped {
             status = self.child.try_wait().ok().flatten();
+            if status.is_some() {
+                self.leader_reaped = true;
+                descendants.mark_leader_reaped();
+            }
         }
 
         let reap_deadline = Deadline::after(reap_grace);
         let mut remaining = grace_remaining_descendants;
         if status.is_none() || remaining > 0 || inspection_failed || descendants.is_uncertain() {
-            if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+            if descendants.extend_with(&mut table_fn).is_err() {
                 inspection_failed = true;
             }
             if descendants
-                .send_with(self.pid, Signal::Kill, &mut table_fn)
+                .send_from(
+                    Signal::Kill,
+                    &mut table_fn,
+                    &mut kill_pid_fn,
+                    &mut kill_group_fn,
+                )
                 .is_err()
             {
                 inspection_failed = true;
             }
-            let _ = kill_group(self.pid, Signal::Kill);
-            let _ = kill_pid(self.pid, Signal::Kill);
-
-            if status.is_none() {
+            if status.is_none() && !self.leader_reaped {
+                let _ = kill_group_fn(self.pid, Signal::Kill);
+                let _ = kill_pid_fn(self.pid, Signal::Kill);
                 status = wait_child_until_deadline(&mut self.child, reap_deadline);
+                if status.is_some() {
+                    self.leader_reaped = true;
+                    descendants.mark_leader_reaped();
+                }
             }
             remaining = wait_for_descendants_until(
                 &mut descendants,
-                self.pid,
                 reap_deadline,
                 &mut table_fn,
                 &mut inspection_failed,
             );
         } else {
-            let _ = kill_group(self.pid, Signal::Kill);
-            if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+            if descendants.extend_with(&mut table_fn).is_err() {
                 inspection_failed = true;
             }
-            remaining = match descendants.alive_count_with(self.pid, &mut table_fn) {
+            remaining = match descendants.alive_count_with(&mut table_fn) {
                 Ok(count) => count,
                 Err(TableError) => {
                     inspection_failed = true;
@@ -447,15 +577,18 @@ impl UnixSupervisor {
             };
             if remaining > 0 {
                 if descendants
-                    .send_with(self.pid, Signal::Kill, &mut table_fn)
+                    .send_from(
+                        Signal::Kill,
+                        &mut table_fn,
+                        &mut kill_pid_fn,
+                        &mut kill_group_fn,
+                    )
                     .is_err()
                 {
                     inspection_failed = true;
                 }
-                let _ = kill_group(self.pid, Signal::Kill);
                 remaining = wait_for_descendants_until(
                     &mut descendants,
-                    self.pid,
                     reap_deadline,
                     &mut table_fn,
                     &mut inspection_failed,
@@ -537,7 +670,6 @@ fn wait_child_until_deadline(child: &mut Child, deadline: Deadline) -> Option<Ex
 
 fn wait_for_descendants_until<F>(
     descendants: &mut Descendants,
-    leader: Pid,
     deadline: Deadline,
     table_fn: &mut F,
     inspection_failed: &mut bool,
@@ -546,7 +678,7 @@ where
     F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
 {
     loop {
-        match descendants.alive_count_with(leader, &mut *table_fn) {
+        match descendants.alive_count_with(&mut *table_fn) {
             Ok(0) => return 0,
             Ok(alive) => {
                 let remaining = deadline.remaining();
@@ -565,13 +697,53 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-    use std::time::Duration;
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use super::{
-        ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy, TableError,
-        TerminationProof, UnixSupervisor,
+        ContainmentMode, DescendantState, IncompleteReason, Member, Pid, ProcessPolicy, Signal,
+        StartTime, TableError, TerminationProof, UnixSupervisor, kill_group, kill_pid,
+        process_start_time,
     };
+
+    struct ChildKillGuard(Child);
+
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            if let Ok(pid) = i32::try_from(self.0.id()) {
+                let _ = kill_group(pid, Signal::Kill);
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn clone_started(started: &StartTime) -> StartTime {
+        #[cfg(target_os = "linux")]
+        {
+            *started
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            started.clone()
+        }
+    }
+
+    fn spawn_pipe_free_orphan(script: &str) -> (ChildKillGuard, Pid, StartTime) {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let child = ChildKillGuard(cmd.spawn().unwrap());
+        let pid = i32::try_from(child.0.id()).unwrap();
+        let started = process_start_time(pid).expect("spawned child start time");
+        (child, pid, started)
+    }
 
     #[test]
     fn enumeration_failure_propagates_unknown_and_incomplete_after_exit_and_cancel() {
@@ -627,61 +799,17 @@ mod tests {
 
     #[test]
     fn group_mutated_orphan_without_pipes_never_reports_complete_and_honors_post_exit_grace() {
-        use std::os::unix::process::CommandExt as _;
-        use std::process::{Child, Stdio};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Instant;
-
-        use super::descendants::StartTime;
-        use super::{Member, Signal, kill_group};
-
-        struct ChildKillGuard(Child);
-
-        impl Drop for ChildKillGuard {
-            fn drop(&mut self) {
-                if let Ok(pid) = i32::try_from(self.0.id()) {
-                    let _ = kill_group(pid, Signal::Kill);
-                }
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
-        fn sample_started() -> StartTime {
-            #[cfg(target_os = "linux")]
-            {
-                42_000
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                String::from("Thu Jan 1 12:00:00 2027")
-            }
-        }
-
-        fn spawn_pipe_free_orphan(script: &str) -> (ChildKillGuard, i32) {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", script])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0);
-            let child = ChildKillGuard(cmd.spawn().unwrap());
-            let pid = i32::try_from(child.0.id()).unwrap();
-            (child, pid)
-        }
-
         // 1. Leader already exited; observed pipe-free `SIGTERM`-ignoring descendant mutates
         // its group and reparents to `ppid = 1`. `verify_after_exit_with` must honor the full
         // grace window before escalating `SIGKILL` to the updated sub-group.
         {
-            let (term_resistant, orphan_pid) =
-                spawn_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
-
             let mut leader_cmd = Command::new("/bin/sh");
             leader_cmd.args(["-c", "exit 0"]);
             let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
             let leader_pid = sup.pid;
             let status = sup.child_mut().wait().unwrap();
+            let (term_resistant, orphan_pid, orphan_started) =
+                spawn_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
 
             let step = AtomicUsize::new(0);
             let grace = Duration::from_millis(140);
@@ -690,11 +818,11 @@ mod tests {
                 sup.verify_after_exit_with(Some(status), grace, Duration::from_millis(400), || {
                     if step.fetch_add(1, Ordering::SeqCst) == 0 {
                         Ok(vec![(
-                            leader_pid,
+                            1,
                             Member {
                                 pid: orphan_pid,
                                 group: leader_pid,
-                                started: sample_started(),
+                                started: clone_started(&orphan_started),
                             },
                         )])
                     } else {
@@ -703,7 +831,7 @@ mod tests {
                             Member {
                                 pid: orphan_pid,
                                 group: orphan_pid,
-                                started: sample_started(),
+                                started: clone_started(&orphan_started),
                             },
                         )])
                     }
@@ -719,39 +847,45 @@ mod tests {
         }
 
         // 2. If a group-mutated, orphaned, pipe-free descendant remains alive after kill/reap,
-        // `verify_after_exit_with` must report `Surviving` + `Incomplete` (never `Complete`).
+        // `verify_after_exit_with_signals` must report `Surviving` + `Incomplete` (never
+        // `Complete`).
         {
-            let (surviving, orphan_pid) = spawn_pipe_free_orphan("sleep 10");
-
             let mut leader_cmd = Command::new("/bin/sh");
             leader_cmd.args(["-c", "exit 0"]);
             let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
             let leader_pid = sup.pid;
             let status = sup.child_mut().wait().unwrap();
+            let (surviving, orphan_pid, orphan_started) = spawn_pipe_free_orphan("sleep 10");
 
             let step = AtomicUsize::new(0);
-            let report =
-                sup.verify_after_exit_with(Some(status), Duration::ZERO, Duration::ZERO, || {
-                    match step.fetch_add(1, Ordering::SeqCst) {
-                        0 => Ok(vec![(
-                            leader_pid,
+            let report = sup.verify_after_exit_with_signals(
+                Some(status),
+                Duration::ZERO,
+                Duration::ZERO,
+                || {
+                    if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(vec![(
+                            1,
                             Member {
                                 pid: orphan_pid,
                                 group: leader_pid,
-                                started: sample_started(),
+                                started: clone_started(&orphan_started),
                             },
-                        )]),
-                        2 | 5 => Ok(Vec::new()),
-                        _ => Ok(vec![(
+                        )])
+                    } else {
+                        Ok(vec![(
                             1,
                             Member {
                                 pid: orphan_pid,
                                 group: orphan_pid,
-                                started: sample_started(),
+                                started: clone_started(&orphan_started),
                             },
-                        )]),
+                        )])
                     }
-                });
+                },
+                |_pid, _sig| Ok(()),
+                |_group, _sig| Ok(()),
+            );
             assert_eq!(report.descendants, DescendantState::Surviving { count: 1 });
             assert_eq!(
                 report.proof,
@@ -762,31 +896,33 @@ mod tests {
             drop(surviving);
         }
 
-        // 3. If a group-mutated orphan shares its group with a foreign process, foreign PIDs
-        // are protected from `kill_group` while cleanup reports `Unknown` + `Incomplete`.
+        // 3. If a group-mutated orphan shares its group with another non-member process
+        // (simulated with our own isolated stand-in child rather than any unowned host PID),
+        // that non-member is protected from `kill_group` and survives untouched while cleanup
+        // kills the verified orphan by PID and reports `Unknown` + `Incomplete`.
         {
-            let (colliding, orphan_pid) = spawn_pipe_free_orphan("sleep 10");
-            let foreign_pid = 999_999;
-
             let mut leader_cmd = Command::new("/bin/sh");
             leader_cmd.args(["-c", "exit 0"]);
             let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
             let leader_pid = sup.pid;
             let status = sup.child_mut().wait().unwrap();
+            let (colliding, orphan_pid, orphan_started) = spawn_pipe_free_orphan("sleep 10");
+            let (mut standin, standin_pid, standin_started) = spawn_pipe_free_orphan("sleep 10");
 
             let step = AtomicUsize::new(0);
-            let report = sup.verify_after_exit_with(
+            let group_signals = RefCell::new(Vec::new());
+            let report = sup.verify_after_exit_with_signals(
                 Some(status),
                 Duration::from_millis(20),
                 Duration::from_millis(300),
                 || {
                     if step.fetch_add(1, Ordering::SeqCst) == 0 {
                         Ok(vec![(
-                            leader_pid,
+                            1,
                             Member {
                                 pid: orphan_pid,
                                 group: leader_pid,
-                                started: sample_started(),
+                                started: clone_started(&orphan_started),
                             },
                         )])
                     } else {
@@ -795,22 +931,29 @@ mod tests {
                                 1,
                                 Member {
                                     pid: orphan_pid,
-                                    group: foreign_pid,
-                                    started: sample_started(),
+                                    group: standin_pid,
+                                    started: clone_started(&orphan_started),
                                 },
                             ),
                             (
                                 1,
                                 Member {
-                                    pid: foreign_pid,
-                                    group: foreign_pid,
-                                    started: sample_started(),
+                                    pid: standin_pid,
+                                    group: standin_pid,
+                                    started: clone_started(&standin_started),
                                 },
                             ),
                         ])
                     }
                 },
+                kill_pid,
+                |group, sig| {
+                    group_signals.borrow_mut().push((group, sig));
+                    kill_group(group, sig)
+                },
             );
+            assert!(group_signals.borrow().is_empty());
+            assert!(standin.0.try_wait().unwrap().is_none());
             assert_eq!(report.descendants, DescendantState::Unknown);
             assert_eq!(
                 report.proof,
@@ -819,6 +962,7 @@ mod tests {
                 }
             );
             drop(colliding);
+            drop(standin);
         }
 
         // 4. Clean control verification passes immediately afterward.
@@ -831,6 +975,160 @@ mod tests {
             Duration::from_millis(20),
             Duration::from_millis(100),
         );
+        assert_eq!(control_report.descendants, DescendantState::AccountedFor);
+        assert_eq!(control_report.proof, TerminationProof::Complete);
+    }
+
+    #[test]
+    fn terminate_and_reap_never_signals_reaped_leader_pid_or_reused_leader_tree() {
+        let mut leader_cmd = Command::new("/bin/sh");
+        leader_cmd.args(["-c", "exit 0"]);
+        let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
+        let leader_pid = sup.pid;
+        let leader_started = clone_started(sup.leader_started.as_ref().expect("leader start time"));
+
+        // Spawn an owned `SIGTERM`-ignoring descendant and an owned stand-in representing a
+        // child of a recycled leader PID so zero unowned host PIDs ever appear in the table.
+        let (orphan, orphan_pid, orphan_started) =
+            spawn_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
+        let (mut reused_child, reused_child_pid, reused_child_started) =
+            spawn_pipe_free_orphan("sleep 10");
+
+        let step = AtomicUsize::new(0);
+        let post_reap = Cell::new(false);
+        let pid_signals = RefCell::new(Vec::new());
+        let group_signals = RefCell::new(Vec::new());
+
+        let report = sup.terminate_and_reap_with_signals(
+            Duration::from_millis(40),
+            Duration::from_millis(400),
+            || {
+                let current = step.fetch_add(1, Ordering::SeqCst);
+                if current <= 1 {
+                    // Pre-reap snapshots: leader is un-reaped and orphan is in leader's group.
+                    Ok(vec![
+                        (
+                            1,
+                            Member {
+                                pid: leader_pid,
+                                group: leader_pid,
+                                started: clone_started(&leader_started),
+                            },
+                        ),
+                        (
+                            leader_pid,
+                            Member {
+                                pid: orphan_pid,
+                                group: leader_pid,
+                                started: clone_started(&orphan_started),
+                            },
+                        ),
+                    ])
+                } else {
+                    // Post-reap snapshots (`unix.rs:389-424` after `wait_child_until_deadline`
+                    // reaped `leader_pid`): simulate immediate reuse of `leader_pid` (even with
+                    // the same timestamp) spawning `reused_child_pid`, while `orphan_pid`
+                    // mutated its group to `orphan_pid` and reparented to `ppid = 1`.
+                    post_reap.set(true);
+                    Ok(vec![
+                        (
+                            1,
+                            Member {
+                                pid: leader_pid,
+                                group: leader_pid,
+                                started: clone_started(&leader_started),
+                            },
+                        ),
+                        (
+                            leader_pid,
+                            Member {
+                                pid: reused_child_pid,
+                                group: leader_pid,
+                                started: clone_started(&reused_child_started),
+                            },
+                        ),
+                        (
+                            1,
+                            Member {
+                                pid: orphan_pid,
+                                group: orphan_pid,
+                                started: clone_started(&orphan_started),
+                            },
+                        ),
+                    ])
+                }
+            },
+            |pid, sig| {
+                pid_signals.borrow_mut().push((pid, sig, post_reap.get()));
+                if pid == orphan_pid {
+                    kill_pid(pid, sig)
+                } else {
+                    Ok(())
+                }
+            },
+            |group, sig| {
+                group_signals
+                    .borrow_mut()
+                    .push((group, sig, post_reap.get()));
+                if group == orphan_pid {
+                    kill_group(group, sig)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+
+        assert!(report.status.is_some());
+        assert!(post_reap.get());
+        // After the leader is reaped (`after_reap == true`), `leader_pid` must never be
+        // signaled by PID or group, and `reused_child_pid` must never be signaled at all.
+        assert!(
+            !pid_signals
+                .borrow()
+                .iter()
+                .any(|(pid, _, after_reap)| (*pid == leader_pid && *after_reap)
+                    || *pid == reused_child_pid),
+            "unexpected direct PID signals: {:?}",
+            pid_signals.borrow()
+        );
+        assert!(
+            !group_signals
+                .borrow()
+                .iter()
+                .any(
+                    |(group, _, after_reap)| (*group == leader_pid && *after_reap)
+                        || *group == reused_child_pid
+                ),
+            "unexpected post-reap leader/reused group signals: {:?}",
+            group_signals.borrow()
+        );
+        assert!(
+            group_signals
+                .borrow()
+                .iter()
+                .any(|(group, sig, _)| *group == orphan_pid && *sig == Signal::Kill),
+            "expected SIGKILL escalation on orphan sub-group: {:?}",
+            group_signals.borrow()
+        );
+        assert!(reused_child.0.try_wait().unwrap().is_none());
+        assert_eq!(report.descendants, DescendantState::Unknown);
+        assert_eq!(
+            report.proof,
+            TerminationProof::Incomplete {
+                reason: IncompleteReason::InspectionFailed,
+            }
+        );
+
+        drop(orphan);
+        drop(reused_child);
+
+        // Clean control run right after simulated reuse must still report Complete.
+        let mut control_cmd = Command::new("/bin/sh");
+        control_cmd.args(["-c", "exit 0"]);
+        let mut control_sup = UnixSupervisor::spawn(control_cmd, ProcessPolicy::new()).unwrap();
+        let control_report =
+            control_sup.terminate_and_reap(Duration::from_millis(20), Duration::from_millis(200));
+        assert!(control_report.status.is_some());
         assert_eq!(control_report.descendants, DescendantState::AccountedFor);
         assert_eq!(control_report.proof, TerminationProof::Complete);
     }

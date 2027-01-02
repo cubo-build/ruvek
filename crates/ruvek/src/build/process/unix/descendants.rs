@@ -4,6 +4,7 @@
 //! Unix descendant discovery and signaling for supervised process trees.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 #[cfg(any(not(target_os = "linux"), test))]
 use std::os::unix::process::CommandExt as _;
 #[cfg(any(not(target_os = "linux"), test))]
@@ -11,7 +12,7 @@ use std::path::Path;
 #[cfg(any(not(target_os = "linux"), test))]
 use std::process::Command;
 
-use super::{Liveness, Pid, Signal, kill_group, kill_pid, process_liveness};
+use super::{Liveness, Pid, Signal, process_liveness};
 
 #[cfg(any(target_os = "linux", test))]
 mod procfs;
@@ -19,15 +20,50 @@ mod procfs;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TableError;
 
+#[cfg(target_os = "linux")]
+pub(super) type StartTime = u64;
+#[cfg(not(target_os = "linux"))]
+pub(super) type StartTime = String;
+
+fn clone_start_time(started: &StartTime) -> StartTime {
+    #[cfg(target_os = "linux")]
+    {
+        *started
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        started.clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Leader {
+    pub(super) pid: Pid,
+    pub(super) started: Option<StartTime>,
+    pub(super) reaped: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Identity {
     pid: Pid,
     started: StartTime,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug)]
+struct TrackedMember {
+    group: Pid,
+    active: bool,
+}
+
 pub(super) struct Descendants {
-    members: HashMap<Identity, Pid>,
+    leader_pid: Pid,
+    leader_started: Option<StartTime>,
+    leader_reaped: bool,
+    leader_active: bool,
+    leader_group_active: bool,
+    saw_snapshot: bool,
+    members: HashMap<Identity, TrackedMember>,
+    active_subgroups: HashSet<Pid>,
     uncertain: bool,
 }
 
@@ -40,184 +76,463 @@ pub(super) struct Member {
 
 impl Member {
     fn identity(&self) -> Identity {
-        #[cfg(target_os = "linux")]
-        let started = self.started;
-        #[cfg(not(target_os = "linux"))]
-        let started = self.started.clone();
         Identity {
             pid: self.pid,
-            started,
+            started: clone_start_time(&self.started),
         }
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) type StartTime = u64;
-#[cfg(not(target_os = "linux"))]
-pub(super) type StartTime = String;
-
 impl Descendants {
+    pub(super) fn new(leader: Leader) -> Self {
+        let missing_identity = leader.started.is_none();
+        Self {
+            leader_pid: leader.pid,
+            leader_started: leader.started,
+            leader_reaped: leader.reaped,
+            leader_active: !leader.reaped && !missing_identity,
+            leader_group_active: !missing_identity,
+            saw_snapshot: false,
+            members: HashMap::new(),
+            active_subgroups: HashSet::new(),
+            uncertain: missing_identity,
+        }
+    }
+
     pub(super) fn is_uncertain(&self) -> bool {
         self.uncertain
     }
 
-    pub(super) fn capture_with<F>(leader: Pid, mut table_fn: F) -> Result<Self, TableError>
+    pub(super) fn mark_leader_reaped(&mut self) {
+        self.leader_reaped = true;
+        self.leader_active = false;
+    }
+
+    pub(super) fn capture_with<F>(leader: Leader, mut table_fn: F) -> Result<Self, TableError>
     where
         F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
     {
-        let mut descendants = Self::default();
-        descendants.extend_with(leader, &mut table_fn)?;
+        let mut descendants = Self::new(leader);
+        descendants.extend_with(&mut table_fn)?;
         Ok(descendants)
     }
 
-    pub(super) fn extend_with<F>(&mut self, leader: Pid, mut table_fn: F) -> Result<(), TableError>
+    pub(super) fn extend_with<F>(&mut self, mut table_fn: F) -> Result<(), TableError>
     where
         F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
     {
         let table = table_fn()?;
-        self.extend_from(leader, table);
+        self.extend_from(table);
         Ok(())
     }
 
-    fn extend_from(&mut self, leader: Pid, table: impl IntoIterator<Item = (Pid, Member)>) {
-        let rows: Vec<(Pid, Member)> = table.into_iter().collect();
-        let mut children: HashMap<Pid, Vec<Member>> = HashMap::new();
-        let mut pending = vec![leader];
-        for (parent, member) in &rows {
-            let id = member.identity();
-            if self.members.contains_key(&id) || (member.group == leader && member.pid != leader) {
-                pending.push(member.pid);
-                if member.pid != leader {
-                    self.members.insert(id, member.group);
-                }
-            }
-            children.entry(*parent).or_default().push(member.clone());
+    fn started_not_before(child: &StartTime, ancestor: &StartTime) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            *child >= *ancestor
         }
-        while let Some(parent) = pending.pop() {
-            for child in children.remove(&parent).into_iter().flatten() {
-                pending.push(child.pid);
-                if child.pid != leader {
-                    self.members.insert(child.identity(), child.group);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (child, ancestor);
+            true
+        }
+    }
+
+    fn started_not_before_leader(&self, started: &StartTime) -> bool {
+        match &self.leader_started {
+            Some(leader_started) => Self::started_not_before(started, leader_started),
+            None => false,
+        }
+    }
+
+    fn extend_from(&mut self, table: impl IntoIterator<Item = (Pid, Member)>) {
+        let is_first_snapshot = !self.saw_snapshot;
+        self.saw_snapshot = true;
+
+        let was_leader_active_prev = self.leader_active;
+        let was_leader_group_active_prev = self.leader_group_active;
+        let prev_active_subgroups = self.active_subgroups.clone();
+        let mut was_active_prev = HashSet::new();
+        let mut prev_groups = HashMap::new();
+        for (id, tracked) in &self.members {
+            if tracked.active {
+                was_active_prev.insert(id.clone());
+                prev_groups.insert(id.clone(), tracked.group);
+            }
+        }
+
+        let rows: Vec<(Pid, Member)> = table.into_iter().collect();
+        let mut unique_by_pid: HashMap<Pid, Member> = HashMap::new();
+        let mut duplicate_pids: HashSet<Pid> = HashSet::new();
+        for (_, member) in &rows {
+            if duplicate_pids.contains(&member.pid) {
+                continue;
+            }
+            if let Some(existing) = unique_by_pid.get(&member.pid) {
+                if existing.identity() != member.identity() || existing.group != member.group {
+                    unique_by_pid.remove(&member.pid);
+                    duplicate_pids.insert(member.pid);
+                    self.uncertain = true;
+                }
+            } else {
+                unique_by_pid.insert(member.pid, member.clone());
+            }
+        }
+
+        // Validate leader identity and unbroken continuity before trusting `parent == leader`
+        // or `group == leader`. Once the leader has been reaped or disappeared from an earlier
+        // snapshot, any row carrying `pid == leader` is a recycled process.
+        let mut leader_verified_row: Option<Member> = None;
+        let mut leader_recycled_now = false;
+        if duplicate_pids.contains(&self.leader_pid) {
+            self.leader_active = false;
+            self.leader_group_active = false;
+            self.uncertain = true;
+        } else if let Some(leader_row) = unique_by_pid.get(&self.leader_pid) {
+            let matches_leader = !self.leader_reaped
+                && was_leader_active_prev
+                && self.leader_started.as_ref() == Some(&leader_row.started);
+            if matches_leader {
+                leader_verified_row = Some(leader_row.clone());
+            } else {
+                leader_recycled_now = true;
+                self.leader_active = false;
+                if is_first_snapshot || was_leader_group_active_prev {
+                    self.uncertain = true;
+                }
+                self.leader_group_active = false;
+            }
+        } else {
+            self.leader_active = false;
+        }
+
+        let mut children_by_parent: HashMap<Pid, Vec<Member>> = HashMap::new();
+        for (parent, member) in &rows {
+            children_by_parent
+                .entry(*parent)
+                .or_default()
+                .push(member.clone());
+        }
+
+        let mut seen_active: HashSet<Identity> = HashSet::new();
+        let mut pending: Vec<Member> = Vec::new();
+        if let Some(leader_row) = leader_verified_row.clone() {
+            pending.push(leader_row);
+        }
+
+        for (_, member) in &rows {
+            if member.pid == self.leader_pid || duplicate_pids.contains(&member.pid) {
+                continue;
+            }
+            let id = member.identity();
+            if let Some(tracked) = self.members.get_mut(&id) {
+                if was_active_prev.contains(&id) {
+                    tracked.group = member.group;
+                    tracked.active = true;
+                    if seen_active.insert(id) {
+                        pending.push(member.clone());
+                    }
+                } else {
+                    self.uncertain = true;
+                }
+                continue;
+            }
+            if self.leader_group_active && member.group == self.leader_pid {
+                if !self.started_not_before_leader(&member.started) {
+                    self.uncertain = true;
+                    continue;
+                }
+                self.members.insert(
+                    id.clone(),
+                    TrackedMember {
+                        group: member.group,
+                        active: true,
+                    },
+                );
+                if seen_active.insert(id) {
+                    pending.push(member.clone());
                 }
             }
         }
 
-        let mut adopted_subgroups = HashSet::new();
+        self.drain_verified_children(
+            &mut pending,
+            &mut children_by_parent,
+            &duplicate_pids,
+            &was_active_prev,
+            &mut seen_active,
+        );
+
+        let mut confirmed_subgroups: HashSet<Pid> = HashSet::new();
+        let mut processed_subgroups: HashSet<Pid> = HashSet::new();
         loop {
-            let next_subgroups: Vec<Pid> = self
-                .owned_subgroups(leader, &rows)
-                .into_iter()
-                .filter(|group| adopted_subgroups.insert(*group))
-                .collect();
+            let mut next_subgroups = Vec::new();
+            for id in &seen_active {
+                let candidate_from_leader = id.pid > 1
+                    && id.pid != self.leader_pid
+                    && self
+                        .members
+                        .get(id)
+                        .is_some_and(|tracked| tracked.group == id.pid);
+                if candidate_from_leader
+                    && !duplicate_pids.contains(&id.pid)
+                    && unique_by_pid
+                        .get(&id.pid)
+                        .is_none_or(|row_g| seen_active.contains(&row_g.identity()))
+                    && processed_subgroups.insert(id.pid)
+                {
+                    next_subgroups.push(id.pid);
+                }
+            }
+            for &prev_g in &prev_active_subgroups {
+                if prev_g <= 1
+                    || prev_g == self.leader_pid
+                    || duplicate_pids.contains(&prev_g)
+                    || !unique_by_pid
+                        .get(&prev_g)
+                        .is_none_or(|row_g| seen_active.contains(&row_g.identity()))
+                {
+                    continue;
+                }
+                let has_continuous_witness = seen_active.iter().any(|id| {
+                    was_active_prev.contains(id)
+                        && prev_groups.get(id) == Some(&prev_g)
+                        && self
+                            .members
+                            .get(id)
+                            .is_some_and(|tracked| tracked.group == prev_g)
+                });
+                if has_continuous_witness && processed_subgroups.insert(prev_g) {
+                    next_subgroups.push(prev_g);
+                }
+            }
+
             if next_subgroups.is_empty() {
                 break;
             }
+            for &subgroup in &next_subgroups {
+                confirmed_subgroups.insert(subgroup);
+            }
             for (_, member) in &rows {
-                if member.pid != leader && next_subgroups.contains(&member.group) {
-                    pending.push(member.pid);
-                    self.members.insert(member.identity(), member.group);
+                if member.pid == self.leader_pid
+                    || duplicate_pids.contains(&member.pid)
+                    || !next_subgroups.contains(&member.group)
+                {
+                    continue;
                 }
-            }
-            while let Some(parent) = pending.pop() {
-                for child in children.remove(&parent).into_iter().flatten() {
-                    pending.push(child.pid);
-                    if child.pid != leader {
-                        self.members.insert(child.identity(), child.group);
-                    }
+                if !self.started_not_before_leader(&member.started) {
+                    self.uncertain = true;
+                    continue;
                 }
-            }
-        }
-
-        // If a previously observed descendant exited before we observed it enter its own
-        // `pid == group` sub-group, yet an unverified live process now carries `group == pid`
-        // (without `pid` itself having been recycled to a live foreign process), do not
-        // signal the unverified process and mark cleanup uncertain so `Complete` is never
-        // claimed prematurely.
-        let mut foreign_pids = HashSet::new();
-        for (_, member) in &rows {
-            if member.pid != leader && !self.members.contains_key(&member.identity()) {
-                foreign_pids.insert(member.pid);
-            }
-        }
-        let mut unconfirmed_groups = HashSet::new();
-        for (known_id, &known_group) in &self.members {
-            if known_id.pid > 1
-                && known_id.pid != leader
-                && known_group != known_id.pid
-                && !foreign_pids.contains(&known_id.pid)
-            {
-                unconfirmed_groups.insert(known_id.pid);
-            }
-        }
-        if !unconfirmed_groups.is_empty() {
-            for (_, member) in &rows {
-                if member.pid != leader
-                    && !self.members.contains_key(&member.identity())
-                    && unconfirmed_groups.contains(&member.group)
+                let id = member.identity();
+                if self.members.contains_key(&id)
+                    && !was_active_prev.contains(&id)
+                    && !seen_active.contains(&id)
                 {
                     self.uncertain = true;
+                    continue;
+                }
+                self.members.insert(
+                    id.clone(),
+                    TrackedMember {
+                        group: member.group,
+                        active: true,
+                    },
+                );
+                if seen_active.insert(id) {
+                    pending.push(member.clone());
                 }
             }
+            self.drain_verified_children(
+                &mut pending,
+                &mut children_by_parent,
+                &duplicate_pids,
+                &was_active_prev,
+                &mut seen_active,
+            );
         }
-    }
 
-    fn owned_subgroups(&self, leader: Pid, rows: &[(Pid, Member)]) -> HashSet<Pid> {
-        let mut foreign_pids = HashSet::new();
-        for (_, member) in rows {
-            if member.pid != leader && !self.members.contains_key(&member.identity()) {
-                foreign_pids.insert(member.pid);
-            }
-        }
-        let mut subgroups = HashSet::new();
-        for (known_id, &known_group) in &self.members {
-            if known_id.pid > 1
-                && known_id.pid != leader
-                && known_group == known_id.pid
-                && !foreign_pids.contains(&known_id.pid)
-            {
-                subgroups.insert(known_id.pid);
-            }
-        }
-        subgroups
-    }
-
-    pub(super) fn send_with<F>(
-        &mut self,
-        leader: Pid,
-        signal: Signal,
-        mut table_fn: F,
-    ) -> Result<(), TableError>
-    where
-        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
-    {
-        let table = table_fn()?;
-        let (pids, groups, collision) = self.plan_signals(leader, &table);
-        if collision {
-            self.uncertain = true;
-        }
-        for pid in pids {
-            if kill_pid(pid, signal).is_err_and(|error| error.raw_os_error() != Some(super::ESRCH))
+        for &old_g in &prev_active_subgroups {
+            if !confirmed_subgroups.contains(&old_g)
+                && !duplicate_pids.contains(&old_g)
+                && unique_by_pid
+                    .get(&old_g)
+                    .is_none_or(|row_g| seen_active.contains(&row_g.identity()))
+                && rows.iter().any(|(_, member)| {
+                    member.pid != self.leader_pid
+                        && !seen_active.contains(&member.identity())
+                        && member.group == old_g
+                })
             {
                 self.uncertain = true;
             }
         }
-        for group in groups {
-            if kill_group(group, signal)
+        self.active_subgroups = confirmed_subgroups;
+
+        let prev_active_pids: HashSet<Pid> = was_active_prev.iter().map(|id| id.pid).collect();
+        for (parent, member) in &rows {
+            if member.pid == self.leader_pid || seen_active.contains(&member.identity()) {
+                continue;
+            }
+            let missing_leader_parent = *parent == self.leader_pid
+                && !leader_recycled_now
+                && !unique_by_pid.contains_key(&self.leader_pid)
+                && (is_first_snapshot || was_leader_active_prev || was_leader_group_active_prev);
+            let missing_member_parent = *parent != self.leader_pid
+                && prev_active_pids.contains(parent)
+                && !unique_by_pid.contains_key(parent);
+            let unconfirmed_subgroup = member.group > 1
+                && member.group != self.leader_pid
+                && prev_active_pids.contains(&member.group)
+                && !unique_by_pid.contains_key(&member.group);
+            if missing_leader_parent || missing_member_parent || unconfirmed_subgroup {
+                self.uncertain = true;
+            }
+        }
+
+        let leader_in_own_group = leader_verified_row
+            .as_ref()
+            .is_some_and(|row| row.group == self.leader_pid);
+        let member_in_leader_group = seen_active.iter().any(|id| {
+            self.members
+                .get(id)
+                .is_some_and(|tracked| tracked.group == self.leader_pid)
+        });
+        if !leader_in_own_group && !member_in_leader_group {
+            self.leader_group_active = false;
+        }
+
+        for (id, tracked) in &mut self.members {
+            if !seen_active.contains(id) {
+                tracked.active = false;
+            }
+        }
+    }
+
+    fn drain_verified_children(
+        &mut self,
+        pending: &mut Vec<Member>,
+        children_by_parent: &mut HashMap<Pid, Vec<Member>>,
+        duplicate_pids: &HashSet<Pid>,
+        was_active_prev: &HashSet<Identity>,
+        seen_active: &mut HashSet<Identity>,
+    ) {
+        while let Some(parent_member) = pending.pop() {
+            for child in children_by_parent
+                .remove(&parent_member.pid)
+                .into_iter()
+                .flatten()
+            {
+                if child.pid == self.leader_pid || duplicate_pids.contains(&child.pid) {
+                    continue;
+                }
+                if !Self::started_not_before(&child.started, &parent_member.started) {
+                    self.uncertain = true;
+                    continue;
+                }
+                let child_id = child.identity();
+                if self.members.contains_key(&child_id)
+                    && !was_active_prev.contains(&child_id)
+                    && !seen_active.contains(&child_id)
+                {
+                    self.uncertain = true;
+                    continue;
+                }
+                self.members.insert(
+                    child_id.clone(),
+                    TrackedMember {
+                        group: child.group,
+                        active: true,
+                    },
+                );
+                if seen_active.insert(child_id) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+
+    pub(super) fn send_from<F, KP, KG>(
+        &mut self,
+        signal: Signal,
+        mut table_fn: F,
+        mut kill_pid_fn: KP,
+        mut kill_group_fn: KG,
+    ) -> Result<(), TableError>
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+        KP: FnMut(Pid, Signal) -> io::Result<()>,
+        KG: FnMut(Pid, Signal) -> io::Result<()>,
+    {
+        let table = table_fn()?;
+        let (pids, groups, collision) = self.plan_signals(&table);
+        if collision {
+            self.uncertain = true;
+        }
+        for pid in pids {
+            if kill_pid_fn(pid, signal)
                 .is_err_and(|error| error.raw_os_error() != Some(super::ESRCH))
             {
                 self.uncertain = true;
             }
         }
+        for group in groups {
+            if kill_group_fn(group, signal)
+                .is_err_and(|error| error.raw_os_error() != Some(super::ESRCH))
+            {
+                // On macOS/BSD (XNU), `killpg` returns `EPERM` when every remaining member of
+                // `group` is already a zombie (`SZOMB`), whereas `kill(pid, sig)` succeeds (or
+                // returns `ESRCH` once reaped) on zombies and still fails with `EPERM` on a
+                // genuinely un-signalable process.
+                let mut group_pids = Vec::new();
+                if group == self.leader_pid && self.leader_active && !self.leader_reaped {
+                    group_pids.push(self.leader_pid);
+                }
+                for (_, member) in &table {
+                    if member.pid != self.leader_pid
+                        && member.group == group
+                        && self
+                            .members
+                            .get(&member.identity())
+                            .is_some_and(|tracked| tracked.active)
+                    {
+                        group_pids.push(member.pid);
+                    }
+                }
+                group_pids.sort_unstable();
+                group_pids.dedup();
+                if group_pids.is_empty() {
+                    self.uncertain = true;
+                } else {
+                    for pid in group_pids {
+                        if kill_pid_fn(pid, signal)
+                            .is_err_and(|error| error.raw_os_error() != Some(super::ESRCH))
+                        {
+                            self.uncertain = true;
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    fn plan_signals(&mut self, leader: Pid, table: &[(Pid, Member)]) -> (Vec<Pid>, Vec<Pid>, bool) {
-        self.extend_from(leader, table.iter().cloned());
+    fn plan_signals(&mut self, table: &[(Pid, Member)]) -> (Vec<Pid>, Vec<Pid>, bool) {
+        self.extend_from(table.iter().cloned());
 
-        let owned_subgroups = self.owned_subgroups(leader, table);
         let mut foreign_groups = HashSet::new();
         for (_, member) in table {
-            if member.pid != leader && !self.members.contains_key(&member.identity()) {
+            if member.pid == self.leader_pid {
+                if !self.leader_active {
+                    foreign_groups.insert(member.group);
+                }
+                continue;
+            }
+            let is_active_member = self
+                .members
+                .get(&member.identity())
+                .is_some_and(|tracked| tracked.active);
+            if !is_active_member {
                 foreign_groups.insert(member.group);
             }
         }
@@ -225,19 +540,41 @@ impl Descendants {
         let mut pids = Vec::new();
         let mut groups = HashSet::new();
         let mut collision = false;
+
+        if self.leader_active && !self.leader_reaped {
+            if self.leader_group_active && !foreign_groups.contains(&self.leader_pid) {
+                groups.insert(self.leader_pid);
+            } else {
+                if foreign_groups.contains(&self.leader_pid) {
+                    collision = true;
+                }
+                pids.push(self.leader_pid);
+            }
+        }
+
         for (_, member) in table {
-            if member.pid == leader || !self.members.contains_key(&member.identity()) {
+            if member.pid == self.leader_pid {
                 continue;
             }
-            if owned_subgroups.contains(&member.group) && !foreign_groups.contains(&member.group) {
+            let is_active_member = self
+                .members
+                .get(&member.identity())
+                .is_some_and(|tracked| tracked.active);
+            if !is_active_member {
+                continue;
+            }
+            let group_owned = (member.group == self.leader_pid && self.leader_group_active)
+                || self.active_subgroups.contains(&member.group);
+            if group_owned && !foreign_groups.contains(&member.group) {
                 groups.insert(member.group);
             } else {
-                if member.group != leader && foreign_groups.contains(&member.group) {
+                if foreign_groups.contains(&member.group) {
                     collision = true;
                 }
                 pids.push(member.pid);
             }
         }
+
         let mut group_list: Vec<Pid> = groups.into_iter().collect();
         group_list.sort_unstable();
         pids.sort_unstable();
@@ -245,20 +582,15 @@ impl Descendants {
         (pids, group_list, collision)
     }
 
-    pub(super) fn alive_count_with<F>(
-        &mut self,
-        leader: Pid,
-        table_fn: F,
-    ) -> Result<usize, TableError>
+    pub(super) fn alive_count_with<F>(&mut self, table_fn: F) -> Result<usize, TableError>
     where
         F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
     {
-        self.alive_count_from(leader, table_fn, process_liveness)
+        self.alive_count_from(table_fn, process_liveness)
     }
 
     fn alive_count_from<F, L>(
         &mut self,
-        leader: Pid,
         mut table_fn: F,
         mut liveness_fn: L,
     ) -> Result<usize, TableError>
@@ -267,13 +599,17 @@ impl Descendants {
         L: FnMut(Pid) -> Liveness,
     {
         let table = table_fn()?;
-        self.extend_from(leader, table.iter().cloned());
+        self.extend_from(table.iter().cloned());
         let mut alive = HashSet::new();
         for (_, member) in table {
-            if member.pid == leader {
+            if member.pid == self.leader_pid {
                 continue;
             }
-            if self.members.contains_key(&member.identity()) || member.group == leader {
+            let is_active_member = self
+                .members
+                .get(&member.identity())
+                .is_some_and(|tracked| tracked.active);
+            if is_active_member {
                 match liveness_fn(member.pid) {
                     Liveness::Alive => {
                         alive.insert(member.pid);
@@ -294,12 +630,59 @@ pub(super) fn process_table() -> Result<Vec<(Pid, Member)>, TableError> {
     procfs::process_table()
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn process_start_time(pid: Pid) -> Option<StartTime> {
+    procfs::process_start_time(pid)
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(super) fn process_table() -> Result<Vec<(Pid, Member)>, TableError> {
     let self_pid = Pid::try_from(std::process::id())
         .ok()
         .filter(|pid| *pid > 0);
     run_ps_table(Path::new("/bin/ps"), self_pid)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn process_start_time(pid: Pid) -> Option<StartTime> {
+    run_ps_start_time(Path::new("/bin/ps"), pid)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn run_ps_start_time(ps_program: &Path, pid: Pid) -> Option<StartTime> {
+    if pid <= 1 {
+        return None;
+    }
+    let pid_arg = pid.to_string();
+    let output = Command::new(ps_program)
+        .args([
+            "-p", &pid_arg, "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "lstart=",
+        ])
+        .env("LC_ALL", "C")
+        .process_group(0)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let listing = String::from_utf8(output.stdout).ok()?;
+    parse_ps_start_time(&listing, pid)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn parse_ps_start_time(listing: &str, pid: Pid) -> Option<StartTime> {
+    for line in listing.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_ps_line(line) {
+            Ok((parsed_pid, Some((_, member)))) if parsed_pid == pid => {
+                return Some(member.started);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
@@ -400,8 +783,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        Descendants, Identity, Liveness, Member, StartTime, TableError, parse_ps_output,
-        process_row, run_ps_table,
+        Descendants, Identity, Leader, Liveness, Member, Signal, StartTime, TableError,
+        parse_ps_output, parse_ps_start_time, process_row, run_ps_start_time, run_ps_table,
     };
 
     fn sample_start() -> StartTime {
@@ -419,6 +802,14 @@ mod tests {
         }
     }
 
+    fn active_leader(pid: i32, seed: u64) -> Leader {
+        Leader {
+            pid,
+            started: Some(sample_start_at(seed)),
+            reaped: false,
+        }
+    }
+
     #[test]
     fn parses_bsd_ps_row_with_full_lstart() {
         let row = "  420   100   100 Thu Jan  1 12:00:00 2027";
@@ -426,6 +817,10 @@ mod tests {
         assert_eq!(parent, 100);
         assert_eq!(member.pid, 420);
         assert_eq!(member.group, 100);
+        assert!(parse_ps_start_time(row, 420).is_some());
+        assert!(parse_ps_start_time(row, 999).is_none());
+        assert!(run_ps_start_time(Path::new("/nonexistent/ruvek-ps-binary"), 420).is_none());
+        assert!(run_ps_start_time(Path::new("/bin/ps"), 1).is_none());
     }
 
     #[test]
@@ -499,19 +894,32 @@ mod tests {
             ),
         ];
 
-        let mut descendants = Descendants::default();
-        descendants.extend_from(100, table);
-        let pids: Vec<i32> = descendants.members.keys().map(|id| id.pid).collect();
+        let mut descendants = Descendants::new(active_leader(100, 100));
+        descendants.extend_from(table);
+        let pids: Vec<i32> = descendants
+            .members
+            .iter()
+            .filter_map(|(id, tracked)| tracked.active.then_some(id.pid))
+            .collect();
         assert!(pids.contains(&101));
         assert!(pids.contains(&102));
         assert!(pids.contains(&103));
         assert!(!pids.contains(&999));
+        assert!(!descendants.is_uncertain());
     }
 
     #[test]
     fn preserves_identity_across_group_mutation_orphan_reparenting_and_protects_foreign_pids() {
         // Snapshot 1: grandchild 200 is observed under intermediate 150 in leader group 100.
         let initial = vec![
+            (
+                1,
+                Member {
+                    pid: 100,
+                    group: 100,
+                    started: sample_start_at(5),
+                },
+            ),
             (
                 100,
                 Member {
@@ -529,13 +937,15 @@ mod tests {
                 },
             ),
         ];
-        let mut descendants = Descendants::capture_with(100, || Ok(initial.clone())).unwrap();
+        let mut descendants =
+            Descendants::capture_with(active_leader(100, 5), || Ok(initial.clone())).unwrap();
+        descendants.mark_leader_reaped();
 
-        // Snapshot 2: intermediate 150 exited and its PID 150 was recycled to an unrelated
-        // process (`sample_start_at(40) != sample_start_at(10)`); grandchild 200 changed its
-        // mutable group to 200, became orphaned (`ppid = 1`), and double-forked
-        // great-grandchild 201 (`ppid = 1`, `group = 200`); unrelated foreign process 900
-        // runs in group 900.
+        // Snapshot 2: leader 100 was reaped, intermediate 150 exited and its PID 150 was
+        // recycled to an unrelated process (`sample_start_at(40) != sample_start_at(10)`);
+        // grandchild 200 changed its mutable group to 200, became orphaned (`ppid = 1`),
+        // and double-forked great-grandchild 201 (`ppid = 1`, `group = 200`); unrelated
+        // process 900 runs in group 900.
         let hopped = vec![
             (
                 1,
@@ -571,16 +981,19 @@ mod tests {
             ),
         ];
 
-        let (pids, groups, collision) = descendants.plan_signals(100, &hopped);
+        let (pids, groups, collision) = descendants.plan_signals(&hopped);
         assert!(!collision);
         assert!(pids.is_empty());
         assert_eq!(groups, vec![200]);
         assert_eq!(
-            descendants.members.get(&Identity {
-                pid: 200,
-                started: sample_start_at(20),
-            }),
-            Some(&200)
+            descendants
+                .members
+                .get(&Identity {
+                    pid: 200,
+                    started: sample_start_at(20),
+                })
+                .map(|tracked| (tracked.group, tracked.active)),
+            Some((200, true))
         );
         assert!(
             !descendants
@@ -590,13 +1003,13 @@ mod tests {
         );
 
         let alive = descendants
-            .alive_count_from(100, || Ok(hopped.clone()), |_| Liveness::Alive)
+            .alive_count_from(|| Ok(hopped.clone()), |_| Liveness::Alive)
             .unwrap();
         assert_eq!(alive, 2);
         assert!(!descendants.is_uncertain());
 
         // Snapshot 3: sub-group leader 200 exits while orphaned great-grandchild 201 remains
-        // alive in sub-group 200; sub-group 200 stays owned and 201 stays tracked.
+        // alive as a continuous witness in sub-group 200; sub-group 200 stays owned.
         let leader_exited = vec![
             (
                 1,
@@ -615,25 +1028,25 @@ mod tests {
                 },
             ),
         ];
-        let (pids, groups, collision) = descendants.plan_signals(100, &leader_exited);
+        let (pids, groups, collision) = descendants.plan_signals(&leader_exited);
         assert!(!collision);
         assert!(pids.is_empty());
         assert_eq!(groups, vec![200]);
         let alive_after_200 = descendants
-            .alive_count_from(100, || Ok(leader_exited.clone()), |_| Liveness::Alive)
+            .alive_count_from(|| Ok(leader_exited.clone()), |_| Liveness::Alive)
             .unwrap();
         assert_eq!(alive_after_200, 1);
 
-        // Snapshot 4: if 200 joins a group 900 shared with unrelated foreign PID 900,
-        // `plan_signals` targets only verified PID 200 (never `kill_group(900)`) and flags
+        // Snapshot 4: if active member 201 joins a group 900 shared with unrelated entry 900,
+        // `plan_signals` targets only verified PID 201 (never `kill_group(900)`) and flags
         // collision uncertainty; uncertain liveness also flags `is_uncertain()`.
         let shared_group = vec![
             (
                 1,
                 Member {
-                    pid: 200,
+                    pid: 201,
                     group: 900,
-                    started: sample_start_at(20),
+                    started: sample_start_at(30),
                 },
             ),
             (
@@ -645,13 +1058,13 @@ mod tests {
                 },
             ),
         ];
-        let (pids, groups, collision) = descendants.plan_signals(100, &shared_group);
+        let (pids, groups, collision) = descendants.plan_signals(&shared_group);
         assert!(collision);
-        assert_eq!(pids, vec![200]);
+        assert_eq!(pids, vec![201]);
         assert!(groups.is_empty());
 
         let alive_uncertain = descendants
-            .alive_count_from(100, || Ok(shared_group.clone()), |_| Liveness::Uncertain)
+            .alive_count_from(|| Ok(shared_group.clone()), |_| Liveness::Uncertain)
             .unwrap();
         assert_eq!(alive_uncertain, 0);
         assert!(descendants.is_uncertain());
@@ -667,7 +1080,8 @@ mod tests {
                 started: sample_start_at(15),
             },
         )];
-        let mut descendants = Descendants::capture_with(100, || Ok(initial.clone())).unwrap();
+        let mut descendants =
+            Descendants::capture_with(active_leader(100, 5), || Ok(initial.clone())).unwrap();
         assert!(!descendants.is_uncertain());
 
         let unverified_orphan = vec![(
@@ -678,9 +1092,310 @@ mod tests {
                 started: sample_start_at(25),
             },
         )];
-        let (pids, groups, _) = descendants.plan_signals(100, &unverified_orphan);
+        let (pids, groups, _) = descendants.plan_signals(&unverified_orphan);
         assert!(pids.is_empty());
         assert!(groups.is_empty());
         assert!(descendants.is_uncertain());
+    }
+
+    #[test]
+    fn deterministic_pid_reuse_simulations_preserve_foreign_trees_and_flag_uncertainty() {
+        // 1. Reaped leader PID reused before initial post-exit snapshot (even within the same
+        // timestamp granularity) never adopts `parent == leader` or `group == leader` rows,
+        // delivers zero signals, and marks `is_uncertain()`.
+        {
+            let reaped_leader = Leader {
+                pid: 100,
+                started: Some(sample_start_at(10)),
+                reaped: true,
+            };
+            let reused_before_first_capture = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 501,
+                        group: 100,
+                        started: sample_start_at(11),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 502,
+                        group: 502,
+                        started: sample_start_at(12),
+                    },
+                ),
+            ];
+            let mut descendants =
+                Descendants::capture_with(
+                    reaped_leader,
+                    || Ok(reused_before_first_capture.clone()),
+                )
+                .unwrap();
+            let mut killed_pids = Vec::new();
+            let mut killed_groups = Vec::new();
+            descendants
+                .send_from(
+                    Signal::Kill,
+                    || Ok(reused_before_first_capture.clone()),
+                    |pid, sig| {
+                        killed_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        killed_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(killed_pids.is_empty());
+            assert!(killed_groups.is_empty());
+            let alive = descendants
+                .alive_count_from(
+                    || Ok(reused_before_first_capture.clone()),
+                    |_| Liveness::Alive,
+                )
+                .unwrap();
+            assert_eq!(alive, 0);
+            assert!(descendants.is_uncertain());
+        }
+
+        // 2. Mid-cancellation reuse of both the reaped leader PID and an intermediate parent
+        // PID never adopts or signals the reused PIDs or their children, while still signaling
+        // our verified surviving grandchild's sub-group and flagging continuity uncertainty.
+        {
+            let snap1 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 150,
+                        group: 100,
+                        started: sample_start_at(12),
+                    },
+                ),
+                (
+                    150,
+                    Member {
+                        pid: 200,
+                        group: 200,
+                        started: sample_start_at(15),
+                    },
+                ),
+            ];
+            let mut descendants =
+                Descendants::capture_with(active_leader(100, 10), || Ok(snap1.clone())).unwrap();
+            descendants.mark_leader_reaped();
+
+            let snap2 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 601,
+                        group: 100,
+                        started: sample_start_at(25),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 602,
+                        group: 602,
+                        started: sample_start_at(25),
+                    },
+                ),
+                (
+                    1,
+                    Member {
+                        pid: 150,
+                        group: 150,
+                        started: sample_start_at(30),
+                    },
+                ),
+                (
+                    150,
+                    Member {
+                        pid: 603,
+                        group: 150,
+                        started: sample_start_at(31),
+                    },
+                ),
+                (
+                    1,
+                    Member {
+                        pid: 200,
+                        group: 200,
+                        started: sample_start_at(15),
+                    },
+                ),
+            ];
+            let mut killed_pids = Vec::new();
+            let mut killed_groups = Vec::new();
+            descendants
+                .send_from(
+                    Signal::Kill,
+                    || Ok(snap2.clone()),
+                    |pid, sig| {
+                        killed_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        killed_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(killed_pids.is_empty());
+            assert_eq!(killed_groups, vec![(200, Signal::Kill)]);
+            assert!(descendants.is_uncertain());
+        }
+
+        // 3. Same-timestamp PID reuse after a tracked descendant exited in an intermediate
+        // snapshot (breaking continuity) is rejected and marked uncertain.
+        {
+            let snap1 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 200,
+                        group: 100,
+                        started: sample_start_at(15),
+                    },
+                ),
+            ];
+            let mut descendants =
+                Descendants::capture_with(active_leader(100, 10), || Ok(snap1.clone())).unwrap();
+
+            // Snapshot 2: descendant 200 exited cleanly while leader 100 exited and was reaped.
+            descendants.mark_leader_reaped();
+            descendants.extend_with(|| Ok(Vec::new())).unwrap();
+            assert!(!descendants.is_uncertain());
+
+            // Snapshot 3: PID 200 reappears with the exact same timestamp `sample_start_at(15)`
+            // and a child 701; broken continuity prevents adoption or signaling.
+            let snap3 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 200,
+                        group: 200,
+                        started: sample_start_at(15),
+                    },
+                ),
+                (
+                    200,
+                    Member {
+                        pid: 701,
+                        group: 200,
+                        started: sample_start_at(15),
+                    },
+                ),
+            ];
+            let mut killed_pids = Vec::new();
+            let mut killed_groups = Vec::new();
+            descendants
+                .send_from(
+                    Signal::Kill,
+                    || Ok(snap3.clone()),
+                    |pid, sig| {
+                        killed_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        killed_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(killed_pids.is_empty());
+            assert!(killed_groups.is_empty());
+            assert!(descendants.is_uncertain());
+        }
+
+        // 4. Sub-group without any continuous verified witness does not adopt or group-signal
+        // an unverified process in that group, while flagging uncertainty.
+        {
+            let snap1 = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 200,
+                        group: 200,
+                        started: sample_start_at(15),
+                    },
+                ),
+            ];
+            let mut descendants =
+                Descendants::capture_with(active_leader(100, 10), || Ok(snap1.clone())).unwrap();
+            descendants.mark_leader_reaped();
+
+            let snap2 = vec![(
+                1,
+                Member {
+                    pid: 801,
+                    group: 200,
+                    started: sample_start_at(25),
+                },
+            )];
+            let mut killed_pids = Vec::new();
+            let mut killed_groups = Vec::new();
+            descendants
+                .send_from(
+                    Signal::Kill,
+                    || Ok(snap2.clone()),
+                    |pid, sig| {
+                        killed_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        killed_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(killed_pids.is_empty());
+            assert!(killed_groups.is_empty());
+            assert!(descendants.is_uncertain());
+        }
     }
 }

@@ -6,7 +6,7 @@
 
 use std::ffi::{OsStr, OsString};
 
-#[cfg(any(feature = "check", feature = "build"))]
+#[cfg(any(feature = "check", feature = "build", feature = "bench"))]
 use super::inventory::FlagSpec;
 use super::inventory::{CommandSpec, OperationSafety, RetiredCommand, RetiredStatus};
 #[cfg(feature = "build")]
@@ -30,6 +30,10 @@ pub const CHECK_USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|jso
 #[cfg(feature = "build")]
 pub const CARGO_USAGE: &str = "Usage: ruvek cargo [--] <check|test|build> [CARGO_ARGS...]";
 
+/// Canonical usage line for `ruvek bench`.
+#[cfg(feature = "bench")]
+pub const BENCH_USAGE: &str = "Usage: ruvek bench --control <cmd> --candidate <cmd> [--setup <cmd>] [--teardown <cmd>] [--warmup <n>] [--rounds <n>] [--name <label>] [--format text|json | --json]";
+
 /// Installed top-level subcommands compiled into this build of Ruvek.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CliSubcommand {
@@ -38,6 +42,8 @@ pub(super) enum CliSubcommand {
     Init,
     #[cfg(feature = "build")]
     Cargo,
+    #[cfg(feature = "bench")]
+    Bench,
 }
 
 impl CliSubcommand {
@@ -48,6 +54,8 @@ impl CliSubcommand {
             Self::Init => "init",
             #[cfg(feature = "build")]
             Self::Cargo => "cargo",
+            #[cfg(feature = "bench")]
+            Self::Bench => "bench",
         }
     }
 }
@@ -103,6 +111,42 @@ pub(super) const CARGO_SUBOPERATIONS: &[&str] = &[
     CARGO_OP_BUILD_SHORT,
 ];
 
+#[cfg(feature = "bench")]
+const BENCH_FLAG_CONTROL: &str = "--control";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_CANDIDATE: &str = "--candidate";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_SETUP: &str = "--setup";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_TEARDOWN: &str = "--teardown";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_WARMUP: &str = "--warmup";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_ROUNDS: &str = "--rounds";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_NAME: &str = "--name";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_FORMAT: &str = "--format";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_JSON: &str = "--json";
+#[cfg(feature = "bench")]
+const BENCH_FLAG_HELP: &str = "--help";
+
+/// Canonical flag specifications owned directly by the `ruvek bench` parser.
+#[cfg(feature = "bench")]
+pub(super) const BENCH_FLAGS: &[FlagSpec] = &[
+    FlagSpec::value(BENCH_FLAG_CONTROL),
+    FlagSpec::value(BENCH_FLAG_CANDIDATE),
+    FlagSpec::value(BENCH_FLAG_SETUP),
+    FlagSpec::value(BENCH_FLAG_TEARDOWN),
+    FlagSpec::value(BENCH_FLAG_WARMUP),
+    FlagSpec::value(BENCH_FLAG_ROUNDS),
+    FlagSpec::value(BENCH_FLAG_NAME),
+    FlagSpec::value(BENCH_FLAG_FORMAT),
+    FlagSpec::switch(BENCH_FLAG_JSON),
+    FlagSpec::switch(BENCH_FLAG_HELP),
+];
+
 /// Single canonical table of installed subcommands shared by `main.rs` and `CommandInventory`.
 pub(super) const INSTALLED_COMMANDS: &[CommandSpec] = &[
     #[cfg(feature = "check")]
@@ -127,6 +171,14 @@ pub(super) const INSTALLED_COMMANDS: &[CommandSpec] = &[
         CARGO_FLAGS,
         CARGO_SUBOPERATIONS,
         true,
+    ),
+    #[cfg(feature = "bench")]
+    CommandSpec::new(
+        CliSubcommand::Bench,
+        OperationSafety::RequiresOptIn,
+        BENCH_FLAGS,
+        &[],
+        false,
     ),
 ];
 
@@ -175,6 +227,9 @@ pub enum ParsedCliCommand {
     /// `ruvek cargo ...` invocation.
     #[cfg(feature = "build")]
     Cargo(ParsedCargoCommand),
+    /// `ruvek bench ...` invocation.
+    #[cfg(feature = "bench")]
+    Bench(ParsedBenchCommand),
 }
 
 /// Typed top-level parse error shared by `main.rs` and `CommandInventory`.
@@ -202,6 +257,9 @@ pub enum CliParseError {
     /// `ruvek cargo` argument validation error.
     #[cfg(feature = "build")]
     Cargo(CargoParseError),
+    /// `ruvek bench` argument validation error.
+    #[cfg(feature = "bench")]
+    Bench(BenchParseError),
 }
 
 /// Parses top-level `ruvek` arguments (excluding `argv[0]`) against the shared installed
@@ -266,6 +324,10 @@ where
         CliSubcommand::Cargo => parse_cargo_args(args)
             .map(ParsedCliCommand::Cargo)
             .map_err(CliParseError::Cargo),
+        #[cfg(feature = "bench")]
+        CliSubcommand::Bench => parse_bench_args(args)
+            .map(ParsedCliCommand::Bench)
+            .map_err(CliParseError::Bench),
     }
 }
 
@@ -514,4 +576,254 @@ where
             operation.to_string_lossy().into_owned(),
         )),
     }
+}
+
+/// Output format selected for `ruvek bench`.
+#[cfg(feature = "bench")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BenchFormat {
+    /// Human-readable text summary.
+    Text,
+    /// Versioned JSON report (`--format json` or `--json`).
+    Json,
+}
+
+/// Parsed arguments for `ruvek bench` without spawning external processes.
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedBenchArgs {
+    control: OsString,
+    candidate: OsString,
+    setup: Option<OsString>,
+    teardown: Option<OsString>,
+    warmup: usize,
+    rounds: usize,
+    name: Option<String>,
+    format: BenchFormat,
+}
+
+#[cfg(feature = "bench")]
+impl ParsedBenchArgs {
+    /// Control executable path.
+    #[must_use]
+    pub fn control(&self) -> &OsStr {
+        &self.control
+    }
+
+    /// Candidate executable path.
+    #[must_use]
+    pub fn candidate(&self) -> &OsStr {
+        &self.candidate
+    }
+
+    /// Optional setup executable path.
+    #[must_use]
+    pub fn setup(&self) -> Option<&OsStr> {
+        self.setup.as_deref()
+    }
+
+    /// Optional teardown executable path.
+    #[must_use]
+    pub fn teardown(&self) -> Option<&OsStr> {
+        self.teardown.as_deref()
+    }
+
+    /// Number of warmup rounds.
+    #[must_use]
+    pub const fn warmup(&self) -> usize {
+        self.warmup
+    }
+
+    /// Number of measured rounds.
+    #[must_use]
+    pub const fn rounds(&self) -> usize {
+        self.rounds
+    }
+
+    /// Optional workload name recorded in metadata.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Selected output format.
+    #[must_use]
+    pub const fn format(&self) -> BenchFormat {
+        self.format
+    }
+}
+
+/// Effect-free parse result for `ruvek bench`.
+#[cfg(feature = "bench")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ParsedBenchCommand {
+    /// Help output requested (`ruvek bench --help`).
+    Help,
+    /// Concrete benchmark invocation.
+    Run(ParsedBenchArgs),
+}
+
+/// Typed parse error for `ruvek bench`.
+#[cfg(feature = "bench")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BenchParseError {
+    /// Generic usage error (duplicate options, unexpected positional arguments, or missing required flags).
+    Usage(String),
+    /// Unrecognized flag starting with `-`.
+    UnknownFlag(String),
+    /// Flag expected a following value that was missing.
+    MissingFlagValue(String),
+    /// Unsupported value passed to `--format`.
+    InvalidFormat(String),
+}
+
+/// Parses `ruvek bench` arguments without executing any commands.
+///
+/// # Errors
+/// Returns a typed [`BenchParseError`] when flags or values are invalid.
+#[cfg(feature = "bench")]
+pub fn parse_bench_args<I>(args: I) -> Result<ParsedBenchCommand, BenchParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|arg| arg == BENCH_FLAG_HELP) {
+        args.next();
+        return if args.next().is_none() {
+            Ok(ParsedBenchCommand::Help)
+        } else {
+            Err(BenchParseError::Usage(
+                "unexpected arguments after `--help`".to_owned(),
+            ))
+        };
+    }
+
+    let mut control = None;
+    let mut candidate = None;
+    let mut setup = None;
+    let mut teardown = None;
+    let mut warmup = None;
+    let mut rounds = None;
+    let mut name = None;
+    let mut format = None;
+
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some(BENCH_FLAG_CONTROL) if control.is_none() => {
+                control = Some(args.next().ok_or_else(|| {
+                    BenchParseError::MissingFlagValue(BENCH_FLAG_CONTROL.to_owned())
+                })?);
+            }
+            Some(BENCH_FLAG_CANDIDATE) if candidate.is_none() => {
+                candidate = Some(args.next().ok_or_else(|| {
+                    BenchParseError::MissingFlagValue(BENCH_FLAG_CANDIDATE.to_owned())
+                })?);
+            }
+            Some(BENCH_FLAG_SETUP) if setup.is_none() => {
+                setup = Some(args.next().ok_or_else(|| {
+                    BenchParseError::MissingFlagValue(BENCH_FLAG_SETUP.to_owned())
+                })?);
+            }
+            Some(BENCH_FLAG_TEARDOWN) if teardown.is_none() => {
+                teardown = Some(args.next().ok_or_else(|| {
+                    BenchParseError::MissingFlagValue(BENCH_FLAG_TEARDOWN.to_owned())
+                })?);
+            }
+            Some(BENCH_FLAG_WARMUP) if warmup.is_none() => {
+                let raw = args.next().ok_or_else(|| {
+                    BenchParseError::MissingFlagValue(BENCH_FLAG_WARMUP.to_owned())
+                })?;
+                let text = raw.to_str().ok_or_else(|| {
+                    BenchParseError::Usage("`--warmup` must be a valid integer".to_owned())
+                })?;
+                warmup = Some(text.parse::<usize>().map_err(|_| {
+                    BenchParseError::Usage(format!(
+                        "`--warmup` expects a non-negative integer, got `{text}`"
+                    ))
+                })?);
+            }
+            Some(BENCH_FLAG_ROUNDS) if rounds.is_none() => {
+                let raw = args.next().ok_or_else(|| {
+                    BenchParseError::MissingFlagValue(BENCH_FLAG_ROUNDS.to_owned())
+                })?;
+                let text = raw.to_str().ok_or_else(|| {
+                    BenchParseError::Usage("`--rounds` must be a valid integer".to_owned())
+                })?;
+                let parsed = text.parse::<usize>().map_err(|_| {
+                    BenchParseError::Usage(format!(
+                        "`--rounds` expects a positive integer, got `{text}`"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(BenchParseError::Usage(
+                        "`--rounds` must be at least 1".to_owned(),
+                    ));
+                }
+                rounds = Some(parsed);
+            }
+            Some(BENCH_FLAG_NAME) if name.is_none() => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| BenchParseError::MissingFlagValue(BENCH_FLAG_NAME.to_owned()))?;
+                let text = raw.to_str().ok_or_else(|| {
+                    BenchParseError::Usage("`--name` must be valid UTF-8".to_owned())
+                })?;
+                name = Some(text.to_owned());
+            }
+            Some(BENCH_FLAG_JSON) if format.is_none() => format = Some(BenchFormat::Json),
+            Some(BENCH_FLAG_FORMAT) if format.is_none() => {
+                let raw = args.next().ok_or_else(|| {
+                    BenchParseError::MissingFlagValue(BENCH_FLAG_FORMAT.to_owned())
+                })?;
+                let text = raw.to_str().ok_or_else(|| {
+                    BenchParseError::Usage("`--format` must be `text` or `json`".to_owned())
+                })?;
+                format = Some(match text {
+                    "text" => BenchFormat::Text,
+                    "json" => BenchFormat::Json,
+                    other => return Err(BenchParseError::InvalidFormat(other.to_owned())),
+                });
+            }
+            Some(
+                BENCH_FLAG_CONTROL | BENCH_FLAG_CANDIDATE | BENCH_FLAG_SETUP | BENCH_FLAG_TEARDOWN
+                | BENCH_FLAG_WARMUP | BENCH_FLAG_ROUNDS | BENCH_FLAG_NAME | BENCH_FLAG_JSON
+                | BENCH_FLAG_FORMAT | BENCH_FLAG_HELP,
+            ) => {
+                return Err(BenchParseError::Usage(format!(
+                    "duplicate or misplaced option `{}`",
+                    arg.to_string_lossy()
+                )));
+            }
+            Some(flag) if flag.starts_with('-') => {
+                return Err(BenchParseError::UnknownFlag(flag.to_owned()));
+            }
+            _ => {
+                return Err(BenchParseError::Usage(format!(
+                    "unexpected positional argument `{}`",
+                    arg.to_string_lossy()
+                )));
+            }
+        }
+    }
+
+    let control = control.ok_or_else(|| {
+        BenchParseError::Usage("missing required `--control <cmd>` option".to_owned())
+    })?;
+    let candidate = candidate.ok_or_else(|| {
+        BenchParseError::Usage("missing required `--candidate <cmd>` option".to_owned())
+    })?;
+
+    Ok(ParsedBenchCommand::Run(ParsedBenchArgs {
+        control,
+        candidate,
+        setup,
+        teardown,
+        warmup: warmup.unwrap_or(1),
+        rounds: rounds.unwrap_or(2),
+        name,
+        format: format.unwrap_or(BenchFormat::Text),
+    }))
 }

@@ -335,7 +335,7 @@ impl ResolutionState<'_> {
             let Some(draft) = self.drafts.get_mut(canonical) else {
                 continue;
             };
-            if draft.descriptor.requirement(&entry.key).is_none() {
+            if !draft.descriptor.accepts_setting(&entry.key) {
                 self.errors.push(ProfileError::UnknownSetting {
                     layer,
                     rule: canonical,

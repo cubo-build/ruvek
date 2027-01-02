@@ -192,6 +192,9 @@ impl CheckDiagnostic {
             None if self.rule == crate::check::comments::COMMENT_POLICY_ID => {
                 "Remove the comment, move it to public documentation, or configure an explicit exception."
             }
+            None if self.rule == super::layers::RULE_ID => {
+                "Respect the declared layer direction or add an exact scoped exception."
+            }
             None => "Resolve the reported quality violation and retry.",
             Some(CheckErrorKind::Discovery) => "Provide a readable directory and retry.",
             Some(CheckErrorKind::Read) => "Restore the readable UTF-8 Rust source and retry.",

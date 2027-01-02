@@ -15,8 +15,6 @@ use super::{Pid, Signal, kill_group, kill_pid, process_alive};
 
 #[cfg(any(target_os = "linux", test))]
 mod procfs;
-#[cfg(target_os = "linux")]
-pub(super) use procfs::process_table;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TableError;
@@ -129,6 +127,11 @@ impl Descendants {
         }
         Ok(alive.len())
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn process_table() -> Result<Vec<(Pid, Member)>, TableError> {
+    procfs::process_table()
 }
 
 #[cfg(not(target_os = "linux"))]

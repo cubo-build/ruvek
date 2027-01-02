@@ -19,7 +19,7 @@ pub(super) fn process_table() -> Result<Vec<(Pid, Member)>, TableError> {
     scan_proc_dir(Path::new("/proc"), self_pid)
 }
 
-pub(super) fn scan_proc_dir(
+fn scan_proc_dir(
     proc_root: &Path,
     expected_self_pid: Option<Pid>,
 ) -> Result<Vec<(Pid, Member)>, TableError> {
@@ -65,7 +65,7 @@ fn is_concurrent_exit(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
 }
 
-pub(super) fn parse_stat_entry(pid: Pid, stat: &str) -> Result<Option<(Pid, Member)>, TableError> {
+fn parse_stat_entry(pid: Pid, stat: &str) -> Result<Option<(Pid, Member)>, TableError> {
     let (_, fields) = stat.rsplit_once(") ").ok_or(TableError)?;
     let mut fields = fields.split_whitespace().skip(1);
     let parent: Pid = fields

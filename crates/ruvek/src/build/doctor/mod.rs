@@ -20,11 +20,14 @@ mod tests;
 use std::fmt;
 use std::time::Duration;
 
-use crate::build::cargo::{Features, Mode, Plan};
+use crate::build::cargo::{Mode, Plan};
 
 use disk::probe_disk;
 use inspect::extract;
-use redact::{flag_summary, path_label, wrapper_label};
+use redact::{
+    features_label, flag_summary, path_label, profile_label, same_path, target_rustflags_summary,
+    targets_label, wrapper_label,
+};
 use toolchain::probe_toolchain;
 use units::{GIB, gib};
 
@@ -220,6 +223,7 @@ pub enum Side {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ProbeKind {
+    Config,
     Toolchain,
     Disk,
 }
@@ -347,7 +351,7 @@ pub fn compare_with(left: &Plan, right: &Plan, options: &Options) -> Report {
     let mut unknown = Vec::new();
 
     compare_paths(left, right, &mut normalized_paths, &mut incompatible);
-    compare_plan_fields(left, right, &mut incompatible);
+    compare_plan_fields(left, right, &mut incompatible, &mut unknown);
     compare_toolchains(left, right, options, &mut incompatible, &mut unknown);
     compare_disks(left, right, options, &mut incompatible, &mut unknown);
 
@@ -373,7 +377,7 @@ fn compare_paths(
     normalized_paths: &mut Vec<NormalizedPath>,
     incompatible: &mut Vec<Mismatch>,
 ) {
-    if left.workspace() != right.workspace() {
+    if !same_path(left.workspace(), right.workspace()) {
         normalized_paths.push(NormalizedPath {
             kind: PathKind::WorkspaceRoot,
             left: "<workspace>".into(),
@@ -384,7 +388,7 @@ fn compare_paths(
 
     let left_dir = path_label(left.directory(), left.workspace());
     let right_dir = path_label(right.directory(), right.workspace());
-    if left.directory() != right.directory() && left_dir == right_dir {
+    if !same_path(left.directory(), right.directory()) && left_dir == right_dir {
         normalized_paths.push(NormalizedPath {
             kind: PathKind::WorkingDirectory,
             left: left_dir,
@@ -395,7 +399,7 @@ fn compare_paths(
 
     let left_manifest = path_label(left.manifest(), left.workspace());
     let right_manifest = path_label(right.manifest(), right.workspace());
-    if left.manifest() != right.manifest() && left_manifest == right_manifest {
+    if !same_path(left.manifest(), right.manifest()) && left_manifest == right_manifest {
         normalized_paths.push(NormalizedPath {
             kind: PathKind::Manifest,
             left: left_manifest,
@@ -406,8 +410,10 @@ fn compare_paths(
 
     let left_target = path_label(left.target_directory(), left.workspace());
     let right_target = path_label(right.target_directory(), right.workspace());
-    if left.target_identity() == right.target_identity() {
-        if left.target_directory() != right.target_directory() || left_target != right_target {
+    if same_path(left.target_identity(), right.target_identity()) {
+        if !same_path(left.target_directory(), right.target_directory())
+            || left_target != right_target
+        {
             normalized_paths.push(NormalizedPath {
                 kind: PathKind::TargetRoot,
                 left: left_target,
@@ -432,7 +438,12 @@ fn compare_paths(
     }
 }
 
-fn compare_plan_fields(left: &Plan, right: &Plan, incompatible: &mut Vec<Mismatch>) {
+fn compare_plan_fields(
+    left: &Plan,
+    right: &Plan,
+    incompatible: &mut Vec<Mismatch>,
+    unknown: &mut Vec<UnknownProbe>,
+) {
     if left.mode() != right.mode() {
         incompatible.push(Mismatch {
             field: Field::Mode,
@@ -445,8 +456,8 @@ fn compare_plan_fields(left: &Plan, right: &Plan, incompatible: &mut Vec<Mismatc
     if left.profile() != right.profile() {
         incompatible.push(Mismatch {
             field: Field::Profile,
-            left: left.profile().to_owned(),
-            right: right.profile().to_owned(),
+            left: profile_label(left.profile()),
+            right: profile_label(right.profile()),
             reason: "Cargo build profiles differ".into(),
         });
     }
@@ -460,18 +471,31 @@ fn compare_plan_fields(left: &Plan, right: &Plan, incompatible: &mut Vec<Mismatc
         });
     }
 
-    let left_settings = extract(left);
-    let right_settings = extract(right);
+    let (left_settings, left_unknowns) = extract(left);
+    let (right_settings, right_unknowns) = extract(right);
 
-    if left_settings.target_triple != right_settings.target_triple {
+    for (reason, detail) in left_unknowns {
+        unknown.push(UnknownProbe {
+            side: Side::Left,
+            probe: ProbeKind::Config,
+            reason,
+            detail,
+        });
+    }
+    for (reason, detail) in right_unknowns {
+        unknown.push(UnknownProbe {
+            side: Side::Right,
+            probe: ProbeKind::Config,
+            reason,
+            detail,
+        });
+    }
+
+    if left_settings.target_triples != right_settings.target_triples {
         incompatible.push(Mismatch {
             field: Field::TargetTriple,
-            left: left_settings
-                .target_triple
-                .unwrap_or_else(|| "host-default".into()),
-            right: right_settings
-                .target_triple
-                .unwrap_or_else(|| "host-default".into()),
+            left: targets_label(&left_settings.target_triples),
+            right: targets_label(&right_settings.target_triples),
             reason: "selected target triples differ".into(),
         });
     }
@@ -482,6 +506,15 @@ fn compare_plan_fields(left: &Plan, right: &Plan, incompatible: &mut Vec<Mismatc
             left: flag_summary("rustflags", &left_settings.rustflags),
             right: flag_summary("rustflags", &right_settings.rustflags),
             reason: "effective rustflags differ".into(),
+        });
+    }
+
+    if left_settings.target_rustflags != right_settings.target_rustflags {
+        incompatible.push(Mismatch {
+            field: Field::Flags,
+            left: target_rustflags_summary(&left_settings.target_rustflags),
+            right: target_rustflags_summary(&right_settings.target_rustflags),
+            reason: "effective per-target rustflags differ".into(),
         });
     }
 
@@ -622,13 +655,4 @@ fn mode_label(mode: Mode) -> &'static str {
         Mode::Test => "test",
         Mode::Build => "build",
     }
-}
-
-fn features_label(features: &Features) -> String {
-    format!(
-        "default={}, all={}, requested=[{}]",
-        features.default,
-        features.all,
-        features.requested.join(",")
-    )
 }

@@ -399,7 +399,9 @@ fn hanging_probe_and_unreadable_dir_return_partial_evidence_and_control_recovers
             && u.reason() == UnknownReason::TimedOut
     }));
 
-    // 2. Unreadable target directory on the right side.
+    // 2. Unreadable target directory on the right side (both external and
+    // workspace-local). Verify unreadability independently while locked,
+    // before restoring permissions.
     let locked_target = fixture.root.join("locked-target");
     fs::create_dir_all(&locked_target).unwrap();
     let unreadable_right = fixture.plan(
@@ -409,12 +411,11 @@ fn hanging_probe_and_unreadable_dir_return_partial_evidence_and_control_recovers
         &[],
     );
     fs::set_permissions(&locked_target, fs::Permissions::from_mode(0o000)).unwrap();
+    let can_read_external_locked = fs::read_dir(&locked_target).is_ok();
     let unreadable_report = compare(&left, &unreadable_right);
     let _ = fs::set_permissions(&locked_target, fs::Permissions::from_mode(0o755));
 
     fixture.assert_redacted(&unreadable_report);
-    // TargetRoot also differs (external vs workspace-local), so incompatible
-    // and unknown probes must be reported separately!
     assert!(!unreadable_report.is_compatible());
     assert!(
         unreadable_report
@@ -422,13 +423,31 @@ fn hanging_probe_and_unreadable_dir_return_partial_evidence_and_control_recovers
             .iter()
             .any(|m| m.field() == Field::TargetRoot)
     );
-    let is_root = fs::read_dir(&locked_target).is_ok()
-        && unreadable_report
-            .unknown()
-            .iter()
-            .all(|u| u.reason() != UnknownReason::UnreadableDirectory);
-    if !is_root {
+    if !can_read_external_locked {
         assert!(unreadable_report.unknown().iter().any(|u| {
+            u.side() == Side::Right
+                && u.probe() == ProbeKind::Disk
+                && u.reason() == UnknownReason::UnreadableDirectory
+        }));
+    }
+
+    let local_target = fixture.linked_wt.join("target");
+    fs::create_dir_all(&local_target).unwrap();
+    let local_unreadable_right = fixture.plan(&fixture.linked_wt, Mode::Check, &["--offline"], &[]);
+    fs::set_permissions(&local_target, fs::Permissions::from_mode(0o000)).unwrap();
+    let can_read_local_locked = fs::read_dir(&local_target).is_ok();
+    let local_unreadable_report = compare(&left, &local_unreadable_right);
+    let _ = fs::set_permissions(&local_target, fs::Permissions::from_mode(0o755));
+
+    fixture.assert_redacted(&local_unreadable_report);
+    if !can_read_local_locked {
+        assert_eq!(
+            local_unreadable_report.compatibility(),
+            Compatibility::Unknown
+        );
+        assert!(!local_unreadable_report.is_compatible());
+        assert!(local_unreadable_report.incompatible().is_empty());
+        assert!(local_unreadable_report.unknown().iter().any(|u| {
             u.side() == Side::Right
                 && u.probe() == ProbeKind::Disk
                 && u.reason() == UnknownReason::UnreadableDirectory
@@ -443,4 +462,140 @@ fn hanging_probe_and_unreadable_dir_return_partial_evidence_and_control_recovers
     assert!(control_after.is_compatible());
     assert!(control_after.incompatible().is_empty());
     assert!(control_after.unknown().is_empty());
+}
+
+#[test]
+fn multiple_targets_per_target_multiline_rustflags_and_unparseable_config() {
+    let fixture = WorktreeFixture::new();
+    let single_target = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &[],
+    );
+    let multi_target = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--target",
+            "aarch64-apple-darwin",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+        ],
+        &[],
+    );
+    let multi_report = compare(&single_target, &multi_target);
+    fixture.assert_redacted(&multi_report);
+    assert_eq!(multi_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        multi_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::TargetTriple)
+    );
+
+    // Multiline [build] and [target.<triple>] rustflags in .cargo/config.toml.
+    let cargo_dir = fixture.linked_wt.join(".cargo");
+    fs::create_dir_all(&cargo_dir).unwrap();
+    fs::write(
+        cargo_dir.join("config.toml"),
+        "[target.x86_64-unknown-linux-gnu]\nrustflags = [\n  \"-C\",\n  \"debuginfo=1\",\n]\n",
+    )
+    .unwrap();
+    let left_base = fixture.plan(&fixture.main_wt, Mode::Check, &["--offline"], &[]);
+    let right_per_target = fixture.plan(&fixture.linked_wt, Mode::Check, &["--offline"], &[]);
+    let per_target_report = compare(&left_base, &right_per_target);
+    fixture.assert_redacted(&per_target_report);
+    assert_eq!(
+        per_target_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        per_target_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    assert!(!per_target_report.to_string().contains("debuginfo=1"));
+
+    // Unparseable/unsupported config value must fail closed with UnknownProbe
+    // and never assert Compatibility::Compatible.
+    let right_bad_cfg = fixture.plan(&fixture.linked_wt, Mode::Check, &["--offline"], &[]);
+    fs::write(cargo_dir.join("config.toml"), "[build]\nrustflags = 42\n").unwrap();
+    let bad_cfg_report = compare(&left_base, &right_bad_cfg);
+    fixture.assert_redacted(&bad_cfg_report);
+    assert_eq!(bad_cfg_report.compatibility(), Compatibility::Unknown);
+    assert!(!bad_cfg_report.is_compatible());
+    assert!(bad_cfg_report.unknown().iter().any(|u| {
+        u.side() == Side::Right
+            && u.probe() == ProbeKind::Config
+            && u.reason() == UnknownReason::UnparseableOutput
+    }));
+
+    // Remove broken config and repeat positive control to confirm no leaked state.
+    fs::remove_dir_all(&cargo_dir).unwrap();
+    let right_recovered = fixture.plan(&fixture.linked_wt, Mode::Check, &["--offline"], &[]);
+    let recovered_report = compare(&left_base, &right_recovered);
+    fixture.assert_redacted(&recovered_report);
+    assert!(recovered_report.incompatible().is_empty());
+    #[cfg(unix)]
+    {
+        assert_eq!(recovered_report.compatibility(), Compatibility::Compatible);
+        assert!(recovered_report.unknown().is_empty());
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(recovered_report.compatibility(), Compatibility::Unknown);
+        assert!(
+            recovered_report
+                .unknown()
+                .iter()
+                .all(|u| u.probe() == ProbeKind::Disk && u.reason() == UnknownReason::ProbeFailed)
+        );
+    }
+}
+
+#[test]
+fn private_profile_and_features_are_redacted_while_preserving_mismatch() {
+    let fixture = WorktreeFixture::new();
+    let left = fixture.plan(&fixture.main_wt, Mode::Check, &["--offline"], &[]);
+
+    let custom_profile = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--profile", "private-customer-profile"],
+        &[],
+    );
+    let profile_report = compare(&left, &custom_profile);
+    fixture.assert_redacted(&profile_report);
+    assert_eq!(profile_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        profile_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Profile)
+    );
+    assert!(
+        !profile_report
+            .to_string()
+            .contains("private-customer-profile")
+    );
+
+    let custom_features = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--features", "secret-internal-flag"],
+        &[],
+    );
+    let features_report = compare(&left, &custom_features);
+    fixture.assert_redacted(&features_report);
+    assert_eq!(features_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        features_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Features)
+    );
+    assert!(!features_report.to_string().contains("secret-internal-flag"));
 }

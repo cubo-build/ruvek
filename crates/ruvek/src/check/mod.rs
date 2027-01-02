@@ -11,7 +11,7 @@ pub mod comments;
 mod conditional_assertion;
 pub mod profiles;
 mod report;
-mod sources;
+pub(crate) mod sources;
 pub mod tools;
 
 use report::Snapshot;

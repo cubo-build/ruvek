@@ -169,10 +169,7 @@ pub fn resolve_workspace(
         }
         let member_name = req_str(pkg, "name")?.to_owned();
         let manifest_abs = PathBuf::from(req_str(pkg, "manifest_path")?);
-        let manifest_rel = manifest_abs
-            .strip_prefix(&canonical_root)
-            .unwrap_or(&manifest_abs)
-            .to_path_buf();
+        let manifest_rel = relative_manifest_path(&canonical_root, &manifest_abs)?;
 
         let features_map = pkg
             .get("features")
@@ -301,6 +298,33 @@ pub fn resolve_workspace(
         lockfile_micros,
         metadata_micros,
     }))
+}
+
+/// Resolves a member manifest path strictly relative to `canonical_root`.
+/// Rejects manifests outside `canonical_root` (including via symlinks) and never falls back
+/// to the original/absolute path.
+pub fn relative_manifest_path(canonical_root: &Path, manifest_path: &Path) -> io::Result<PathBuf> {
+    let canonical_manifest = std::fs::canonicalize(manifest_path)?;
+    let rel = canonical_manifest
+        .strip_prefix(canonical_root)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest '{}' is outside workspace root '{}'",
+                    canonical_manifest.display(),
+                    canonical_root.display()
+                ),
+            )
+        })?
+        .to_path_buf();
+    if rel.as_os_str().is_empty() || rel.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid relative manifest path '{}'", rel.display()),
+        ));
+    }
+    Ok(rel)
 }
 
 fn parse_dep_kind(raw: Option<&str>) -> DepKind {

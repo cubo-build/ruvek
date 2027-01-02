@@ -1,7 +1,7 @@
 # ADR 0008: Unused Dependency Evidence Across Cargo Features and Targets
 
 - **Issue**: `cubo-build/ruvek#65`
-- **Status**: **Deferred** (paired control vs. candidate evaluation verified across `5/5` local synthetic fixture tests on macOS `arm64` with Rust Stable `1.100.1`; `cargo-machete 0.10.1 --with-metadata` is **rejected** after losing two controls, while adoption into `crates/ruvek/src/check/unused` is **deferred** pending a fast, compiler-backed stable mechanism with explicit target-coverage tracking and Linux/Windows CI verification)
+- **Status**: **Deferred** (paired control vs. candidate evaluation verified across `6/6` local synthetic fixture tests on macOS `arm64` with Rust Stable `1.100.1`; `cargo-machete 0.10.1 --with-metadata` is **rejected** after losing two controls, while adoption into `crates/ruvek/src/check/unused` is **deferred** pending a fast, compiler-backed stable mechanism with explicit target-coverage tracking and Linux/Windows CI verification)
 - **Scope**: Reproducible fixture and decision record only; production code under `crates/ruvek/src/`, CLI commands, root workspace dependencies, defaults, and CI workflows are unchanged.
 - **Proposed integration point**: `crates/ruvek/src/check/unused`
 - **Related decision**: Builds on the resolved-package-identity lessons from [ADR 0002](0002-check-dependency-capabilities-identity.md) (`name`, `version`, `source`, `checksum`, and fail-closed missing/malformed lockfile handling) without requiring ADR 0002 adoption.
@@ -15,7 +15,7 @@ A dependency absent from default library sources may still be required by an opt
 Production code under `crates/ruvek/src/` is untouched. The investigation runs in a standalone pure-`std` workspace crate at [`fixtures/check-unused/`](../../fixtures/check-unused/) outside the root `[workspace].members` list, using Rust Stable (`edition = "2024"`) and zero external Cargo dependencies:
 
 - **Offline resolved-identity metadata (`src/lockfile.rs`, `src/metadata.rs`, `src/identity.rs`, `src/json.rs`)**: Reads `Cargo.lock` before invoking Cargo and fails closed (`WorkspaceResolution::Incomplete`) when `Cargo.lock` is missing or malformed without mutating the workspace (applying ADR 0002's non-mutating lockfile lesson). Resolves workspace members, direct dependencies (`normal`, `dev`, `build`), renames, optional feature activations, target `cfg(...)` predicates, and `(name, version, source, checksum)` identities via `cargo metadata --format-version=1 --offline --locked --all-features`.
-- **Control / Oracle (`src/oracle.rs`)**: Snapshots the original workspace before and after execution to verify zero mutation. Runs an intact baseline build matrix (`--locked --offline`), then removes one direct dependency at a time only in fresh exclusive copies of the workspace (also stripping `dep:<key>` from `[features]` in the copy for optional entries so actual target usage is tested). Runs independent offline `cargo check` invocations across `--lib`, `--bins`, `--tests`, `--examples`, each declared feature, and `--all-features`. Any dependency gated on an unavailable target (`cfg(target_os = "windows")` on macOS `arm64`) fails closed as `IncompleteCoverage` even when all host builds pass.
+- **Control / Oracle (`src/oracle.rs`)**: Snapshots the original workspace before and after execution and fails closed if any byte changes. Before any read or write, `resolve_copy_manifest_path` rejects empty, absolute, `..`-escaping, or symlinked manifest paths and confirms canonical containment inside the exclusive copy (and `metadata::relative_manifest_path` rejects any member manifest outside the workspace root without falling back to the original path). Runs an intact baseline build matrix (`--locked --offline`), then removes one direct dependency at a time only in fresh exclusive copies of the workspace (also stripping `dep:<key>` from `[features]` in the copy for optional entries so actual target usage is tested). Runs independent offline `cargo check` invocations across `--lib`, `--bins`, `--tests`, `--examples`, each declared feature, and `--all-features`. Any dependency gated on an unavailable target (`cfg(target_os = "windows")` on macOS `arm64`) fails closed as `IncompleteCoverage` even when all host builds pass.
 - **Stable Tool Candidate (`src/machete.rs`)**: Executes `cargo-machete --json --skip-target-dir` (Candidate A: default lexical mode) and `cargo-machete --with-metadata --json --skip-target-dir` (Candidate B: metadata-assisted mode) completely offline (`CARGO_NET_OFFLINE=true`) on the exact same workspace root.
 
 ## Fixture Inputs (Fixed Offline Synthetic Workspace)
@@ -36,11 +36,13 @@ Production code under `crates/ruvek/src/` is untouched. The investigation runs i
 | 10 | `app` | `build-kit` | `build-kit@1.0.0` | `build` | no | — | Used **only** in `app/build.rs` |
 | 11 | `worker` | `shared-proto` | `shared-proto@2.0.0` | `normal` | no (dup major v2) | — | Used in `worker/src/lib.rs` |
 
-Additional single-factor lockfile regression tests (`regression_missing_and_malformed_lockfile_fail_closed_with_post_failure_control`) remove `Cargo.lock`, corrupt `Cargo.lock`, and then restore valid `Cargo.lock` as a post-failure control.
+Additional single-factor regression tests verify:
+- missing and malformed `Cargo.lock` fail closed without creating `Cargo.lock` on disk, followed by a restored post-failure control (`regression_missing_and_malformed_lockfile_fail_closed_with_post_failure_control`);
+- absolute, parent-escaping (`..`), symlinked, and external-member manifest paths are rejected before any write in a purely synthetic directory without touching external sentinels, followed by a valid relative-path control (`regression_manifest_escape_and_external_member_rejected_before_write`).
 
 ## Paired Control vs. Candidate Observed Outcomes
 
-Executed locally on macOS `26.6.2` (`Build 25G83`, `arm64`) with `rustc 1.100.1` and `cargo-machete 0.10.1` (`cargo +stable test --manifest-path fixtures/check-unused/Cargo.toml --locked --offline -- --nocapture`, `5 passed; 0 failed`):
+Executed locally on macOS `26.6.2` (`Build 25G83`, `arm64`) with `rustc 1.100.1` and `cargo-machete 0.10.1` (`cargo +stable test --manifest-path fixtures/check-unused/Cargo.toml --locked --offline -- --nocapture`, `6 passed; 0 failed`):
 
 | Member | Key | Resolved Identity | Kind | Opt | Target `cfg` | Control: Feature-by-Target Oracle | Checks | `Oracle_us` | Candidate A: `cargo-machete` (default) | Candidate B: `cargo-machete --with-metadata` |
 | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | --- | --- |
@@ -91,7 +93,7 @@ Executed locally on macOS `26.6.2` (`Build 25G83`, `arm64`) with `rustc 1.100.1`
   - `cargo-unused-features` — **not installed**
 - **Commands executed** (all passed under `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0`, isolated disposable `CARGO_TARGET_DIR`, `--locked --offline`):
   - `rustfmt --edition 2024 --check fixtures/check-unused/src/*.rs fixtures/check-unused/tests/*.rs` — **passed**
-  - `cargo +stable test --manifest-path fixtures/check-unused/Cargo.toml --locked --offline -- --nocapture` — **passed** (`5 passed; 0 failed`)
+  - `cargo +stable test --manifest-path fixtures/check-unused/Cargo.toml --locked --offline -- --nocapture` — **passed** (`6 passed; 0 failed`)
   - `cargo +stable clippy --manifest-path fixtures/check-unused/Cargo.toml --all-targets --locked --offline -- -D warnings` — **passed** (`0 warnings`)
 
 ### Explicit Limits and Skipped Coverage

@@ -6,8 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ruvek_unused_fixture::identity::{DepKind, UnusedVerdict};
 use ruvek_unused_fixture::machete::{MacheteMode, cargo_machete_version, run_cargo_machete};
-use ruvek_unused_fixture::metadata::{WorkspaceResolution, resolve_workspace};
-use ruvek_unused_fixture::oracle::{OracleReport, evaluate_by_copy_removal, snapshot_tree};
+use ruvek_unused_fixture::metadata::{
+    WorkspaceResolution, relative_manifest_path, resolve_workspace,
+};
+use ruvek_unused_fixture::oracle::{
+    OracleReport, evaluate_by_copy_removal, resolve_copy_manifest_path, snapshot_tree,
+};
 use ruvek_unused_fixture::synthetic::SyntheticWorkspace;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -449,4 +453,146 @@ fn paired_comparison_cargo_machete_vs_feature_target_builds() {
             "cargo-machete --with-metadata should flag idle-crate"
         );
     }
+}
+
+#[test]
+fn regression_manifest_escape_and_external_member_rejected_before_write() {
+    let tmp = TempDirGuard::new("reg-manifest-escape");
+    let synth = SyntheticWorkspace::build(tmp.path()).expect("build synthetic workspace");
+    let before = snapshot_tree(&synth.root).expect("snapshot before");
+
+    // Create a purely synthetic sentinel manifest outside the workspace root.
+    let outside_dir = tmp.path().join("outside-sentinel");
+    std::fs::create_dir_all(&outside_dir).expect("create outside sentinel dir");
+    let outside_manifest = outside_dir.join("Cargo.toml");
+    let sentinel_body = "[package]\nname = \"sentinel\"\nversion = \"0.1.0\"\n\n[dependencies]\nidle-crate = \"=1.0.0\"\n";
+    std::fs::write(&outside_manifest, sentinel_body).expect("write sentinel manifest");
+
+    let WorkspaceResolution::Resolved(resolved) =
+        resolve_workspace(&synth.root, Some(&synth.cargo_home)).expect("resolve workspace")
+    else {
+        panic!("expected resolved workspace");
+    };
+
+    // 1. Absolute manifest path (simulating fallback to original/external path) MUST be rejected before write.
+    let mut abs_resolved = resolved.clone();
+    abs_resolved.direct_dependencies.truncate(1);
+    abs_resolved.direct_dependencies[0].member_manifest_rel = outside_manifest.clone();
+    let abs_err = evaluate_by_copy_removal(
+        &abs_resolved,
+        &tmp.path().join("oracle-abs"),
+        Some(&synth.cargo_home),
+    )
+    .expect_err("absolute manifest path must be rejected before write");
+    assert_eq!(abs_err.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        std::fs::read_to_string(&outside_manifest).expect("read sentinel"),
+        sentinel_body,
+        "external sentinel must remain untouched after absolute path rejection"
+    );
+
+    // 2. Parent-escaping relative path (`../../outside-sentinel/Cargo.toml`) MUST be rejected before write.
+    let mut dotdot_resolved = resolved.clone();
+    dotdot_resolved.direct_dependencies.truncate(1);
+    dotdot_resolved.direct_dependencies[0].member_manifest_rel =
+        PathBuf::from("../../outside-sentinel/Cargo.toml");
+    let dotdot_err = evaluate_by_copy_removal(
+        &dotdot_resolved,
+        &tmp.path().join("oracle-dotdot"),
+        Some(&synth.cargo_home),
+    )
+    .expect_err("escaping relative manifest path must be rejected before write");
+    assert_eq!(dotdot_err.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        std::fs::read_to_string(&outside_manifest).expect("read sentinel"),
+        sentinel_body,
+        "external sentinel must remain untouched after parent-escape rejection"
+    );
+
+    // 3. Symlinked manifest inside an exclusive copy pointing outside MUST be rejected before write.
+    #[cfg(unix)]
+    {
+        let symlink_copy = tmp.path().join("symlink-copy");
+        std::fs::create_dir_all(&symlink_copy).expect("create symlink copy dir");
+        std::os::unix::fs::symlink(&outside_manifest, symlink_copy.join("Cargo.toml"))
+            .expect("create synthetic symlink");
+        let sym_err = resolve_copy_manifest_path(&symlink_copy, Path::new("Cargo.toml"))
+            .expect_err("symlinked manifest inside copy must be rejected");
+        assert_eq!(sym_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read_to_string(&outside_manifest).expect("read sentinel"),
+            sentinel_body,
+            "external sentinel must remain untouched after symlink rejection"
+        );
+    }
+
+    // 4. `metadata::relative_manifest_path` and `metadata::resolve_workspace` MUST reject
+    // any manifest outside the workspace root (including via a symlinked member directory)
+    // instead of falling back to the original/absolute path.
+    let canonical_root = std::fs::canonicalize(&synth.root).expect("canonicalize synth root");
+    let rel_err = relative_manifest_path(&canonical_root, &outside_manifest)
+        .expect_err("external manifest must be rejected instead of falling back to absolute path");
+    assert_eq!(rel_err.kind(), std::io::ErrorKind::InvalidData);
+
+    #[cfg(unix)]
+    {
+        let ext_root = tmp.path().join("ext-ws-test");
+        let ws_dir = ext_root.join("ws");
+        let ext_member = ext_root.join("outside-member");
+        std::fs::create_dir_all(ws_dir.join("crates/inside/src")).expect("create inside member");
+        std::fs::create_dir_all(ext_member.join("src")).expect("create outside member");
+        std::os::unix::fs::symlink(&ext_member, ws_dir.join("crates/linked-outside"))
+            .expect("create synthetic member symlink");
+        std::fs::write(
+            ws_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/inside\", \"crates/linked-outside\"]\nresolver = \"3\"\n",
+        )
+        .expect("write ws Cargo.toml");
+        std::fs::write(
+            ws_dir.join("crates/inside/Cargo.toml"),
+            "[package]\nname = \"inside\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write inside Cargo.toml");
+        std::fs::write(ws_dir.join("crates/inside/src/lib.rs"), "pub fn ok() {}\n")
+            .expect("write inside lib.rs");
+        std::fs::write(
+            ext_member.join("Cargo.toml"),
+            "[package]\nname = \"outside-member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write outside Cargo.toml");
+        std::fs::write(ext_member.join("src/lib.rs"), "pub fn ext() {}\n")
+            .expect("write outside lib.rs");
+        let gen_lock = std::process::Command::new("cargo")
+            .current_dir(&ws_dir)
+            .args(["generate-lockfile", "--offline"])
+            .env("CARGO_HOME", &synth.cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .expect("generate lockfile for symlinked external member test");
+        assert!(
+            gen_lock.status.success(),
+            "generate-lockfile failed: {}",
+            String::from_utf8_lossy(&gen_lock.stderr)
+        );
+        let ext_err = resolve_workspace(&ws_dir, Some(&synth.cargo_home))
+            .expect_err("symlinked workspace member outside workspace root must be rejected");
+        assert_eq!(ext_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    // 5. Post-failure control: original workspace is untouched and valid relative path still resolves cleanly.
+    let after = snapshot_tree(&synth.root).expect("snapshot after");
+    assert_eq!(
+        before, after,
+        "original synthetic workspace must remain untouched"
+    );
+    let valid_copy = tmp.path().join("valid-copy");
+    std::fs::create_dir_all(valid_copy.join("crates/app")).expect("create valid copy dir");
+    std::fs::write(
+        valid_copy.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\n",
+    )
+    .expect("write valid copy manifest");
+    let resolved_path = resolve_copy_manifest_path(&valid_copy, Path::new("crates/app/Cargo.toml"))
+        .expect("valid relative manifest inside exclusive copy must succeed");
+    assert!(resolved_path.ends_with("crates/app/Cargo.toml"));
 }

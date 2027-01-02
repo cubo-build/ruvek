@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -88,7 +88,7 @@ pub fn evaluate_by_copy_removal(
         let copy_dir = scratch_root.join(format!("copy-dep-{idx:02}-{}", dep.manifest_key));
         copy_workspace_excluding_target(&resolved.workspace_root, &copy_dir)?;
 
-        let copy_manifest = copy_dir.join(&dep.member_manifest_rel);
+        let copy_manifest = resolve_copy_manifest_path(&copy_dir, &dep.member_manifest_rel)?;
         let original_toml = std::fs::read_to_string(&copy_manifest)?;
         let mutated_toml = remove_dependency_from_manifest(&original_toml, dep)?;
         std::fs::write(&copy_manifest, mutated_toml)?;
@@ -143,15 +143,73 @@ pub fn evaluate_by_copy_removal(
 
     let _ = std::fs::remove_dir_all(&shared_target_dir);
     let after_snapshot = snapshot_tree(&resolved.workspace_root)?;
-    let original_unchanged = before_snapshot == after_snapshot;
+    if before_snapshot != after_snapshot {
+        return Err(io::Error::other(
+            "original workspace was modified during copy-removal evaluation",
+        ));
+    }
 
     Ok(OracleReport {
         baseline_checks_run,
         baseline_micros,
         results,
         total_micros: total_start.elapsed().as_micros(),
-        original_unchanged,
+        original_unchanged: true,
     })
+}
+
+/// Validates BEFORE any read/write that `member_manifest_rel` is strictly relative
+/// (normal path components only, no absolute/prefix/root/`..` segments), not a symlink,
+/// and canonically contained inside `copy_dir`.
+pub fn resolve_copy_manifest_path(
+    copy_dir: &Path,
+    member_manifest_rel: &Path,
+) -> io::Result<PathBuf> {
+    if member_manifest_rel.as_os_str().is_empty() || member_manifest_rel.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing absolute or empty manifest path '{}'",
+                member_manifest_rel.display()
+            ),
+        ));
+    }
+    for component in member_manifest_rel.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing non-normalized or escaping manifest path '{}'",
+                    member_manifest_rel.display()
+                ),
+            ));
+        }
+    }
+
+    let canonical_copy = std::fs::canonicalize(copy_dir)?;
+    let candidate = canonical_copy.join(member_manifest_rel);
+    let meta = std::fs::symlink_metadata(&candidate)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing symlink or non-file manifest target '{}'",
+                candidate.display()
+            ),
+        ));
+    }
+    let canonical_candidate = std::fs::canonicalize(&candidate)?;
+    if !canonical_candidate.starts_with(&canonical_copy) || canonical_candidate == canonical_copy {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing manifest path '{}' outside exclusive copy '{}'",
+                canonical_candidate.display(),
+                canonical_copy.display()
+            ),
+        ));
+    }
+    Ok(canonical_candidate)
 }
 
 fn planned_checks_for_member(member: &MemberTargetInfo) -> Vec<CheckInvocation> {

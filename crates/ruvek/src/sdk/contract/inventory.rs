@@ -17,6 +17,8 @@ use super::cli_parse::{
     CliParseError, CliSubcommand, INSTALLED_COMMANDS, ParsedCliCommand, RETIRED_COMMANDS,
     TOP_LEVEL_HELP_FLAG, parse_cli_args_with_specs,
 };
+#[cfg(feature = "sandbox")]
+use super::cli_parse::{ParsedSandboxCommand, SandboxParseError};
 use super::corpus;
 
 /// Whether a command invocation is safe to replay automatically or requires explicit opt-in.
@@ -518,6 +520,20 @@ impl CommandInventory {
                 safety: OperationSafety::RequiresOptIn,
                 is_help: false,
             }),
+            #[cfg(feature = "sandbox")]
+            Ok(ParsedCliCommand::Sandbox(ParsedSandboxCommand::Help)) => Ok(ParsedInvocation {
+                command: CliSubcommand::Sandbox.as_str().to_owned(),
+                args,
+                safety: OperationSafety::SafeReadOnly,
+                is_help: true,
+            }),
+            #[cfg(feature = "sandbox")]
+            Ok(ParsedCliCommand::Sandbox(ParsedSandboxCommand::Run(_))) => Ok(ParsedInvocation {
+                command: CliSubcommand::Sandbox.as_str().to_owned(),
+                args,
+                safety: OperationSafety::RequiresOptIn,
+                is_help: false,
+            }),
             Err(error) => Err(map_cli_parse_error(error, &example)),
         }
     }
@@ -698,6 +714,39 @@ fn map_cli_parse_error(error: CliParseError, example: &str) -> ContractError {
             },
             BenchParseError::Usage(message) => ContractError::InvalidUsage {
                 message,
+                example: example.to_owned(),
+            },
+        },
+        #[cfg(feature = "sandbox")]
+        CliParseError::Sandbox(sandbox_err) => match sandbox_err {
+            SandboxParseError::MissingOperation => ContractError::InvalidUsage {
+                message: "missing operation for `ruvek sandbox`".to_owned(),
+                example: example.to_owned(),
+            },
+            SandboxParseError::UnknownOperation(op) => ContractError::InvalidUsage {
+                message: format!("unknown operation `{op}` for `ruvek sandbox`"),
+                example: example.to_owned(),
+            },
+            SandboxParseError::UnknownFlag(flag) => ContractError::StaleFlag {
+                command: CliSubcommand::Sandbox.as_str().to_owned(),
+                flag,
+                example: example.to_owned(),
+            },
+            SandboxParseError::MissingFlagValue(flag) => ContractError::MissingFlagValue {
+                command: CliSubcommand::Sandbox.as_str().to_owned(),
+                flag,
+                example: example.to_owned(),
+            },
+            SandboxParseError::InvalidPorts(value) => ContractError::InvalidUsage {
+                message: format!("invalid value `{value}` for `--ports`"),
+                example: example.to_owned(),
+            },
+            SandboxParseError::MissingCommand => ContractError::InvalidUsage {
+                message: "missing command for `ruvek sandbox run`".to_owned(),
+                example: example.to_owned(),
+            },
+            SandboxParseError::Usage => ContractError::InvalidUsage {
+                message: "invalid arguments for `ruvek sandbox`".to_owned(),
                 example: example.to_owned(),
             },
         },

@@ -458,6 +458,7 @@ pub struct ProcessOutcome {
     descendant_state: DescendantState,
     proof: TerminationProof,
     transitions: Vec<Transition>,
+    tracked_tree: Option<TrackedTree>,
 }
 
 impl ProcessOutcome {
@@ -504,6 +505,34 @@ impl ProcessOutcome {
     /// Ordered lifecycle transitions recorded during the run.
     pub fn transitions(&self) -> &[Transition] {
         &self.transitions
+    }
+
+    pub(crate) fn tracked_tree(&self) -> Option<&TrackedTree> {
+        self.tracked_tree.as_ref()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_incomplete_outcome(
+        pid: Option<u32>,
+        descendant_state: DescendantState,
+        proof: TerminationProof,
+        tracked_tree: Option<TrackedTree>,
+    ) -> Self {
+        let now = SystemTime::now();
+        Self {
+            pid,
+            started_at: now,
+            finished_at: now,
+            reason: TerminationReason::Exited,
+            exit_status: None,
+            exit_code: Some(0),
+            stdout: StreamCapture::empty(),
+            stderr: StreamCapture::empty(),
+            descendant_state,
+            proof,
+            transitions: Vec::new(),
+            tracked_tree,
+        }
     }
 
     /// Returns `true` when both standard output and standard error drained to EOF
@@ -573,10 +602,19 @@ pub(crate) struct CompleteExit {
     pub(crate) transitions: Vec<Transition>,
 }
 
+/// Snapshot of descendant process and subgroup identities tracked during supervision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrackedTree {
+    pub(crate) descendant_pids: Vec<u32>,
+    pub(crate) subgroup_pgids: Vec<u32>,
+    pub(crate) complete: bool,
+}
+
 pub(super) struct CleanupReport {
     pub(super) status: Option<ExitStatus>,
     pub(super) descendants: DescendantState,
     pub(super) proof: TerminationProof,
+    pub(super) tracked_tree: Option<TrackedTree>,
 }
 
 #[derive(Debug)]
@@ -753,6 +791,7 @@ where
             descendant_state: DescendantState::AccountedFor,
             proof: TerminationProof::Complete,
             transitions: state.transitions().to_vec(),
+            tracked_tree: None,
         });
     }
 
@@ -934,6 +973,7 @@ where
         descendant_state: final_descendants,
         proof: final_proof,
         transitions: state.transitions().to_vec(),
+        tracked_tree: cleanup.tracked_tree,
     })
 }
 
@@ -1056,6 +1096,7 @@ impl PlatformSupervisor {
             proof: TerminationProof::Incomplete {
                 reason: IncompleteReason::UnsupportedContainment,
             },
+            tracked_tree: None,
         }
     }
 
@@ -1071,6 +1112,7 @@ impl PlatformSupervisor {
             proof: TerminationProof::Incomplete {
                 reason: IncompleteReason::UnsupportedContainment,
             },
+            tracked_tree: None,
         }
     }
 }
@@ -1121,6 +1163,7 @@ mod tests {
             descendant_state: DescendantState::AccountedFor,
             proof: TerminationProof::Complete,
             transitions: Vec::new(),
+            tracked_tree: None,
         };
         assert!(outcome.stdout().truncated());
         assert!(!outcome.is_success());
@@ -1144,6 +1187,7 @@ mod tests {
                 reason: IncompleteReason::UnsupportedContainment,
             },
             transitions: Vec::new(),
+            tracked_tree: None,
         };
         assert!(!outcome.is_success());
         assert!(!outcome.terminal_record().is_complete_success());
@@ -1157,6 +1201,7 @@ mod tests {
             status: None,
             descendants: DescendantState::AccountedFor,
             proof: TerminationProof::Complete,
+            tracked_tree: None,
         };
         let (reason, proof) = finalize_proof(
             TerminationReason::Exited,
@@ -1184,6 +1229,7 @@ mod tests {
             status: None,
             descendants: DescendantState::AccountedFor,
             proof: TerminationProof::Complete,
+            tracked_tree: None,
         };
         let (reason, strict_proof) = finalize_proof(
             TerminationReason::Exited,
@@ -1226,6 +1272,7 @@ mod tests {
             descendant_state: DescendantState::AccountedFor,
             proof: breakaway_proof,
             transitions: Vec::new(),
+            tracked_tree: None,
         };
         assert!(breakaway_outcome.is_success());
         assert!(!breakaway_outcome.stdout().eof_reached());
@@ -1261,6 +1308,7 @@ mod tests {
             status: None,
             descendants: DescendantState::AccountedFor,
             proof: TerminationProof::Complete,
+            tracked_tree: None,
         };
         let undrained = StreamCapture::with_eof(b"ok\n".to_vec(), false, 3, false);
         let clean = StreamCapture::empty();

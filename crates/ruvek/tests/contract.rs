@@ -979,6 +979,8 @@ fn shared_cli_inventory_cross_checks_help_and_parser_in_both_directions() {
     let unknown_commands: &[&str] = &[
         #[cfg(not(feature = "bench"))]
         "bench",
+        #[cfg(not(feature = "sandbox"))]
+        "sandbox",
         "publish",
         "shadow-cmd",
     ];
@@ -1001,6 +1003,8 @@ fn shared_cli_inventory_cross_checks_help_and_parser_in_both_directions() {
         ruvek::sdk::contract::CARGO_USAGE,
         #[cfg(feature = "bench")]
         ruvek::sdk::contract::BENCH_USAGE,
+        #[cfg(feature = "sandbox")]
+        ruvek::sdk::contract::SANDBOX_USAGE,
         ruvek::sdk::init::cli::USAGE,
     ];
     let canonical_help = format!("{}\n", usage_lines.join("\n"));

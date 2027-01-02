@@ -2,6 +2,8 @@
 mod bench_cli;
 #[cfg(feature = "build")]
 mod cargo_cli;
+#[cfg(feature = "sandbox")]
+mod sandbox_cli;
 
 use std::io;
 #[cfg(feature = "check")]
@@ -42,6 +44,8 @@ fn top_usage() -> String {
         ruvek::sdk::contract::CARGO_USAGE,
         #[cfg(feature = "bench")]
         ruvek::sdk::contract::BENCH_USAGE,
+        #[cfg(feature = "sandbox")]
+        ruvek::sdk::contract::SANDBOX_USAGE,
     ];
 
     let mut out = String::new();
@@ -64,6 +68,8 @@ fn main() -> ExitCode {
         Ok(ParsedCliCommand::Cargo(command)) => cargo_cli::run(command),
         #[cfg(feature = "bench")]
         Ok(ParsedCliCommand::Bench(command)) => bench_cli::run(command),
+        #[cfg(feature = "sandbox")]
+        Ok(ParsedCliCommand::Sandbox(command)) => sandbox_cli::run(command),
         #[cfg(feature = "check")]
         Ok(ParsedCliCommand::Check(ParsedCheckCommand::Help)) => help(),
         #[cfg(feature = "check")]
@@ -89,6 +95,8 @@ fn main() -> ExitCode {
         Err(CliParseError::Cargo(_)) => cargo_cli::usage_error(),
         #[cfg(feature = "bench")]
         Err(CliParseError::Bench(error)) => bench_cli::usage_error(&error),
+        #[cfg(feature = "sandbox")]
+        Err(CliParseError::Sandbox(error)) => sandbox_cli::parse_error(&error),
         Ok(_) | Err(_) => usage_error(),
     }
 }

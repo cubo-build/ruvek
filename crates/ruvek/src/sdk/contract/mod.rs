@@ -58,6 +58,10 @@ pub use cli_parse::{
     parse_check_args,
 };
 pub use cli_parse::{CliParseError, ParsedCliCommand, parse_cli_args};
+#[cfg(feature = "sandbox")]
+pub use cli_parse::{
+    ParsedSandboxArgs, ParsedSandboxCommand, SANDBOX_USAGE, SandboxParseError, parse_sandbox_args,
+};
 pub use inventory::{
     CommandInventory, CommandSpec, ContractError, DocumentedCommand, FlagSpec, OperationSafety,
     ParsedInvocation, RetiredCommand, RetiredStatus,

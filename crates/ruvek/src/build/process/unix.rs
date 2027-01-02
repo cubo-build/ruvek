@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     CleanupReport, ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy, SpawnError,
-    TerminationProof,
+    TerminationProof, TrackedTree,
 };
 use descendants::{
     Descendants, Leader, Member, StartTime, TableError, process_start_time, process_table,
@@ -327,6 +327,11 @@ impl ReapContext<'_> {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::UnsupportedContainment,
                 },
+                tracked_tree: Some(TrackedTree {
+                    descendant_pids: Vec::new(),
+                    subgroup_pgids: Vec::new(),
+                    complete: false,
+                }),
             };
         }
 
@@ -408,6 +413,7 @@ impl ReapContext<'_> {
                         proof: TerminationProof::Incomplete {
                             reason: IncompleteReason::DescendantsRemaining,
                         },
+                        tracked_tree: Some(descendants.snapshot(inspection_failed)),
                     };
                 }
             }
@@ -450,6 +456,7 @@ impl ReapContext<'_> {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::DescendantsRemaining,
                 },
+                tracked_tree: Some(descendants.snapshot(inspection_failed)),
             }
         } else if inspection_failed || descendants.is_uncertain() {
             CleanupReport {
@@ -458,12 +465,14 @@ impl ReapContext<'_> {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::InspectionFailed,
                 },
+                tracked_tree: Some(descendants.snapshot(inspection_failed)),
             }
         } else {
             CleanupReport {
                 status,
                 descendants: DescendantState::AccountedFor,
                 proof: TerminationProof::Complete,
+                tracked_tree: Some(descendants.snapshot(inspection_failed)),
             }
         }
     }
@@ -680,6 +689,11 @@ impl UnixSupervisor {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::UnsupportedContainment,
                 },
+                tracked_tree: Some(TrackedTree {
+                    descendant_pids: Vec::new(),
+                    subgroup_pgids: Vec::new(),
+                    complete: false,
+                }),
             };
         }
 
@@ -836,6 +850,7 @@ impl UnixSupervisor {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::ReapFailed,
                 },
+                tracked_tree: Some(descendants.snapshot(inspection_failed)),
             };
         }
 
@@ -846,6 +861,7 @@ impl UnixSupervisor {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::DescendantsRemaining,
                 },
+                tracked_tree: Some(descendants.snapshot(inspection_failed)),
             }
         } else if inspection_failed || descendants.is_uncertain() {
             CleanupReport {
@@ -854,12 +870,14 @@ impl UnixSupervisor {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::InspectionFailed,
                 },
+                tracked_tree: Some(descendants.snapshot(inspection_failed)),
             }
         } else {
             CleanupReport {
                 status,
                 descendants: DescendantState::AccountedFor,
                 proof: TerminationProof::Complete,
+                tracked_tree: Some(descendants.snapshot(inspection_failed)),
             }
         }
     }

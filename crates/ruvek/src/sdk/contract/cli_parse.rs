@@ -6,7 +6,12 @@
 
 use std::ffi::{OsStr, OsString};
 
-#[cfg(any(feature = "check", feature = "build", feature = "bench"))]
+#[cfg(any(
+    feature = "check",
+    feature = "build",
+    feature = "bench",
+    feature = "sandbox"
+))]
 use super::inventory::FlagSpec;
 use super::inventory::{CommandSpec, OperationSafety, RetiredCommand, RetiredStatus};
 #[cfg(feature = "build")]
@@ -34,6 +39,10 @@ pub const CARGO_USAGE: &str = "Usage: ruvek cargo [--] <check|test|build> [CARGO
 #[cfg(feature = "bench")]
 pub const BENCH_USAGE: &str = "Usage: ruvek bench --control <cmd> --candidate <cmd> [--setup <cmd>] [--teardown <cmd>] [--warmup <n>] [--rounds <n>] [--name <label>] [--format text|json | --json]";
 
+/// Canonical usage line for `ruvek sandbox`.
+#[cfg(feature = "sandbox")]
+pub const SANDBOX_USAGE: &str = "Usage: ruvek sandbox <run> [--root DIR] [--owner NAME] [--ports COUNT] [--json] [--] [COMMAND...]";
+
 /// Installed top-level subcommands compiled into this build of Ruvek.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CliSubcommand {
@@ -44,6 +53,8 @@ pub(super) enum CliSubcommand {
     Cargo,
     #[cfg(feature = "bench")]
     Bench,
+    #[cfg(feature = "sandbox")]
+    Sandbox,
 }
 
 impl CliSubcommand {
@@ -56,6 +67,8 @@ impl CliSubcommand {
             Self::Cargo => "cargo",
             #[cfg(feature = "bench")]
             Self::Bench => "bench",
+            #[cfg(feature = "sandbox")]
+            Self::Sandbox => "sandbox",
         }
     }
 }
@@ -147,6 +160,33 @@ pub(super) const BENCH_FLAGS: &[FlagSpec] = &[
     FlagSpec::switch(BENCH_FLAG_HELP),
 ];
 
+#[cfg(feature = "sandbox")]
+const SANDBOX_OP_RUN: &str = "run";
+#[cfg(feature = "sandbox")]
+const SANDBOX_FLAG_ROOT: &str = "--root";
+#[cfg(feature = "sandbox")]
+const SANDBOX_FLAG_OWNER: &str = "--owner";
+#[cfg(feature = "sandbox")]
+const SANDBOX_FLAG_PORTS: &str = "--ports";
+#[cfg(feature = "sandbox")]
+const SANDBOX_FLAG_JSON: &str = "--json";
+#[cfg(feature = "sandbox")]
+const SANDBOX_FLAG_HELP: &str = "--help";
+
+/// Canonical flag specifications owned directly by the `ruvek sandbox` parser.
+#[cfg(feature = "sandbox")]
+pub(super) const SANDBOX_FLAGS: &[FlagSpec] = &[
+    FlagSpec::value(SANDBOX_FLAG_ROOT),
+    FlagSpec::value(SANDBOX_FLAG_OWNER),
+    FlagSpec::value(SANDBOX_FLAG_PORTS),
+    FlagSpec::switch(SANDBOX_FLAG_JSON),
+    FlagSpec::switch(SANDBOX_FLAG_HELP),
+];
+
+/// Canonical sub-operations owned directly by the `ruvek sandbox` parser.
+#[cfg(feature = "sandbox")]
+pub(super) const SANDBOX_SUBOPERATIONS: &[&str] = &[SANDBOX_OP_RUN];
+
 /// Single canonical table of installed subcommands shared by `main.rs` and `CommandInventory`.
 pub(super) const INSTALLED_COMMANDS: &[CommandSpec] = &[
     #[cfg(feature = "check")]
@@ -179,6 +219,14 @@ pub(super) const INSTALLED_COMMANDS: &[CommandSpec] = &[
         BENCH_FLAGS,
         &[],
         false,
+    ),
+    #[cfg(feature = "sandbox")]
+    CommandSpec::new(
+        CliSubcommand::Sandbox,
+        OperationSafety::RequiresOptIn,
+        SANDBOX_FLAGS,
+        SANDBOX_SUBOPERATIONS,
+        true,
     ),
 ];
 
@@ -230,6 +278,9 @@ pub enum ParsedCliCommand {
     /// `ruvek bench ...` invocation.
     #[cfg(feature = "bench")]
     Bench(ParsedBenchCommand),
+    /// `ruvek sandbox ...` invocation.
+    #[cfg(feature = "sandbox")]
+    Sandbox(ParsedSandboxCommand),
 }
 
 /// Typed top-level parse error shared by `main.rs` and `CommandInventory`.
@@ -260,6 +311,9 @@ pub enum CliParseError {
     /// `ruvek bench` argument validation error.
     #[cfg(feature = "bench")]
     Bench(BenchParseError),
+    /// `ruvek sandbox` argument validation error.
+    #[cfg(feature = "sandbox")]
+    Sandbox(SandboxParseError),
 }
 
 /// Parses top-level `ruvek` arguments (excluding `argv[0]`) against the shared installed
@@ -328,6 +382,10 @@ where
         CliSubcommand::Bench => parse_bench_args(args)
             .map(ParsedCliCommand::Bench)
             .map_err(CliParseError::Bench),
+        #[cfg(feature = "sandbox")]
+        CliSubcommand::Sandbox => parse_sandbox_args(args)
+            .map(ParsedCliCommand::Sandbox)
+            .map_err(CliParseError::Sandbox),
     }
 }
 
@@ -576,6 +634,190 @@ where
             operation.to_string_lossy().into_owned(),
         )),
     }
+}
+
+/// Parsed arguments for `ruvek sandbox run` without executing any process or I/O.
+#[cfg(feature = "sandbox")]
+#[derive(Debug)]
+pub struct ParsedSandboxArgs {
+    root: Option<std::path::PathBuf>,
+    owner: String,
+    ports: usize,
+    json: bool,
+    program: OsString,
+    command_args: Vec<OsString>,
+}
+
+#[cfg(feature = "sandbox")]
+impl ParsedSandboxArgs {
+    /// Optional synthetic root directory override (`--root`).
+    #[must_use]
+    pub fn root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
+    }
+
+    /// Owner identifier requested via `--owner` (defaults to `"cli"`).
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Number of bound loopback ports requested via `--ports` (defaults to `0`).
+    #[must_use]
+    pub const fn ports(&self) -> usize {
+        self.ports
+    }
+
+    /// Whether structured JSON output (`--json`) was requested.
+    #[must_use]
+    pub const fn json(&self) -> bool {
+        self.json
+    }
+
+    /// Program to execute inside the allocated resource lease.
+    #[must_use]
+    pub fn program(&self) -> &OsStr {
+        &self.program
+    }
+
+    /// Arguments forwarded to the supervised program.
+    #[must_use]
+    pub fn command_args(&self) -> &[OsString] {
+        &self.command_args
+    }
+}
+
+/// Effect-free parse result for `ruvek sandbox`.
+#[cfg(feature = "sandbox")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ParsedSandboxCommand {
+    /// Help output requested (`ruvek sandbox --help`).
+    Help,
+    /// Concrete `ruvek sandbox run` invocation.
+    Run(ParsedSandboxArgs),
+}
+
+/// Typed parse error for `ruvek sandbox`.
+#[cfg(feature = "sandbox")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SandboxParseError {
+    /// No sub-operation followed `ruvek sandbox`.
+    MissingOperation,
+    /// Sub-operation was not `run` or `--help`.
+    UnknownOperation(String),
+    /// Unrecognized flag starting with `-`.
+    UnknownFlag(String),
+    /// Flag expected a following value that was omitted.
+    MissingFlagValue(String),
+    /// Invalid non-integer `--ports` value.
+    InvalidPorts(String),
+    /// Missing command to execute after flags.
+    MissingCommand,
+    /// Generic usage error.
+    Usage,
+}
+
+/// Parses `ruvek sandbox` arguments without allocating resources or spawning processes.
+///
+/// # Errors
+/// Returns [`SandboxParseError`] when the sub-operation, flags, or command are invalid.
+#[cfg(feature = "sandbox")]
+pub fn parse_sandbox_args<I>(args: I) -> Result<ParsedSandboxCommand, SandboxParseError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let Some(operation) = args.next() else {
+        return Err(SandboxParseError::MissingOperation);
+    };
+    match operation.to_str() {
+        Some(SANDBOX_FLAG_HELP) => {
+            return if args.next().is_none() {
+                Ok(ParsedSandboxCommand::Help)
+            } else {
+                Err(SandboxParseError::Usage)
+            };
+        }
+        Some(SANDBOX_OP_RUN) => {}
+        Some(other) => return Err(SandboxParseError::UnknownOperation(other.to_owned())),
+        None => {
+            return Err(SandboxParseError::UnknownOperation(
+                operation.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+
+    let mut root = None;
+    let mut owner = None;
+    let mut ports = None;
+    let mut json = false;
+    let mut program = None;
+    let mut command_args = Vec::new();
+
+    while let Some(arg) = args.next() {
+        if program.is_some() {
+            command_args.push(arg);
+            continue;
+        }
+        match arg.to_str() {
+            Some("--") => {
+                program = Some(args.next().ok_or(SandboxParseError::MissingCommand)?);
+                command_args.extend(args);
+                break;
+            }
+            Some(SANDBOX_FLAG_ROOT) if root.is_none() => {
+                let raw = args.next().ok_or_else(|| {
+                    SandboxParseError::MissingFlagValue(SANDBOX_FLAG_ROOT.to_owned())
+                })?;
+                root = Some(std::path::PathBuf::from(raw));
+            }
+            Some(SANDBOX_FLAG_OWNER) if owner.is_none() => {
+                let raw = args.next().ok_or_else(|| {
+                    SandboxParseError::MissingFlagValue(SANDBOX_FLAG_OWNER.to_owned())
+                })?;
+                let value = raw.to_str().ok_or(SandboxParseError::Usage)?;
+                owner = Some(value.to_owned());
+            }
+            Some(SANDBOX_FLAG_PORTS) if ports.is_none() => {
+                let raw = args.next().ok_or_else(|| {
+                    SandboxParseError::MissingFlagValue(SANDBOX_FLAG_PORTS.to_owned())
+                })?;
+                let value = raw.to_str().ok_or(SandboxParseError::Usage)?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| SandboxParseError::InvalidPorts(value.to_owned()))?;
+                ports = Some(parsed);
+            }
+            Some(SANDBOX_FLAG_JSON) if !json => {
+                json = true;
+            }
+            Some(
+                SANDBOX_FLAG_ROOT | SANDBOX_FLAG_OWNER | SANDBOX_FLAG_PORTS | SANDBOX_FLAG_JSON
+                | SANDBOX_FLAG_HELP,
+            ) => return Err(SandboxParseError::Usage),
+            Some(flag) if flag.starts_with('-') && flag != "-" => {
+                return Err(SandboxParseError::UnknownFlag(flag.to_owned()));
+            }
+            _ => {
+                program = Some(arg);
+            }
+        }
+    }
+
+    let Some(program) = program else {
+        return Err(SandboxParseError::MissingCommand);
+    };
+
+    Ok(ParsedSandboxCommand::Run(ParsedSandboxArgs {
+        root,
+        owner: owner.unwrap_or_else(|| "cli".to_owned()),
+        ports: ports.unwrap_or(0),
+        json,
+        program,
+        command_args,
+    }))
 }
 
 /// Output format selected for `ruvek bench`.

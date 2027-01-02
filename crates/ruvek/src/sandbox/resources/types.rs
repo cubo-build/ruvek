@@ -4,7 +4,8 @@
 //! Owned value types, identifiers, and errors for sandbox resource leases.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Maximum length accepted for an [`OwnerId`].
 pub const MAX_OWNER_LEN: usize = 64;
@@ -198,6 +199,95 @@ impl LeaseToken {
     }
 }
 
+/// State of one indexed loopback port slot within a [`super::LeaseSnapshot`].
+///
+/// Preserves stable slot indices across [`super::ResourcePool::handoff_port`] calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PortLeaseState {
+    /// Listener is still held by the pool and will be dropped on release.
+    Held(u16),
+    /// Listener was handed off to a consumer and is no longer held by the pool.
+    HandedOff(u16),
+}
+
+impl PortLeaseState {
+    /// Port number associated with this slot.
+    #[must_use]
+    pub const fn port(self) -> u16 {
+        match self {
+            Self::Held(port) | Self::HandedOff(port) => port,
+        }
+    }
+
+    /// Returns `true` if the pool still holds the bound listener for this slot.
+    #[must_use]
+    pub const fn is_held(self) -> bool {
+        matches!(self, Self::Held(_))
+    }
+}
+
+/// Recovery handle binding an unreleased run to its exact pool, lease, owner,
+/// generation, directory, and allocation timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseRecovery {
+    token: LeaseToken,
+    run_dir: PathBuf,
+    allocated_at: SystemTime,
+}
+
+impl LeaseRecovery {
+    pub(crate) fn new(token: LeaseToken, run_dir: PathBuf, allocated_at: SystemTime) -> Self {
+        Self {
+            token,
+            run_dir,
+            allocated_at,
+        }
+    }
+
+    /// Capability token for the unreleased lease.
+    #[must_use]
+    pub fn token(&self) -> &LeaseToken {
+        &self.token
+    }
+
+    /// Originating pool identifier.
+    #[must_use]
+    pub const fn pool_id(&self) -> PoolId {
+        self.token.pool_id()
+    }
+
+    /// Lease identifier.
+    #[must_use]
+    pub const fn lease_id(&self) -> LeaseId {
+        self.token.lease_id()
+    }
+
+    /// Owner recorded for this lease.
+    #[must_use]
+    pub fn owner(&self) -> &OwnerId {
+        self.token.owner()
+    }
+
+    /// Generation recorded for this lease.
+    #[must_use]
+    pub const fn generation(&self) -> Generation {
+        self.token.generation()
+    }
+
+    /// Private run directory path to recover once termination is proved.
+    #[must_use]
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    /// Wall-clock timestamp recorded when this lease was allocated.
+    #[must_use]
+    pub const fn allocated_at(&self) -> SystemTime {
+        self.allocated_at
+    }
+}
+
 /// Explicit statement of the isolation boundary provided by resource allocation.
 ///
 /// Allocating private directories and loopback ports prevents accidental collisions
@@ -345,11 +435,11 @@ pub enum ResourceError {
     UnknownLease { lease_id: LeaseId },
     /// Generation counter reached `u64::MAX`.
     GenerationOverflow { lease_id: LeaseId },
-    /// Release was refused because supervised descendants were not confirmed stopped.
+    /// Release or recovery was refused because descendants or another pool still own the lease.
     ReleaseBlockedByDescendants { lease_id: LeaseId, reason: String },
     /// Removing disposable directories failed during release.
     CleanupFailed { path: PathBuf, reason: String },
-    /// Spawning or supervising the child command failed without complete termination proof.
+    /// Spawning or supervising the child command failed.
     SpawnFailed { reason: String },
 }
 

@@ -180,7 +180,6 @@ fn tokens_are_isolated_across_pools_even_with_identical_owner_and_root() {
     assert_eq!(lease_a.generation(), lease_b.generation());
     assert_ne!(lease_a.run_dir(), lease_b.run_dir());
 
-    // Pool A's token must be rejected by Pool B on every operation.
     assert!(matches!(
         pool_b.inspect(lease_a.token()),
         Err(ResourceError::ForeignPool { expected_pool, actual_pool, .. })
@@ -199,7 +198,6 @@ fn tokens_are_isolated_across_pools_even_with_identical_owner_and_root() {
         Err(ResourceError::ForeignPool { .. })
     ));
 
-    // Pool B's lease and directory remain intact.
     assert_eq!(pool_b.active_count(), 1);
     assert!(lease_b.run_dir().is_dir());
 
@@ -253,7 +251,7 @@ fn stale_owner_cannot_inspect_handoff_or_release_after_handoff() {
 }
 
 #[test]
-fn taken_listener_cannot_be_assigned_to_next_generation_or_falsely_released() {
+fn taken_listener_preserves_slot_indices_blocks_handoff_and_avoids_false_release() {
     let temp = SyntheticRoot::new("port-handoff");
     let pool = ResourcePool::open(&temp.0).unwrap();
     let owner = OwnerId::new("port-owner").unwrap();
@@ -270,11 +268,19 @@ fn taken_listener_cannot_be_assigned_to_next_generation_or_falsely_released() {
     assert_eq!(handoff.port(), port0);
     assert!(handoff.socket_addr().ip().is_loopback());
     assert!(!pool.is_port_held(lease.token(), 0).unwrap());
+    assert!(pool.is_port_held(lease.token(), 1).unwrap());
     assert!(pool.handoff_port(lease.token(), 0).unwrap().is_none());
 
-    // Inspecting the lease only reports still-held ports.
+    // Inspect preserves slot indices 0 and 1 while marking slot 0 as HandedOff.
     let inspected = pool.inspect(lease.token()).unwrap();
-    assert_eq!(inspected.ports(), &[port1]);
+    assert_eq!(inspected.ports(), &[port0, port1]);
+    assert_eq!(
+        inspected.port_states(),
+        &[
+            PortLeaseState::HandedOff(port0),
+            PortLeaseState::Held(port1),
+        ]
+    );
 
     // Attempting to hand off the lease to a new generation fails closed while a listener is detached.
     assert!(matches!(
@@ -318,7 +324,6 @@ fn release_after_supervised_blocks_when_termination_proof_is_incomplete() {
     let owner = OwnerId::new("uncontained").unwrap();
     let lease = pool.allocate(AllocationRequest::new(owner)).unwrap();
 
-    // Uncontained mode in build::process always produces Incomplete proof.
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
     cmd.arg("--list");
@@ -332,52 +337,53 @@ fn release_after_supervised_blocks_when_termination_proof_is_incomplete() {
     assert!(lease.run_dir().is_dir());
     assert_eq!(pool.active_count(), 1);
 
-    // Explicit release still cleans up once caller acknowledges.
     pool.release(lease.token()).unwrap();
     assert!(!lease.run_dir().exists());
 }
 
 #[test]
-fn post_spawn_error_retains_lease_without_proven_descendant_collection() {
-    let temp = SyntheticRoot::new("post-spawn-err");
+fn separates_pre_spawn_and_post_spawn_failures_and_supports_local_recovery() {
+    let temp = SyntheticRoot::new("pre-vs-post-spawn");
     let pool = ResourcePool::open(&temp.0).unwrap();
-    let owner = OwnerId::new("post-spawn").unwrap();
 
-    let report = run_in_pool_with(
+    // 1. Pre-spawn failure (non-existent explicit binary path) -> AllocationFailed, 0 active leases.
+    let missing_bin = temp.0.join("no-such-binary");
+    let pre_report = run_in_pool(
         &pool,
-        AllocationRequest::new(owner).with_ports(1),
+        AllocationRequest::new(OwnerId::new("pre-spawn").unwrap()).with_ports(1),
+        Command::new(&missing_bin),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    );
+    assert_eq!(pre_report.status(), RunStatus::AllocationFailed);
+    assert_eq!(pre_report.exit_code(), 2);
+    assert_eq!(pre_report.error_kind(), Some(ErrorKind::SpawnFailed));
+    assert!(pre_report.recovery().is_none());
+    assert_eq!(pool.active_count(), 0);
+
+    // 2. Post-spawn failure -> CleanupIncomplete, lease + sockets retained, recovery handle usable locally.
+    let post_report = run_in_pool_with(
+        &pool,
+        AllocationRequest::new(OwnerId::new("post-spawn").unwrap()).with_ports(1),
         Command::new("unused-command"),
         &ProcessPolicy::new(),
         &CancellationToken::new(),
         |_cmd, _policy, _cancel| Err(io::Error::other("simulated post-spawn wait failure")),
     );
-
-    assert_eq!(report.status(), RunStatus::CleanupIncomplete);
-    assert_eq!(report.exit_code(), 2);
-    assert_eq!(report.error_kind(), Some(ErrorKind::SpawnFailed));
-    assert_eq!(report.descendant_state(), Some(DescendantState::Unknown));
-    assert_eq!(report.termination_reason(), None);
-    assert!(!report.released());
+    assert_eq!(post_report.status(), RunStatus::CleanupIncomplete);
+    assert_eq!(post_report.exit_code(), 2);
+    assert_eq!(post_report.error_kind(), Some(ErrorKind::SpawnFailed));
+    assert_eq!(
+        post_report.descendant_state(),
+        Some(DescendantState::Unknown)
+    );
+    assert!(!post_report.released());
     assert_eq!(pool.active_count(), 1);
-    assert!(report.scratch_dir().unwrap().is_dir());
-}
+    let recovery = post_report.recovery().expect("recovery handle present");
+    assert!(recovery.run_dir().is_dir());
 
-#[test]
-fn shared_root_allows_proven_recovery_of_stopped_orphan_run_and_blocks_unproved() {
-    let temp = SyntheticRoot::new("shared-recovery");
-    let orphan_dir = {
-        let pool_a = ResourcePool::open(&temp.0).unwrap();
-        let lease = pool_a
-            .allocate(AllocationRequest::new(OwnerId::new("orphan").unwrap()))
-            .unwrap();
-        lease.run_dir().to_path_buf()
-    };
-    assert!(orphan_dir.is_dir());
-
-    let pool_b = ResourcePool::open(&temp.0).unwrap();
+    // Local recovery blocks on incomplete proof and succeeds on complete post-allocation proof.
     let exe = std::env::current_exe().unwrap();
-
-    // Uncontained outcome lacks complete proof -> recovery must fail closed.
     let mut uncontained_cmd = Command::new(&exe);
     uncontained_cmd.arg("--list");
     let incomplete = run_supervised(
@@ -387,12 +393,11 @@ fn shared_root_allows_proven_recovery_of_stopped_orphan_run_and_blocks_unproved(
     )
     .unwrap();
     assert!(matches!(
-        pool_b.recover_stopped_run(&orphan_dir, &incomplete),
+        pool.recover_lease(recovery, &incomplete),
         Err(ResourceError::ReleaseBlockedByDescendants { .. })
     ));
-    assert!(orphan_dir.is_dir());
+    assert_eq!(pool.active_count(), 1);
 
-    // Complete supervised proof allows safe recovery on the shared root.
     let mut complete_cmd = Command::new(&exe);
     complete_cmd.arg("--list");
     let complete = run_supervised(
@@ -401,18 +406,69 @@ fn shared_root_allows_proven_recovery_of_stopped_orphan_run_and_blocks_unproved(
         &CancellationToken::new(),
     )
     .unwrap();
-    let recovered = pool_b.recover_stopped_run(&orphan_dir, &complete).unwrap();
-    assert_eq!(recovered, orphan_dir);
-    assert!(!orphan_dir.exists());
+    let receipt = pool.recover_lease(recovery, &complete).unwrap();
+    assert_eq!(receipt.lease_id(), recovery.lease_id());
+    assert_eq!(receipt.released_ports(), post_report.ports());
+    assert!(!recovery.run_dir().exists());
+    assert_eq!(pool.active_count(), 0);
+}
 
-    // Active lease in pool_b cannot be recovered out from under itself.
-    let active = pool_b
-        .allocate(AllocationRequest::new(OwnerId::new("active").unwrap()))
+#[test]
+fn shared_root_recovery_enforces_inter_pool_lock_and_binds_lease_identity() {
+    let temp = SyntheticRoot::new("shared-recovery");
+    let exe = std::env::current_exe().unwrap();
+
+    // Capture an unrelated outcome BEFORE pool_a allocates.
+    let mut early_cmd = Command::new(&exe);
+    early_cmd.arg("--list");
+    let predating_outcome =
+        run_supervised(early_cmd, &ProcessPolicy::new(), &CancellationToken::new()).unwrap();
+
+    let pool_a = ResourcePool::open(&temp.0).unwrap();
+    let pool_b = ResourcePool::open(&temp.0).unwrap();
+
+    let lease_a = pool_a
+        .allocate(AllocationRequest::new(OwnerId::new("owner-a").unwrap()).with_ports(1))
         .unwrap();
+    let stale_recovery = lease_a.recovery_handle();
+    let lease_a_gen2 = pool_a
+        .handoff(lease_a.token(), OwnerId::new("owner-a-gen2").unwrap())
+        .unwrap();
+    let current_recovery = lease_a_gen2.recovery_handle();
+
+    let mut later_cmd = Command::new(&exe);
+    later_cmd.arg("--list");
+    let complete_outcome =
+        run_supervised(later_cmd, &ProcessPolicy::new(), &CancellationToken::new()).unwrap();
+
+    // While pool_a is still alive and holds `lease.lock`, pool_b CANNOT delete pool_a's active dir.
     assert!(matches!(
-        pool_b.recover_stopped_run(active.run_dir(), &complete),
+        pool_b.recover_orphaned_run(&current_recovery, &complete_outcome),
         Err(ResourceError::ReleaseBlockedByDescendants { .. })
     ));
-    assert!(active.run_dir().is_dir());
-    pool_b.release(active.token()).unwrap();
+    assert!(current_recovery.run_dir().is_dir());
+
+    // Drop pool_a without releasing (simulating crash leaving an orphan run directory).
+    drop(pool_a);
+    assert!(current_recovery.run_dir().is_dir());
+
+    // 1. Predating outcome fails closed.
+    assert!(matches!(
+        pool_b.recover_orphaned_run(&current_recovery, &predating_outcome),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+
+    // 2. Stale owner/generation handle fails closed against lease.meta.
+    assert!(matches!(
+        pool_b.recover_orphaned_run(&stale_recovery, &complete_outcome),
+        Err(ResourceError::StaleOwner { .. })
+    ));
+    assert!(current_recovery.run_dir().is_dir());
+
+    // 3. Matching handle + post-allocation complete proof recovers the orphan directory cleanly.
+    let recovered = pool_b
+        .recover_orphaned_run(&current_recovery, &complete_outcome)
+        .unwrap();
+    assert_eq!(recovered, current_recovery.run_dir());
+    assert!(!current_recovery.run_dir().exists());
 }

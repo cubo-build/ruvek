@@ -25,6 +25,6 @@ pub use runner::{
     SANDBOX_REPORT_SCHEMA_VERSION, apply_lease_env, execute_run, run_in_pool,
 };
 pub use types::{
-    AllocationRequest, ErrorKind, Generation, IsolationNotice, LeaseId, LeaseToken, MAX_OWNER_LEN,
-    MAX_PORTS_PER_LEASE, OwnerId, PoolId, ResourceError,
+    AllocationRequest, ErrorKind, Generation, IsolationNotice, LeaseId, LeaseRecovery, LeaseToken,
+    MAX_OWNER_LEN, MAX_PORTS_PER_LEASE, OwnerId, PoolId, PortLeaseState, ResourceError,
 };

@@ -64,7 +64,13 @@ pub(super) fn run(command: ParsedSandboxCommand) -> ExitCode {
         .with_args(args.command_args().iter().cloned());
 
     let cancel = CancellationToken::new();
-    let _signal_guard = SignalCancelGuard::install(cancel.clone());
+    let _signal_guard = match SignalCancelGuard::install(cancel.clone()) {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("failed to install sandbox cancellation signal handler: {error}");
+            return ExitCode::from(2);
+        }
+    };
     let report = execute_run(&config, &cancel);
 
     if args.json() {
@@ -89,24 +95,26 @@ struct SignalCancelGuard {
 }
 
 impl SignalCancelGuard {
-    fn install(cancel: CancellationToken) -> Self {
+    fn install(cancel: CancellationToken) -> io::Result<Self> {
         INTERRUPT_REQUESTED.store(false, Ordering::SeqCst);
-        install_os_handler();
+        install_os_handler()?;
         let done = Arc::new(AtomicBool::new(false));
         let done_worker = Arc::clone(&done);
-        let watcher = thread::spawn(move || {
-            while !done_worker.load(Ordering::Acquire) {
-                if INTERRUPT_REQUESTED.load(Ordering::SeqCst) {
-                    cancel.cancel();
-                    break;
+        let watcher = thread::Builder::new()
+            .name("ruvek-sandbox-signal".to_owned())
+            .spawn(move || {
+                while !done_worker.load(Ordering::Acquire) {
+                    if INTERRUPT_REQUESTED.load(Ordering::SeqCst) {
+                        cancel.cancel();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
                 }
-                thread::sleep(Duration::from_millis(10));
-            }
-        });
-        Self {
+            })?;
+        Ok(Self {
             done,
             watcher: Some(watcher),
-        }
+        })
     }
 }
 
@@ -120,9 +128,10 @@ impl Drop for SignalCancelGuard {
 }
 
 #[cfg(unix)]
-fn install_os_handler() {
+fn install_os_handler() -> io::Result<()> {
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
+    const SIG_ERR: usize = usize::MAX;
 
     extern "C" fn handle_signal(_sig: i32) {
         INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
@@ -133,14 +142,20 @@ fn install_os_handler() {
     }
 
     // SAFETY: `handle_signal` only performs an async-signal-safe atomic store.
-    unsafe {
-        let _ = signal(SIGINT, handle_signal);
-        let _ = signal(SIGTERM, handle_signal);
+    let int_res = unsafe { signal(SIGINT, handle_signal) };
+    if int_res == SIG_ERR {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: `handle_signal` only performs an async-signal-safe atomic store.
+    let term_res = unsafe { signal(SIGTERM, handle_signal) };
+    if term_res == SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
-fn install_os_handler() {
+fn install_os_handler() -> io::Result<()> {
     unsafe extern "system" fn handle_ctrl(_ctrl_type: u32) -> i32 {
         INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
         1
@@ -153,10 +168,16 @@ fn install_os_handler() {
 
     // SAFETY: `handle_ctrl` only sets an atomic flag and returns `TRUE` (1) so the
     // supervisor can reap the child Job Object and clean up sandbox directories.
-    unsafe {
-        let _ = SetConsoleCtrlHandler(handle_ctrl, 1);
+    if unsafe { SetConsoleCtrlHandler(handle_ctrl, 1) } == 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]
-fn install_os_handler() {}
+fn install_os_handler() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "signal handler installation is unsupported on this target",
+    ))
+}

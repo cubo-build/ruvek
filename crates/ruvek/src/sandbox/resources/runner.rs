@@ -16,7 +16,8 @@ use crate::build::process::{
 
 use super::pool::{LeaseSnapshot, ResourcePool};
 use super::types::{
-    AllocationRequest, ErrorKind, Generation, IsolationNotice, LeaseId, OwnerId, ResourceError,
+    AllocationRequest, ErrorKind, Generation, IsolationNotice, LeaseId, LeaseRecovery, OwnerId,
+    ResourceError,
 };
 
 /// Environment variable set to the lease's private disposable scratch directory.
@@ -50,9 +51,9 @@ pub enum RunStatus {
     CommandFailed,
     /// Run was cancelled or stopped by a supervision limit, descendants accounted for, resources released.
     Interrupted,
-    /// Resource allocation or validation failed before command execution began.
+    /// Resource allocation, validation, or pre-spawn check failed before any child started.
     AllocationFailed,
-    /// Command ended or failed after allocation without complete descendant cleanup proof.
+    /// Command ended or failed after spawn without complete descendant cleanup proof.
     CleanupIncomplete,
 }
 
@@ -186,6 +187,7 @@ pub struct RunReport {
     descendant_state: Option<DescendantState>,
     termination_reason: Option<TerminationReason>,
     released: bool,
+    recovery: Option<LeaseRecovery>,
     error_kind: Option<ErrorKind>,
     error_message: Option<String>,
     stdout: Vec<u8>,
@@ -209,6 +211,7 @@ impl RunReport {
             descendant_state: None,
             termination_reason: None,
             released: false,
+            recovery: None,
             error_kind: Some(kind),
             error_message: Some(message),
             stdout: Vec::new(),
@@ -292,6 +295,12 @@ impl RunReport {
     #[must_use]
     pub const fn released(&self) -> bool {
         self.released
+    }
+
+    /// Recovery handle when a lease was retained due to incomplete cleanup or post-spawn error.
+    #[must_use]
+    pub fn recovery(&self) -> Option<&LeaseRecovery> {
+        self.recovery.as_ref()
     }
 
     /// Machine-readable resource error kind, when an allocation/ownership/cleanup error occurred.
@@ -430,8 +439,9 @@ pub fn apply_lease_env(command: &mut Command, lease: &LeaseSnapshot) {
     }
 }
 
-/// Executes a command inside an existing pool under an active lease, passing inherited
-/// loopback listener descriptors on Unix and releasing the lease only after supervised
+/// Executes a command inside an existing pool under an active lease, restricting
+/// listener FD inheritance strictly to this child via `pre_exec` on Unix, separating
+/// pre-spawn from post-spawn failures, and releasing the lease only after supervised
 /// descendants stop cleanly.
 pub fn run_in_pool(
     pool: &ResourcePool,
@@ -455,6 +465,19 @@ where
     F: FnOnce(Command, &ProcessPolicy, &CancellationToken) -> io::Result<ProcessOutcome>,
 {
     let owner_str = request.owner().as_str().to_owned();
+
+    // Pre-spawn validation: if the caller supplied an explicit path that does not exist,
+    // fail cleanly before allocating resources or spawning any process.
+    let program_path = Path::new(command.get_program());
+    if program_path.components().count() > 1 && !program_path.exists() {
+        return RunReport::from_resource_error(
+            owner_str,
+            ResourceError::SpawnFailed {
+                reason: format!("program `{}` does not exist", program_path.display()),
+            },
+        );
+    }
+
     let lease = match pool.allocate(request) {
         Ok(lease) => lease,
         Err(error) => return RunReport::from_resource_error(owner_str, error),
@@ -463,27 +486,19 @@ where
     apply_lease_env(&mut command, &lease);
 
     #[cfg(unix)]
-    let _inherited_fds = match pool.dup_inheritable_port_fds(lease.token()) {
-        Ok(fds) => {
-            for (idx, fd) in &fds {
-                command.env(format!("{ENV_PORT_FD_PREFIX}{idx}"), fd.raw().to_string());
-            }
-            fds
-        }
-        Err(error) => {
-            // No child was spawned yet, so releasing the fresh lease is safe.
-            let _ = pool.release(lease.token());
-            return RunReport::from_resource_error(owner_str, error);
-        }
-    };
+    if let Err(error) = configure_child_only_port_inheritance(pool, &lease, &mut command) {
+        // Pre-spawn failure: no child was started, so releasing the fresh lease is safe.
+        let _ = pool.release(lease.token());
+        return RunReport::from_resource_error(owner_str, error);
+    }
 
     let outcome = match runner(command, policy, cancel) {
         Ok(outcome) => outcome,
         Err(error) => {
-            // Fail closed: `run_supervised` can return `Err` after spawning a child
-            // (e.g., stream-drainer or wait failure) without a `ProcessOutcome` proving
-            // descendant collection. Retain the lease in the pool so directories and
-            // ports are never recycled prematurely without termination proof.
+            // `run_supervised` can return `Err` after `fork`/`spawn` (e.g. stream-drainer
+            // or wait failure) without a `ProcessOutcome` proving descendant collection.
+            // Fail closed: retain the lease, sockets, and lockfile in `pool` and attach
+            // a `LeaseRecovery` handle so the caller can recover only after proven exit.
             let spawn_err = ResourceError::SpawnFailed {
                 reason: error.to_string(),
             };
@@ -500,6 +515,7 @@ where
                 descendant_state: Some(DescendantState::Unknown),
                 termination_reason: None,
                 released: false,
+                recovery: Some(lease.recovery_handle()),
                 error_kind: Some(spawn_err.kind()),
                 error_message: Some(spawn_err.to_string()),
                 stdout: Vec::new(),
@@ -509,6 +525,43 @@ where
     };
 
     finalize_run(pool, &lease, outcome)
+}
+
+#[cfg(unix)]
+fn configure_child_only_port_inheritance(
+    pool: &ResourcePool,
+    lease: &LeaseSnapshot,
+    command: &mut Command,
+) -> Result<(), ResourceError> {
+    use std::os::unix::process::CommandExt as _;
+
+    let fds = pool.held_port_fds(lease.token())?;
+    if fds.is_empty() {
+        return Ok(());
+    }
+    for &(idx, fd) in &fds {
+        command.env(format!("{ENV_PORT_FD_PREFIX}{idx}"), fd.to_string());
+    }
+    let raw_fds: Vec<i32> = fds.into_iter().map(|(_, fd)| fd).collect();
+    // SAFETY: `pre_exec` runs strictly in the forked child before `exec`.
+    // In the parent process, all listener descriptors remain `FD_CLOEXEC`, so
+    // concurrent child spawns on other threads never inherit this lease's sockets.
+    // Only async-signal-safe `fcntl(fd, F_SETFD, 0)` is called in the child.
+    unsafe {
+        command.pre_exec(move || {
+            const F_SETFD: i32 = 2;
+            unsafe extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            for &fd in &raw_fds {
+                if fcntl(fd, F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 /// Opens a [`ResourcePool`] at `config.root()`, allocates a private lease, runs the
@@ -554,6 +607,7 @@ fn finalize_run(pool: &ResourcePool, lease: &LeaseSnapshot, outcome: ProcessOutc
         Some(err) => (Some(err.kind()), Some(err.to_string())),
         None => (None, None),
     };
+    let recovery = (!released).then(|| lease.recovery_handle());
 
     RunReport {
         status,
@@ -568,6 +622,7 @@ fn finalize_run(pool: &ResourcePool, lease: &LeaseSnapshot, outcome: ProcessOutc
         descendant_state: Some(outcome.descendant_state()),
         termination_reason: Some(outcome.reason()),
         released,
+        recovery,
         error_kind,
         error_message,
         stdout: outcome.stdout().bytes().to_vec(),
@@ -590,7 +645,6 @@ const fn termination_reason_str(reason: TerminationReason) -> &'static str {
         TerminationReason::IdleDeadline => "idle_deadline",
         TerminationReason::OutputLimitExceeded => "output_limit_exceeded",
         TerminationReason::Cancelled => "cancelled",
-        _ => "unknown",
     }
 }
 

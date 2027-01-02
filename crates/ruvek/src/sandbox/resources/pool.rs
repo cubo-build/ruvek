@@ -2,31 +2,92 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Resource pool managing private disposable directories, loopback ports, ownership,
-//! generation handoff, and post-reap cleanup.
+//! generation handoff, inter-pool lock exclusion, and post-reap cleanup.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use crate::build::process::{DescendantState, ProcessOutcome, TerminationProof};
 
-#[cfg(unix)]
-use super::ports::InheritedFd;
 use super::ports::{PortHandoff, ReservedPort, bind_loopback_ports};
 use super::types::{
-    AllocationRequest, Generation, IsolationNotice, LeaseId, LeaseToken, OwnerId, PoolId,
-    ResourceError,
+    AllocationRequest, Generation, IsolationNotice, LeaseId, LeaseRecovery, LeaseToken, OwnerId,
+    PoolId, PortLeaseState, ResourceError,
 };
 
 const RUNS_SUBDIR: &str = "runs";
 const SCRATCH_SUBDIR: &str = "scratch";
 const TARGET_SUBDIR: &str = "target";
 const METADATA_FILE: &str = "lease.meta";
+const LOCK_FILE: &str = "lease.lock";
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Exclusive OS-level advisory lock held for the lifetime of an active lease.
+///
+/// Prevents another pool instance (in the same or another process) sharing the same
+/// synthetic root from recovering or removing an active run directory.
+#[derive(Debug)]
+struct LeaseLock {
+    _file: File,
+}
+
+impl LeaseLock {
+    fn acquire_exclusive(run_dir: &Path) -> Result<Self, io::Error> {
+        let lock_path = run_dir.join(LOCK_FILE);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            const LOCK_EX: i32 = 2;
+            const LOCK_NB: i32 = 4;
+
+            unsafe extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+            if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lock_path)?;
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            Ok(Self { _file: file })
+        }
+    }
+}
 
 /// Immutable snapshot of an active resource lease's paths, ports, and ownership.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +97,8 @@ pub struct LeaseSnapshot {
     scratch_dir: PathBuf,
     target_dir: PathBuf,
     ports: Vec<u16>,
+    port_states: Vec<PortLeaseState>,
+    allocated_at: SystemTime,
     isolation: IsolationNotice,
 }
 
@@ -70,7 +133,7 @@ impl LeaseSnapshot {
         self.token.generation()
     }
 
-    /// Private root directory containing `scratch/`, `target/`, and `lease.meta`.
+    /// Private root directory containing `scratch/`, `target/`, `lease.meta`, and `lease.lock`.
     #[must_use]
     pub fn run_dir(&self) -> &Path {
         &self.run_dir
@@ -88,10 +151,31 @@ impl LeaseSnapshot {
         &self.target_dir
     }
 
-    /// Bound loopback port numbers currently held by this lease.
+    /// Allocated loopback port numbers preserving stable slot indices `0..N`.
+    ///
+    /// Use [`Self::port_states`] to distinguish ports still held by the pool from ports
+    /// already handed off via [`ResourcePool::handoff_port`].
     #[must_use]
     pub fn ports(&self) -> &[u16] {
         &self.ports
+    }
+
+    /// Index-preserving state (`Held` vs `HandedOff`) for each allocated port slot.
+    #[must_use]
+    pub fn port_states(&self) -> &[PortLeaseState] {
+        &self.port_states
+    }
+
+    /// Wall-clock timestamp recorded when this lease was allocated.
+    #[must_use]
+    pub const fn allocated_at(&self) -> SystemTime {
+        self.allocated_at
+    }
+
+    /// Recovery handle bound to this lease's pool, ID, owner, generation, and directory.
+    #[must_use]
+    pub fn recovery_handle(&self) -> LeaseRecovery {
+        LeaseRecovery::new(self.token.clone(), self.run_dir.clone(), self.allocated_at)
     }
 
     /// Explicit notice of the non-hermetic local isolation scope.
@@ -166,6 +250,8 @@ struct ActiveLease {
     scratch_dir: PathBuf,
     target_dir: PathBuf,
     ports: Vec<ReservedPort>,
+    allocated_at: SystemTime,
+    _lock: LeaseLock,
 }
 
 impl ActiveLease {
@@ -175,12 +261,9 @@ impl ActiveLease {
             run_dir: self.run_dir.clone(),
             scratch_dir: self.scratch_dir.clone(),
             target_dir: self.target_dir.clone(),
-            ports: self
-                .ports
-                .iter()
-                .filter(|slot| slot.is_held())
-                .map(ReservedPort::port)
-                .collect(),
+            ports: self.ports.iter().map(ReservedPort::port).collect(),
+            port_states: self.ports.iter().map(ReservedPort::state).collect(),
+            allocated_at: self.allocated_at,
             isolation: IsolationNotice::NonHermeticLocalResources,
         }
     }
@@ -211,7 +294,8 @@ impl ActiveLease {
 /// All state lives under the caller-provided synthetic root directory. Multiple
 /// independent consumers may allocate, hand off, and release concurrently without
 /// sharing directories or ports. Each pool instance has a unique [`PoolId`] so tokens
-/// are isolated across pools even when owners or root paths match.
+/// are isolated across pools even when owners or root paths match, and each active lease
+/// holds an exclusive OS lockfile (`lease.lock`) preventing cross-pool deletion.
 #[derive(Debug)]
 pub struct ResourcePool {
     pool_id: PoolId,
@@ -312,16 +396,19 @@ impl ResourcePool {
         let ports = bind_loopback_ports(request.port_count())?;
         let lease_id = LeaseId::new(self.next_lease_id.fetch_add(1, Ordering::Relaxed));
         let generation = Generation::INITIAL;
+        let allocated_at = SystemTime::now();
         let run_dir = self.create_unique_run_dir(lease_id, request.owner(), generation)?;
         let scratch_dir = run_dir.join(SCRATCH_SUBDIR);
         let target_dir = run_dir.join(TARGET_SUBDIR);
 
         let token = LeaseToken::new(self.pool_id, lease_id, request.owner().clone(), generation);
-        if let Err(error) = create_lease_layout(&run_dir, &scratch_dir, &target_dir, &token, &ports)
-        {
-            let _ = fs::remove_dir_all(&run_dir);
-            return Err(error);
-        }
+        let lock = match create_lease_layout(&run_dir, &scratch_dir, &target_dir, &token, &ports) {
+            Ok(lock) => lock,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                return Err(error);
+            }
+        };
 
         let active = ActiveLease {
             owner: request.owner().clone(),
@@ -330,6 +417,8 @@ impl ResourcePool {
             scratch_dir,
             target_dir,
             ports,
+            allocated_at,
+            _lock: lock,
         };
         let snapshot = active.snapshot(self.pool_id, lease_id);
         let mut guard = self
@@ -414,8 +503,8 @@ impl ResourcePool {
     /// Hands off a bound loopback [`std::net::TcpListener`] at `port_index` to the caller.
     ///
     /// Returns `Ok(None)` if the listener at `port_index` was already handed off or out of range.
-    /// Once extracted, the port is no longer held by the pool and cannot be assigned to a
-    /// subsequent generation or reported as released by the pool.
+    /// Slot indices remain stable after handoff; inspect [`LeaseSnapshot::port_states`] to
+    /// distinguish held vs handed-off slots.
     ///
     /// # Errors
     /// Returns [`ResourceError::ForeignPool`], [`ResourceError::UnknownLease`], or
@@ -479,12 +568,14 @@ impl ResourcePool {
             .is_some_and(ReservedPort::is_held))
     }
 
-    /// Duplicates held loopback listener descriptors for inheritance by a supervised child.
+    /// Returns `(slot_index, raw_fd)` for held loopback listeners on Unix.
+    /// The descriptors remain `FD_CLOEXEC` in the parent process; only the target child's
+    /// `pre_exec` hook clears `FD_CLOEXEC` after `fork()`.
     #[cfg(unix)]
-    pub(crate) fn dup_inheritable_port_fds(
+    pub(crate) fn held_port_fds(
         &self,
         token: &LeaseToken,
-    ) -> Result<Vec<(usize, InheritedFd)>, ResourceError> {
+    ) -> Result<Vec<(usize, i32)>, ResourceError> {
         self.verify_pool_id(token)?;
         let guard = self
             .leases
@@ -498,8 +589,8 @@ impl ResourcePool {
         active.verify_token(self.pool_id, token)?;
         let mut fds = Vec::new();
         for (idx, slot) in active.ports.iter().enumerate() {
-            if let Some(inherited) = slot.dup_inheritable_fd()? {
-                fds.push((idx, inherited));
+            if let Some(fd) = slot.raw_fd() {
+                fds.push((idx, fd));
             }
         }
         Ok(fds)
@@ -517,25 +608,37 @@ impl ResourcePool {
         token: &LeaseToken,
         outcome: &ProcessOutcome,
     ) -> Result<ReleaseReceipt, ResourceError> {
-        // Verify pool and ownership first so foreign/stale tokens always fail closed.
         let _ = self.inspect(token)?;
-        if outcome.descendant_state() != DescendantState::AccountedFor
-            || outcome.proof() != TerminationProof::Complete
-        {
-            return Err(ResourceError::ReleaseBlockedByDescendants {
-                lease_id: token.lease_id(),
-                reason: format!(
-                    "descendants={:?}, proof={:?}",
-                    outcome.descendant_state(),
-                    outcome.proof()
-                ),
-            });
-        }
+        verify_complete_outcome(token.lease_id(), outcome)?;
         self.release(token)
     }
 
-    /// Releases an active lease, dropping any held loopback port listeners and removing
-    /// its private disposable directory tree.
+    /// Recovers and releases an active lease in this local pool using its [`LeaseRecovery`]
+    /// handle and a complete [`ProcessOutcome`] produced after the lease was allocated.
+    ///
+    /// # Errors
+    /// Returns [`ResourceError::ForeignPool`], [`ResourceError::UnknownLease`],
+    /// [`ResourceError::StaleOwner`], [`ResourceError::ReleaseBlockedByDescendants`], or
+    /// [`ResourceError::CleanupFailed`].
+    pub fn recover_lease(
+        &self,
+        recovery: &LeaseRecovery,
+        outcome: &ProcessOutcome,
+    ) -> Result<ReleaseReceipt, ResourceError> {
+        let snapshot = self.inspect(recovery.token())?;
+        if snapshot.run_dir() != recovery.run_dir() {
+            return Err(ResourceError::InvalidRoot {
+                path: recovery.run_dir().to_path_buf(),
+                reason: "recovery handle run_dir does not match active lease".to_owned(),
+            });
+        }
+        verify_complete_outcome(recovery.lease_id(), outcome)?;
+        verify_outcome_not_predating(recovery, outcome)?;
+        self.release(recovery.token())
+    }
+
+    /// Releases an active lease, dropping any held loopback port listeners and OS lockfile,
+    /// then removing its private disposable directory tree.
     ///
     /// # Errors
     /// Returns [`ResourceError::ForeignPool`], [`ResourceError::UnknownLease`],
@@ -569,8 +672,9 @@ impl ResourcePool {
                 handed_off_ports.push(slot.port());
             }
         }
-        // Drop held listeners explicitly before removing files so ports are released promptly.
+        // Drop held listeners and OS lockfile before removing files (required on Windows).
         drop(active.ports);
+        drop(active._lock);
 
         remove_real_dir(&active.run_dir)?;
 
@@ -585,35 +689,26 @@ impl ResourcePool {
         })
     }
 
-    /// Recovers and removes an orphaned run directory under this pool's shared `runs/`
-    /// root after independent supervised termination proof is supplied.
-    ///
-    /// Refuses symlinks, paths outside `root/runs/`, directories without `lease.meta`,
-    /// directories currently owned by an active lease in this pool, and any call whose
-    /// `outcome` does not prove `DescendantState::AccountedFor` and
-    /// `TerminationProof::Complete`.
+    /// Recovers and removes an orphaned run directory under a shared `runs/` root after
+    /// verifying:
+    /// 1. Complete supervised termination proof (`AccountedFor` + `Complete`) that does not
+    ///    predate the lease allocation;
+    /// 2. Exclusive acquisition of `run_dir/lease.lock`, guaranteeing no other active pool
+    ///    or process still holds the lease;
+    /// 3. Exact match of `pool_id`, `lease_id`, `owner`, and `generation` in `lease.meta`.
     ///
     /// # Errors
-    /// Returns [`ResourceError::ReleaseBlockedByDescendants`], [`ResourceError::InvalidRoot`],
-    /// or [`ResourceError::CleanupFailed`].
-    pub fn recover_stopped_run(
+    /// Returns [`ResourceError::ReleaseBlockedByDescendants`], [`ResourceError::StaleOwner`],
+    /// [`ResourceError::InvalidRoot`], or [`ResourceError::CleanupFailed`].
+    pub fn recover_orphaned_run(
         &self,
-        run_dir: &Path,
+        recovery: &LeaseRecovery,
         outcome: &ProcessOutcome,
     ) -> Result<PathBuf, ResourceError> {
-        if outcome.descendant_state() != DescendantState::AccountedFor
-            || outcome.proof() != TerminationProof::Complete
-        {
-            return Err(ResourceError::ReleaseBlockedByDescendants {
-                lease_id: LeaseId::new(0),
-                reason: format!(
-                    "cannot recover `{}` without complete termination proof (descendants={:?}, proof={:?})",
-                    run_dir.display(),
-                    outcome.descendant_state(),
-                    outcome.proof()
-                ),
-            });
-        }
+        verify_complete_outcome(recovery.lease_id(), outcome)?;
+        verify_outcome_not_predating(recovery, outcome)?;
+
+        let run_dir = recovery.run_dir();
         let meta = fs::symlink_metadata(run_dir).map_err(|error| ResourceError::InvalidRoot {
             path: run_dir.to_path_buf(),
             reason: error.to_string(),
@@ -635,12 +730,8 @@ impl ResourcePool {
                 reason: "recovery target is outside this pool's runs directory".to_owned(),
             });
         }
-        if !canonical.join(METADATA_FILE).is_file() {
-            return Err(ResourceError::InvalidRoot {
-                path: canonical,
-                reason: "recovery target is missing lease.meta".to_owned(),
-            });
-        }
+
+        // Refuse if this pool currently tracks the directory as active.
         {
             let guard = self
                 .leases
@@ -656,6 +747,19 @@ impl ResourcePool {
                 });
             }
         }
+
+        // Enforce inter-pool exclusion via exclusive OS lock on `lease.lock`.
+        let lock = LeaseLock::acquire_exclusive(&canonical).map_err(|error| {
+            ResourceError::ReleaseBlockedByDescendants {
+                lease_id: recovery.lease_id(),
+                reason: format!("lease lock is still held by an active pool or process: {error}"),
+            }
+        })?;
+
+        verify_metadata_matches(&canonical, recovery)?;
+
+        // Release lock handle before removing directory tree (required on Windows).
+        drop(lock);
         remove_real_dir(&canonical)?;
         Ok(canonical)
     }
@@ -706,6 +810,87 @@ impl ResourcePool {
     }
 }
 
+fn verify_complete_outcome(
+    lease_id: LeaseId,
+    outcome: &ProcessOutcome,
+) -> Result<(), ResourceError> {
+    if outcome.descendant_state() != DescendantState::AccountedFor
+        || outcome.proof() != TerminationProof::Complete
+    {
+        return Err(ResourceError::ReleaseBlockedByDescendants {
+            lease_id,
+            reason: format!(
+                "descendants={:?}, proof={:?}",
+                outcome.descendant_state(),
+                outcome.proof()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn verify_outcome_not_predating(
+    recovery: &LeaseRecovery,
+    outcome: &ProcessOutcome,
+) -> Result<(), ResourceError> {
+    if outcome.terminal_record().finished_at() < recovery.allocated_at() {
+        return Err(ResourceError::ReleaseBlockedByDescendants {
+            lease_id: recovery.lease_id(),
+            reason: "supplied process outcome predates lease allocation".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_metadata_matches(run_dir: &Path, recovery: &LeaseRecovery) -> Result<(), ResourceError> {
+    let meta_path = run_dir.join(METADATA_FILE);
+    let content = fs::read_to_string(&meta_path).map_err(|error| ResourceError::InvalidRoot {
+        path: meta_path,
+        reason: error.to_string(),
+    })?;
+    let mut fields = BTreeMap::new();
+    for line in content.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            fields.insert(key, value);
+        }
+    }
+    let expected_pool = recovery.pool_id().get().to_string();
+    let expected_lease = recovery.lease_id().get().to_string();
+    let expected_gen = recovery.generation().get().to_string();
+
+    if fields.get("pool_id").copied() != Some(expected_pool.as_str())
+        || fields.get("lease_id").copied() != Some(expected_lease.as_str())
+    {
+        return Err(ResourceError::InvalidRoot {
+            path: run_dir.to_path_buf(),
+            reason: "lease.meta pool_id/lease_id does not match recovery handle".to_owned(),
+        });
+    }
+    let actual_owner = fields.get("owner").copied().unwrap_or_default();
+    let actual_gen = fields
+        .get("generation")
+        .and_then(|v| v.parse::<u64>().ok())
+        .and_then(Generation::new);
+
+    if actual_owner != recovery.owner().as_str() || actual_gen != Some(recovery.generation()) {
+        let meta_owner = OwnerId::new(actual_owner).unwrap_or_else(|_| recovery.owner().clone());
+        return Err(ResourceError::StaleOwner {
+            lease_id: recovery.lease_id(),
+            expected_owner: meta_owner,
+            expected_generation: actual_gen.unwrap_or(Generation::INITIAL),
+            actual_owner: recovery.owner().clone(),
+            actual_generation: recovery.generation(),
+        });
+    }
+    if fields.get("generation").copied() != Some(expected_gen.as_str()) {
+        return Err(ResourceError::InvalidRoot {
+            path: run_dir.to_path_buf(),
+            reason: "lease.meta generation mismatch".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn remove_real_dir(path: &Path) -> Result<(), ResourceError> {
     if !path.exists() {
         return Ok(());
@@ -732,7 +917,7 @@ fn create_lease_layout(
     target_dir: &Path,
     token: &LeaseToken,
     ports: &[ReservedPort],
-) -> Result<(), ResourceError> {
+) -> Result<LeaseLock, ResourceError> {
     fs::create_dir(scratch_dir).map_err(|error| ResourceError::AllocationFailed {
         path: scratch_dir.to_path_buf(),
         reason: error.to_string(),
@@ -741,6 +926,11 @@ fn create_lease_layout(
         path: target_dir.to_path_buf(),
         reason: error.to_string(),
     })?;
+    let lock =
+        LeaseLock::acquire_exclusive(run_dir).map_err(|error| ResourceError::AllocationFailed {
+            path: run_dir.join(LOCK_FILE),
+            reason: error.to_string(),
+        })?;
     write_metadata(
         run_dir,
         token.pool_id(),
@@ -748,7 +938,8 @@ fn create_lease_layout(
         token.owner(),
         token.generation(),
         ports,
-    )
+    )?;
+    Ok(lock)
 }
 
 fn write_metadata(
@@ -762,7 +953,6 @@ fn write_metadata(
     let meta_path = run_dir.join(METADATA_FILE);
     let port_list = ports
         .iter()
-        .filter(|slot| slot.is_held())
         .map(|slot| slot.port().to_string())
         .collect::<Vec<_>>()
         .join(",");

@@ -27,12 +27,12 @@ Production code under `crates/ruvek/src/` is untouched. The investigation lives 
 
 ## Fixture Inputs and Controls
 
-All scenarios in [`fixtures/check-roots/tests/roots_investigation.rs`](../../fixtures/check-roots/tests/roots_investigation.rs) synthesize deterministic directory trees offline and run all three strategies in both forward (`Baseline -> CanonicalOnce -> SubtreeMemo`) and genuinely distinct child-first permuted (`SubtreeMemo -> CanonicalOnce -> Baseline` with deepest child canonical roots ordered first) orders:
+All filesystem scenarios (items 1–7) in [`fixtures/check-roots/tests/roots_investigation.rs`](../../fixtures/check-roots/tests/roots_investigation.rs) synthesize deterministic directory trees offline and run all three strategies in both forward (`Baseline -> CanonicalOnce -> SubtreeMemo`) and genuinely distinct child-first permuted (`SubtreeMemo -> CanonicalOnce -> Baseline` with deepest child canonical roots ordered first) orders; item 8 (the synthetic cycle-safety control) evaluates an in-memory `DirNode` graph directly via `evaluate_empty_roots` in a single input order and compares sorted empty-root vectors:
 
 1. **Common single-root case**: wide empty (`D=64, R=1`) and wide sparse-Rust (`D=64, R=1`), verified byte-for-byte against `ruvek::check::check_roots`.
 2. **Varying tree size (`D`) with fixed repetitions (`R=32` with `.` and `../name` aliases)**: wide empty trees (`D = 16, 64, 256`) and deep empty chains (`D = 16, 64, 128`), all verified against `ruvek::check::check_roots`.
 3. **Varying repetitions (`R = 1, 8, 32, 128` with aliases) with fixed tree size (`D=64`)**: wide empty and wide sparse-Rust (`2` clean `.rs` files), all verified against `ruvek::check::check_roots`.
-4. **Overlapping distinct nested roots**: full deep chains (`D=16, K=17` and `D=64, K=65`) requested simultaneously, both empty and sparse-Rust, verified against `ruvek::check::check_roots`.
+4. **Overlapping distinct nested roots**: full deep empty chains (`D=16, K=17` and `D=64, K=65`) and a sparse-Rust deep chain (`D=64, K=65` only; `D=16` is empty-only), requested simultaneously and verified against `ruvek::check::check_roots`.
 5. **Disjoint + partially overlapping roots**: `alpha` (with `alpha/nested/lib.rs`), `alpha/nested`, `beta`, and `beta/.` tested in parent-first and child-first (`alpha/nested` first) orders; every distinct root (`alpha`, `alpha/nested`, `beta`) is also scanned individually and compared against both the multi-root decision and `ruvek::check::check_roots`. Also measured as `disjoint-mixed(D=32,R=3)` in the paired comparison table.
 6. **Parent excluding a nested `.git` repository**: parent `.gitignore` excludes `/sub/`, while `sub/.git` and `sub/lib.rs` exist and `[parent, sub, parent/.]` is compared against child-first `[sub, parent/., parent]`; parent remains `Empty` and `sub/lib.rs` is scanned once in both orders, matching `ruvek::check::check_roots`, and both `parent` alone and `sub` alone are verified individually against `ruvek::check::check_roots`.
 7. **Negative controls and post-failure recovery**:
@@ -40,7 +40,7 @@ All scenarios in [`fixtures/check-roots/tests/roots_investigation.rs`](../../fix
    - **Unreadable regular `.rs` file (`DenyReadSource`)**: `PermissionDenied` reading `pkg/secret.rs` alongside clean `pkg/ok.rs` and empty sibling `empty_pkg`: preserves `Read` diagnostic (`read_errors = 1`, `examined = 1`) and `Empty` only for `empty_pkg`, identical text and JSON across strategies and orders.
    - **Non-regular `.rs` entry (`SpecialFileFs`)**: injected `EntryKind::Other` on `fifo/x.rs` alongside an empty sibling root: preserves `Read` for `fifo/x.rs` and `Empty` for the sibling root.
    - **Unparseable source + post-failure recovery**: `src/lib.rs` with invalid Rust syntax (`Parse` diagnostic with line/column/byte_range/excerpt verified byte-for-byte against `ruvek::check::check_roots`), followed by repairing the file and re-scanning (`Passed`, `0` diagnostics, matching `ruvek::check::check_roots`).
-8. **Cycle-safe traversal control**: synthetic `DirNode` graph containing an active cycle (`a -> b -> a, b -> c(active)`), an inactive cycle (`x -> y -> x`), an inactive diamond (`d -> {e, f} -> g`), and a self-loop (`s -> s`); verifies `SubtreeMemo` terminates, visits every node once (`10/10`), and matches `Baseline` exactly.
+8. **Cycle-safe traversal control**: synthetic `DirNode` graph containing an active cycle (`a -> b -> a, b -> c(active)`), an inactive cycle (`x -> y -> x`), an inactive diamond (`d -> {e, f} -> g`), and a self-loop (`s -> s`); verifies `SubtreeMemo` terminates, visits every node once (`10/10`), and matches `Baseline` and `CanonicalOnce` by comparing sorted empty-root vectors in a single input order (without rendering text/JSON reports).
 
 ## Observed Measurements (Counters, Accounting Heap Allocations, and Raw Timings)
 
@@ -115,7 +115,7 @@ Executed locally on macOS `26.6.2` (`Build 25G83`, `arm64`) with `rustc 1.100.1`
 
 ### Permuted Child-First Order (`rev`, Child-First Roots + Reversed Evaluator Order)
 
-Counters (`PhysDirs`, `AcctDirs`, `Edges`, `MemoHits`, `Reads`, `Parses`, `Allocs`, `PeakB`) and rendered text/JSON reports were **100% identical** between `fwd` and `rev` across every scenario. Representative raw `rev` timings:
+Counters (`PhysDirs`, `AcctDirs`, `Edges`, `MemoHits`, `Reads`, `Parses`, `Allocs`, `PeakB`) and rendered text/JSON reports were **100% identical** between `fwd` and `rev` across every paired filesystem scenario above (the separate synthetic cycle-safety control is evaluated directly via `evaluate_empty_roots` in a single order by comparing sorted empty-root vectors). Representative raw `rev` timings:
 
 | Case | Strategy | `Disc_us` | `Acct_us` | `Scan_us` | `Total_us` |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -165,4 +165,4 @@ Counters (`PhysDirs`, `AcctDirs`, `Edges`, `MemoHits`, `Reads`, `Parses`, `Alloc
 
 **Defer adoption.**
 
-Both candidates preserve exact text and JSON report parity with the baseline (and with `ruvek::check::check_roots` on all real-filesystem scenarios, including parse-error positions and excerpts) across all positive, negative, nested-`.git`, exclusion, unreadable-source, failure-recovery, and cycle-safety controls in both forward and child-first input orders. `CanonicalOnce` removes the `O(R × D)` repetition cost with zero extra memory and identical single-root behavior, while `SubtreeMemo` removes `O(K × D)` overlap cost on distinct nested roots at the expense of extra memory and lost early-exit on single-root sparse trees. Adoption is deferred until release-profile uncontended measurements, single-root gating evaluation, and cross-platform CI verification are completed.
+Both candidates preserve exact text and JSON report parity with the baseline (and with `ruvek::check::check_roots` on all real-filesystem scenarios, including parse-error positions and excerpts) across all paired positive, negative, nested-`.git`, exclusion, unreadable-source, and failure-recovery controls in both forward and child-first input orders; on the separate synthetic cycle-safety control, both candidates match the baseline's sorted empty-root vector in a single input order. `CanonicalOnce` removes the `O(R × D)` repetition cost with zero extra memory and identical single-root behavior, while `SubtreeMemo` removes `O(K × D)` overlap cost on distinct nested roots at the expense of extra memory and lost early-exit on single-root sparse trees. Adoption is deferred until release-profile uncontended measurements, single-root gating evaluation, and cross-platform CI verification are completed.

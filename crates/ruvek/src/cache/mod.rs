@@ -4,3 +4,4 @@
 //! Cache evidence and completion proof primitives.
 
 pub mod completion;
+pub mod leases;

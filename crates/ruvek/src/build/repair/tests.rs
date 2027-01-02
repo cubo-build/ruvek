@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::atomic::WriteFault;
+use super::toml_edit::MAX_NESTING_DEPTH;
 use super::{
     ApplyOutcome, Confirmation, DiffKind, Error, RepairRequest, RestoreOutcome, TargetDirRepair,
 };
@@ -1240,4 +1241,352 @@ fn multiline_or_internally_commented_inline_build_table_is_refused_before_remove
 
     plan.restore_rollback(Confirmation::Apply).unwrap();
     assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+}
+
+fn nested_arrays(levels: usize, leaf: &str) -> String {
+    let mut out = String::with_capacity(levels * 2 + leaf.len());
+    for _ in 0..levels {
+        out.push('[');
+    }
+    out.push_str(leaf);
+    for _ in 0..levels {
+        out.push(']');
+    }
+    out
+}
+
+fn nested_inline_tables(levels: usize, leaf: &str) -> String {
+    let mut out = String::with_capacity(levels * 10 + leaf.len());
+    for _ in 0..levels {
+        out.push_str("{ k = ");
+    }
+    out.push_str(leaf);
+    for _ in 0..levels {
+        out.push_str(" }");
+    }
+    out
+}
+
+#[test]
+fn non_ascii_invalid_bare_scalars_refuse_without_panic_modifying_bytes_or_leaking() {
+    let invalid_cases: &[(&str, &str)] = &[
+        ("utf8-5char-6byte-bare", "build = { jobs = abcdé }\n"),
+        (
+            "utf8-5char-with-target-dir",
+            "build = { jobs = abcdé, target-dir = \"fictional-p1-target\" }\n",
+        ),
+        (
+            "utf8-8byte-mid-char-at-5",
+            "build = { jobs = 12:3é56, target-dir = \"fictional-p1-target\" }\n",
+        ),
+        (
+            "utf8-mid-char-at-8",
+            "build = { jobs = 12:34:5é, target-dir = \"fictional-p1-target\" }\n",
+        ),
+        (
+            "utf8-mid-char-at-10",
+            "build = { jobs = 2027-01-0éT00:00, target-dir = \"fictional-p1-target\" }\n",
+        ),
+        (
+            "utf8-19byte-fractional-mid-char-at-10",
+            "build = { jobs = 2027-01-0éT00:00:0.5, target-dir = \"fictional-p1-target\" }\n",
+        ),
+        (
+            "utf8-dotted-bare-rhs",
+            "build = { jobs = 1.abcdé, target-dir = \"fictional-p1-target\" }\n",
+        ),
+        (
+            "utf8-section-statement",
+            "[build]\njobs = abcdé\ntarget-dir = \"fictional-p1-target\"\n",
+        ),
+    ];
+
+    for (label, content) in invalid_cases {
+        for action in [
+            TargetDirRepair::Remove,
+            TargetDirRepair::Set("target/new".to_owned()),
+        ] {
+            let fx = SyntheticEnv::new(label);
+            let config_path = fx.write_local_config("config.toml", content.as_bytes());
+            let global_bytes = b"[net]\noffline = true\n";
+            let global_path = fx.write_global_config(global_bytes);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            let original_perms = fs::metadata(&config_path).unwrap().permissions();
+
+            let err = fx.request(action).preview().unwrap_err();
+            assert!(
+                matches!(err, Error::AmbiguousLocalConfig { .. }),
+                "expected AmbiguousLocalConfig for {label}, got {err:?}"
+            );
+            for rendered in [format!("{err}"), format!("{err:?}")] {
+                assert!(!rendered.contains("abcdé"));
+                assert!(!rendered.contains("12:3é56"));
+                assert!(!rendered.contains("12:34:5é"));
+                assert!(!rendered.contains("2027-01-0é"));
+                assert!(!rendered.contains("fictional-p1-target"));
+            }
+            assert_eq!(fs::read(&config_path).unwrap(), content.as_bytes());
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions(),
+                original_perms
+            );
+            assert_eq!(dir_entries(&fx.workspace.join(".cargo")), ["config.toml"]);
+            assert_eq!(fs::read(&global_path).unwrap(), global_bytes);
+        }
+    }
+
+    // Valid control: quoted UTF-8 non-ASCII strings and valid ASCII datetime/number siblings
+    // succeed in Set and Remove with preserved permissions, redaction, idempotency, and rollback.
+    let fx = SyntheticEnv::new("valid-utf8-quoted-and-ascii-scalars");
+    let original = "build = { jobs = 2, rustc-wrapper = \"fictional-utf8-café\", stamp = 2027-01-02T05:30:00Z, target-dir = \"old-café\" }\n";
+    let config_path = fx.write_local_config("config.toml", original.as_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let original_perms = fs::metadata(&config_path).unwrap().permissions();
+
+    let set_plan = fx
+        .request(TargetDirRepair::Set("target/novo-café".to_owned()))
+        .preview()
+        .unwrap();
+    let mut set_preview_buf = Vec::new();
+    set_plan.write_preview(&mut set_preview_buf).unwrap();
+    for rendered in [
+        set_plan.diff().to_string(),
+        format!("{:?}", set_plan.diff()),
+        format!("{set_plan:?}"),
+        String::from_utf8(set_preview_buf).unwrap(),
+    ] {
+        assert!(!rendered.contains("fictional-utf8-café"));
+        assert!(!rendered.contains("2027-01-02T05:30:00Z"));
+    }
+    set_plan.apply(Confirmation::Apply).unwrap();
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        "build = { jobs = 2, rustc-wrapper = \"fictional-utf8-café\", stamp = 2027-01-02T05:30:00Z, target-dir = \"target/novo-café\" }\n"
+    );
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+    assert!(
+        fx.request(TargetDirRepair::Set("target/novo-café".to_owned()))
+            .preview()
+            .unwrap()
+            .is_empty()
+    );
+    set_plan.restore_rollback(Confirmation::Apply).unwrap();
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+
+    let remove_plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    remove_plan.apply(Confirmation::Apply).unwrap();
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        "build = { jobs = 2, rustc-wrapper = \"fictional-utf8-café\", stamp = 2027-01-02T05:30:00Z }\n"
+    );
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+    assert!(
+        fx.request(TargetDirRepair::Remove)
+            .preview()
+            .unwrap()
+            .is_empty()
+    );
+    remove_plan.restore_rollback(Confirmation::Apply).unwrap();
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+}
+
+#[test]
+fn nested_arrays_and_inline_tables_enforce_depth_limit_in_remove_and_set_with_valid_boundary_control()
+ {
+    // Inside `build = { ... }` (depth 1), `MAX_NESTING_DEPTH` nested containers reach
+    // total depth `MAX_NESTING_DEPTH + 1` and must fail closed without stack overflow.
+    let over_limit_cases: Vec<(&str, String)> = vec![
+        (
+            "over-limit-inline-arrays",
+            format!(
+                "build = {{ extra = {}, target-dir = \"fictional-old-dir\" }}\n",
+                nested_arrays(MAX_NESTING_DEPTH, "\"fictional-depth-secret\"")
+            ),
+        ),
+        (
+            "over-limit-inline-tables",
+            format!(
+                "build = {{ extra = {}, target-dir = \"fictional-old-dir\" }}\n",
+                nested_inline_tables(MAX_NESTING_DEPTH, "\"fictional-depth-secret\"")
+            ),
+        ),
+        (
+            "over-limit-top-level-array",
+            format!(
+                "[env]\nDEEP = {}\n[build]\ntarget-dir = \"fictional-old-dir\"\n",
+                nested_arrays(MAX_NESTING_DEPTH + 1, "\"fictional-depth-secret\"")
+            ),
+        ),
+        (
+            "over-limit-top-level-inline-table",
+            format!(
+                "[env]\nDEEP = {}\n[build]\ntarget-dir = \"fictional-old-dir\"\n",
+                nested_inline_tables(MAX_NESTING_DEPTH + 1, "\"fictional-depth-secret\"")
+            ),
+        ),
+        (
+            "pathological-2048-deep-arrays",
+            format!(
+                "build = {{ extra = {}, target-dir = \"fictional-old-dir\" }}\n",
+                nested_arrays(2048, "\"fictional-depth-secret\"")
+            ),
+        ),
+        (
+            "pathological-2048-deep-tables",
+            format!(
+                "[env]\nDEEP = {}\n[build]\ntarget-dir = \"fictional-old-dir\"\n",
+                nested_inline_tables(2048, "\"fictional-depth-secret\"")
+            ),
+        ),
+    ];
+
+    for (label, content) in &over_limit_cases {
+        for action in [
+            TargetDirRepair::Remove,
+            TargetDirRepair::Set("target/new".to_owned()),
+        ] {
+            let fx = SyntheticEnv::new(label);
+            let config_path = fx.write_local_config("config.toml", content.as_bytes());
+            let global_bytes = b"[net]\noffline = true\n";
+            let global_path = fx.write_global_config(global_bytes);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            let original_perms = fs::metadata(&config_path).unwrap().permissions();
+
+            let err = fx.request(action).preview().unwrap_err();
+            assert!(
+                matches!(err, Error::AmbiguousLocalConfig { .. }),
+                "expected AmbiguousLocalConfig for {label}, got {err:?}"
+            );
+            for rendered in [format!("{err}"), format!("{err:?}")] {
+                assert!(!rendered.contains("fictional-depth-secret"));
+                assert!(!rendered.contains("fictional-old-dir"));
+            }
+            assert_eq!(fs::read(&config_path).unwrap(), content.as_bytes());
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions(),
+                original_perms
+            );
+            assert_eq!(dir_entries(&fx.workspace.join(".cargo")), ["config.toml"]);
+            assert_eq!(fs::read(&global_path).unwrap(), global_bytes);
+        }
+    }
+
+    // Valid exact-boundary control: total depth == MAX_NESTING_DEPTH (`build = { ... }` at depth 1
+    // plus `MAX_NESTING_DEPTH - 1` nested containers, and `[env]` with `MAX_NESTING_DEPTH` nested
+    // inline tables) succeeds in both Set and Remove with redaction, permissions, and rollback.
+    let inner_at_limit = nested_arrays(MAX_NESTING_DEPTH - 1, "\"fictional-boundary-secret\"");
+    let env_at_limit = nested_inline_tables(MAX_NESTING_DEPTH, "\"fictional-boundary-secret\"");
+    let boundary_doc = format!(
+        "build = {{ extra = {inner_at_limit}, target-dir = \"old-dir\" }}\n[env]\nBOUNDARY = {env_at_limit}\n"
+    );
+
+    let fx = SyntheticEnv::new("valid-exact-max-nesting-depth");
+    let config_path = fx.write_local_config("config.toml", boundary_doc.as_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let original_perms = fs::metadata(&config_path).unwrap().permissions();
+
+    // 1. Set at exact MAX_NESTING_DEPTH boundary.
+    let set_plan = fx
+        .request(TargetDirRepair::Set("target/new-dir".to_owned()))
+        .preview()
+        .unwrap();
+    let mut set_preview = Vec::new();
+    set_plan.write_preview(&mut set_preview).unwrap();
+    for rendered in [
+        set_plan.diff().to_string(),
+        format!("{:?}", set_plan.diff()),
+        format!("{set_plan:?}"),
+        String::from_utf8(set_preview).unwrap(),
+    ] {
+        assert!(!rendered.contains("fictional-boundary-secret"));
+    }
+    set_plan.apply(Confirmation::Apply).unwrap();
+    let expected_set = format!(
+        "build = {{ extra = {inner_at_limit}, target-dir = \"target/new-dir\" }}\n[env]\nBOUNDARY = {env_at_limit}\n"
+    );
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), expected_set);
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+    let set_second = fx
+        .request(TargetDirRepair::Set("target/new-dir".to_owned()))
+        .preview()
+        .unwrap();
+    assert!(set_second.is_empty());
+    assert_eq!(
+        set_second.apply(Confirmation::Apply).unwrap(),
+        ApplyOutcome::Unchanged
+    );
+    set_plan.restore_rollback(Confirmation::Apply).unwrap();
+    assert_eq!(fs::read(&config_path).unwrap(), boundary_doc.as_bytes());
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+
+    // 2. Remove at exact MAX_NESTING_DEPTH boundary.
+    let remove_plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    let mut remove_preview = Vec::new();
+    remove_plan.write_preview(&mut remove_preview).unwrap();
+    for rendered in [
+        remove_plan.diff().to_string(),
+        format!("{:?}", remove_plan.diff()),
+        format!("{remove_plan:?}"),
+        String::from_utf8(remove_preview).unwrap(),
+    ] {
+        assert!(!rendered.contains("fictional-boundary-secret"));
+    }
+    remove_plan.apply(Confirmation::Apply).unwrap();
+    let expected_removed =
+        format!("build = {{ extra = {inner_at_limit} }}\n[env]\nBOUNDARY = {env_at_limit}\n");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), expected_removed);
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
+    let remove_second = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    assert!(remove_second.is_empty());
+    assert_eq!(
+        remove_second.apply(Confirmation::Apply).unwrap(),
+        ApplyOutcome::Unchanged
+    );
+    remove_plan.restore_rollback(Confirmation::Apply).unwrap();
+    assert_eq!(fs::read(&config_path).unwrap(), boundary_doc.as_bytes());
+    assert_eq!(
+        fs::metadata(&config_path).unwrap().permissions(),
+        original_perms
+    );
 }

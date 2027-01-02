@@ -172,7 +172,7 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                 return Err("duplicate `build` table declaration".to_owned());
             }
             let (open_tok, close_tok, inner) = expect_inline_table(val_tokens)?;
-            let (fields, has_trailing_comma) = parse_inline_fields(inner)?;
+            let (fields, has_trailing_comma) = parse_inline_fields(inner, 1)?;
             let between = &text[open_tok.start + 1..close_tok.start];
             let is_multiline = between.contains(['\n', '\r']);
             let has_internal_comment = lexed
@@ -220,7 +220,7 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                 }
             }
         } else {
-            validate_value(val_tokens)?;
+            validate_value(val_tokens, 0)?;
         }
     }
 
@@ -556,6 +556,12 @@ fn expect_single_string(tokens: &[SpanToken]) -> Result<(String, usize, usize), 
     }
 }
 
+/// Maximum allowed nesting depth for TOML arrays and inline tables.
+///
+/// Prevents call-stack exhaustion on pathological or corrupted inputs while
+/// leaving generous headroom for real Cargo configuration structures.
+pub(super) const MAX_NESTING_DEPTH: usize = 32;
+
 fn expect_inline_table(
     tokens: &[SpanToken],
 ) -> Result<(&SpanToken, &SpanToken, &[SpanToken]), String> {
@@ -563,7 +569,7 @@ fn expect_inline_table(
         && matches!(tokens.first().map(|t| &t.kind), Some(Kind::OpenBrace))
         && matches!(tokens.last().map(|t| &t.kind), Some(Kind::CloseBrace))
     {
-        let close_idx = matching_close_index(tokens)?;
+        let close_idx = matching_close_index(tokens, 0)?;
         if close_idx != tokens.len() - 1 {
             return Err("unexpected extra tokens after inline `build` table".to_owned());
         }
@@ -584,14 +590,30 @@ struct InlineField<'a> {
     end: usize,
 }
 
-fn split_comma_segments(inner: &[SpanToken]) -> Result<Vec<&[SpanToken]>, String> {
+fn split_comma_segments(
+    inner: &[SpanToken],
+    current_depth: usize,
+) -> Result<Vec<&[SpanToken]>, String> {
+    if current_depth > MAX_NESTING_DEPTH {
+        return Err("TOML nesting depth exceeds safety limit".to_owned());
+    }
     let mut stack = Vec::new();
     let mut seg_start = 0usize;
     let mut segments = Vec::new();
     for (idx, tok) in inner.iter().enumerate() {
         match tok.kind {
-            Kind::Open => stack.push('['),
-            Kind::OpenBrace => stack.push('{'),
+            Kind::Open => {
+                stack.push('[');
+                if current_depth + stack.len() > MAX_NESTING_DEPTH {
+                    return Err("TOML nesting depth exceeds safety limit".to_owned());
+                }
+            }
+            Kind::OpenBrace => {
+                stack.push('{');
+                if current_depth + stack.len() > MAX_NESTING_DEPTH {
+                    return Err("TOML nesting depth exceeds safety limit".to_owned());
+                }
+            }
             Kind::Close => {
                 if stack.pop() != Some('[') {
                     return Err("mismatched `]` in TOML value".to_owned());
@@ -620,8 +642,14 @@ fn split_comma_segments(inner: &[SpanToken]) -> Result<Vec<&[SpanToken]>, String
     Ok(segments)
 }
 
-fn parse_inline_fields(inner: &[SpanToken]) -> Result<(Vec<InlineField<'_>>, bool), String> {
-    let segments = split_comma_segments(inner)?;
+fn parse_inline_fields(
+    inner: &[SpanToken],
+    depth: usize,
+) -> Result<(Vec<InlineField<'_>>, bool), String> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err("TOML nesting depth exceeds safety limit".to_owned());
+    }
+    let segments = split_comma_segments(inner, depth)?;
     let mut fields = Vec::new();
     let mut leaf_keys: Vec<Vec<String>> = Vec::new();
     let mut table_prefixes: Vec<Vec<String>> = Vec::new();
@@ -659,7 +687,7 @@ fn parse_inline_fields(inner: &[SpanToken]) -> Result<(Vec<InlineField<'_>>, boo
         if val_tokens.is_empty() {
             return Err("missing value in inline table field".to_owned());
         }
-        validate_value(val_tokens)?;
+        validate_value(val_tokens, depth)?;
 
         for prefix_len in 1..key_path.len() {
             let prefix = &key_path[..prefix_len];
@@ -688,12 +716,22 @@ fn parse_inline_fields(inner: &[SpanToken]) -> Result<(Vec<InlineField<'_>>, boo
     Ok((fields, has_trailing_comma))
 }
 
-fn matching_close_index(tokens: &[SpanToken]) -> Result<usize, String> {
+fn matching_close_index(tokens: &[SpanToken], current_depth: usize) -> Result<usize, String> {
     let mut stack = Vec::new();
     for (idx, tok) in tokens.iter().enumerate() {
         match tok.kind {
-            Kind::Open => stack.push('['),
-            Kind::OpenBrace => stack.push('{'),
+            Kind::Open => {
+                stack.push('[');
+                if current_depth + stack.len() > MAX_NESTING_DEPTH {
+                    return Err("TOML nesting depth exceeds safety limit".to_owned());
+                }
+            }
+            Kind::OpenBrace => {
+                stack.push('{');
+                if current_depth + stack.len() > MAX_NESTING_DEPTH {
+                    return Err("TOML nesting depth exceeds safety limit".to_owned());
+                }
+            }
             Kind::Close => {
                 if stack.pop() != Some('[') {
                     return Err("mismatched `]` in TOML value".to_owned());
@@ -716,7 +754,10 @@ fn matching_close_index(tokens: &[SpanToken]) -> Result<usize, String> {
     Err("unterminated array or inline table in TOML value".to_owned())
 }
 
-fn validate_value(tokens: &[SpanToken]) -> Result<(), String> {
+fn validate_value(tokens: &[SpanToken], depth: usize) -> Result<(), String> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err("TOML nesting depth exceeds safety limit".to_owned());
+    }
     let Some(first) = tokens.first() else {
         return Err("missing TOML value".to_owned());
     };
@@ -729,18 +770,26 @@ fn validate_value(tokens: &[SpanToken]) -> Result<(), String> {
             }
         }
         Kind::Open => {
-            let close_idx = matching_close_index(tokens)?;
+            let next_depth = depth + 1;
+            if next_depth > MAX_NESTING_DEPTH {
+                return Err("TOML nesting depth exceeds safety limit".to_owned());
+            }
+            let close_idx = matching_close_index(tokens, depth)?;
             if close_idx != tokens.len() - 1 {
                 return Err("unexpected extra tokens after array value".to_owned());
             }
-            validate_array_elements(&tokens[1..close_idx])
+            validate_array_elements(&tokens[1..close_idx], next_depth)
         }
         Kind::OpenBrace => {
-            let close_idx = matching_close_index(tokens)?;
+            let next_depth = depth + 1;
+            if next_depth > MAX_NESTING_DEPTH {
+                return Err("TOML nesting depth exceeds safety limit".to_owned());
+            }
+            let close_idx = matching_close_index(tokens, depth)?;
             if close_idx != tokens.len() - 1 {
                 return Err("unexpected extra tokens after inline table value".to_owned());
             }
-            let _ = parse_inline_fields(&tokens[1..close_idx])?;
+            let _ = parse_inline_fields(&tokens[1..close_idx], next_depth)?;
             Ok(())
         }
         Kind::Bare(_) => validate_bare_scalar(tokens),
@@ -750,8 +799,11 @@ fn validate_value(tokens: &[SpanToken]) -> Result<(), String> {
     }
 }
 
-fn validate_array_elements(inner: &[SpanToken]) -> Result<(), String> {
-    let segments = split_comma_segments(inner)?;
+fn validate_array_elements(inner: &[SpanToken], depth: usize) -> Result<(), String> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err("TOML nesting depth exceeds safety limit".to_owned());
+    }
+    let segments = split_comma_segments(inner, depth)?;
     let last_seg_idx = segments.len().saturating_sub(1);
     let mut elem_count = 0usize;
     for (idx, seg) in segments.iter().enumerate() {
@@ -768,13 +820,19 @@ fn validate_array_elements(inner: &[SpanToken]) -> Result<(), String> {
             .iter()
             .rposition(|t| !matches!(t.kind, Kind::Newline))
             .expect("non-empty");
-        validate_value(&seg[first_idx..=last_idx])?;
+        validate_value(&seg[first_idx..=last_idx], depth)?;
         elem_count += 1;
     }
     Ok(())
 }
 
 fn validate_bare_scalar(tokens: &[SpanToken]) -> Result<(), String> {
+    if tokens
+        .iter()
+        .any(|tok| matches!(&tok.kind, Kind::Bare(s) if !s.is_ascii()))
+    {
+        return Err("invalid bare TOML scalar value".to_owned());
+    }
     match tokens {
         [
             SpanToken {
@@ -821,7 +879,7 @@ fn validate_bare_scalar(tokens: &[SpanToken]) -> Result<(), String> {
                 kind: Kind::Bare(time),
                 ..
             },
-        ] if is_ymd(date) && is_time_no_frac(time) => Ok(()),
+        ] if is_ymd_bytes(date.as_bytes()) && is_time_no_frac_bytes(time.as_bytes()) => Ok(()),
         [
             SpanToken {
                 kind: Kind::Bare(date),
@@ -840,9 +898,9 @@ fn validate_bare_scalar(tokens: &[SpanToken]) -> Result<(), String> {
             },
         ] if t1.end == t2.start
             && t2.end == t3.start
-            && is_ymd(date)
-            && is_hms(hms)
-            && is_frac_and_tz(frac_tz) =>
+            && is_ymd_bytes(date.as_bytes())
+            && is_hms_bytes(hms.as_bytes())
+            && is_frac_and_tz_bytes(frac_tz.as_bytes()) =>
         {
             Ok(())
         }
@@ -909,8 +967,7 @@ fn is_toml_dotted_float(lhs: &str, rhs: &str) -> bool {
     }
 }
 
-fn is_ymd(s: &str) -> bool {
-    let b = s.as_bytes();
+fn is_ymd_bytes(b: &[u8]) -> bool {
     b.len() == 10
         && b[4] == b'-'
         && b[7] == b'-'
@@ -919,52 +976,56 @@ fn is_ymd(s: &str) -> bool {
         && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
-fn is_hm(s: &str) -> bool {
-    let b = s.as_bytes();
+fn is_hm_bytes(b: &[u8]) -> bool {
     b.len() == 5
         && b[2] == b':'
         && b[..2].iter().all(u8::is_ascii_digit)
         && b[3..5].iter().all(u8::is_ascii_digit)
 }
 
-fn is_hms(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 8 && is_hm(&s[..5]) && b[5] == b':' && b[6..8].iter().all(u8::is_ascii_digit)
+fn is_hms_bytes(b: &[u8]) -> bool {
+    b.get(..5).is_some_and(is_hm_bytes)
+        && b.len() == 8
+        && b[5] == b':'
+        && b[6..8].iter().all(u8::is_ascii_digit)
 }
 
-fn is_tz_offset(s: &str) -> bool {
-    s.is_empty()
-        || s == "Z"
-        || s == "z"
-        || (s.len() == 6 && matches!(s.as_bytes()[0], b'+' | b'-') && is_hm(&s[1..]))
+fn is_tz_offset_bytes(b: &[u8]) -> bool {
+    b.is_empty()
+        || b == b"Z"
+        || b == b"z"
+        || (b.len() == 6 && matches!(b[0], b'+' | b'-') && is_hm_bytes(&b[1..]))
 }
 
-fn is_time_no_frac(s: &str) -> bool {
-    (s.len() >= 8 && is_hms(&s[..8]) && is_tz_offset(&s[8..]))
-        || (s.len() >= 5 && is_hm(&s[..5]) && is_tz_offset(&s[5..]))
+fn is_time_no_frac_bytes(b: &[u8]) -> bool {
+    (b.get(..8).is_some_and(is_hms_bytes) && b.get(8..).is_some_and(is_tz_offset_bytes))
+        || (b.get(..5).is_some_and(is_hm_bytes) && b.get(5..).is_some_and(is_tz_offset_bytes))
 }
 
-fn is_frac_and_tz(s: &str) -> bool {
-    let digit_len = s.bytes().take_while(u8::is_ascii_digit).count();
-    digit_len > 0 && is_tz_offset(&s[digit_len..])
+fn is_frac_and_tz_bytes(b: &[u8]) -> bool {
+    let digit_len = b.iter().take_while(|&&c| c.is_ascii_digit()).count();
+    digit_len > 0 && b.get(digit_len..).is_some_and(is_tz_offset_bytes)
 }
 
 fn is_toml_single_token_datetime(s: &str) -> bool {
-    is_ymd(s)
-        || is_time_no_frac(s)
-        || (s.len() > 11
-            && is_ymd(&s[..10])
-            && matches!(s.as_bytes()[10], b'T' | b't')
-            && is_time_no_frac(&s[11..]))
+    let b = s.as_bytes();
+    is_ymd_bytes(b)
+        || is_time_no_frac_bytes(b)
+        || (b.len() > 11
+            && b.get(..10).is_some_and(is_ymd_bytes)
+            && matches!(b[10], b'T' | b't')
+            && b.get(11..).is_some_and(is_time_no_frac_bytes))
 }
 
 fn is_toml_fractional_datetime(lhs: &str, rhs: &str) -> bool {
-    let valid_lhs = is_hms(lhs)
-        || (lhs.len() == 19
-            && is_ymd(&lhs[..10])
-            && matches!(lhs.as_bytes()[10], b'T' | b't')
-            && is_hms(&lhs[11..]));
-    valid_lhs && is_frac_and_tz(rhs)
+    let lb = lhs.as_bytes();
+    let rb = rhs.as_bytes();
+    let valid_lhs = is_hms_bytes(lb)
+        || (lb.len() == 19
+            && lb.get(..10).is_some_and(is_ymd_bytes)
+            && matches!(lb[10], b'T' | b't')
+            && lb.get(11..).is_some_and(is_hms_bytes));
+    valid_lhs && is_frac_and_tz_bytes(rb)
 }
 
 struct Lexed {
@@ -1051,7 +1112,11 @@ fn lex_string(text: &str, mut i: usize, quote: char) -> Result<(String, usize), 
     let mut out = String::new();
     while i < text.len() {
         if multi {
-            if text[i..].starts_with(triple) && !text[i + 3..].starts_with(quote) {
+            if text[i..].starts_with(triple)
+                && text
+                    .get(i + 3..)
+                    .is_none_or(|rest| !rest.starts_with(quote))
+            {
                 return Ok((out, i + 3));
             }
         } else if text[i..].starts_with(quote) {
@@ -1103,7 +1168,7 @@ fn lex_string(text: &str, mut i: usize, quote: char) -> Result<(String, usize), 
                         }
                     }
                 }
-                other => return Err(format!("unknown TOML escape `\\{other}`")),
+                _ => return Err("unknown escape sequence in TOML string".to_owned()),
             }
         } else {
             out.push(ch);

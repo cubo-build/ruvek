@@ -25,6 +25,8 @@ pub enum Error {
     },
     /// Admission request parameters are invalid (for example, zero CPU or memory).
     InvalidRequest { reason: &'static str },
+    /// Process supervision policy is incompatible with bounded build admission.
+    InvalidPolicy { reason: &'static str },
     /// Request exceeds the gate's total configured CPU or memory capacity.
     ExceedsCapacity {
         requested_cpu: u32,
@@ -69,6 +71,9 @@ impl fmt::Display for Error {
                 "admission budget mismatch: state directory enforces ({expected_cpu} cpu, {expected_memory} bytes, queue {expected_queue}), caller requested ({actual_cpu} cpu, {actual_memory} bytes, queue {actual_queue})"
             ),
             Self::InvalidRequest { reason } => write!(f, "invalid admission request: {reason}"),
+            Self::InvalidPolicy { reason } => {
+                write!(f, "invalid admission process policy: {reason}")
+            }
             Self::ExceedsCapacity {
                 requested_cpu,
                 max_cpu,

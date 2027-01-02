@@ -704,7 +704,8 @@ impl AdmissionGate {
     /// or proven complete termination and descendant reap.
     ///
     /// # Errors
-    /// Returns an admission error if the request cannot be admitted or is cancelled
+    /// Returns [`Error::InvalidPolicy`] if `policy` permits process breakaway,
+    /// an admission error if the request cannot be admitted or is cancelled
     /// while waiting, or [`Error::Io`] if process supervision fails.
     pub fn run_supervised(
         &self,
@@ -713,6 +714,9 @@ impl AdmissionGate {
         policy: &ProcessPolicy,
         cancel: &CancellationToken,
     ) -> Result<AdmittedRun, Error> {
+        self.check_capacity(request)?;
+        validate_supervised_policy(policy)?;
+
         let mut reservation = self.acquire(request, cancel)?;
         let reservation_id = reservation.id();
         let wait = reservation.wait_report();
@@ -723,6 +727,8 @@ impl AdmissionGate {
 
         let allow_breakaway = policy.allow_breakaway();
         let store_for_spawn = self.store.clone();
+        let mut spawned = false;
+        let mut tree_contained = false;
         let mut linked_child_pid = 0_u32;
         let mut linked_child_pgid = 0_u32;
 
@@ -731,15 +737,15 @@ impl AdmissionGate {
             policy,
             cancel,
             |child_pid, actually_contained| {
-                let crash_safe_containment =
-                    actually_contained && (!cfg!(windows) || !allow_breakaway);
+                spawned = true;
+                tree_contained = actually_contained && (!cfg!(windows) || !allow_breakaway);
                 linked_child_pid = child_pid;
-                linked_child_pgid = if cfg!(unix) && crash_safe_containment {
+                linked_child_pgid = if cfg!(unix) && tree_contained {
                     child_pid
                 } else {
                     0
                 };
-                let next_state = if crash_safe_containment {
+                let next_state = if tree_contained {
                     LaunchState::Running
                 } else {
                     // Without verified OS containment, crash recovery cannot prove tree cleanup.
@@ -768,8 +774,14 @@ impl AdmissionGate {
             }
         };
 
-        let reap_complete = outcome.proof() == TerminationProof::Complete
-            && outcome.descendant_state() == DescendantState::AccountedFor;
+        let reap_complete = can_release_after_supervision(ReleaseProofInput {
+            spawned,
+            tree_contained,
+            stdout_eof: outcome.stdout().eof_reached(),
+            stderr_eof: outcome.stderr().eof_reached(),
+            proof: outcome.proof(),
+            descendant_state: outcome.descendant_state(),
+        });
 
         if reap_complete {
             reservation.release()?;
@@ -816,6 +828,33 @@ impl AdmissionGate {
         };
         next_cpu <= self.budget.max_cpu_units && next_memory <= self.budget.max_memory_bytes
     }
+}
+
+fn validate_supervised_policy(policy: &ProcessPolicy) -> Result<(), Error> {
+    if policy.allow_breakaway() {
+        return Err(Error::InvalidPolicy {
+            reason: "process breakaway is not permitted under build admission",
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReleaseProofInput {
+    pub(crate) spawned: bool,
+    pub(crate) tree_contained: bool,
+    pub(crate) stdout_eof: bool,
+    pub(crate) stderr_eof: bool,
+    pub(crate) proof: TerminationProof,
+    pub(crate) descendant_state: DescendantState,
+}
+
+pub(crate) fn can_release_after_supervision(input: ReleaseProofInput) -> bool {
+    (!input.spawned || input.tree_contained)
+        && input.stdout_eof
+        && input.stderr_eof
+        && input.proof == TerminationProof::Complete
+        && input.descendant_state == DescendantState::AccountedFor
 }
 
 struct WaiterGuard {

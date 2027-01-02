@@ -6,12 +6,17 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::{AdmissionGate, AdmissionGranularity, AdmissionRequest, Budget, Error};
-use crate::build::process::{CancellationToken, ProcessPolicy};
+use super::{
+    AdmissionGate, AdmissionGranularity, AdmissionRequest, Budget, Error, ReleaseProofInput,
+    can_release_after_supervision,
+};
+use crate::build::process::{
+    CancellationToken, DescendantState, IncompleteReason, ProcessPolicy, TerminationProof,
+};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -42,6 +47,35 @@ impl Drop for TempState {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+#[test]
+fn synthetic_exited_process_helper() {}
+
+fn spawn_exited_child_pid() -> u32 {
+    let exe = env::current_exe().expect("unit test binary path");
+    for _ in 0..4 {
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "build::admission::tests::synthetic_exited_process_helper",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn synthetic child process");
+        let pid = child.id();
+        let status = child.wait().expect("reap synthetic child process");
+        assert!(
+            status.success(),
+            "synthetic child process must exit cleanly"
+        );
+        if super::ownership::check_owner(pid) == super::ownership::OwnerStatus::Dead {
+            return pid;
+        }
+    }
+    panic!("could not observe confirmed-dead PID from reaped synthetic child");
 }
 
 #[test]
@@ -202,12 +236,13 @@ fn missing_lock_file_never_reclaims_holder() {
     let state_dir = tmp.path().join("state");
     let budget = Budget::new(2, 64 * MIB, 0).unwrap();
     let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+    let dead_pid = spawn_exited_child_pid();
 
     let meta = gate.store.root().join("holders/00000000000000000002.meta");
     fs::write(
         &meta,
         format!(
-            "version=1\nid=2\npid=999999\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nlaunch_state=idle\nchild_pid=0\nchild_pgid=0\n",
+            "version=1\nid=2\npid={dead_pid}\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nlaunch_state=idle\nchild_pid=0\nchild_pgid=0\n",
             64 * MIB
         ),
     )
@@ -230,6 +265,7 @@ fn spawning_holder_with_dead_owner_never_reclaims() {
     let state_dir = tmp.path().join("state");
     let budget = Budget::new(2, 64 * MIB, 0).unwrap();
     let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+    let dead_pid = spawn_exited_child_pid();
 
     let holders = gate.store.root().join("holders");
     let meta = holders.join("00000000000000000003.meta");
@@ -237,7 +273,7 @@ fn spawning_holder_with_dead_owner_never_reclaims() {
     fs::write(
         &meta,
         format!(
-            "version=1\nid=3\npid=999999\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nlaunch_state=spawning\nchild_pid=0\nchild_pgid=0\n",
+            "version=1\nid=3\npid={dead_pid}\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nlaunch_state=spawning\nchild_pid=0\nchild_pgid=0\n",
             64 * MIB
         ),
     )
@@ -259,10 +295,14 @@ fn next_id_recovers_after_interrupted_write_and_cleans_temps() {
     let state_dir = tmp.path().join("state");
     let budget = Budget::new(4, 128 * MIB, 1).unwrap();
     let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+    let dead_pid = spawn_exited_child_pid();
 
-    // Simulate an interrupted sequence update: empty next_id + stale temp file + existing holder 42.
-    let stale_tmp = gate.store.root().join(".next_id.999.1.tmp");
-    fs::write(&stale_tmp, b"42\n").unwrap();
+    let stale_tmp = gate.store.root().join(format!(".next_id.{dead_pid}.1.tmp"));
+    fs::write(
+        &stale_tmp,
+        super::store::format_sequence_record(dead_pid, 1, 42),
+    )
+    .unwrap();
     fs::write(gate.store.root().join("next_id"), b"").unwrap();
     let holders = gate.store.root().join("holders");
     fs::write(
@@ -281,13 +321,16 @@ fn next_id_recovers_after_interrupted_write_and_cleans_temps() {
     assert_eq!(res.id(), 43);
     assert!(
         !stale_tmp.exists(),
-        "stale next_id temp file should be cleaned"
+        "proven stale next_id temp file should be cleaned"
     );
-    assert_eq!(
-        fs::read_to_string(gate.store.root().join("next_id"))
-            .unwrap()
-            .trim(),
-        "43"
+    let persisted = fs::read_to_string(gate.store.root().join("next_id")).unwrap();
+    assert!(
+        persisted.starts_with("format=ruvek-admission-sequence-v1\n"),
+        "persisted next_id must record canonical sequence header"
+    );
+    assert!(
+        persisted.ends_with("\nnext_id=43\n"),
+        "persisted next_id must advance to 43: {persisted}"
     );
     res.release().unwrap();
 }
@@ -413,39 +456,99 @@ fn foreign_and_live_next_id_temp_files_are_preserved() {
     let state_dir = tmp.path().join("state");
     let budget = Budget::new(2, 64 * MIB, 1).unwrap();
     let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+    let dead_pid = spawn_exited_child_pid();
+    let live_pid = process::id();
+    let root = gate.store.root();
 
-    let foreign_name = gate.store.root().join(".next_id.foreign.tmp");
-    let live_pid_tmp = gate
-        .store
-        .root()
-        .join(format!(".next_id.{}.99.tmp", process::id()));
-    let foreign_content = gate.store.root().join(".next_id.999999.7.tmp");
-    let proven_stale = gate.store.root().join(".next_id.999999.1.tmp");
+    let preserved_cases: Vec<(&str, PathBuf, String)> = vec![
+        (
+            "foreign temp name",
+            root.join(".next_id.foreign.tmp"),
+            "keep-me\n".to_owned(),
+        ),
+        (
+            "live-PID temp file with canonical record",
+            root.join(format!(".next_id.{live_pid}.99.tmp")),
+            super::store::format_sequence_record(live_pid, 99, 5),
+        ),
+        (
+            "non-sequence foreign content",
+            root.join(format!(".next_id.{dead_pid}.2.tmp")),
+            "not-a-sequence\n".to_owned(),
+        ),
+        (
+            "bare numeric content without provenance header",
+            root.join(format!(".next_id.{dead_pid}.3.tmp")),
+            "12\n".to_owned(),
+        ),
+        (
+            "non-canonical leading-zero PID in filename",
+            root.join(format!(".next_id.0{dead_pid}.4.tmp")),
+            super::store::format_sequence_record(dead_pid, 4, 12),
+        ),
+        (
+            "non-canonical plus-signed PID in filename",
+            root.join(format!(".next_id.+{dead_pid}.5.tmp")),
+            super::store::format_sequence_record(dead_pid, 5, 12),
+        ),
+        (
+            "non-canonical leading-zero nonce in filename",
+            root.join(format!(".next_id.{dead_pid}.06.tmp")),
+            super::store::format_sequence_record(dead_pid, 6, 12),
+        ),
+        (
+            "non-canonical zero nonce in filename",
+            root.join(format!(".next_id.{dead_pid}.0.tmp")),
+            format!("format=ruvek-admission-sequence-v1\npid={dead_pid}\nnonce=0\nnext_id=12\n"),
+        ),
+        (
+            "non-canonical leading-zero sequence value in payload",
+            root.join(format!(".next_id.{dead_pid}.7.tmp")),
+            format!("format=ruvek-admission-sequence-v1\npid={dead_pid}\nnonce=7\nnext_id=0012\n"),
+        ),
+        (
+            "non-canonical plus-signed sequence value in payload",
+            root.join(format!(".next_id.{dead_pid}.8.tmp")),
+            format!("format=ruvek-admission-sequence-v1\npid={dead_pid}\nnonce=8\nnext_id=+12\n"),
+        ),
+        (
+            "mismatched provenance PID inside payload",
+            root.join(format!(".next_id.{dead_pid}.9.tmp")),
+            super::store::format_sequence_record(dead_pid.saturating_add(1), 9, 12),
+        ),
+        (
+            "mismatched provenance nonce inside payload",
+            root.join(format!(".next_id.{dead_pid}.10.tmp")),
+            super::store::format_sequence_record(dead_pid, 999, 12),
+        ),
+    ];
 
-    fs::write(&foreign_name, b"keep-me\n").unwrap();
-    fs::write(&live_pid_tmp, b"5\n").unwrap();
-    fs::write(&foreign_content, b"not-a-sequence\n").unwrap();
-    fs::write(&proven_stale, b"12\n").unwrap();
+    for (_, path, content) in &preserved_cases {
+        fs::write(path, content).unwrap();
+    }
+
+    let proven_stale = root.join(format!(".next_id.{dead_pid}.1.tmp"));
+    fs::write(
+        &proven_stale,
+        super::store::format_sequence_record(dead_pid, 1, 12),
+    )
+    .unwrap();
 
     let req = AdmissionRequest::new(1, 16 * MIB).unwrap();
     let res = gate.try_acquire(req).unwrap().expect("admit");
     res.release().unwrap();
 
-    assert!(
-        foreign_name.exists(),
-        "foreign temp name must not be removed"
-    );
-    assert!(
-        live_pid_tmp.exists(),
-        "live-PID temp file must not be removed"
-    );
-    assert!(
-        foreign_content.exists(),
-        "non-sequence foreign temp file must not be removed"
-    );
+    for (label, path, expected) in &preserved_cases {
+        assert!(path.exists(), "{label} must not be removed");
+        assert_eq!(
+            &fs::read_to_string(path).unwrap(),
+            expected,
+            "{label} contents must remain untouched"
+        );
+    }
     assert!(
         !proven_stale.exists(),
-        "proven dead-PID sequence temp file should be cleaned"
+        "proven dead-PID canonical sequence temp file should be cleaned"
     );
 }
 
@@ -462,17 +565,144 @@ fn failed_spawning_write_before_spawn_releases_idle_reservation() {
         .store
         .root()
         .join(format!("holders/{:020}.meta", res.id()));
+    assert!(
+        fs::read_to_string(&meta_path)
+            .unwrap()
+            .contains("launch_state=idle\n")
+    );
 
-    // Corrupt the meta file before `begin_supervised_launch` so persisting `Spawning` fails
-    // before any child process is spawned.
-    fs::write(&meta_path, "corrupt\n").unwrap();
-    assert!(res.begin_supervised_launch().is_err());
+    gate.store.inject_next_launch_state_write_failure();
+    assert!(matches!(
+        res.begin_supervised_launch(),
+        Err(Error::Io { .. })
+    ));
+    assert!(
+        fs::read_to_string(&meta_path)
+            .unwrap()
+            .contains("launch_state=idle\n"),
+        "failed atomic Spawning write must leave valid Idle metadata intact until Drop releases it"
+    );
 
-    // Dropping the reservation must still release the Idle entry (no child was ever spawned).
     drop(res);
     let snap = gate.snapshot().unwrap();
     assert_eq!(snap.active_holders(), 0);
     assert_eq!(snap.unresolved_holders(), 0);
+
+    gate.store.inject_next_launch_state_write_failure();
+    let cmd = Command::new(env::current_exe().expect("unit test binary"));
+    let policy = ProcessPolicy::new().with_total_deadline(Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        gate.run_supervised(req, cmd, &policy, &cancel),
+        Err(Error::Io { .. })
+    ));
+    let after = gate.snapshot().unwrap();
+    assert_eq!(after.active_holders(), 0);
+    assert_eq!(after.reserved_cpu(), 0);
+    assert_eq!(after.reserved_memory(), 0);
+    assert_eq!(after.unresolved_holders(), 0);
+
+    let control = gate
+        .try_acquire(req)
+        .unwrap()
+        .expect("pool must admit after pre-spawn write failure");
+    control.release().unwrap();
+}
+
+#[test]
+fn breakaway_policy_is_rejected_before_spawn_and_unproven_collection_retains() {
+    let tmp = TempState::new("breakaway-rejected");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(2, 64 * MIB, 0).unwrap();
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    let req = AdmissionRequest::new(2, 64 * MIB).unwrap();
+    let cmd = Command::new(env::current_exe().expect("unit test binary"));
+    let breakaway_policy = ProcessPolicy::new()
+        .with_total_deadline(Duration::from_secs(5))
+        .with_allow_breakaway(true);
+    let cancel = CancellationToken::new();
+
+    assert!(matches!(
+        gate.run_supervised(req, cmd, &breakaway_policy, &cancel),
+        Err(Error::InvalidPolicy { .. })
+    ));
+    assert!(
+        !gate.store.root().join("next_id").exists(),
+        "rejected policy must fail before allocating any reservation"
+    );
+    let snap = gate.snapshot().unwrap();
+    assert_eq!(snap.active_holders(), 0);
+    assert_eq!(snap.unresolved_holders(), 0);
+
+    assert!(
+        !can_release_after_supervision(ReleaseProofInput {
+            spawned: true,
+            tree_contained: false,
+            stdout_eof: true,
+            stderr_eof: true,
+            proof: TerminationProof::Complete,
+            descendant_state: DescendantState::AccountedFor,
+        }),
+        "uncontained or breakaway-enabled spawn must retain even if Complete/AccountedFor"
+    );
+    assert!(
+        !can_release_after_supervision(ReleaseProofInput {
+            spawned: true,
+            tree_contained: true,
+            stdout_eof: false,
+            stderr_eof: true,
+            proof: TerminationProof::Complete,
+            descendant_state: DescendantState::AccountedFor,
+        }),
+        "undrained stdout must retain even if Complete/AccountedFor"
+    );
+    assert!(
+        !can_release_after_supervision(ReleaseProofInput {
+            spawned: true,
+            tree_contained: true,
+            stdout_eof: true,
+            stderr_eof: false,
+            proof: TerminationProof::Complete,
+            descendant_state: DescendantState::AccountedFor,
+        }),
+        "undrained stderr must retain even if Complete/AccountedFor"
+    );
+    assert!(
+        !can_release_after_supervision(ReleaseProofInput {
+            spawned: true,
+            tree_contained: true,
+            stdout_eof: true,
+            stderr_eof: true,
+            proof: TerminationProof::Incomplete {
+                reason: IncompleteReason::DescendantsRemaining,
+            },
+            descendant_state: DescendantState::AccountedFor,
+        }),
+        "incomplete proof must retain"
+    );
+    assert!(can_release_after_supervision(ReleaseProofInput {
+        spawned: true,
+        tree_contained: true,
+        stdout_eof: true,
+        stderr_eof: true,
+        proof: TerminationProof::Complete,
+        descendant_state: DescendantState::AccountedFor,
+    }));
+    assert!(can_release_after_supervision(ReleaseProofInput {
+        spawned: false,
+        tree_contained: false,
+        stdout_eof: true,
+        stderr_eof: true,
+        proof: TerminationProof::Complete,
+        descendant_state: DescendantState::AccountedFor,
+    }));
+
+    let control = gate
+        .try_acquire(req)
+        .unwrap()
+        .expect("control reservation succeeds after rejected policy");
+    control.release().unwrap();
 }
 
 #[test]

@@ -100,14 +100,21 @@ fn run_fixture(mode: &str) -> i32 {
             if stream.write_all(b"R").is_err() {
                 return 4;
             }
-            let mut go = [0_u8; 1];
-            match stream.read_exact(&mut go) {
-                Ok(()) if go[0] == b'G' => {
-                    let _ = io::stdout().write_all(b"admitted-child-ok\n");
-                    let _ = io::stdout().flush();
-                    0
+            loop {
+                let mut go = [0_u8; 1];
+                match stream.read_exact(&mut go) {
+                    Ok(()) if go[0] == b'?' => {
+                        if stream.write_all(b"!").is_err() {
+                            return 4;
+                        }
+                    }
+                    Ok(()) if go[0] == b'G' => {
+                        let _ = io::stdout().write_all(b"admitted-child-ok\n");
+                        let _ = io::stdout().flush();
+                        return 0;
+                    }
+                    _ => return 5,
                 }
-                _ => 5,
             }
         }
         "touch-marker" => {
@@ -182,6 +189,7 @@ fn run_fixture(mode: &str) -> i32 {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.write_all(b"C");
+                let _ = stream.write_all(&std::process::id().to_be_bytes());
                 let mut go = [0_u8; 1];
                 let _ = stream.read_exact(&mut go);
             }
@@ -272,6 +280,58 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
         thread::sleep(Duration::from_millis(10));
     }
     predicate()
+}
+
+#[cfg(unix)]
+fn unix_pid_has_exited(pid: u32) -> bool {
+    use std::ffi::c_int;
+    const ESRCH: c_int = 3;
+    unsafe extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    let Ok(raw_pid) = c_int::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 1 {
+        return false;
+    }
+    // SAFETY: `kill(raw_pid, 0)` probes process existence without delivering a signal.
+    let rc = unsafe { kill(raw_pid, 0) };
+    if rc != 0 {
+        return io::Error::last_os_error().raw_os_error() == Some(ESRCH);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, fields)| fields.starts_with("Z ")),
+            Err(error) => {
+                error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(out) = Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stat.trim();
+        if trimmed.is_empty() {
+            // SAFETY: `kill(raw_pid, 0)` probes existence without delivering a signal.
+            let recheck = unsafe { kill(raw_pid, 0) };
+            recheck != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+        } else {
+            trimmed.starts_with('Z')
+        }
+    }
 }
 
 /// Shared control check: two fitting requests run concurrently under supervision,
@@ -618,13 +678,18 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
         .spawn()
         .expect("spawn external supervisor");
 
-    // Wait until both the supervised child and its grandchild are live and connected.
     let mut child_stream = accept_with_timeout(&child_listener, Duration::from_secs(10));
     let mut child_sig = [0_u8; 1];
     child_stream
         .read_exact(&mut child_sig)
         .expect("supervised child ready signal");
     assert_eq!(child_sig, *b"C");
+    let mut child_pid_bytes = [0_u8; 4];
+    child_stream
+        .read_exact(&mut child_pid_bytes)
+        .expect("supervised child pid");
+    let direct_child_pid = u32::from_be_bytes(child_pid_bytes);
+    assert!(direct_child_pid > 1);
 
     let mut grandchild_stream = accept_with_timeout(&grandchild_listener, Duration::from_secs(10));
     let mut grandchild_sig = [0_u8; 1];
@@ -633,7 +698,8 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
         .expect("grandchild ready signal");
     assert_eq!(grandchild_sig, *b"R");
 
-    // Synchronize the crash with `launch_state=running` and linked `child_pgid` persisted on disk.
+    let expected_child_pid_line = format!("child_pid={direct_child_pid}\n");
+    let expected_child_pgid_line = format!("child_pgid={direct_child_pid}\n");
     let holders_dir = state_dir.join("holders");
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -647,26 +713,37 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
                     fs::read_to_string(e.path())
                         .map(|text| {
                             text.contains("launch_state=running\n")
-                                && !text.contains("child_pgid=0\n")
+                                && text.contains(&expected_child_pid_line)
+                                && text.contains(&expected_child_pgid_line)
                         })
                         .unwrap_or(false)
                 })
         }),
-        "holder metadata must persist launch_state=running with non-zero child_pgid before crash"
+        "holder metadata must persist launch_state=running with linked child_pid and child_pgid before crash"
     );
 
-    // Crash the supervisor abruptly and reap it, then let the direct child exit so BOTH
-    // supervisor PID and direct child PID are dead while the grandchild survives in child_pgid.
     supervisor_child.kill().expect("crash supervisor");
     let _ = supervisor_child.wait().expect("reap supervisor");
 
     child_stream.write_all(b"G").expect("release direct child");
     drop(child_stream);
 
-    // Wait briefly for the direct child to exit while the grandchild remains alive.
-    thread::sleep(Duration::from_millis(150));
+    assert!(
+        wait_until(Duration::from_secs(10), || unix_pid_has_exited(
+            direct_child_pid
+        )),
+        "direct child {direct_child_pid} must exit before verifying surviving grandchild retention"
+    );
 
-    // Reclamation MUST NOT succeed while the surviving grandchild in child_pgid is alive.
+    grandchild_stream
+        .write_all(b"?")
+        .expect("ping surviving grandchild");
+    let mut pong = [0_u8; 1];
+    grandchild_stream
+        .read_exact(&mut pong)
+        .expect("read surviving grandchild pong");
+    assert_eq!(pong, *b"!");
+
     let blocked_reclaim = gate.reclaim_stale().unwrap();
     assert_eq!(blocked_reclaim.reclaimed_holders(), 0);
     assert_eq!(blocked_reclaim.unresolved_holders(), 1);
@@ -751,4 +828,38 @@ fn real_stable_cargo_compiler_child_runs_under_admission_and_releases() {
     assert_eq!(after.reserved_cpu(), 0);
     assert_eq!(after.reserved_memory(), 0);
     assert_eq!(after.queued_waiters(), 0);
+}
+
+#[test]
+fn negative_breakaway_policy_rejected_before_spawning_command() {
+    let tmp = TempDir::new("breakaway-policy");
+    let budget = Budget::new(2, 64 * MIB, 1)
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(10));
+    let gate = AdmissionGate::open(tmp.path().join("state"), budget).unwrap();
+
+    let marker = tmp.path().join("breakaway-must-not-run.txt");
+    let mut cmd = fixture_command("touch-marker");
+    cmd.env(FIXTURE_MARKER_ENV, &marker);
+
+    let policy = ProcessPolicy::new()
+        .with_total_deadline(Duration::from_secs(10))
+        .with_allow_breakaway(true);
+    let cancel = CancellationToken::new();
+    let req = AdmissionRequest::new(2, 64 * MIB).unwrap();
+
+    let result = gate.run_supervised(req, cmd, &policy, &cancel);
+    assert!(matches!(result, Err(Error::InvalidPolicy { .. })));
+    assert!(
+        !marker.exists(),
+        "breakaway policy must be rejected before spawning any child process"
+    );
+
+    let snap = gate.snapshot().unwrap();
+    assert_eq!(snap.active_holders(), 0);
+    assert_eq!(snap.reserved_cpu(), 0);
+    assert_eq!(snap.reserved_memory(), 0);
+    assert_eq!(snap.unresolved_holders(), 0);
+
+    assert_two_fitting_requests_control(&gate);
 }

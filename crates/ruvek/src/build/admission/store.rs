@@ -16,6 +16,10 @@ use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process;
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Budget;
@@ -24,6 +28,7 @@ use super::ownership::{self, OwnerStatus};
 
 const MAX_META_BYTES: u64 = 4096;
 const META_VERSION: u32 = 1;
+const SEQUENCE_FORMAT_HEADER: &str = "ruvek-admission-sequence-v1";
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -123,6 +128,8 @@ pub(crate) struct Store {
     sequence_file: PathBuf,
     holders_dir: PathBuf,
     queue_dir: PathBuf,
+    #[cfg(test)]
+    fail_next_launch_write: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -145,6 +152,8 @@ impl Store {
             sequence_file,
             holders_dir,
             queue_dir,
+            #[cfg(test)]
+            fail_next_launch_write: Arc::new(AtomicBool::new(false)),
         };
         let lock = store.lock_turnstile()?;
         store.ensure_single_budget(&lock, budget)?;
@@ -213,7 +222,8 @@ impl Store {
             }
         }
 
-        if let Err(error) = write_holder_meta_atomic(&self.holders_dir, &meta_path, &record) {
+        if let Err(error) = write_holder_meta_atomic(&self.holders_dir, &meta_path, &record, false)
+        {
             drop(lock_file);
             let _ = fs::remove_file(&lock_path);
             return Err(error);
@@ -235,7 +245,11 @@ impl Store {
         record.launch_state = launch_state;
         record.child_pid = child_pid;
         record.child_pgid = child_pgid;
-        write_holder_meta_atomic(&self.holders_dir, &meta_path, &record)
+        #[cfg(test)]
+        let inject_write_failure = self.fail_next_launch_write.swap(false, Ordering::SeqCst);
+        #[cfg(not(test))]
+        let inject_write_failure = false;
+        write_holder_meta_atomic(&self.holders_dir, &meta_path, &record, inject_write_failure)
     }
 
     /// Release a holder entry under the turnstile lock.
@@ -356,15 +370,15 @@ impl Store {
                     });
                 }
                 let text = read_bounded_utf8(&self.sequence_file)?;
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    // Recover from an interrupted empty sequence file by falling back to the on-disk high-water mark.
+                if text.is_empty() {
                     0
                 } else {
-                    trimmed.parse::<u64>().map_err(|_| Error::CorruptState {
-                        path: self.sequence_file.clone(),
-                        reason: "invalid sequence counter".to_owned(),
-                    })?
+                    parse_canonical_sequence_record(&text)
+                        .map(|record| record.next_id)
+                        .ok_or_else(|| Error::CorruptState {
+                            path: self.sequence_file.clone(),
+                            reason: "invalid sequence counter".to_owned(),
+                        })?
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
@@ -378,12 +392,7 @@ impl Store {
             reason: "sequence counter exhausted".to_owned(),
         })?;
 
-        write_atomic_file(
-            &self.root,
-            &self.sequence_file,
-            ".next_id.",
-            format!("{next}\n").as_bytes(),
-        )?;
+        write_sequence_atomic(&self.root, &self.sequence_file, next)?;
         Ok(next)
     }
 
@@ -393,10 +402,13 @@ impl Store {
             .map_err(|source| Error::io("scan holders for sequence recovery", source))?
         {
             let entry = entry.map_err(|source| Error::io("read holder entry", source))?;
-            if let Some(stem) = entry.file_name().to_str().and_then(|name| {
+            let file_name = entry.file_name();
+            if let Some(stem) = file_name.to_str().and_then(|name| {
                 name.strip_suffix(".meta")
                     .or_else(|| name.strip_suffix(".lock"))
-            }) && let Ok(id) = stem.parse::<u64>()
+            }) && stem.len() == 20
+                && stem.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(id) = stem.parse::<u64>()
             {
                 max_id = max_id.max(id);
             }
@@ -405,10 +417,13 @@ impl Store {
             .map_err(|source| Error::io("scan queue for sequence recovery", source))?
         {
             let entry = entry.map_err(|source| Error::io("read queue entry", source))?;
-            if let Some(stem) = entry.file_name().to_str().and_then(|name| {
+            let file_name = entry.file_name();
+            if let Some(stem) = file_name.to_str().and_then(|name| {
                 name.strip_suffix(".meta")
                     .or_else(|| name.strip_suffix(".lock"))
             }) && let Some((seq_str, _)) = stem.split_once('-')
+                && seq_str.len() == 20
+                && seq_str.bytes().all(|b| b.is_ascii_digit())
                 && let Ok(seq) = seq_str.parse::<u64>()
             {
                 max_id = max_id.max(seq);
@@ -436,8 +451,8 @@ impl Store {
             if !file_type.is_file() {
                 continue;
             }
-            if let Some(stem) = entry
-                .file_name()
+            let file_name = entry.file_name();
+            if let Some(stem) = file_name
                 .to_str()
                 .and_then(|name| name.strip_suffix(".meta"))
             {
@@ -543,8 +558,8 @@ impl Store {
             if !file_type.is_file() {
                 continue;
             }
-            if let Some(stem) = entry
-                .file_name()
+            let file_name = entry.file_name();
+            if let Some(stem) = file_name
                 .to_str()
                 .and_then(|name| name.strip_suffix(".meta"))
             {
@@ -622,24 +637,115 @@ impl Store {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_launch_state_write_failure(&self) {
+        self.fail_next_launch_write.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SequenceRecord {
+    pid: u32,
+    nonce: u64,
+    next_id: u64,
+}
+
+pub(super) fn format_sequence_record(pid: u32, nonce: u64, next_id: u64) -> String {
+    format!("format={SEQUENCE_FORMAT_HEADER}\npid={pid}\nnonce={nonce}\nnext_id={next_id}\n")
+}
+
+fn parse_canonical_nonzero_u32(value: &str) -> Option<u32> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    value.parse::<u32>().ok().filter(|&parsed| parsed > 0)
+}
+
+fn parse_canonical_nonzero_u64(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    value.parse::<u64>().ok().filter(|&parsed| parsed > 0)
+}
+
+fn parse_canonical_sequence_record(text: &str) -> Option<SequenceRecord> {
+    let body = text.strip_suffix('\n')?;
+    if body.contains('\r') {
+        return None;
+    }
+    let mut lines = body.split('\n');
+    let format_line = lines.next()?;
+    let pid_line = lines.next()?;
+    let nonce_line = lines.next()?;
+    let next_line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    if format_line.strip_prefix("format=")? != SEQUENCE_FORMAT_HEADER {
+        return None;
+    }
+    let pid = parse_canonical_nonzero_u32(pid_line.strip_prefix("pid=")?)?;
+    let nonce = parse_canonical_nonzero_u64(nonce_line.strip_prefix("nonce=")?)?;
+    let next_id = parse_canonical_nonzero_u64(next_line.strip_prefix("next_id=")?)?;
+    Some(SequenceRecord {
+        pid,
+        nonce,
+        next_id,
+    })
+}
+
+struct AtomicWrite<'a> {
+    dir: &'a Path,
+    target: &'a Path,
+    tmp_prefix: &'a str,
+    pid: u32,
+    nonce: u64,
+}
+
+fn write_sequence_atomic(dir: &Path, target: &Path, next_id: u64) -> Result<(), Error> {
+    let pid = process::id();
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let payload = format_sequence_record(pid, nonce, next_id);
+    write_atomic_file(
+        AtomicWrite {
+            dir,
+            target,
+            tmp_prefix: ".next_id.",
+            pid,
+            nonce,
+        },
+        payload.as_bytes(),
+        false,
+    )
 }
 
 fn write_atomic_file(
-    dir: &Path,
-    target: &Path,
-    tmp_prefix: &str,
+    spec: AtomicWrite<'_>,
     bytes: &[u8],
+    inject_write_failure: bool,
 ) -> Result<(), Error> {
-    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!("{tmp_prefix}{}.{nonce}.tmp", process::id()));
+    let tmp_path = spec.dir.join(format!(
+        "{}{}.{}.tmp",
+        spec.tmp_prefix, spec.pid, spec.nonce
+    ));
     let mut file = create_private_new(&tmp_path)?;
-    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_data()) {
+    let write_result = if inject_write_failure {
+        Err(io::Error::other(
+            "injected temporary admission state write failure",
+        ))
+    } else {
+        file.write_all(bytes).and_then(|()| file.sync_data())
+    };
+    if let Err(source) = write_result {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(Error::io("write temporary admission state file", source));
     }
     drop(file);
-    if let Err(source) = fs::rename(&tmp_path, target) {
+    if let Err(source) = fs::rename(&tmp_path, spec.target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(Error::io("atomically replace admission state file", source));
     }
@@ -657,7 +763,8 @@ fn cleanup_stale_temps(dir: &Path, prefix: &str) -> Result<(), Error> {
         if file_type.is_symlink() || !file_type.is_file() {
             continue;
         }
-        let Some(name) = entry.file_name().to_str() else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             continue;
         };
         let Some(rest) = name
@@ -669,18 +776,29 @@ fn cleanup_stale_temps(dir: &Path, prefix: &str) -> Result<(), Error> {
         let Some((pid_str, nonce_str)) = rest.split_once('.') else {
             continue;
         };
-        let (Ok(pid), Ok(_nonce)) = (pid_str.parse::<u32>(), nonce_str.parse::<u64>()) else {
+        let (Some(pid), Some(nonce)) = (
+            parse_canonical_nonzero_u32(pid_str),
+            parse_canonical_nonzero_u64(nonce_str),
+        ) else {
             continue;
         };
-        // Only remove temp files proven to originate from a dead sequence writer
-        // with valid sequence content; never touch foreign or live-owner temp files.
         if ownership::check_owner(pid) != OwnerStatus::Dead {
             continue;
         }
         let path = entry.path();
-        if let Ok(text) = read_bounded_utf8(&path)
-            && text.trim().parse::<u64>().is_ok()
-        {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(text) = read_bounded_utf8(&path) else {
+            continue;
+        };
+        let Some(record) = parse_canonical_sequence_record(&text) else {
+            continue;
+        };
+        if record.pid == pid && record.nonce == nonce {
             let _ = fs::remove_file(path);
         }
     }
@@ -848,6 +966,7 @@ fn write_holder_meta_atomic(
     holders_dir: &Path,
     meta_path: &Path,
     record: &HolderRecord,
+    inject_write_failure: bool,
 ) -> Result<(), Error> {
     let content = format!(
         "version={META_VERSION}\nid={}\npid={}\npgid={}\ntree_isolated={}\ncpu={}\nmemory={}\nlaunch_state={}\nchild_pid={}\nchild_pgid={}\n",
@@ -861,7 +980,18 @@ fn write_holder_meta_atomic(
         record.child_pid,
         record.child_pgid,
     );
-    write_atomic_file(holders_dir, meta_path, ".holder.", content.as_bytes())
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    write_atomic_file(
+        AtomicWrite {
+            dir: holders_dir,
+            target: meta_path,
+            tmp_prefix: ".holder.",
+            pid: process::id(),
+            nonce,
+        },
+        content.as_bytes(),
+        inject_write_failure,
+    )
 }
 
 fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {

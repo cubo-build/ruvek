@@ -109,9 +109,8 @@ fn run_fixture(mode: &str) -> i32 {
                 return 25;
             }
 
-            let exe = match env::current_exe() {
-                Ok(exe) => exe,
-                Err(_) => return 26,
+            let Ok(exe) = env::current_exe() else {
+                return 26;
             };
             let mut grandchild = Command::new(exe);
             grandchild

@@ -9,13 +9,15 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::cache::completion::TargetId;
+use crate::cache::completion::{BoundProcessOutcome, InvocationId, TargetId};
 
+use super::capture::InputError;
 use super::digest::{Framer, InputDigest};
 use super::settled_stat::{FileStat, Settle};
 
 const ENV_VALUE_DOMAIN: &str = "ruvek-cache-env-value-v1";
 const TOOL_SETTINGS_DOMAIN: &str = "ruvek-cache-tool-settings-v1";
+const EFFECT_SUBJECT_DOMAIN: &str = "ruvek-cache-effect-subject-v1";
 
 /// Checkout-relative, normalized logical path using forward slashes.
 ///
@@ -90,7 +92,7 @@ pub enum PathKind {
     Metadata,
     /// Immediate and one-level-deep directory entry names.
     Listing,
-    /// Recursive directory tree content digest.
+    /// Recursive directory tree content digest (including empty directories).
     Tree,
 }
 
@@ -374,7 +376,10 @@ impl ColorMode {
 
 /// Relevant tool and harness settings fingerprinted separately from checkout
 /// paths.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// [`fmt::Debug`] is redacted and never prints raw `flags`, `extra` values, or
+/// raw `toolchain` strings that could contain private paths or secrets.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ToolSettings {
     toolchain: String,
     target_triple: String,
@@ -382,6 +387,19 @@ pub struct ToolSettings {
     flags: Vec<String>,
     color_mode: ColorMode,
     extra: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for ToolSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolSettings")
+            .field("target_triple", &self.target_triple)
+            .field("profile", &self.profile)
+            .field("color_mode", &self.color_mode)
+            .field("flag_count", &self.flags.len())
+            .field("extra_keys", &self.extra.keys().collect::<Vec<_>>())
+            .field("fingerprint", &self.fingerprint())
+            .finish()
+    }
 }
 
 impl ToolSettings {
@@ -498,32 +516,59 @@ pub enum EffectKind {
     Unknown { category: String },
 }
 
+impl EffectKind {
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::DeclaredRead => "declared_read",
+            Self::ObservedRead => "observed_read",
+            Self::ObservedEnv => "observed_env",
+            Self::Unknown { .. } => "unknown",
+        }
+    }
+}
+
 /// An effect observed during a process execution.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// [`fmt::Debug`] redacts the raw subject tag to a domain-separated digest so
+/// free-form tags never leak through debug formatting or error messages.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObservedEffect {
     kind: EffectKind,
     subject_tag: String,
+    subject_digest: InputDigest,
+}
+
+impl fmt::Debug for ObservedEffect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservedEffect")
+            .field("kind", &self.kind)
+            .field("subject_digest", &self.subject_digest)
+            .finish()
+    }
 }
 
 impl ObservedEffect {
     /// Creates a tracked effect record.
     #[must_use]
     pub fn new(kind: EffectKind, subject_tag: impl Into<String>) -> Self {
+        let subject_tag = subject_tag.into();
+        let subject_digest = hash_effect_subject(&kind, &subject_tag);
         Self {
             kind,
-            subject_tag: subject_tag.into(),
+            subject_tag,
+            subject_digest,
         }
     }
 
     /// Creates an unknown effect that causes caching to fail closed.
     #[must_use]
     pub fn unknown(category: impl Into<String>, subject_tag: impl Into<String>) -> Self {
-        Self {
-            kind: EffectKind::Unknown {
+        Self::new(
+            EffectKind::Unknown {
                 category: category.into(),
             },
-            subject_tag: subject_tag.into(),
-        }
+            subject_tag,
+        )
     }
 
     /// Effect classification.
@@ -532,9 +577,13 @@ impl ObservedEffect {
         &self.kind
     }
 
-    /// Sanitized subject tag (never raw values or private host paths).
+    /// Redacted digest of the effect subject tag.
     #[must_use]
-    pub fn subject_tag(&self) -> &str {
+    pub const fn subject_digest(&self) -> InputDigest {
+        self.subject_digest
+    }
+
+    pub(crate) fn subject_tag(&self) -> &str {
         &self.subject_tag
     }
 
@@ -545,11 +594,49 @@ impl ObservedEffect {
     }
 }
 
+fn hash_effect_subject(kind: &EffectKind, subject_tag: &str) -> InputDigest {
+    let mut framer = Framer::new(EFFECT_SUBJECT_DOMAIN);
+    framer
+        .text("kind", kind.label())
+        .text("subject", subject_tag);
+    framer.finish()
+}
+
+/// Immutable execution binding tying a [`ProcessInputRecord`] to a specific
+/// supervised [`BoundProcessOutcome`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionBinding {
+    invocation: InvocationId,
+    run_id: u64,
+    succeeded: bool,
+}
+
+impl ExecutionBinding {
+    /// Invocation identity bound at execution time.
+    #[must_use]
+    pub fn invocation(&self) -> &InvocationId {
+        &self.invocation
+    }
+
+    /// Monotonic execution `run_id` from [`BoundProcessOutcome`].
+    #[must_use]
+    pub const fn run_id(&self) -> u64 {
+        self.run_id
+    }
+
+    /// Whether the bound supervised process succeeded.
+    #[must_use]
+    pub const fn succeeded(&self) -> bool {
+        self.succeeded
+    }
+}
+
 /// Per-process separation of declared and observed path/environment reads and
 /// observed effects.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProcessInputRecord {
     process: TargetId,
+    binding: Option<ExecutionBinding>,
     declared_paths: BTreeMap<RelativePath, TrackedPath>,
     observed_paths: BTreeMap<RelativePath, TrackedPath>,
     declared_env: BTreeMap<String, EnvValueFingerprint>,
@@ -557,12 +644,53 @@ pub struct ProcessInputRecord {
     effects: Vec<ObservedEffect>,
 }
 
+impl fmt::Debug for ProcessInputRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessInputRecord")
+            .field("process", &self.process)
+            .field("bound", &self.binding.is_some())
+            .field("declared_paths", &self.declared_paths.len())
+            .field("observed_paths", &self.observed_paths.len())
+            .field("declared_env", &self.declared_env)
+            .field("observed_env", &self.observed_env)
+            .field("effects", &self.effects)
+            .finish()
+    }
+}
+
 impl ProcessInputRecord {
-    /// Creates an empty input record for `process`.
+    /// Creates an execution-bound input record tied to a supervised
+    /// [`BoundProcessOutcome`].
+    ///
+    /// Required for certifying an [`super::InputReceipt`], preventing a passing
+    /// completion receipt from one execution from certifying inputs captured
+    /// for a different execution or failing run.
     #[must_use]
-    pub fn new(process: TargetId) -> Self {
+    pub fn from_bound(bound: &BoundProcessOutcome) -> Self {
+        Self {
+            process: bound.target().clone(),
+            binding: Some(ExecutionBinding {
+                invocation: bound.invocation().clone(),
+                run_id: bound.run_id(),
+                succeeded: bound.outcome().is_success(),
+            }),
+            declared_paths: BTreeMap::new(),
+            observed_paths: BTreeMap::new(),
+            declared_env: BTreeMap::new(),
+            observed_env: BTreeMap::new(),
+            effects: Vec::new(),
+        }
+    }
+
+    /// Creates an unbound input record for cache lookup comparisons
+    /// ([`super::evaluate_cache`]).
+    ///
+    /// Unbound records cannot be certified into an [`super::InputReceipt`].
+    #[must_use]
+    pub fn for_lookup(process: TargetId) -> Self {
         Self {
             process,
+            binding: None,
             declared_paths: BTreeMap::new(),
             observed_paths: BTreeMap::new(),
             declared_env: BTreeMap::new(),
@@ -577,16 +705,36 @@ impl ProcessInputRecord {
         &self.process
     }
 
+    /// Execution binding, if this record was constructed from a supervised run.
+    #[must_use]
+    pub fn binding(&self) -> Option<&ExecutionBinding> {
+        self.binding.as_ref()
+    }
+
     /// Records a declared workspace path read (present or absent).
-    pub fn record_declared_path(&mut self, tracked: TrackedPath) {
-        let key = tracked.path().clone();
-        self.declared_paths.insert(key, tracked);
+    ///
+    /// If the same path was already recorded with [`PathKind::File`] and a
+    /// consistent [`PathKind::Metadata`] record follows, the stronger content
+    /// fingerprint is preserved. Conflicting kinds or presence values are
+    /// rejected with [`InputError::ConflictingPathRecord`].
+    ///
+    /// # Errors
+    /// Returns [`InputError::ConflictingPathRecord`] on incompatible duplicate
+    /// recordings for the same path.
+    pub fn record_declared_path(&mut self, tracked: TrackedPath) -> Result<(), InputError> {
+        insert_tracked_path(&mut self.declared_paths, tracked)
     }
 
     /// Records an observed workspace path read (present or absent).
-    pub fn record_observed_path(&mut self, tracked: TrackedPath) {
-        let key = tracked.path().clone();
-        self.observed_paths.insert(key, tracked);
+    ///
+    /// Preserves [`PathKind::File`] content fingerprints if a consistent
+    /// [`PathKind::Metadata`] record follows, and rejects conflicting records.
+    ///
+    /// # Errors
+    /// Returns [`InputError::ConflictingPathRecord`] on incompatible duplicate
+    /// recordings for the same path.
+    pub fn record_observed_path(&mut self, tracked: TrackedPath) -> Result<(), InputError> {
+        insert_tracked_path(&mut self.observed_paths, tracked)
     }
 
     /// Records a declared environment variable name and its privacy-safe
@@ -601,6 +749,26 @@ impl ProcessInputRecord {
     pub fn record_observed_env(&mut self, name: &str, fingerprint: EnvValueFingerprint) {
         self.observed_env
             .insert(normalize_env_name(name), fingerprint);
+    }
+
+    /// Records terminal `NO_COLOR` observation according to `color_mode`.
+    ///
+    /// Callers always supply the captured `NO_COLOR` fingerprint without
+    /// manually omitting the variable:
+    /// - Under [`ColorMode::Conditional`], `NO_COLOR` affects terminal output
+    ///   bytes and is recorded as an observed environment input and effect.
+    /// - Under [`ColorMode::Forced`] or [`ColorMode::Never`], `NO_COLOR` does
+    ///   not alter terminal color output, so it is not recorded as a
+    ///   color-invalidating input.
+    pub fn record_terminal_color_env(
+        &mut self,
+        color_mode: ColorMode,
+        no_color: EnvValueFingerprint,
+    ) {
+        if color_mode == ColorMode::Conditional {
+            self.record_observed_env("NO_COLOR", no_color);
+            self.record_effect(ObservedEffect::new(EffectKind::ObservedEnv, "NO_COLOR"));
+        }
     }
 
     /// Records an observed process effect.
@@ -642,5 +810,62 @@ impl ProcessInputRecord {
     #[must_use]
     pub fn first_unknown_effect(&self) -> Option<&ObservedEffect> {
         self.effects.iter().find(|effect| effect.is_unknown())
+    }
+}
+
+fn insert_tracked_path(
+    map: &mut BTreeMap<RelativePath, TrackedPath>,
+    incoming: TrackedPath,
+) -> Result<(), InputError> {
+    let key = incoming.path().clone();
+    let Some(existing) = map.get(&key) else {
+        map.insert(key, incoming);
+        return Ok(());
+    };
+
+    if existing.kind() == incoming.kind() {
+        if existing.presence() == incoming.presence() {
+            if existing.local_meta().is_none() && incoming.local_meta().is_some() {
+                map.insert(key, incoming);
+            }
+            return Ok(());
+        }
+        return Err(InputError::ConflictingPathRecord { path: key });
+    }
+
+    match (existing.kind(), incoming.kind()) {
+        (PathKind::File, PathKind::Metadata)
+            if file_and_metadata_consistent(existing.presence(), incoming.presence()) =>
+        {
+            // Keep the stronger File content digest + metadata record.
+            Ok(())
+        }
+        (PathKind::Metadata, PathKind::File)
+            if file_and_metadata_consistent(incoming.presence(), existing.presence()) =>
+        {
+            // Upgrade Metadata to the stronger File content digest + metadata record.
+            map.insert(key, incoming);
+            Ok(())
+        }
+        _ => Err(InputError::ConflictingPathRecord { path: key }),
+    }
+}
+
+fn file_and_metadata_consistent(file: PathPresence, metadata: PathPresence) -> bool {
+    match (file, metadata) {
+        (PathPresence::Absent, PathPresence::Absent) => true,
+        (
+            PathPresence::Present {
+                mode: file_mode,
+                size: file_size,
+                ..
+            },
+            PathPresence::Present {
+                mode: meta_mode,
+                size: meta_size,
+                ..
+            },
+        ) => file_mode == meta_mode && file_size == meta_size,
+        _ => false,
     }
 }

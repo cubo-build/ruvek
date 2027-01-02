@@ -28,6 +28,8 @@ pub enum InputError {
     SymlinkEscape { path: RelativePath },
     /// Path existed with an unsupported filesystem entry type.
     UnsupportedFileType { path: RelativePath, kind: PathKind },
+    /// Conflicting path kind or presence recorded for the same path.
+    ConflictingPathRecord { path: RelativePath },
     /// Filesystem I/O failure while reading or inspecting a tracked path.
     Io {
         path: RelativePath,
@@ -54,6 +56,9 @@ impl fmt::Display for InputError {
                     kind.label()
                 )
             }
+            Self::ConflictingPathRecord { path } => {
+                write!(f, "conflicting path kind or presence recorded for '{path}'")
+            }
             Self::Io { path, source } => {
                 write!(f, "I/O error while reading input path '{path}': {source}")
             }
@@ -67,7 +72,8 @@ impl std::error::Error for InputError {
             Self::Io { source, .. } => Some(source),
             Self::InvalidRelativePath
             | Self::SymlinkEscape { .. }
-            | Self::UnsupportedFileType { .. } => None,
+            | Self::UnsupportedFileType { .. }
+            | Self::ConflictingPathRecord { .. } => None,
         }
     }
 }
@@ -297,12 +303,15 @@ fn hash_listing(
     dir: &Path,
     relative: &RelativePath,
 ) -> Result<InputDigest, InputError> {
-    let mut entries = BTreeSet::new();
-    collect_listing_level(canonical_root, dir, relative, 0, &mut entries)?;
+    let mut entries: BTreeSet<Vec<Vec<u8>>> = BTreeSet::new();
+    collect_listing_level(canonical_root, dir, relative, None, &mut entries)?;
     let mut framer = Framer::new(LISTING_DOMAIN);
     framer.number("count", entries.len() as u64);
-    for name in entries {
-        framer.text("entry", &name);
+    for segments in entries {
+        framer.number("segment_count", segments.len() as u64);
+        for seg in segments {
+            framer.bytes("segment", &seg);
+        }
     }
     Ok(framer.finish())
 }
@@ -311,8 +320,8 @@ fn collect_listing_level(
     canonical_root: &Path,
     dir: &Path,
     base_rel: &RelativePath,
-    depth: usize,
-    out: &mut BTreeSet<String>,
+    parent_name: Option<&[u8]>,
+    out: &mut BTreeSet<Vec<Vec<u8>>>,
 ) -> Result<(), InputError> {
     let read_dir = fs::read_dir(dir).map_err(|source| InputError::Io {
         path: base_rel.clone(),
@@ -323,7 +332,7 @@ fn collect_listing_level(
             path: base_rel.clone(),
             source,
         })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let raw_name = entry.file_name().as_encoded_bytes().to_vec();
         let entry_path = entry.path();
         let meta = fs::symlink_metadata(&entry_path).map_err(|source| InputError::Io {
             path: base_rel.clone(),
@@ -338,21 +347,29 @@ fn collect_listing_level(
                 });
             }
         }
-        let key = if depth == 0 {
-            name.clone()
-        } else {
-            format!(
-                "{}/{}",
-                dir.file_name().unwrap_or_default().to_string_lossy(),
-                name
-            )
+        let key = match parent_name {
+            None => vec![raw_name.clone()],
+            Some(parent) => vec![parent.to_vec(), raw_name.clone()],
         };
         out.insert(key);
-        if depth == 0 && entry_path.is_dir() {
-            collect_listing_level(canonical_root, &entry_path, base_rel, 1, out)?;
+        if parent_name.is_none() && entry_path.is_dir() {
+            collect_listing_level(canonical_root, &entry_path, base_rel, Some(&raw_name), out)?;
         }
     }
     Ok(())
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TreeEntry {
+    Dir {
+        segments: Vec<Vec<u8>>,
+        mode: u32,
+    },
+    File {
+        segments: Vec<Vec<u8>>,
+        digest: InputDigest,
+        mode: u32,
+    },
 }
 
 fn hash_tree(
@@ -360,16 +377,38 @@ fn hash_tree(
     dir: &Path,
     base_rel: &RelativePath,
 ) -> Result<InputDigest, InputError> {
-    let mut files: Vec<(String, InputDigest, u32)> = Vec::new();
-    collect_tree(canonical_root, dir, base_rel, "", &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut entries: Vec<TreeEntry> = Vec::new();
+    collect_tree(canonical_root, dir, base_rel, &[], &mut entries)?;
+    entries.sort();
     let mut framer = Framer::new(TREE_DOMAIN);
-    framer.number("count", files.len() as u64);
-    for (rel, digest, mode) in files {
-        framer
-            .text("rel", &rel)
-            .digest("digest", digest)
-            .number("mode", u64::from(mode));
+    framer.number("count", entries.len() as u64);
+    for entry in entries {
+        match entry {
+            TreeEntry::Dir { segments, mode } => {
+                framer
+                    .text("entry_kind", "dir")
+                    .number("segment_count", segments.len() as u64);
+                for seg in segments {
+                    framer.bytes("segment", &seg);
+                }
+                framer.number("mode", u64::from(mode));
+            }
+            TreeEntry::File {
+                segments,
+                digest,
+                mode,
+            } => {
+                framer
+                    .text("entry_kind", "file")
+                    .number("segment_count", segments.len() as u64);
+                for seg in segments {
+                    framer.bytes("segment", &seg);
+                }
+                framer
+                    .digest("digest", digest)
+                    .number("mode", u64::from(mode));
+            }
+        }
     }
     Ok(framer.finish())
 }
@@ -378,8 +417,8 @@ fn collect_tree(
     canonical_root: &Path,
     dir: &Path,
     base_rel: &RelativePath,
-    prefix: &str,
-    out: &mut Vec<(String, InputDigest, u32)>,
+    prefix: &[Vec<u8>],
+    out: &mut Vec<TreeEntry>,
 ) -> Result<(), InputError> {
     let read_dir = fs::read_dir(dir).map_err(|source| InputError::Io {
         path: base_rel.clone(),
@@ -390,7 +429,7 @@ fn collect_tree(
             path: base_rel.clone(),
             source,
         })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let raw_name = entry.file_name().as_encoded_bytes().to_vec();
         let entry_path = entry.path();
         let sym_meta = fs::symlink_metadata(&entry_path).map_err(|source| InputError::Io {
             path: base_rel.clone(),
@@ -405,17 +444,18 @@ fn collect_tree(
                 });
             }
         }
-        let rel = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
+        let mut segments = prefix.to_vec();
+        segments.push(raw_name);
         let meta = fs::metadata(&entry_path).map_err(|source| InputError::Io {
             path: base_rel.clone(),
             source,
         })?;
         if meta.is_dir() {
-            collect_tree(canonical_root, &entry_path, base_rel, &rel, out)?;
+            out.push(TreeEntry::Dir {
+                segments: segments.clone(),
+                mode: mode_of(&meta),
+            });
+            collect_tree(canonical_root, &entry_path, base_rel, &segments, out)?;
         } else if meta.is_file() {
             let file = File::open(&entry_path).map_err(|source| InputError::Io {
                 path: base_rel.clone(),
@@ -425,7 +465,16 @@ fn collect_tree(
                 path: base_rel.clone(),
                 source,
             })?;
-            out.push((rel, digest, mode_of(&meta)));
+            out.push(TreeEntry::File {
+                segments,
+                digest,
+                mode: mode_of(&meta),
+            });
+        } else {
+            return Err(InputError::UnsupportedFileType {
+                path: base_rel.clone(),
+                kind: PathKind::Tree,
+            });
         }
     }
     Ok(())

@@ -12,12 +12,15 @@
 //! - Fingerprints content and relevant [`ToolSettings`] separately from
 //!   checkout paths ([`PortableIdentity`]) so equivalent checkouts share a
 //!   matching portable key.
-//! - Never stores or prints raw environment values or private checkout paths
-//!   in fingerprints, receipts, or [`InvalidationReport`] explanations.
-//! - Refuses unknown effects as uncacheable ([`UncacheableReason::UnknownEffect`])
-//!   and exposes the first mismatched [`InputClass`].
-//! - Binds cacheable entries to verified completion receipts from
-//!   [`crate::cache::completion`] ([`InputReceipt::certify`]).
+//! - Never stores or prints raw environment values, tool flags, extra values,
+//!   free-form effect tags, or private checkout paths in fingerprints,
+//!   receipts, or [`InvalidationReport`] explanations.
+//! - Refuses unknown or unfingerprinted effects as uncacheable
+//!   ([`UncacheableReason::UnknownEffect`],
+//!   [`UncacheableReason::UnfingerprintedEffect`]) and exposes the first
+//!   mismatched [`InputClass`].
+//! - Binds cacheable entries to execution-matched verified completion receipts
+//!   from [`crate::cache::completion`] ([`InputReceipt::certify`]).
 
 pub mod capture;
 pub mod decision;
@@ -32,7 +35,8 @@ pub use decision::{
 };
 pub use digest::InputDigest;
 pub use model::{
-    ColorMode, EffectKind, EnvValueFingerprint, LocalFileMeta, ObservedEffect, PathKind,
-    PathPresence, ProcessInputRecord, RelativePath, ToolSettings, TrackedPath, normalize_env_name,
+    ColorMode, EffectKind, EnvValueFingerprint, ExecutionBinding, LocalFileMeta, ObservedEffect,
+    PathKind, PathPresence, ProcessInputRecord, RelativePath, ToolSettings, TrackedPath,
+    normalize_env_name,
 };
 pub use settled_stat::{FileStat, Scan, Settle, Timestamp};

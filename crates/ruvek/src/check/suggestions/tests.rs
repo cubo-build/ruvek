@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    Selection, SuggestionError, SuggestionId, SuggestionOrigin, ValidationPolicy,
-    apply_selected_with_runner, parse_suggestions, preview,
+    Selection, SuggestionError, SuggestionId, SuggestionOrigin, ValidationPolicy, apply,
+    apply_selected_with_runner, capture_with_runner, parse_suggestions, preview, sha256,
 };
 use crate::check::tools::{CommandRunner, ToolOutput};
 
@@ -432,5 +432,238 @@ fn refuses_when_originating_rule_still_fires_and_unknown_selection() {
     )
     .unwrap_err();
     assert!(matches!(err, SuggestionError::ValidationFailed { .. }));
+    assert_eq!(project.read_lib(), source);
+}
+
+#[test]
+fn capture_binds_to_pre_cargo_snapshot_and_rejects_mid_cargo_edit() {
+    let original = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(original);
+    let start = original.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let stream = format!(
+        "{}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+        single_span_diagnostic(
+            "unused_mut",
+            "src/lib.rs",
+            start,
+            end,
+            "",
+            "MachineApplicable"
+        )
+    );
+
+    // Negative case: file changes while Cargo is running -> rejected as SourceChanged.
+    let live_path = project.path().join("src/lib.rs");
+    let mutated = "pub fn demo() -> i32 {\n    let mut x = 99999;\n    x\n}\n";
+    let mutating_runner = runner(|_, _, _| {
+        fs::write(&live_path, mutated).unwrap();
+        Ok(ToolOutput {
+            status: Some(0),
+            stdout: stream.clone(),
+            stderr: String::new(),
+        })
+    });
+    let catalog =
+        capture_with_runner(project.path(), &ValidationPolicy::new(), &mutating_runner).unwrap();
+    assert!(catalog.candidates().is_empty());
+    assert_eq!(catalog.rejected().len(), 1);
+    assert!(matches!(
+        catalog.rejected()[0].reason(),
+        SuggestionError::SourceChanged { .. }
+    ));
+
+    // Inverse control: restore original bytes and run without concurrent edit -> accepted.
+    fs::write(&live_path, original).unwrap();
+    let stable_runner = runner(|_, _, _| {
+        Ok(ToolOutput {
+            status: Some(0),
+            stdout: stream.clone(),
+            stderr: String::new(),
+        })
+    });
+    let clean_catalog =
+        capture_with_runner(project.path(), &ValidationPolicy::new(), &stable_runner).unwrap();
+    assert!(clean_catalog.rejected().is_empty());
+    assert_eq!(clean_catalog.candidates().len(), 1);
+    assert_eq!(
+        clean_catalog.candidates()[0].source().sha256_hex(),
+        sha256::to_hex(&sha256::digest(original.as_bytes()))
+    );
+}
+
+#[test]
+fn rejects_clippy_downgrade_to_check_and_requires_originating_target_artifact() {
+    let source = "pub fn answer() -> u32 {\n    return 1;\n}\n";
+    let project = TempCrate::new(source);
+    let ret_start = source.find("return 1").unwrap();
+    let ret_end = ret_start + "return 1".len();
+    let semi_end = ret_end + 1;
+
+    let stream = format!(
+        r#"{{"reason":"compiler-message","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"clippy::needless_return","explanation":null}},"level":"warning","message":"unneeded `return` statement","spans":[{{"file_name":"src/lib.rs","byte_start":{ret_start},"byte_end":{ret_end},"line_start":2,"line_end":2,"column_start":5,"column_end":13,"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove `return`","spans":[{{"file_name":"src/lib.rs","byte_start":{ret_start},"byte_end":{ret_end},"line_start":2,"line_end":2,"column_start":5,"column_end":13,"is_primary":true,"suggested_replacement":"1","suggestion_applicability":"MachineApplicable"}},{{"file_name":"src/lib.rs","byte_start":{ret_end},"byte_end":{semi_end},"line_start":2,"line_end":2,"column_start":13,"column_end":14,"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#
+    );
+    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let candidate = &catalog.candidates()[0];
+    assert_eq!(candidate.origin(), SuggestionOrigin::Clippy);
+    assert_eq!(candidate.target().unwrap().name(), "sample");
+    let id = candidate.id().clone();
+
+    // Negative 1: policy attempting to substitute `cargo check` for a Clippy suggestion must fail
+    // closed without invoking Cargo.
+    let called = RefCell::new(false);
+    let spy_runner = runner(|_, _, _| {
+        *called.borrow_mut() = true;
+        Ok(build_finished_ok())
+    });
+    let downgrade_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new().with_origin(SuggestionOrigin::Rustc),
+        &spy_runner,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        downgrade_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+    assert!(
+        !*called.borrow(),
+        "runner must not be invoked on origin mismatch"
+    );
+    assert_eq!(project.read_lib(), source);
+
+    // Negative 2: validation finishing without compiling originating target `sample (lib)` fails.
+    let missing_target_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &runner(|_, _, _| Ok(build_finished_ok())),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        missing_target_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+    assert_eq!(project.read_lib(), source);
+
+    // Inverse control: validation runs `cargo clippy ... --lib` and emits originating artifact.
+    let observed_args = RefCell::new(Vec::<String>::new());
+    let valid_runner = runner(|_, program, args| {
+        assert_eq!(program, "cargo");
+        *observed_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
+        Ok(ToolOutput {
+            status: Some(0),
+            stdout: "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]}}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+            stderr: String::new(),
+        })
+    });
+    let outcome = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id),
+        &ValidationPolicy::new(),
+        &valid_runner,
+    )
+    .unwrap();
+    let args = observed_args.borrow();
+    assert_eq!(args.first().map(String::as_str), Some("clippy"));
+    assert!(args.iter().any(|arg| arg == "--lib"), "args={args:?}");
+    assert_eq!(outcome.path(), Path::new("src/lib.rs"));
+    assert_eq!(project.read_lib(), "pub fn answer() -> u32 {\n    1\n}\n");
+}
+
+#[test]
+fn atomic_swap_preserves_concurrent_edit_after_temp_sync_before_rename() {
+    let original = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let proposed = "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n";
+    let concurrent = "pub fn demo() -> i32 {\n    let mut x = 777;\n    x\n}\n";
+    let project = TempCrate::new(original);
+    let abs_path = project.path().join("src/lib.rs");
+    let rel_path = Path::new("src/lib.rs");
+    let expected_hash = sha256::digest(original.as_bytes());
+    let proposed_hash = sha256::digest(proposed.as_bytes());
+
+    // Negative case: concurrent edit arrives after temp write+sync, right before rename.
+    let err = apply::atomic_replace_if_unchanged_with_hook(
+        &abs_path,
+        rel_path,
+        &expected_hash,
+        &proposed_hash,
+        proposed.as_bytes(),
+        || {
+            fs::write(&abs_path, concurrent).unwrap();
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SuggestionError::SourceChanged { .. }));
+    assert_eq!(project.read_lib(), concurrent);
+    let leftover_tmps: Vec<_> = fs::read_dir(project.path().join("src"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".ruvek-suggest-")
+        })
+        .collect();
+    assert!(leftover_tmps.is_empty(), "temp file must be cleaned up");
+
+    // Inverse control: restore original bytes, no concurrent edit -> swap succeeds cleanly.
+    fs::write(&abs_path, original).unwrap();
+    apply::atomic_replace_if_unchanged_with_hook(
+        &abs_path,
+        rel_path,
+        &expected_hash,
+        &proposed_hash,
+        proposed.as_bytes(),
+        || {},
+    )
+    .unwrap();
+    assert_eq!(project.read_lib(), proposed);
+}
+
+#[test]
+fn refuses_staging_directory_inside_workspace_root() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let stream = single_span_diagnostic(
+        "unused_mut",
+        "src/lib.rs",
+        start,
+        end,
+        "",
+        "MachineApplicable",
+    );
+    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let id = catalog.candidates()[0].id().clone();
+
+    for bad_stage_parent in [
+        project.path().to_path_buf(),
+        project.path().join("nested/stages"),
+    ] {
+        let err = apply_selected_with_runner(
+            project.path(),
+            &catalog,
+            &Selection::exact(id.clone()),
+            &ValidationPolicy::new().with_stage_parent_dir(bad_stage_parent.clone()),
+            &runner(|_, _, _| Ok(build_finished_ok())),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SuggestionError::UnauthorizedSource { .. }),
+            "expected UnauthorizedSource for {:?}, got {err:?}",
+            bad_stage_parent
+        );
+    }
+    assert!(
+        !project.path().join("nested").exists(),
+        "staging rejection must not create subdirectories inside workspace root"
+    );
     assert_eq!(project.read_lib(), source);
 }

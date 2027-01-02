@@ -36,6 +36,9 @@ impl Drop for StagingDir {
 
 /// Create a disposable copy of `workspace_root` (skipping `.git`, `target`, and symlinks)
 /// and write `proposed_bytes` to `target_rel` inside the staged copy.
+///
+/// Refuses any `stage_parent` located inside (or equal to) `workspace_root` to prevent
+/// recursive self-copying or polluting the workspace under inspection.
 pub(super) fn create_staging_copy(
     workspace_root: &Path,
     stage_parent: Option<&Path>,
@@ -51,19 +54,44 @@ pub(super) fn create_staging_copy(
 
     let parent = match stage_parent {
         Some(path) => {
+            if path_is_within_or_equal(path, &canonical_root)? {
+                return Err(SuggestionError::UnauthorizedSource {
+                    path: path.to_path_buf(),
+                    reason: "disposable staging parent directory must be outside workspace root"
+                        .to_owned(),
+                });
+            }
             fs::create_dir_all(path).map_err(|error| SuggestionError::Io {
                 path: Some(path.to_path_buf()),
                 message: format!("could not create staging parent directory: {error}"),
             })?;
-            fs::canonicalize(path).map_err(|error| SuggestionError::Io {
+            let canonical_parent = fs::canonicalize(path).map_err(|error| SuggestionError::Io {
                 path: Some(path.to_path_buf()),
                 message: format!("could not canonicalize staging parent directory: {error}"),
-            })?
+            })?;
+            if canonical_parent.starts_with(&canonical_root) {
+                return Err(SuggestionError::UnauthorizedSource {
+                    path: canonical_parent,
+                    reason: "disposable staging parent directory must be outside workspace root"
+                        .to_owned(),
+                });
+            }
+            canonical_parent
         }
-        None => fs::canonicalize(std::env::temp_dir()).map_err(|error| SuggestionError::Io {
-            path: None,
-            message: format!("could not resolve system temp directory: {error}"),
-        })?,
+        None => {
+            let temp =
+                fs::canonicalize(std::env::temp_dir()).map_err(|error| SuggestionError::Io {
+                    path: None,
+                    message: format!("could not resolve system temp directory: {error}"),
+                })?;
+            if temp.starts_with(&canonical_root) {
+                return Err(SuggestionError::UnauthorizedSource {
+                    path: temp,
+                    reason: "system temp directory is inside workspace root".to_owned(),
+                });
+            }
+            temp
+        }
     };
 
     let stage_root = loop {
@@ -85,7 +113,7 @@ pub(super) fn create_staging_copy(
     };
 
     let staging = StagingDir { root: stage_root };
-    copy_workspace_tree(&canonical_root, staging.path())?;
+    copy_workspace_tree(&canonical_root, staging.path(), staging.path())?;
 
     let staged_target = staging.path().join(target_rel);
     if let Some(target_parent) = staged_target.parent() {
@@ -102,7 +130,45 @@ pub(super) fn create_staging_copy(
     Ok(staging)
 }
 
-fn copy_workspace_tree(src: &Path, dst: &Path) -> Result<(), SuggestionError> {
+fn path_is_within_or_equal(
+    candidate: &Path,
+    canonical_root: &Path,
+) -> Result<bool, SuggestionError> {
+    if let Ok(canonical) = fs::canonicalize(candidate) {
+        return Ok(canonical.starts_with(canonical_root));
+    }
+    // Walk up to the nearest existing ancestor so non-existent nested paths inside
+    // workspace_root are rejected BEFORE `create_dir_all` creates anything there.
+    let mut probe = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| SuggestionError::Io {
+                path: Some(candidate.to_path_buf()),
+                message: format!("could not resolve current directory: {error}"),
+            })?
+            .join(candidate)
+    };
+    let mut tail = Vec::new();
+    while !probe.exists() {
+        let Some(name) = probe.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !probe.pop() {
+            break;
+        }
+    }
+    if let Ok(mut resolved) = fs::canonicalize(&probe) {
+        for part in tail.into_iter().rev() {
+            resolved.push(part);
+        }
+        return Ok(resolved.starts_with(canonical_root));
+    }
+    Ok(false)
+}
+
+fn copy_workspace_tree(src: &Path, dst: &Path, skip_dir: &Path) -> Result<(), SuggestionError> {
     let entries = fs::read_dir(src).map_err(|error| SuggestionError::Io {
         path: Some(src.to_path_buf()),
         message: format!("could not read directory while staging: {error}"),
@@ -125,13 +191,18 @@ fn copy_workspace_tree(src: &Path, dst: &Path) -> Result<(), SuggestionError> {
             continue;
         }
         let src_path = entry.path();
+        if src_path == skip_dir
+            || fs::canonicalize(&src_path).is_ok_and(|canonical| canonical == skip_dir)
+        {
+            continue;
+        }
         let dst_path = dst.join(&name);
         if file_type.is_dir() {
             fs::create_dir_all(&dst_path).map_err(|error| SuggestionError::Io {
                 path: Some(dst_path.clone()),
                 message: format!("could not create staged subdirectory: {error}"),
             })?;
-            copy_workspace_tree(&src_path, &dst_path)?;
+            copy_workspace_tree(&src_path, &dst_path, skip_dir)?;
         } else if file_type.is_file() {
             fs::copy(&src_path, &dst_path).map_err(|error| SuggestionError::Io {
                 path: Some(src_path),

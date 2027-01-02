@@ -4,11 +4,13 @@
 //! Source authorization, byte-range replacement, unified diff rendering, and atomic swap.
 
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
+use super::sha256;
 use super::{ByteReplacement, SuggestionError};
 use crate::check::tools::normalize_path_with_roots;
 
@@ -321,26 +323,180 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Atomically replace `target_abs` with `new_bytes` via a sibling temporary file,
-/// `sync_all`, permission preservation, and `fs::rename`.
-pub(super) fn atomic_replace_file(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn fingerprint_from_metadata(
+    meta: &fs::Metadata,
+    rel_path: &Path,
+) -> Result<FileFingerprint, SuggestionError> {
+    let modified = meta.modified().map_err(|error| SuggestionError::Io {
+        path: Some(rel_path.to_path_buf()),
+        message: format!("could not read target modification time: {error}"),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileFingerprint {
+            len: meta.len(),
+            modified,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(FileFingerprint {
+            len: meta.len(),
+            modified,
+        })
+    }
+}
+
+fn open_regular_no_follow(target_abs: &Path, rel_path: &Path) -> Result<File, SuggestionError> {
+    let lstat = fs::symlink_metadata(target_abs).map_err(|error| SuggestionError::Io {
+        path: Some(rel_path.to_path_buf()),
+        message: format!("could not inspect target file: {error}"),
+    })?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(SuggestionError::UnauthorizedSource {
+            path: rel_path.to_path_buf(),
+            reason: "target is no longer an authorized regular file".to_owned(),
+        });
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW on macOS (0x0100) / Linux (0x20000); use platform constant via cfg.
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        opts.custom_flags(O_NOFOLLOW);
+    }
+
+    let file = opts.open(target_abs).map_err(|error| SuggestionError::Io {
+        path: Some(rel_path.to_path_buf()),
+        message: format!("could not open target file: {error}"),
+    })?;
+    let fstat = file.metadata().map_err(|error| SuggestionError::Io {
+        path: Some(rel_path.to_path_buf()),
+        message: format!("could not inspect opened target file: {error}"),
+    })?;
+    if !fstat.file_type().is_file()
+        || fingerprint_from_metadata(&fstat, rel_path)?
+            != fingerprint_from_metadata(&lstat, rel_path)?
+    {
+        return Err(SuggestionError::SourceChanged {
+            path: rel_path.to_path_buf(),
+            expected_sha256: "locked-target".to_owned(),
+            actual_sha256: "replaced-during-open".to_owned(),
+        });
+    }
+    Ok(file)
+}
+
+fn read_and_verify_digest(
+    file: &mut File,
+    rel_path: &Path,
+    expected_sha256: &[u8; 32],
+    proposed_sha256: &[u8; 32],
+) -> Result<(), SuggestionError> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: format!("could not read target file for verification: {error}"),
+        })?;
+    let actual_hash = sha256::digest(&bytes);
+    if actual_hash == *proposed_sha256 {
+        return Err(SuggestionError::AlreadyApplied {
+            path: rel_path.to_path_buf(),
+            sha256: sha256::to_hex(&actual_hash),
+        });
+    }
+    if actual_hash != *expected_sha256 {
+        return Err(SuggestionError::SourceChanged {
+            path: rel_path.to_path_buf(),
+            expected_sha256: sha256::to_hex(expected_sha256),
+            actual_sha256: sha256::to_hex(&actual_hash),
+        });
+    }
+    Ok(())
+}
+
+/// Atomically replace `target_abs` with `new_bytes` only if the authorized file remains
+/// locked, regular, and byte-identical to `expected_sha256` both before writing the
+/// sibling temp file and again immediately before `fs::rename` (failing closed on any doubt).
+pub(super) fn atomic_replace_if_unchanged(
     target_abs: &Path,
+    rel_path: &Path,
+    expected_sha256: &[u8; 32],
+    proposed_sha256: &[u8; 32],
     new_bytes: &[u8],
+) -> Result<(), SuggestionError> {
+    atomic_replace_if_unchanged_with_hook(
+        target_abs,
+        rel_path,
+        expected_sha256,
+        proposed_sha256,
+        new_bytes,
+        || {},
+    )
+}
+
+pub(super) fn atomic_replace_if_unchanged_with_hook(
+    target_abs: &Path,
+    rel_path: &Path,
+    expected_sha256: &[u8; 32],
+    proposed_sha256: &[u8; 32],
+    new_bytes: &[u8],
+    after_temp_sync_hook: impl FnOnce(),
 ) -> Result<(), SuggestionError> {
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
     let parent = target_abs.parent().ok_or_else(|| SuggestionError::Io {
-        path: Some(target_abs.to_path_buf()),
+        path: Some(rel_path.to_path_buf()),
         message: "target file has no parent directory".to_owned(),
     })?;
-    let permissions = fs::metadata(target_abs)
-        .map_err(|error| SuggestionError::Io {
-            path: Some(target_abs.to_path_buf()),
-            message: format!("could not read target metadata: {error}"),
-        })?
-        .permissions();
 
-    let (mut file, tmp_path) = loop {
+    // Open and acquire a non-blocking exclusive lock on the live target file;
+    // refuse immediately if another writer holds the lock.
+    let mut locked_target = open_regular_no_follow(target_abs, rel_path)?;
+    if let Err(error) = locked_target.try_lock() {
+        return Err(SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: format!("refusing swap because target file is busy or lock failed: {error}"),
+        });
+    }
+
+    let initial_meta = locked_target
+        .metadata()
+        .map_err(|error| SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: format!("could not read locked target metadata: {error}"),
+        })?;
+    let initial_fp = fingerprint_from_metadata(&initial_meta, rel_path)?;
+    let permissions = initial_meta.permissions();
+    read_and_verify_digest(
+        &mut locked_target,
+        rel_path,
+        expected_sha256,
+        proposed_sha256,
+    )?;
+
+    let (mut tmp_file, tmp_path) = loop {
         let candidate = parent.join(format!(
             ".ruvek-suggest-{}-{}.tmp",
             std::process::id(),
@@ -363,17 +519,48 @@ pub(super) fn atomic_replace_file(
     };
 
     let mut guard = TempFileGuard::new(tmp_path.clone());
-    file.write_all(new_bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| file.set_permissions(permissions))
+    tmp_file
+        .write_all(new_bytes)
+        .and_then(|()| tmp_file.sync_all())
+        .and_then(|()| tmp_file.set_permissions(permissions))
         .map_err(|error| SuggestionError::Io {
             path: Some(tmp_path.clone()),
             message: format!("could not write temporary swap file: {error}"),
         })?;
-    drop(file);
+    drop(tmp_file);
+
+    after_temp_sync_hook();
+
+    // Final pre-rename verification: re-open by path without following symlinks and
+    // verify inode/device/size/mtime AND exact content digest still match.
+    let mut pre_rename_file = open_regular_no_follow(target_abs, rel_path)?;
+    let pre_rename_meta = pre_rename_file
+        .metadata()
+        .map_err(|error| SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: format!("could not re-inspect target before rename: {error}"),
+        })?;
+    let pre_rename_fp = fingerprint_from_metadata(&pre_rename_meta, rel_path)?;
+    read_and_verify_digest(
+        &mut pre_rename_file,
+        rel_path,
+        expected_sha256,
+        proposed_sha256,
+    )?;
+    if pre_rename_fp != initial_fp {
+        return Err(SuggestionError::SourceChanged {
+            path: rel_path.to_path_buf(),
+            expected_sha256: sha256::to_hex(expected_sha256),
+            actual_sha256: "metadata-changed-before-rename".to_owned(),
+        });
+    }
+    drop(pre_rename_file);
+
+    #[cfg(windows)]
+    drop(locked_target);
 
     fs::rename(&tmp_path, target_abs).map_err(|error| SuggestionError::Io {
-        path: Some(target_abs.to_path_buf()),
+        path: Some(rel_path.to_path_buf()),
         message: format!("atomic rename failed: {error}"),
     })?;
     guard.disarm();

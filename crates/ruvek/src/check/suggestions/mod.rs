@@ -108,12 +108,58 @@ impl SuggestionOrigin {
     }
 }
 
+/// Originating Cargo target identity captured from a compiler diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestionTarget {
+    name: String,
+    kinds: Vec<String>,
+}
+
+impl SuggestionTarget {
+    /// Cargo target name (for example, crate or binary name).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Cargo target kinds (for example, `["lib"]`, `["bin"]`, `["test"]`).
+    #[must_use]
+    pub fn kinds(&self) -> &[String] {
+        &self.kinds
+    }
+
+    fn cargo_selector_args(&self) -> Vec<String> {
+        if self.kinds.iter().any(|kind| {
+            matches!(
+                kind.as_str(),
+                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+            )
+        }) {
+            return vec!["--lib".to_owned()];
+        }
+        if self.kinds.iter().any(|kind| kind == "bin") {
+            return vec!["--bin".to_owned(), self.name.clone()];
+        }
+        if self.kinds.iter().any(|kind| kind == "test") {
+            return vec!["--test".to_owned(), self.name.clone()];
+        }
+        if self.kinds.iter().any(|kind| kind == "example") {
+            return vec!["--example".to_owned(), self.name.clone()];
+        }
+        if self.kinds.iter().any(|kind| kind == "bench") {
+            return vec!["--bench".to_owned(), self.name.clone()];
+        }
+        Vec::new()
+    }
+}
+
 /// One validated, unambiguous, single-file `MachineApplicable` suggestion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuggestionCandidate {
     id: SuggestionId,
     origin: SuggestionOrigin,
     rule: String,
+    target: Option<SuggestionTarget>,
     diagnostic_message: String,
     suggestion_message: String,
     source: SourceIdentity,
@@ -138,6 +184,12 @@ impl SuggestionCandidate {
     #[must_use]
     pub fn rule(&self) -> &str {
         &self.rule
+    }
+
+    /// Originating Cargo target, when present on the compiler diagnostic.
+    #[must_use]
+    pub fn target(&self) -> Option<&SuggestionTarget> {
+        self.target.as_ref()
     }
 
     /// Top-level compiler diagnostic message.
@@ -578,7 +630,7 @@ pub fn parse_suggestions(
     root: &Path,
     json_stream: &str,
 ) -> Result<SuggestionCatalog, SuggestionError> {
-    parse::parse_suggestion_stream(root, json_stream)
+    parse::parse_suggestion_stream(root, json_stream, None)
 }
 
 /// Run Cargo with `--message-format=json` in `root` using [`ScopedCargoRunner`] and capture
@@ -604,8 +656,9 @@ pub fn capture_with_runner(
     policy: &ValidationPolicy,
     runner: &dyn CommandRunner,
 ) -> Result<SuggestionCatalog, SuggestionError> {
+    let pre_cargo_snapshot = parse::snapshot_authorized_sources(root)?;
     let origin = policy.origin.unwrap_or(SuggestionOrigin::Rustc);
-    let args = build_cargo_args(origin, policy, policy.target_dir.as_deref());
+    let args = build_cargo_args(origin, policy, policy.target_dir.as_deref(), None);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = runner.run(root, "cargo", &arg_refs).map_err(|error| {
         SuggestionError::ValidationInterrupted {
@@ -620,7 +673,7 @@ pub fn capture_with_runner(
             reason: "capture command was terminated by a signal".to_owned(),
         });
     }
-    parse::parse_suggestion_stream(root, &output.stdout)
+    parse::parse_suggestion_stream(root, &output.stdout, Some(&pre_cargo_snapshot))
 }
 
 /// Build a reviewable unified diff preview for one [`SuggestionCandidate`] without modifying disk.
@@ -716,6 +769,19 @@ pub fn apply_selected_with_runner(
                 id: selection.id.clone(),
             })?;
 
+    if let Some(requested_origin) = policy.origin
+        && requested_origin != candidate.origin
+    {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "policy origin `{}` does not match originating tool `{}` for rule `{}`",
+                requested_origin.cargo_subcommand(),
+                candidate.origin.cargo_subcommand(),
+                candidate.rule
+            ),
+        });
+    }
+
     let preview_result = preview(root, candidate)?;
     let proposed_text = String::from_utf8(preview_result.proposed_bytes.clone()).map_err(|_| {
         SuggestionError::ConflictingRanges {
@@ -735,8 +801,12 @@ pub fn apply_selected_with_runner(
         .target_dir
         .clone()
         .unwrap_or_else(|| staging.default_target_dir());
-    let origin = policy.origin.unwrap_or(candidate.origin);
-    let args = build_cargo_args(origin, policy, Some(stage_target.as_path()));
+    let args = build_cargo_args(
+        candidate.origin,
+        policy,
+        Some(stage_target.as_path()),
+        candidate.target.as_ref(),
+    );
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let invocation_display = format!("cargo {}", arg_refs.join(" "));
 
@@ -748,30 +818,17 @@ pub fn apply_selected_with_runner(
 
     parse::verify_validation_output(staging.path(), candidate, &proposed_text, &output)?;
 
-    // Re-authorize and re-verify source bytes right before atomic swap (TOCTOU guard).
+    // Re-authorize and atomically replace only if the live file stays locked and
+    // byte-identical through temp write, sync, and final pre-rename verification.
     let (rel_path, abs_path) =
         apply::authorize_source_path(root, &candidate.source.path.to_string_lossy())?;
-    let live_bytes = fs::read(&abs_path).map_err(|error| SuggestionError::Io {
-        path: Some(rel_path.clone()),
-        message: format!("could not re-read source before atomic swap: {error}"),
-    })?;
-    let live_hash = sha256::digest(&live_bytes);
-
-    if live_hash == preview_result.proposed_sha256 {
-        return Err(SuggestionError::AlreadyApplied {
-            path: rel_path,
-            sha256: sha256::to_hex(&live_hash),
-        });
-    }
-    if live_hash != candidate.source.sha256 {
-        return Err(SuggestionError::SourceChanged {
-            path: rel_path,
-            expected_sha256: sha256::to_hex(&candidate.source.sha256),
-            actual_sha256: sha256::to_hex(&live_hash),
-        });
-    }
-
-    apply::atomic_replace_file(&abs_path, &preview_result.proposed_bytes)?;
+    apply::atomic_replace_if_unchanged(
+        &abs_path,
+        &rel_path,
+        &candidate.source.sha256,
+        &preview_result.proposed_sha256,
+        &preview_result.proposed_bytes,
+    )?;
 
     Ok(ApplyOutcome {
         suggestion_id: candidate.id.clone(),
@@ -787,6 +844,7 @@ fn build_cargo_args(
     origin: SuggestionOrigin,
     policy: &ValidationPolicy,
     target_dir: Option<&Path>,
+    target: Option<&SuggestionTarget>,
 ) -> Vec<String> {
     let mut args = vec![
         origin.cargo_subcommand().to_owned(),
@@ -802,6 +860,26 @@ fn build_cargo_args(
     }
     if policy.offline {
         args.push("--offline".to_owned());
+    }
+    if let Some(target) = target {
+        let has_explicit_target_flag = policy.extra_cargo_args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--lib"
+                    | "--bin"
+                    | "--bins"
+                    | "--test"
+                    | "--tests"
+                    | "--example"
+                    | "--examples"
+                    | "--bench"
+                    | "--benches"
+                    | "--all-targets"
+            )
+        });
+        if !has_explicit_target_flag {
+            args.extend(target.cargo_selector_args());
+        }
     }
     args.extend(policy.extra_cargo_args.iter().cloned());
     args

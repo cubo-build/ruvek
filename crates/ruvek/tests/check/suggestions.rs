@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ruvek::check::suggestions::{
-    Selection, SuggestionError, SuggestionOrigin, ValidationPolicy, apply_selected,
-    apply_selected_with_runner, capture, parse_suggestions, preview,
+    ScopedCargoRunner, Selection, SuggestionError, SuggestionOrigin, ValidationPolicy,
+    apply_selected, apply_selected_with_runner, capture, parse_suggestions, preview,
 };
 use ruvek::check::tools::{CommandRunner, ToolOutput};
 
@@ -105,6 +105,67 @@ impl CommandRunner for InterruptingRunner {
     }
 }
 
+fn assert_clean_cargo_check(
+    root: &Path,
+    target_dir: &Path,
+    policy: &ValidationPolicy,
+    expected_target: &str,
+    absent_rule: &str,
+) {
+    let runner = ScopedCargoRunner::from_policy(policy);
+    let target_arg = target_dir.to_string_lossy().into_owned();
+    let args = [
+        "check",
+        "--message-format=json",
+        "--target-dir",
+        target_arg.as_str(),
+        "-j",
+        "1",
+        "--offline",
+        "--lib",
+    ];
+    let output = runner.run(root, "cargo", &args).unwrap();
+    assert_eq!(
+        output.status,
+        Some(0),
+        "second cargo check must exit 0; stderr={}",
+        output.stderr
+    );
+
+    let mut saw_build_finished_ok = false;
+    let mut saw_target_artifact = false;
+    for line in output.stdout.lines().filter(|line| !line.trim().is_empty()) {
+        if line.contains("\"reason\":\"build-finished\"") && line.contains("\"success\":true") {
+            saw_build_finished_ok = true;
+        }
+        if line.contains("\"reason\":\"compiler-artifact\"")
+            && line.contains(&format!("\"name\":\"{expected_target}\""))
+        {
+            saw_target_artifact = true;
+        }
+        if line.contains("\"reason\":\"compiler-message\"") {
+            assert!(
+                !line.contains(&format!("\"code\":\"{absent_rule}\"")),
+                "second cargo check still emitted `{absent_rule}`: {line}"
+            );
+            assert!(
+                !line.contains("\"level\":\"error\"") && !line.contains("\"level\":\"warning\""),
+                "second cargo check emitted unexpected diagnostic: {line}"
+            );
+        }
+    }
+    assert!(
+        saw_build_finished_ok,
+        "second cargo check did not emit build-finished success=true: {}",
+        output.stdout
+    );
+    assert!(
+        saw_target_artifact,
+        "second cargo check did not emit compiler-artifact for `{expected_target}`: {}",
+        output.stdout
+    );
+}
+
 #[test]
 fn control_captures_real_unused_mut_previews_validates_and_removes_diagnostic() {
     let fixture = DisposableFixture::new(UNUSED_MUT_SOURCE);
@@ -151,11 +212,18 @@ fn control_captures_real_unused_mut_previews_validates_and_removes_diagnostic() 
         diff_preview.proposed_sha256_hex()
     );
 
-    // Second real cargo check must no longer emit unused_mut.
+    // Second real cargo check must exit 0, compile the target, and emit no unused_mut diagnostic.
+    assert_clean_cargo_check(
+        &fixture.root,
+        &fixture.target_dir,
+        &policy,
+        "unused_mut_fixture",
+        "unused_mut",
+    );
     let second_catalog = capture(&fixture.root, &policy).unwrap();
     assert!(
         second_catalog.candidates().is_empty(),
-        "second check should have no unused_mut diagnostic: {:?}",
+        "second check should have no unused_mut suggestion: {:?}",
         second_catalog.candidates()
     );
     assert!(second_catalog.rejected().is_empty());
@@ -222,6 +290,13 @@ fn negative_cases_refuse_edits_preserve_source_and_post_failure_control_passes()
     )
     .unwrap();
     assert_eq!(fixture.read_lib(), EXPECTED_FIXED_SOURCE);
+    assert_clean_cargo_check(
+        &fixture.root,
+        &fixture.target_dir,
+        &policy,
+        "unused_mut_fixture",
+        "unused_mut",
+    );
     let post_check = capture(&fixture.root, &policy).unwrap();
     assert!(post_check.candidates().is_empty());
 }

@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+pub mod comments;
 mod conditional_assertion;
 pub mod layers;
 pub mod profiles;

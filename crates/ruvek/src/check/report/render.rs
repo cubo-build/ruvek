@@ -181,7 +181,7 @@ impl CheckReport {
                 writeln!(
                     out,
                     "passed [{}] — examined {} Rust source file(s)",
-                    self.summary_rule(),
+                    self.default_rule(),
                     self.coverage().examined()
                 )?;
             }

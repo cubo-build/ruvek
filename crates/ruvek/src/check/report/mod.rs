@@ -156,11 +156,15 @@ impl CheckDiagnostic {
 
     pub fn action(&self) -> &'static str {
         match self.error_kind {
-            None if self.rule == super::layers::RULE_ID => {
-                "Respect the declared layer direction or add an exact scoped exception."
-            }
-            None if self.rule == RULE_ID => "Verify an outcome on every successful path.",
-            None => "Resolve the reported quality violation and retry.",
+            None => match self.rule {
+                crate::check::comments::COMMENT_POLICY_ID => {
+                    "Remove the comment, move it to public documentation, or configure an explicit exception."
+                }
+                super::layers::RULE_ID => {
+                    "Respect the declared layer direction or add an exact scoped exception."
+                }
+                _ => "Verify an outcome on every successful path.",
+            },
             Some(CheckErrorKind::Discovery) => "Provide a readable directory and retry.",
             Some(CheckErrorKind::Read) => "Restore the readable UTF-8 Rust source and retry.",
             Some(CheckErrorKind::Parse) => "Fix the Rust syntax and retry.",
@@ -255,7 +259,7 @@ impl PolicySummary {
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
-    summary_rule: &'static str,
+    default_rule: &'static str,
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
     policy: Option<PolicySummary>,
@@ -266,17 +270,17 @@ impl CheckReport {
         Self::for_rule(RULE_ID)
     }
 
-    pub(in crate::check) fn for_rule(summary_rule: &'static str) -> Self {
+    pub(in crate::check) fn for_rule(default_rule: &'static str) -> Self {
         Self {
-            summary_rule,
+            default_rule,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: None,
         }
     }
 
-    pub(super) fn summary_rule(&self) -> &'static str {
-        self.summary_rule
+    pub(in crate::check) fn default_rule(&self) -> &'static str {
+        self.default_rule
     }
 
     pub(in crate::check) fn with_policy(mut self, policy: PolicySummary) -> Self {
@@ -286,7 +290,7 @@ impl CheckReport {
 
     pub(in crate::check) fn disabled(policy: PolicySummary) -> Self {
         Self {
-            summary_rule: RULE_ID,
+            default_rule: RULE_ID,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: Some(policy),
@@ -300,7 +304,7 @@ impl CheckReport {
         error_kind: Option<CheckErrorKind>,
         message: impl Into<String>,
     ) {
-        self.record_for_rule(RULE_ID, path, source, error_kind, message);
+        self.record_for_rule(self.default_rule, path, source, error_kind, message);
     }
 
     pub(in crate::check) fn record_for_rule(

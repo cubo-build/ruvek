@@ -1695,7 +1695,7 @@ impl ResourcePool {
             let candidate = runs_dir.join(name);
             match fs::create_dir(&candidate) {
                 Ok(()) => return Ok(candidate),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(ResourceError::AllocationFailed {
                         path: candidate,

@@ -76,7 +76,6 @@ pub struct CommandWorkload {
     interrupt: Option<InterruptHandle>,
     command_timeout: Option<Duration>,
     teardown_timeout: Duration,
-    teardown_interrupt_baseline: Option<usize>,
 }
 
 impl CommandWorkload {
@@ -92,7 +91,6 @@ impl CommandWorkload {
             interrupt: None,
             command_timeout: None,
             teardown_timeout: DEFAULT_TEARDOWN_TIMEOUT,
-            teardown_interrupt_baseline: None,
         }
     }
 
@@ -146,6 +144,32 @@ impl CommandWorkload {
         variant: Variant,
         phase: Phase,
     ) -> Result<Vec<String>, BenchError> {
+        self.execute_with_budget(spec, variant, phase, self.command_timeout, 0)
+    }
+
+    fn execute_with_budget(
+        &self,
+        spec: &CommandSpec,
+        variant: Variant,
+        phase: Phase,
+        effective_timeout: Option<Duration>,
+        interrupt_baseline: usize,
+    ) -> Result<Vec<String>, BenchError> {
+        if phase != Phase::Teardown
+            && self
+                .interrupt
+                .as_ref()
+                .is_some_and(|handle| handle.interrupt_count() > interrupt_baseline)
+        {
+            return Err(phase_error(
+                phase,
+                format!(
+                    "`{}` cancelled on interruption before spawn",
+                    spec.program.display()
+                ),
+            ));
+        }
+
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
@@ -156,6 +180,7 @@ impl CommandWorkload {
         if let Some(dir) = &self.working_dir {
             command.current_dir(dir);
         }
+        let started = Instant::now();
         let (mut child, tree) = ProcessTree::spawn_contained(command).map_err(|error| {
             phase_error(
                 phase,
@@ -183,12 +208,6 @@ impl CommandWorkload {
         let stdout_thread = spawn_pipe_reader(stdout_pipe, Arc::clone(&stdout_done));
         let stderr_thread = spawn_pipe_reader(stderr_pipe, Arc::clone(&stderr_done));
 
-        let started = Instant::now();
-        let teardown_baseline = self.teardown_interrupt_baseline.unwrap_or(0);
-        let effective_timeout = match phase {
-            Phase::Teardown => Some(self.teardown_timeout),
-            Phase::Setup | Phase::Warmup | Phase::Measure => self.command_timeout,
-        };
         let mut child_status: Option<ExitStatus> = None;
 
         // Supervise BOTH the child process and its stdout/stderr pipes until leader exit AND
@@ -228,16 +247,10 @@ impl CommandWorkload {
                 break status;
             }
 
-            let should_cancel = match phase {
-                Phase::Teardown => self
-                    .interrupt
-                    .as_ref()
-                    .is_some_and(|handle| handle.interrupt_count() > teardown_baseline),
-                Phase::Setup | Phase::Warmup | Phase::Measure => self
-                    .interrupt
-                    .as_ref()
-                    .is_some_and(InterruptHandle::is_interrupted),
-            };
+            let should_cancel = self
+                .interrupt
+                .as_ref()
+                .is_some_and(|handle| handle.interrupt_count() > interrupt_baseline);
             if should_cancel {
                 let reaped = terminate_tree_and_drain(
                     &tree,
@@ -315,10 +328,13 @@ impl CommandWorkload {
         }
 
         let stdout = String::from_utf8(stdout_bytes).map_err(|error| {
-            BenchError::Execution(format!(
-                "`{}` emitted non-UTF-8 stdout: {error}",
-                spec.program.display()
-            ))
+            phase_error(
+                phase,
+                format!(
+                    "`{}` emitted non-UTF-8 stdout: {error}",
+                    spec.program.display()
+                ),
+            )
         })?;
         Ok(stdout.lines().map(ToOwned::to_owned).collect())
     }
@@ -757,7 +773,6 @@ impl Workload for CommandWorkload {
     type Output = Vec<String>;
 
     fn setup(&mut self, variant: Variant) -> Result<Self::State, BenchError> {
-        self.teardown_interrupt_baseline = None;
         if let Some(setup) = &self.setup {
             self.execute(setup, variant, Phase::Setup)?;
         }
@@ -782,23 +797,18 @@ impl Workload for CommandWorkload {
     }
 
     fn teardown(&mut self, variant: Variant, _state: Self::State) -> Result<(), BenchError> {
-        let baseline = *self.teardown_interrupt_baseline.get_or_insert_with(|| {
-            self.interrupt
-                .as_ref()
-                .map_or(0, InterruptHandle::interrupt_count)
-        });
-        if self
-            .interrupt
-            .as_ref()
-            .is_some_and(|handle| handle.interrupt_count() > baseline)
-        {
-            return Err(BenchError::Teardown(format!(
-                "{} teardown skipped after teardown interruption",
-                variant.as_str()
-            )));
-        }
         if let Some(teardown) = &self.teardown {
-            self.execute(teardown, variant, Phase::Teardown)?;
+            let interrupt_baseline = self
+                .interrupt
+                .as_ref()
+                .map_or(0, InterruptHandle::interrupt_count);
+            self.execute_with_budget(
+                teardown,
+                variant,
+                Phase::Teardown,
+                Some(self.teardown_timeout),
+                interrupt_baseline,
+            )?;
         }
         Ok(())
     }

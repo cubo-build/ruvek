@@ -51,6 +51,7 @@ struct QueryWorkload<'a> {
     run_calls: usize,
     validate_calls: Cell<usize>,
     fail_setup: Option<Variant>,
+    fail_teardown: Option<Variant>,
 }
 
 impl<'a> QueryWorkload<'a> {
@@ -70,6 +71,7 @@ impl<'a> QueryWorkload<'a> {
             run_calls: 0,
             validate_calls: Cell::new(0),
             fail_setup: None,
+            fail_teardown: None,
         }
     }
 }
@@ -130,6 +132,12 @@ impl Workload for QueryWorkload<'_> {
         self.trace.push((Phase::Teardown, variant));
         if let Some(handle) = &self.interrupt_on_teardown {
             handle.interrupt();
+        }
+        if self.fail_teardown == Some(variant) {
+            return Err(BenchError::Teardown(format!(
+                "{} teardown failed",
+                variant.as_str()
+            )));
         }
         Ok(())
     }
@@ -393,4 +401,72 @@ fn pipe_read_failure_returns_error_instead_of_partial_output() {
     let err = super::command::read_pipe_checked(PartialThenErrorReader { emitted: false })
         .expect_err("pipe read failure must not accept partial output");
     assert!(err.to_string().contains("simulated pipe read failure"));
+}
+
+#[test]
+fn mismatch_followed_by_teardown_failure_reports_incomplete_and_preserves_invalid_reason() {
+    let clock = StepClock::new(10);
+    let control_rows = vec!["row-1".to_owned(), "row-2".to_owned()];
+    let candidate_rows = vec!["row-1".to_owned()];
+    let mut workload = QueryWorkload::new(&clock, control_rows, candidate_rows);
+    workload.fail_teardown = Some(Variant::Candidate);
+
+    let config = BenchConfig::new(2).unwrap().with_warmup_rounds(0);
+    let interrupt = InterruptHandle::new();
+    let report = run_with_clock(&config, &mut workload, &interrupt, &clock);
+
+    assert_eq!(report.status(), BenchStatus::Incomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.timing_summary().is_none());
+    let mismatch = report
+        .invalid_reason()
+        .expect("mismatch details must be preserved on teardown failure");
+    assert_eq!(mismatch.missing_outputs(), &["row-2".to_owned()]);
+    assert!(matches!(
+        report.incomplete_reason(),
+        Some(IncompleteReason::TeardownFailed { message })
+            if message.contains("candidate teardown failed")
+    ));
+    assert_eq!(
+        workload.teardowns,
+        vec![Variant::Candidate, Variant::Control]
+    );
+    assert!(report.teardown().candidate_attempted());
+    assert!(!report.teardown().candidate_succeeded());
+    assert!(report.teardown().control_attempted());
+    assert!(report.teardown().control_succeeded());
+
+    let json = report.to_json_string();
+    assert!(json.contains("\"status\":\"incomplete\""), "{json}");
+    assert!(json.contains("\"missing_outputs\":[\"row-2\"]"), "{json}");
+    assert!(json.contains("\"kind\":\"teardown_failed\""), "{json}");
+    assert!(json.contains("\"timing_summary\":null"), "{json}");
+}
+
+#[test]
+fn mismatch_followed_by_teardown_interrupt_reports_incomplete_and_preserves_invalid_reason() {
+    let clock = StepClock::new(10);
+    let control_rows = vec!["row-1".to_owned(), "row-2".to_owned()];
+    let candidate_rows = vec!["row-1".to_owned()];
+    let mut workload = QueryWorkload::new(&clock, control_rows, candidate_rows);
+    let interrupt = InterruptHandle::new();
+    workload.interrupt_on_teardown = Some(interrupt.clone());
+
+    let config = BenchConfig::new(2).unwrap().with_warmup_rounds(0);
+    let report = run_with_clock(&config, &mut workload, &interrupt, &clock);
+
+    assert_eq!(report.status(), BenchStatus::Incomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.timing_summary().is_none());
+    let mismatch = report
+        .invalid_reason()
+        .expect("mismatch details must be preserved on teardown interruption");
+    assert_eq!(mismatch.missing_outputs(), &["row-2".to_owned()]);
+    assert_eq!(
+        report.incomplete_reason(),
+        Some(&IncompleteReason::Interrupted {
+            phase: Phase::Teardown,
+            completed_rounds: 0,
+        })
+    );
 }

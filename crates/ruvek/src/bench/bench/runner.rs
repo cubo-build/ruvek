@@ -231,6 +231,7 @@ pub fn run_with_clock<W: Workload, C: Clock>(
                         ValidationOutcome::Invalid(mismatch) => Some(mismatch.clone()),
                     };
                     if let Some(mismatch) = mismatch {
+                        let completed_before_mismatch = raw_samples.len();
                         raw_samples.push(RawSample::new(
                             round,
                             order,
@@ -238,8 +239,16 @@ pub fn run_with_clock<W: Workload, C: Clock>(
                             candidate_dur,
                             validation,
                         ));
-                        status = BenchStatus::InvalidComparison;
                         invalid_reason = Some(mismatch);
+                        if interrupt.is_interrupted() {
+                            status = BenchStatus::Incomplete;
+                            incomplete_reason = Some(IncompleteReason::Interrupted {
+                                phase: Phase::Measure,
+                                completed_rounds: completed_before_mismatch,
+                            });
+                        } else {
+                            status = BenchStatus::InvalidComparison;
+                        }
                         break;
                     }
                     if interrupt.is_interrupted() {
@@ -275,17 +284,21 @@ pub fn run_with_clock<W: Workload, C: Clock>(
         &mut teardown,
     );
 
-    if status == BenchStatus::Valid {
+    if matches!(status, BenchStatus::Valid | BenchStatus::InvalidComparison) {
         if !teardown.all_succeeded() {
             status = BenchStatus::Incomplete;
             incomplete_reason = Some(IncompleteReason::TeardownFailed {
                 message: teardown.errors().join("; "),
             });
         } else if interrupt.is_interrupted() {
+            let completed_rounds = raw_samples
+                .iter()
+                .filter(|sample| sample.validation().is_equivalent())
+                .count();
             status = BenchStatus::Incomplete;
             incomplete_reason = Some(IncompleteReason::Interrupted {
                 phase: Phase::Teardown,
-                completed_rounds: raw_samples.len(),
+                completed_rounds,
             });
         }
     }

@@ -907,34 +907,53 @@ fn blocked_teardown_respects_timeout_and_new_interrupt_and_reaps_descendant() {
     use std::time::Instant;
 
     let fixture = TempFixture::new("blocked-teardown");
-    let pid_file = fixture.path().join("teardown-descendant.pid");
+    let candidate_pid_file = fixture.path().join("teardown-candidate.pid");
+    let control_pid_file = fixture.path().join("teardown-control.pid");
+    let repeat_teardown_log = fixture.path().join("repeat-teardown.log");
+
     let fast_control = fixture.write_script("fast", "printf 'row-1\\n'", "echo row-1");
     let blocked_teardown = fixture.write_script(
         "blocked_teardown",
-        &format!("sleep 30 &\necho $! > \"{}\"\nwait", pid_file.display()),
+        &format!(
+            "sleep 30 &\nprintf '%s\\n' \"$!\" > \"{0}/teardown-$RUVEK_BENCH_VARIANT.pid.tmp\"\nmv \"{0}/teardown-$RUVEK_BENCH_VARIANT.pid.tmp\" \"{0}/teardown-$RUVEK_BENCH_VARIANT.pid\"\nwait",
+            fixture.path().display()
+        ),
+        "exit /b 0",
+    );
+    let healthy_teardown = fixture.write_script(
+        "healthy_teardown",
+        &format!(
+            "echo \"teardown:$RUVEK_BENCH_VARIANT\" >> \"{}\"",
+            repeat_teardown_log.display()
+        ),
         "exit /b 0",
     );
 
     let config = BenchConfig::new(1).unwrap().with_warmup_rounds(0);
 
-    // 1. Blocked teardown hits teardown_timeout, kills/reaps descendant, and prevents Valid.
+    // 1. Blocked teardown gives each variant its own deadline, kills/reaps both descendants, and prevents Valid.
     let mut timeout_workload = CommandWorkload::new(
         CommandSpec::new(&fast_control),
         CommandSpec::new(&fast_control),
     )
     .with_teardown(CommandSpec::new(&blocked_teardown))
-    .with_teardown_timeout(Duration::from_millis(800));
+    .with_teardown_timeout(Duration::from_millis(600));
 
     let started = Instant::now();
     let timeout_report = run(&config, &mut timeout_workload, &InterruptHandle::new());
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(5),
-        "blocked teardown must time out and be reaped promptly, took {elapsed:?}"
+        elapsed < Duration::from_secs(8),
+        "blocked teardowns must time out and be reaped promptly, took {elapsed:?}"
     );
     assert_eq!(timeout_report.status(), BenchStatus::Incomplete);
     assert_eq!(timeout_report.exit_code(), 2);
     assert!(timeout_report.timing_summary().is_none());
+    assert!(timeout_report.teardown().candidate_attempted());
+    assert!(!timeout_report.teardown().candidate_succeeded());
+    assert!(timeout_report.teardown().control_attempted());
+    assert!(!timeout_report.teardown().control_succeeded());
+    assert_eq!(timeout_report.teardown().errors().len(), 2);
     assert!(!timeout_report.teardown().all_succeeded());
     assert!(
         matches!(
@@ -944,23 +963,44 @@ fn blocked_teardown_respects_timeout_and_new_interrupt_and_reaps_descendant() {
         "expected TeardownFailed timeout, got {:?}",
         timeout_report.incomplete_reason()
     );
-    let pid_text = fs::read_to_string(&pid_file).unwrap();
-    let pid = pid_text.trim();
-    assert!(!pid.is_empty());
-    let alive = Command::new("kill").args(["-0", pid]).status().unwrap();
-    assert!(
-        !alive.success(),
-        "teardown descendant PID {pid} should have been killed and reaped after teardown timeout"
-    );
+    for (variant_label, pid_file) in [
+        ("candidate", &candidate_pid_file),
+        ("control", &control_pid_file),
+    ] {
+        let pid_text = fs::read_to_string(pid_file)
+            .unwrap_or_else(|e| panic!("missing {variant_label} teardown pid file: {e}"));
+        let pid = pid_text.trim();
+        assert!(!pid.is_empty(), "empty {variant_label} teardown pid");
+        let alive = Command::new("kill").args(["-0", pid]).status().unwrap();
+        assert!(
+            !alive.success(),
+            "{variant_label} teardown descendant PID {pid} should have been killed and reaped after teardown timeout"
+        );
+    }
 
-    // 2. Blocked teardown also respects a new interruption signal arriving during teardown.
-    let _ = fs::remove_file(&pid_file);
+    // 2. Each variant gets its own interrupt counter: interrupting candidate teardown still attempts
+    //    control teardown, and a subsequent interrupt cancels the blocked control teardown too.
+    let _ = fs::remove_file(&candidate_pid_file);
+    let _ = fs::remove_file(&control_pid_file);
     let interrupt = InterruptHandle::new();
     let trigger = interrupt.clone();
-    let pid_file_for_thread = pid_file.clone();
+    let cand_pid_for_thread = candidate_pid_file.clone();
+    let ctrl_pid_for_thread = control_pid_file.clone();
     let watcher = thread::spawn(move || {
+        let mut candidate_signalled = false;
         for _ in 0..1000 {
-            if pid_file_for_thread.exists() {
+            if cand_pid_for_thread.exists() {
+                trigger.interrupt();
+                candidate_signalled = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !candidate_signalled {
+            return false;
+        }
+        for _ in 0..1000 {
+            if ctrl_pid_for_thread.exists() {
                 trigger.interrupt();
                 return true;
             }
@@ -980,31 +1020,321 @@ fn blocked_teardown_respects_timeout_and_new_interrupt_and_reaps_descendant() {
     let started = Instant::now();
     let signal_report = run(&config, &mut signal_workload, &interrupt);
     let elapsed = started.elapsed();
-    assert!(watcher.join().unwrap(), "teardown descendant never started");
+    assert!(
+        watcher.join().unwrap(),
+        "both candidate and control teardown descendants must start and receive their own signals"
+    );
     assert!(
         elapsed < Duration::from_secs(5),
-        "blocked teardown must cancel promptly on new interrupt, took {elapsed:?}"
+        "blocked teardowns must cancel promptly on per-variant interrupts, took {elapsed:?}"
     );
     assert_eq!(signal_report.status(), BenchStatus::Incomplete);
     assert_eq!(signal_report.exit_code(), 2);
     assert!(signal_report.timing_summary().is_none());
+    assert!(signal_report.teardown().candidate_attempted());
+    assert!(!signal_report.teardown().candidate_succeeded());
+    assert!(signal_report.teardown().control_attempted());
+    assert!(!signal_report.teardown().control_succeeded());
+    assert_eq!(signal_report.teardown().errors().len(), 2);
     assert!(!signal_report.teardown().all_succeeded());
-    let pid_text2 = fs::read_to_string(&pid_file).unwrap();
-    let pid2 = pid_text2.trim();
-    assert!(!pid2.is_empty());
-    let alive2 = Command::new("kill").args(["-0", pid2]).status().unwrap();
-    assert!(
-        !alive2.success(),
-        "teardown descendant PID {pid2} should have been killed and reaped on interrupt"
-    );
+    for (variant_label, pid_file) in [
+        ("candidate", &candidate_pid_file),
+        ("control", &control_pid_file),
+    ] {
+        let pid_text = fs::read_to_string(pid_file)
+            .unwrap_or_else(|e| panic!("missing {variant_label} teardown pid file: {e}"));
+        let pid = pid_text.trim();
+        assert!(!pid.is_empty(), "empty {variant_label} teardown pid");
+        let alive = Command::new("kill").args(["-0", pid]).status().unwrap();
+        assert!(
+            !alive.success(),
+            "{variant_label} teardown descendant PID {pid} should have been killed and reaped on interrupt"
+        );
+    }
 
-    // 3. Post-failure control repeat confirms zero leaked state.
+    // 3. Post-failure control repeat WITH teardown confirms zero leaked state across runs.
     let mut repeat_workload = CommandWorkload::new(
         CommandSpec::new(&fast_control),
         CommandSpec::new(&fast_control),
-    );
+    )
+    .with_teardown(CommandSpec::new(&healthy_teardown));
     let repeat_report = run(&config, &mut repeat_workload, &InterruptHandle::new());
     assert_eq!(repeat_report.status(), BenchStatus::Valid);
     assert_eq!(repeat_report.exit_code(), 0);
     assert!(repeat_report.timing_summary().is_some());
+    assert!(repeat_report.teardown().all_succeeded());
+    let repeat_log = fs::read_to_string(&repeat_teardown_log).unwrap();
+    assert!(repeat_log.contains("teardown:candidate"), "{repeat_log}");
+    assert!(repeat_log.contains("teardown:control"), "{repeat_log}");
+}
+
+#[test]
+fn signal_during_candidate_teardown_still_executes_control_teardown_and_writes_marker() {
+    use std::thread;
+    use std::time::Instant;
+
+    let fixture = TempFixture::new("candidate-signal-control-marker");
+    let candidate_started = fixture.path().join("candidate-teardown-started");
+    let control_marker = fixture.path().join("control-cleaned.marker");
+    let repeat_marker = fixture.path().join("repeat-teardown.log");
+
+    let fast_control = fixture.write_script("fast", "printf 'row-1\\n'", "echo row-1");
+    let teardown = fixture.write_script(
+        "teardown",
+        &format!(
+            "if [ \"$RUVEK_BENCH_VARIANT\" = \"candidate\" ]; then\n  touch \"{}\"\n  sleep 30\nelse\n  printf 'cleaned:%s\\n' \"$RUVEK_BENCH_VARIANT\" > \"{}\"\nfi",
+            candidate_started.display(),
+            control_marker.display()
+        ),
+        &format!(
+            "if \"%RUVEK_BENCH_VARIANT%\"==\"candidate\" (\r\ntype nul > \"{}\"\r\nping -n 31 127.0.0.1 >nul\r\n) else (\r\necho cleaned:%RUVEK_BENCH_VARIANT%>> \"{}\"\r\n)",
+            candidate_started.display(),
+            control_marker.display()
+        ),
+    );
+    let healthy_teardown = fixture.write_script(
+        "healthy_teardown",
+        &format!(
+            "echo \"teardown:$RUVEK_BENCH_VARIANT\" >> \"{}\"",
+            repeat_marker.display()
+        ),
+        &format!(
+            "echo teardown:%RUVEK_BENCH_VARIANT%>> \"{}\"",
+            repeat_marker.display()
+        ),
+    );
+
+    let interrupt = InterruptHandle::new();
+    let trigger = interrupt.clone();
+    let started_for_thread = candidate_started.clone();
+    let watcher = thread::spawn(move || {
+        for _ in 0..1000 {
+            if started_for_thread.exists() {
+                trigger.interrupt();
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+
+    let config = BenchConfig::new(1).unwrap().with_warmup_rounds(0);
+    let mut workload = CommandWorkload::new(
+        CommandSpec::new(&fast_control),
+        CommandSpec::new(&fast_control),
+    )
+    .with_teardown(CommandSpec::new(&teardown))
+    .with_interrupt(interrupt.clone())
+    .with_teardown_timeout(Duration::from_secs(30));
+
+    let started = Instant::now();
+    let report = run(&config, &mut workload, &interrupt);
+    let elapsed = started.elapsed();
+
+    assert!(watcher.join().unwrap(), "candidate teardown never started");
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "candidate teardown should cancel promptly while control teardown finishes cleanly, took {elapsed:?}"
+    );
+    assert_eq!(report.status(), BenchStatus::Incomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.timing_summary().is_none());
+    assert!(report.teardown().candidate_attempted());
+    assert!(!report.teardown().candidate_succeeded());
+    assert!(report.teardown().control_attempted());
+    assert!(report.teardown().control_succeeded());
+    assert!(!report.teardown().all_succeeded());
+    assert_eq!(report.teardown().errors().len(), 1);
+    assert!(matches!(
+        report.incomplete_reason(),
+        Some(IncompleteReason::TeardownFailed { .. })
+    ));
+
+    let marker_contents = fs::read_to_string(&control_marker)
+        .expect("control teardown executable must run and write cleanup marker");
+    assert_eq!(marker_contents.trim(), "cleaned:control");
+
+    // Post-failure control repeat with teardown confirms zero leaked state.
+    let mut repeat_workload = CommandWorkload::new(
+        CommandSpec::new(&fast_control),
+        CommandSpec::new(&fast_control),
+    )
+    .with_teardown(CommandSpec::new(&healthy_teardown));
+    let repeat_report = run(&config, &mut repeat_workload, &InterruptHandle::new());
+    assert_eq!(repeat_report.status(), BenchStatus::Valid);
+    assert_eq!(repeat_report.exit_code(), 0);
+    assert!(repeat_report.teardown().all_succeeded());
+    let repeat_log = fs::read_to_string(&repeat_marker).unwrap();
+    assert!(repeat_log.contains("teardown:candidate"), "{repeat_log}");
+    assert!(repeat_log.contains("teardown:control"), "{repeat_log}");
+}
+
+#[test]
+fn mismatch_followed_by_teardown_timeout_or_failure_exits_2_and_preserves_invalid_reason() {
+    use std::time::Instant;
+
+    let fixture = TempFixture::new("mismatch-plus-teardown-failure");
+    let attempts_log = fixture.path().join("teardown-attempts.log");
+    let repeat_log_file = fixture.path().join("repeat-teardown.log");
+
+    let control = fixture.write_script(
+        "control",
+        "printf 'row-1\\nrow-2\\nrow-3\\n'",
+        "echo row-1\r\necho row-2\r\necho row-3",
+    );
+    let dropping_candidate = fixture.write_script(
+        "dropping_candidate",
+        "printf 'row-1\\nrow-3\\n'",
+        "echo row-1\r\necho row-3",
+    );
+    let hanging_teardown = fixture.write_script(
+        "hanging_teardown",
+        &format!(
+            "echo \"attempt:$RUVEK_BENCH_VARIANT\" >> \"{}\"\nsleep 30",
+            attempts_log.display()
+        ),
+        &format!(
+            "echo attempt:%RUVEK_BENCH_VARIANT%>> \"{}\"\r\nping -n 31 127.0.0.1 >nul",
+            attempts_log.display()
+        ),
+    );
+    let failing_teardown = fixture.write_script(
+        "failing_teardown",
+        "echo 'teardown boom' >&2\nexit 7",
+        "echo teardown boom 1>&2\r\nexit /b 7",
+    );
+    let healthy_teardown = fixture.write_script(
+        "healthy_teardown",
+        &format!(
+            "echo \"teardown:$RUVEK_BENCH_VARIANT\" >> \"{}\"",
+            repeat_log_file.display()
+        ),
+        &format!(
+            "echo teardown:%RUVEK_BENCH_VARIANT%>> \"{}\"",
+            repeat_log_file.display()
+        ),
+    );
+
+    let config = BenchConfig::new(2).unwrap().with_warmup_rounds(0);
+
+    // 1. SDK: output mismatch followed by teardown timeout must report Incomplete (exit 2)
+    //    while preserving invalid_reason and attempting teardown for both variants.
+    let mut timeout_workload = CommandWorkload::new(
+        CommandSpec::new(&control),
+        CommandSpec::new(&dropping_candidate),
+    )
+    .with_teardown(CommandSpec::new(&hanging_teardown))
+    .with_teardown_timeout(Duration::from_millis(600));
+
+    let started = Instant::now();
+    let timeout_report = run(&config, &mut timeout_workload, &InterruptHandle::new());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "mismatch + hanging teardowns must time out promptly, took {elapsed:?}"
+    );
+    assert_eq!(timeout_report.status(), BenchStatus::Incomplete);
+    assert_eq!(timeout_report.exit_code(), 2);
+    assert!(timeout_report.timing_summary().is_none());
+    let mismatch = timeout_report
+        .invalid_reason()
+        .expect("mismatch must be preserved when teardown times out");
+    assert_eq!(mismatch.missing_outputs(), &["row-2".to_owned()]);
+    assert!(
+        matches!(
+            timeout_report.incomplete_reason(),
+            Some(IncompleteReason::TeardownFailed { message }) if message.contains("timed out")
+        ),
+        "expected TeardownFailed timeout, got {:?}",
+        timeout_report.incomplete_reason()
+    );
+    assert!(timeout_report.teardown().candidate_attempted());
+    assert!(!timeout_report.teardown().candidate_succeeded());
+    assert!(timeout_report.teardown().control_attempted());
+    assert!(!timeout_report.teardown().control_succeeded());
+    let attempts = fs::read_to_string(&attempts_log).unwrap();
+    assert!(attempts.contains("attempt:candidate"), "{attempts}");
+    assert!(attempts.contains("attempt:control"), "{attempts}");
+
+    // 2. CLI subprocess + library entry point parity: mismatch + teardown failure exits 2
+    //    and preserves both invalid_reason and incomplete_reason in JSON and text formats.
+    let cli_output = Command::new(env!("CARGO_BIN_EXE_ruvek"))
+        .args(["bench", "--control"])
+        .arg(&control)
+        .arg("--candidate")
+        .arg(&dropping_candidate)
+        .arg("--teardown")
+        .arg(&failing_teardown)
+        .args(["--warmup", "0", "--rounds", "2", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_output.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_output.stderr)
+    );
+    let cli_json = String::from_utf8(cli_output.stdout).unwrap();
+    assert!(cli_json.contains("\"status\":\"incomplete\""), "{cli_json}");
+    assert!(
+        cli_json.contains("\"missing_outputs\":[\"row-2\"]"),
+        "{cli_json}"
+    );
+    assert!(
+        cli_json.contains("\"kind\":\"teardown_failed\""),
+        "{cli_json}"
+    );
+    assert!(cli_json.contains("\"timing_summary\":null"), "{cli_json}");
+
+    let parsed_text = parse_bench_args([
+        OsString::from("--control"),
+        control.as_os_str().to_os_string(),
+        OsString::from("--candidate"),
+        dropping_candidate.as_os_str().to_os_string(),
+        OsString::from("--teardown"),
+        failing_teardown.as_os_str().to_os_string(),
+        OsString::from("--warmup"),
+        OsString::from("0"),
+        OsString::from("--rounds"),
+        OsString::from("2"),
+    ])
+    .unwrap();
+    let mut text_stdout = Vec::new();
+    let mut text_stderr = Vec::new();
+    let text_code = cli::run_parsed(
+        parsed_text,
+        &InterruptHandle::new(),
+        &mut text_stdout,
+        &mut text_stderr,
+    );
+    assert_eq!(text_code, 2);
+    let rendered_text = String::from_utf8(text_stdout).unwrap();
+    assert!(
+        rendered_text.contains("status: incomplete"),
+        "{rendered_text}"
+    );
+    assert!(
+        rendered_text.contains("invalid_comparison:"),
+        "{rendered_text}"
+    );
+    assert!(
+        rendered_text.contains("missing_outputs: row-2"),
+        "{rendered_text}"
+    );
+    assert!(
+        rendered_text.contains("incomplete: TeardownFailed"),
+        "{rendered_text}"
+    );
+
+    // 3. Post-failure control repeat with teardown confirms zero leaked state.
+    let mut repeat_workload =
+        CommandWorkload::new(CommandSpec::new(&control), CommandSpec::new(&control))
+            .with_teardown(CommandSpec::new(&healthy_teardown));
+    let repeat_report = run(&config, &mut repeat_workload, &InterruptHandle::new());
+    assert_eq!(repeat_report.status(), BenchStatus::Valid);
+    assert_eq!(repeat_report.exit_code(), 0);
+    assert!(repeat_report.teardown().all_succeeded());
+    let repeat_log = fs::read_to_string(&repeat_log_file).unwrap();
+    assert!(repeat_log.contains("teardown:candidate"), "{repeat_log}");
+    assert!(repeat_log.contains("teardown:control"), "{repeat_log}");
 }

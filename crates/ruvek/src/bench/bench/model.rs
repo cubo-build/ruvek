@@ -125,7 +125,8 @@ impl InterruptHandle {
     }
 
     /// Signals that the benchmark run should stop at the next safe checkpoint and run teardown.
-    /// Calling this again during teardown cancels a blocked teardown immediately.
+    /// Calling this again during a variant's teardown cancels that blocked teardown attempt
+    /// while still allowing remaining initialized variants to attempt their own teardown.
     pub fn interrupt(&self) {
         self.interrupted.fetch_add(1, Ordering::SeqCst);
     }
@@ -784,7 +785,8 @@ impl BenchReport {
         &self.raw_samples
     }
 
-    /// Validation failure details when [`Self::status`] is [`BenchStatus::InvalidComparison`].
+    /// Validation failure details when output equivalence failed, even if a subsequent
+    /// lifecycle error or interruption transitioned [`Self::status`] to [`BenchStatus::Incomplete`].
     #[must_use]
     pub const fn invalid_reason(&self) -> Option<&ValidationMismatch> {
         self.invalid_reason.as_ref()

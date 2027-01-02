@@ -3,4 +3,5 @@
 
 //! SDK entry points shared by library consumers and the CLI.
 
+pub mod contract;
 pub mod init;

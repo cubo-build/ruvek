@@ -229,7 +229,7 @@ pub fn check_captured_files(files: &CapturedFiles, policy: &LayerPolicy) -> Chec
         }
     }
 
-    graph::analyze(None, &parsed, policy, &mut report);
+    graph::analyze(&[], &parsed, policy, &mut report);
     report.sort_diagnostics();
     report
 }
@@ -275,6 +275,7 @@ pub fn check_with_profile(
                         Some(CheckErrorKind::Discovery),
                         error,
                     );
+                    let report = report.with_policy(plan.policy_summary());
                     return Ok((plan, Some(report)));
                 }
             },
@@ -289,6 +290,7 @@ pub fn check_with_profile(
                         Some(CheckErrorKind::Discovery),
                         error,
                     );
+                    let report = report.with_policy(plan.policy_summary());
                     return Ok((plan, Some(report)));
                 }
             },
@@ -315,9 +317,10 @@ pub(in crate::check) fn run_single_pass(
     };
     let mut report = CheckReport::for_rule(default_rule);
     let discovery = sources::discover_single_root(&root, &mut report);
-    let root_slice = [root.clone()];
+    let root_slice = [root];
     let parsed = parse_discovered_files(
         discovery.files,
+        &discovery.canonical_roots,
         &root_slice,
         &mut report,
         default_rule,
@@ -327,7 +330,12 @@ pub(in crate::check) fn run_single_pass(
         syn::parse_file,
     );
     if let Some(policy) = layer_policy {
-        graph::analyze(Some(&root), &parsed, policy, &mut report);
+        let roots = if discovery.canonical_roots.is_empty() {
+            root_slice.as_slice()
+        } else {
+            discovery.canonical_roots.as_slice()
+        };
+        graph::analyze(roots, &parsed, policy, &mut report);
     }
     report.sort_diagnostics();
     report
@@ -351,6 +359,7 @@ pub(in crate::check) fn run_roots_single_pass(
     let discovery = sources::discover_roots(&roots, &mut report);
     let parsed = parse_discovered_files(
         discovery.files,
+        &discovery.canonical_roots,
         &roots,
         &mut report,
         default_rule,
@@ -360,8 +369,12 @@ pub(in crate::check) fn run_roots_single_pass(
         syn::parse_file,
     );
     if let Some(policy) = layer_policy {
-        let single_root = (roots.len() == 1).then(|| roots[0].as_path());
-        graph::analyze(single_root, &parsed, policy, &mut report);
+        let active_roots = if discovery.canonical_roots.is_empty() {
+            roots.as_slice()
+        } else {
+            discovery.canonical_roots.as_slice()
+        };
+        graph::analyze(active_roots, &parsed, policy, &mut report);
     }
     report.sort_diagnostics();
     report
@@ -452,7 +465,7 @@ pub fn check_sources(sources: &[(PathBuf, String)], policy: &LayerPolicy) -> Che
         }
     }
 
-    graph::analyze(None, &parsed, policy, &mut report);
+    graph::analyze(&[], &parsed, policy, &mut report);
     report.sort_diagnostics();
     report
 }
@@ -463,7 +476,8 @@ pub fn check_sources(sources: &[(PathBuf, String)], policy: &LayerPolicy) -> Che
 )]
 fn parse_discovered_files(
     files: Vec<DiscoveredFile>,
-    roots: &[PathBuf],
+    canonical_roots: &[PathBuf],
+    requested_roots: &[PathBuf],
     report: &mut CheckReport,
     error_rule: &'static str,
     run_assertions: bool,
@@ -476,10 +490,6 @@ fn parse_discovered_files(
     } else {
         Vec::new()
     };
-    let canonical_roots: Vec<(PathBuf, Option<PathBuf>)> = roots
-        .iter()
-        .map(|root| (root.clone(), fs::canonicalize(root).ok()))
-        .collect();
     for file in files {
         let text = match read(&file.disk_path) {
             Ok(text) => text,
@@ -505,8 +515,12 @@ fn parse_discovered_files(
                     check_assertion_file(&file.display_path, &snapshot, prefix, &ast, report);
                 }
                 if collect_for_layers {
-                    let (file_root, root_relative) =
-                        resolve_file_root(&file.disk_path, &file.display_path, &canonical_roots);
+                    let (file_root, root_relative) = resolve_file_root(
+                        &file.disk_path,
+                        &file.display_path,
+                        canonical_roots,
+                        requested_roots,
+                    );
                     parsed.push(ParsedFile {
                         path: file.display_path,
                         root: file_root,
@@ -540,21 +554,40 @@ fn parse_discovered_files(
 fn resolve_file_root(
     disk_path: &Path,
     display_path: &Path,
-    roots: &[(PathBuf, Option<PathBuf>)],
+    canonical_roots: &[PathBuf],
+    requested_roots: &[PathBuf],
 ) -> (Option<PathBuf>, PathBuf) {
-    let canonical_file = fs::canonicalize(disk_path).ok();
-    for (root, canonical_root) in roots {
-        if let Ok(rel) = disk_path.strip_prefix(root) {
-            return (Some(root.clone()), rel.to_path_buf());
-        }
-        if let (Some(cf), Some(cr)) = (&canonical_file, canonical_root)
-            && let Ok(rel) = cf.strip_prefix(cr)
-        {
-            return (Some(cr.clone()), rel.to_path_buf());
-        }
+    let best_canonical = canonical_roots
+        .iter()
+        .filter_map(|root| {
+            disk_path
+                .strip_prefix(root)
+                .ok()
+                .map(|rel| (root.components().count(), root, rel))
+        })
+        .max_by_key(|(depth, _, _)| *depth);
+    if let Some((_, root, rel)) = best_canonical {
+        return (Some(root.clone()), rel.to_path_buf());
     }
+
+    let best_requested = requested_roots
+        .iter()
+        .filter_map(|root| {
+            disk_path
+                .strip_prefix(root)
+                .ok()
+                .map(|rel| (root.components().count(), root, rel))
+        })
+        .max_by_key(|(depth, _, _)| *depth);
+    if let Some((_, root, rel)) = best_requested {
+        return (Some(root.clone()), rel.to_path_buf());
+    }
+
     (
-        roots.first().map(|(root, _)| root.clone()),
+        canonical_roots
+            .first()
+            .or_else(|| requested_roots.first())
+            .cloned(),
         display_path.to_path_buf(),
     )
 }

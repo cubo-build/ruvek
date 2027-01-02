@@ -28,6 +28,7 @@ pub(crate) struct VerifiedRustSources {
 
 #[derive(Debug, Default)]
 pub(super) struct Discovery {
+    pub(super) canonical_roots: Vec<PathBuf>,
     pub(super) files: Vec<DiscoveredFile>,
     #[cfg(test)]
     pub(super) excluded_paths: Vec<PathBuf>,
@@ -184,6 +185,10 @@ fn discover_roots_in_workspace_with<P: AsRef<Path>, F: FsOps>(
         }
     }
 
+    discovery.canonical_roots = valid_roots
+        .iter()
+        .map(|root| root.canonical.clone())
+        .collect();
     let root_labels = build_root_labels(&valid_roots, mode);
     let display_base = common_ancestor(valid_roots.iter().map(|root| root.canonical.as_path()));
     let mut state = WalkState {

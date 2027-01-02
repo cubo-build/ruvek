@@ -15,6 +15,7 @@ use ruvek::check::layers::{
 use ruvek::check::profiles::{
     AnalysisSnapshot, InvocationOverrides as RuleInvocationOverrides, PlanCache, ProjectProfile,
     RuleEvaluation, RuleRegistry, RuleState, TEST_CONDITIONAL_ASSERTION_ID, check_project,
+    check_project_roots, check_roots_with_profile,
 };
 use ruvek::check::{CheckErrorKind, CheckOutcome};
 use ruvek::sdk::init::InvocationOverrides as ConfigInvocationOverrides;
@@ -375,8 +376,6 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
 fn two_roots_detect_escaping_include_symlink_without_reading_external_content() {
     use std::os::unix::fs::symlink;
 
-    use ruvek::check::profiles::check_roots_with_profile;
-
     let root_a = TempProject::new("two-roots-a");
     let root_b = TempProject::new("two-roots-b");
     let outside = TempProject::new("two-roots-outside");
@@ -508,4 +507,102 @@ fn selective_plan_invalidation_covers_arch_layer_direction_active_and_off() {
     assert_eq!(back_off_run.outcome(), CheckOutcome::Passed);
     assert_eq!(assertion_runs, 1);
     assert_eq!(layer_runs, 1);
+}
+
+#[test]
+fn multi_root_sdk_preserves_per_root_violations_and_include_escapes_and_rejects_empty_policy() {
+    let ws = TempProject::new("multi-root-sdk");
+    let root_a = ws.0.join("a");
+    let root_b = ws.0.join("b");
+
+    ws.write(
+        "ruvek.toml",
+        r#"version = 1
+preset = "recommended"
+
+[rules.arch-layer-direction]
+state = "blocking"
+layers = "domain=domain;infra=infra->domain;app=app->domain,infra"
+"#,
+    );
+    ws.write(
+        "a/src/lib.rs",
+        "mod domain { use super::infra::Db; fn bad(_: Db) {} }\nmod infra { pub struct Db; }\n",
+    );
+    ws.write(
+        "b/src/lib.rs",
+        "pub mod domain { pub struct Order; }\npub mod infra { use super::domain::Order; pub fn ok(_: Order) {} }\n",
+    );
+
+    let profile = standard_policy().apply_to_profile(
+        ProjectProfile::new()
+            .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+            .with_rule(RULE_ID, RuleState::Blocking),
+    );
+
+    // 1. Adding clean `b/src/lib.rs` never hides the violation in `a/src/lib.rs` in either order.
+    for roots in [[&root_a, &root_b], [&root_b, &root_a]] {
+        let sdk_roots =
+            check_roots_with_profile(roots, &profile, &RuleInvocationOverrides::new()).unwrap();
+        assert_eq!(sdk_roots.exit_code(), 1);
+        assert_eq!(sdk_roots.outcome(), CheckOutcome::Violation);
+        assert!(sdk_roots.report().diagnostics().iter().any(|item| {
+            item.rule() == RULE_ID
+                && item.location().path() == Path::new("a/src/lib.rs")
+                && item.message().contains("`domain` -> `infra`")
+        }));
+
+        let proj_roots = check_project_roots(
+            &ws.0,
+            roots,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+        )
+        .unwrap();
+        assert_eq!(proj_roots.exit_code(), 1);
+        assert_eq!(proj_roots.outcome(), CheckOutcome::Violation);
+    }
+
+    // 2. Adding `b/src/lib.rs` never permits `include!("../../outside.rs")` in `a/src/lib.rs`.
+    ws.write(
+        "a/src/lib.rs",
+        "include!(\"../../outside.rs\");\npub mod domain { pub struct Order; }\n",
+    );
+    for roots in [[&root_a, &root_b], [&root_b, &root_a]] {
+        let escape_out =
+            check_roots_with_profile(roots, &profile, &RuleInvocationOverrides::new()).unwrap();
+        assert_eq!(escape_out.exit_code(), 2);
+        assert_eq!(escape_out.outcome(), CheckOutcome::Incomplete);
+        assert!(escape_out.report().diagnostics().iter().any(|item| {
+            item.rule() == RULE_ID
+                && item.error_kind() == Some(CheckErrorKind::Read)
+                && item.location().path() == Path::new("a/src/lib.rs")
+                && item.message().contains("escapes the scan root")
+        }));
+    }
+
+    // 3. `Some(&LayerPolicy::new())` when blocking stops before reading malformed sources.
+    let broken = TempProject::new("empty-explicit-policy");
+    broken.write("src/broken.rs", "fn broken(\n");
+    let registry = RuleRegistry::builtin();
+    let (_, empty_rep) = check_with_profile(
+        &broken.0,
+        &registry,
+        &ProjectProfile::new()
+            .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+            .with_rule(RULE_ID, RuleState::Blocking),
+        &RuleInvocationOverrides::new(),
+        Some(&LayerPolicy::new()),
+    )
+    .unwrap();
+    let empty_rep = empty_rep.unwrap();
+    assert_eq!(empty_rep.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(empty_rep.coverage().selected(), 0);
+    assert!(
+        empty_rep
+            .diagnostics()
+            .iter()
+            .any(|item| item.message().contains("must declare at least one layer"))
+    );
 }

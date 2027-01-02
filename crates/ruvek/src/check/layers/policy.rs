@@ -303,6 +303,11 @@ impl LayerPolicy {
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
+        if self.layers.is_empty() {
+            return Err(format!(
+                "layer policy for `{RULE_ID}` must declare at least one layer"
+            ));
+        }
         let mut seen_prefixes: BTreeMap<&str, &str> = BTreeMap::new();
         for (layer, rule) in &self.layers {
             if layer.trim().is_empty() {

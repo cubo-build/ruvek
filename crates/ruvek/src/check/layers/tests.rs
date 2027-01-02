@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::escape::wire_path;
 use super::{
     LayerPolicy, LayersRuleModule, RULE_DESCRIPTOR, RULE_ID, check, check_captured_files,
-    check_sources, check_with_profile, evaluate_effective_snapshot, evaluate_snapshot, register,
+    check_sources, check_with_profile, evaluate_effective_snapshot, evaluate_snapshot,
+    parse_discovered_files, register, run_roots_single_pass,
 };
 use crate::check::profiles::{
     AnalysisSnapshot, InvocationOverrides, PlanCache, ProjectProfile, RuleEvaluation, RuleRegistry,
     RuleState, TEST_CONDITIONAL_ASSERTION_ID,
 };
-use crate::check::{CheckErrorKind, CheckOutcome};
+use crate::check::sources::DiscoveredFile;
+use crate::check::{CheckErrorKind, CheckOutcome, CheckReport};
 
 struct TempWorkspace(PathBuf);
 
@@ -1160,5 +1162,327 @@ fn check_with_profile_attributes_two_rule_summary_and_inactive_rule_discovery_co
             .diagnostics()
             .iter()
             .all(|item| item.rule() == RULE_ID)
+    );
+}
+
+#[test]
+fn chained_local_aliases_resolve_nested_layers_and_detect_alias_cycles() {
+    let policy = LayerPolicy::new()
+        .with_layer("domain", ["domain"], Vec::<&str>::new())
+        .with_layer("infra", ["outer::inner::infra"], ["domain"]);
+
+    // 1. Exact chained alias case: `use crate::outer as o; use o::inner as i; use i::infra::Db;`
+    let chained_use = sources(&[
+        ("src/lib.rs", "pub mod domain;\npub mod outer;\n"),
+        (
+            "src/domain.rs",
+            "use crate::outer as o;\nuse o::inner as i;\nuse i::infra::Db;\npub fn run(_: Db) {}\n",
+        ),
+        ("src/outer/mod.rs", "pub mod inner;\n"),
+        ("src/outer/inner/mod.rs", "pub mod infra;\n"),
+        ("src/outer/inner/infra.rs", "pub struct Db;\n"),
+    ]);
+    let report = check_sources(&chained_use, &policy);
+    assert_eq!(report.outcome(), CheckOutcome::Violation);
+    let [finding] = report.diagnostics() else {
+        panic!(
+            "expected chained-alias violation, got {:?}",
+            report.diagnostics()
+        );
+    };
+    assert_eq!(finding.rule(), RULE_ID);
+    assert_eq!(finding.location().path(), Path::new("src/domain.rs"));
+    assert!(finding.message().contains("`domain` -> `infra`"));
+    assert!(finding.message().contains("crate::domain"));
+    assert!(finding.message().contains("crate::outer::inner::infra"));
+
+    // 2. Expression/type path (`i::infra::Db` and `self::i::infra::Db`) and facade re-export
+    //    built on chained local aliases also resolve and block.
+    for domain_src in [
+        "use crate::outer as o;\nuse o::inner as i;\npub fn run(_: i::infra::Db) {}\n",
+        "use crate::outer as o;\nuse self::o::inner as i;\nuse self::i::infra::Db;\npub fn run(_: Db) {}\n",
+    ] {
+        let expr_files = sources(&[(
+            "src/lib.rs",
+            &format!(
+                "pub mod domain {{\n{domain_src}}}\npub mod outer {{ pub mod inner {{ pub mod infra {{ pub struct Db; }} }} }}\n"
+            ),
+        )]);
+        let expr_rep = check_sources(&expr_files, &policy);
+        assert_eq!(expr_rep.outcome(), CheckOutcome::Violation);
+        assert!(
+            expr_rep.diagnostics()[0]
+                .message()
+                .contains("crate::outer::inner::infra")
+        );
+    }
+
+    let facade_chained = sources(&[(
+        "src/lib.rs",
+        concat!(
+            "pub mod domain { use crate::facade::SharedDb; pub fn f(_: SharedDb) {} }\n",
+            "pub mod facade { use crate::outer as o; use o::inner as i; pub use i::infra::Db as SharedDb; }\n",
+            "pub mod outer { pub mod inner { pub mod infra { pub struct Db; } } }\n",
+        ),
+    )]);
+    let facade_rep = check_sources(&facade_chained, &policy);
+    assert_eq!(facade_rep.outcome(), CheckOutcome::Violation);
+    assert!(
+        facade_rep.diagnostics()[0]
+            .message()
+            .contains("crate::facade")
+    );
+
+    // 3. Control: permitted direction (`outer::inner::infra` importing `domain` via chained aliases)
+    //    and external crate chained aliases pass cleanly.
+    let permitted = sources(&[(
+        "src/lib.rs",
+        concat!(
+            "pub mod domain { use serde::de as d; use d::Visitor as v; pub struct Order; pub fn ext(_: v::Item) {} }\n",
+            "pub mod root_alias { pub use crate::domain; }\n",
+            "pub mod outer { pub mod inner { pub mod infra {\n",
+            "    use crate::root_alias as r;\n",
+            "    use r::domain as d;\n",
+            "    use d::Order;\n",
+            "    pub fn save(_: Order) {}\n",
+            "} } }\n",
+        ),
+    )]);
+    let permitted_rep = check_sources(&permitted, &policy);
+    assert_eq!(
+        permitted_rep.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        permitted_rep.diagnostics()
+    );
+
+    // 4. Direct, mutual, and `self::`-prefixed alias cycles terminate and report Incomplete.
+    for cyclic_domain in [
+        "use a as a;\nuse a::Db;\n",
+        "use b::x as a;\nuse a::y as b;\nuse a::Db;\n",
+        "use self::b as a;\nuse self::a as b;\nuse a::Db;\n",
+    ] {
+        let cyclic_files = sources(&[(
+            "src/lib.rs",
+            &format!("pub mod domain {{\n{cyclic_domain}}}\n"),
+        )]);
+        let cyclic_rep = check_sources(&cyclic_files, &policy);
+        assert_eq!(cyclic_rep.outcome(), CheckOutcome::Incomplete);
+        assert!(cyclic_rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item.message().contains("unresolved module reference")
+        }));
+    }
+}
+
+#[test]
+fn multi_root_layer_scan_isolates_root_relative_identity_violations_and_escapes() {
+    let ws = TempWorkspace::new("multi-root-isolation");
+    let root_a = ws.path().join("a");
+    let root_b = ws.path().join("b");
+
+    // Root `a` has a reverse layer dependency in `a/src/lib.rs`; root `b` is completely clean.
+    ws.write(
+        "a/src/lib.rs",
+        "mod domain { use super::infra::Db; fn bad(_: Db) {} }\nmod infra { pub struct Db; }\n",
+    );
+    ws.write(
+        "b/src/lib.rs",
+        "pub mod domain { pub struct Order; }\npub mod infra { use super::domain::Order; pub fn ok(_: Order) {} }\n",
+    );
+
+    let policy = standard_policy();
+    for roots in [
+        vec![root_a.clone(), root_b.clone()],
+        vec![root_b.clone(), root_a.clone()],
+    ] {
+        let report = run_roots_single_pass(&roots, false, Some(&policy));
+        assert_eq!(report.outcome(), CheckOutcome::Violation);
+        let [finding] = report.diagnostics() else {
+            panic!(
+                "expected violation in a/src/lib.rs, got {:?}",
+                report.diagnostics()
+            );
+        };
+        assert_eq!(finding.rule(), RULE_ID);
+        assert_eq!(finding.location().path(), Path::new("a/src/lib.rs"));
+        assert!(finding.message().contains("`domain` -> `infra`"));
+        assert!(finding.message().contains("crate::domain"));
+        assert!(finding.message().contains("crate::infra"));
+    }
+
+    // Adding clean `b/src/lib.rs` must never allow `include!("../../outside.rs")` in `a/src/lib.rs`.
+    ws.write(
+        "a/src/lib.rs",
+        "include!(\"../../outside.rs\");\npub mod domain { pub struct Order; }\n",
+    );
+    for roots in [
+        vec![root_a.clone(), root_b.clone()],
+        vec![root_b.clone(), root_a.clone()],
+    ] {
+        let escape_rep = run_roots_single_pass(&roots, false, Some(&policy));
+        assert_eq!(escape_rep.outcome(), CheckOutcome::Incomplete);
+        assert!(escape_rep.diagnostics().iter().any(|item| {
+            item.rule() == RULE_ID
+                && item.error_kind() == Some(CheckErrorKind::Read)
+                && item.location().path() == Path::new("a/src/lib.rs")
+                && item
+                    .message()
+                    .contains("source path `../../outside.rs` escapes the scan root")
+        }));
+    }
+
+    // Required modules are enforced per root: `b` having `domain::billing` cannot mask `a` missing it.
+    let req_policy = standard_policy().with_required_module("domain::billing");
+    ws.write("a/src/lib.rs", "pub mod domain { pub struct Order; }\n");
+    ws.write(
+        "b/src/lib.rs",
+        "pub mod domain { pub mod billing { pub struct Invoice; } }\n",
+    );
+    let req_rep =
+        run_roots_single_pass(&[root_a.clone(), root_b.clone()], false, Some(&req_policy));
+    assert_eq!(req_rep.outcome(), CheckOutcome::Incomplete);
+    assert!(req_rep.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item.location().path() == Path::new("a")
+            && item
+                .message()
+                .contains("missing required module `crate::domain::billing`")
+    }));
+
+    // Control: once root `a` also defines `domain::billing` cleanly, both roots pass together.
+    ws.write(
+        "a/src/lib.rs",
+        "pub mod domain { pub mod billing { pub struct Invoice; } }\n",
+    );
+    let clean_multi = run_roots_single_pass(&[root_a, root_b], false, Some(&req_policy));
+    assert_eq!(clean_multi.outcome(), CheckOutcome::Passed);
+    assert!(clean_multi.diagnostics().is_empty());
+}
+
+#[test]
+fn empty_layer_policy_is_rejected_across_sdk_when_blocking_and_ignored_when_off() {
+    let workspace = TempWorkspace::new("empty-policy-sdk");
+    workspace.write("src/broken.rs", "fn broken(\n");
+
+    let empty_policy = LayerPolicy::new();
+    let registry = RuleRegistry::builtin();
+    let blocking_project = ProjectProfile::new()
+        .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+        .with_rule(RULE_ID, RuleState::Blocking);
+
+    // 1. `check_with_profile(..., Some(&LayerPolicy::new()))` rejects empty policy before reading sources.
+    let (_, profile_rep) = check_with_profile(
+        workspace.path(),
+        &registry,
+        &blocking_project,
+        &InvocationOverrides::new(),
+        Some(&empty_policy),
+    )
+    .unwrap();
+    let profile_rep = profile_rep.expect("blocking rule produces an incomplete report");
+    assert_eq!(profile_rep.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(profile_rep.coverage().selected(), 0);
+    assert!(profile_rep.diagnostics().iter().any(|item| {
+        item.rule() == RULE_ID
+            && item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item.message().contains("must declare at least one layer")
+    }));
+
+    // 2. Direct `check`, `check_sources`, `check_captured_files`, and `evaluate_snapshot` also fail closed.
+    let dir_rep = check(workspace.path(), &empty_policy);
+    assert_eq!(dir_rep.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(dir_rep.coverage().selected(), 0);
+    assert!(
+        dir_rep
+            .diagnostics()
+            .iter()
+            .any(|item| item.message().contains("must declare at least one layer"))
+    );
+
+    let src_rep = check_sources(
+        &sources(&[(
+            "src/lib.rs",
+            "mod domain { use super::infra::Db; } mod infra { pub struct Db; }\n",
+        )]),
+        &empty_policy,
+    );
+    assert_eq!(src_rep.outcome(), CheckOutcome::Incomplete);
+    assert!(
+        src_rep
+            .diagnostics()
+            .iter()
+            .any(|item| item.message().contains("must declare at least one layer"))
+    );
+
+    let clean_ws = TempWorkspace::new("empty-policy-snap");
+    clean_ws.write("src/lib.rs", "pub fn clean() {}\n");
+    let snap = AnalysisSnapshot::from_input_files(clean_ws.path(), ["src/lib.rs"]).unwrap();
+    let mut cache = PlanCache::new();
+    let (snap_res, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snap),
+            &blocking_project,
+            &InvocationOverrides::new(),
+            |rule, rule_snap| {
+                let _ = rule_snap.evaluate_files(|captured| {
+                    let cap_rep = check_captured_files(captured, &empty_policy);
+                    assert_eq!(cap_rep.outcome(), CheckOutcome::Incomplete);
+                    cap_rep.outcome()
+                });
+                let (rep, eval) = evaluate_snapshot(rule, rule_snap, &empty_policy).unwrap();
+                assert_eq!(rep.outcome(), CheckOutcome::Incomplete);
+                assert!(
+                    rep.diagnostics()
+                        .iter()
+                        .any(|item| item.message().contains("must declare at least one layer"))
+                );
+                eval
+            },
+        )
+        .unwrap();
+    assert_eq!(snap_res.outcome(), CheckOutcome::Incomplete);
+
+    // 3. Control: when `arch-layer-direction` is `Off` and `test-conditional-assertion` is `Blocking`,
+    //    passing `Some(&LayerPolicy::new())` does not trigger layer validation and passes on clean code.
+    let (_, off_rep) = check_with_profile(
+        clean_ws.path(),
+        &registry,
+        &ProjectProfile::new(),
+        &InvocationOverrides::new(),
+        Some(&empty_policy),
+    )
+    .unwrap();
+    let off_rep = off_rep.expect("assertion rule still runs");
+    assert_eq!(off_rep.outcome(), CheckOutcome::Passed);
+}
+
+#[test]
+fn parse_discovered_files_does_not_recanonicalize_roots_when_layers_off_and_assertions_active() {
+    let nonexistent_root = PathBuf::from("/nonexistent-ruvek-root-never-canonicalized");
+    let discovered = vec![DiscoveredFile {
+        disk_path: nonexistent_root.join("src/lib.rs"),
+        display_path: PathBuf::from("src/lib.rs"),
+    }];
+    let mut report = CheckReport::for_rule(TEST_CONDITIONAL_ASSERTION_ID);
+    let parsed = parse_discovered_files(
+        discovered,
+        &[],
+        std::slice::from_ref(&nonexistent_root),
+        &mut report,
+        TEST_CONDITIONAL_ASSERTION_ID,
+        true,
+        false,
+        |_| Ok("#[test] fn bypass() { if true { assert!(true); } }\n".to_owned()),
+        syn::parse_file,
+    );
+    assert!(parsed.is_empty());
+    assert_eq!(report.coverage().examined(), 1);
+    assert_eq!(report.outcome(), CheckOutcome::Violation);
+    assert_eq!(report.diagnostics().len(), 1);
+    assert_eq!(
+        report.diagnostics()[0].rule(),
+        TEST_CONDITIONAL_ASSERTION_ID
     );
 }

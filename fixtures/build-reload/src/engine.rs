@@ -32,9 +32,9 @@ pub fn run_control_cargo_restart(input: &ScenarioInput) -> RunMetrics {
 /// Execute the candidate strategy on `input` with an optional consumer-supplied [`ReloadAdapter`].
 ///
 /// Removing the adapter (`None`) reproduces ordinary supervised Cargo restart identically.
-pub fn run_candidate_with_adapter(
+pub fn run_candidate_with_adapter<'a>(
     input: &ScenarioInput,
-    adapter: Option<&mut dyn ReloadAdapter>,
+    adapter: Option<&mut (dyn ReloadAdapter + 'a)>,
 ) -> RunMetrics {
     let Some(adapter) = adapter else {
         return run_ordinary_restart(

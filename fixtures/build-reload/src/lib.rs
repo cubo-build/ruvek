@@ -22,7 +22,7 @@ pub struct PairedComparison {
 
 impl PairedComparison {
     /// Run both Control and Candidate on identical `input`.
-    pub fn run(input: &ScenarioInput, adapter: Option<&mut dyn ReloadAdapter>) -> Self {
+    pub fn run<'a>(input: &ScenarioInput, adapter: Option<&mut (dyn ReloadAdapter + 'a)>) -> Self {
         let control = run_control_cargo_restart(input);
         let candidate = run_candidate_with_adapter(input, adapter);
         Self { control, candidate }

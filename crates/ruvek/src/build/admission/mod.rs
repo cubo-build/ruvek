@@ -51,8 +51,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::build::process::{
-    CancellationToken, ContainmentMode, DescendantState, ProcessOutcome, ProcessPolicy,
-    SupervisedRunError, TerminationProof, run_supervised_with_on_spawn,
+    CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, SupervisedRunError,
+    TerminationProof, run_supervised_with_on_spawn,
 };
 
 pub use error::Error;
@@ -372,13 +372,15 @@ impl Reservation {
         Ok(())
     }
 
-    /// Persist `launch_state=spawning` and disarm automatic `Drop` release so
-    /// any failure after entering spawn fails closed unless absence of spawn or
-    /// complete reap is proved.
+    /// Persist `launch_state=spawning` and disarm automatic `Drop` release only
+    /// AFTER `Spawning` is persisted on disk. If persisting `Spawning` fails,
+    /// no child has been spawned, so `release_on_drop` stays true and the `Idle`
+    /// reservation is released cleanly.
     fn begin_supervised_launch(&mut self) -> Result<(), Error> {
-        self.release_on_drop = false;
         self.store
-            .update_holder_launch_state(self.id, LaunchState::Spawning, 0, 0)
+            .update_holder_launch_state(self.id, LaunchState::Spawning, 0, 0)?;
+        self.release_on_drop = false;
+        Ok(())
     }
 
     /// Retain the reservation fail-closed on disk without releasing it on drop.
@@ -716,32 +718,43 @@ impl AdmissionGate {
         let wait = reservation.wait_report();
         let granularity = reservation.granularity();
 
-        // Persist pending `spawning` state and disarm `Drop` release BEFORE spawn.
+        // Persist pending `spawning` state BEFORE spawn; disarm `Drop` only once persisted.
         reservation.begin_supervised_launch()?;
 
-        let isolated = policy.containment() == ContainmentMode::Isolated;
+        let allow_breakaway = policy.allow_breakaway();
         let store_for_spawn = self.store.clone();
         let mut linked_child_pid = 0_u32;
         let mut linked_child_pgid = 0_u32;
 
-        let outcome = match run_supervised_with_on_spawn(command, policy, cancel, |child_pid| {
-            linked_child_pid = child_pid;
-            linked_child_pgid = if cfg!(unix) && isolated { child_pid } else { 0 };
-            let next_state = if isolated {
-                LaunchState::Running
-            } else {
-                // Uncontained runs cannot prove tree cleanup on supervisor crash.
-                LaunchState::Incomplete
-            };
-            store_for_spawn
-                .update_holder_launch_state(
-                    reservation_id,
-                    next_state,
-                    linked_child_pid,
-                    linked_child_pgid,
-                )
-                .map_err(|error| io::Error::other(error.to_string()))
-        }) {
+        let outcome = match run_supervised_with_on_spawn(
+            command,
+            policy,
+            cancel,
+            |child_pid, actually_contained| {
+                let crash_safe_containment =
+                    actually_contained && (!cfg!(windows) || !allow_breakaway);
+                linked_child_pid = child_pid;
+                linked_child_pgid = if cfg!(unix) && crash_safe_containment {
+                    child_pid
+                } else {
+                    0
+                };
+                let next_state = if crash_safe_containment {
+                    LaunchState::Running
+                } else {
+                    // Without verified OS containment, crash recovery cannot prove tree cleanup.
+                    LaunchState::Incomplete
+                };
+                store_for_spawn
+                    .update_holder_launch_state(
+                        reservation_id,
+                        next_state,
+                        linked_child_pid,
+                        linked_child_pgid,
+                    )
+                    .map_err(|error| io::Error::other(error.to_string()))
+            },
+        ) {
             Ok(outcome) => outcome,
             Err(SupervisedRunError::SpawnFailed(source)) => {
                 // Proven absence of spawn: safe to release the reservation.

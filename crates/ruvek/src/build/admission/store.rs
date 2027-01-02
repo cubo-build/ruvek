@@ -654,14 +654,34 @@ fn cleanup_stale_temps(dir: &Path, prefix: &str) -> Result<(), Error> {
         let file_type = entry
             .file_type()
             .map_err(|source| Error::io("inspect state dir entry", source))?;
-        if !file_type.is_file() {
+        if file_type.is_symlink() || !file_type.is_file() {
             continue;
         }
-        if let Some(name) = entry.file_name().to_str()
-            && name.starts_with(prefix)
-            && name.ends_with(".tmp")
+        let Some(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let Some(rest) = name
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let Some((pid_str, nonce_str)) = rest.split_once('.') else {
+            continue;
+        };
+        let (Ok(pid), Ok(_nonce)) = (pid_str.parse::<u32>(), nonce_str.parse::<u64>()) else {
+            continue;
+        };
+        // Only remove temp files proven to originate from a dead sequence writer
+        // with valid sequence content; never touch foreign or live-owner temp files.
+        if ownership::check_owner(pid) != OwnerStatus::Dead {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(text) = read_bounded_utf8(&path)
+            && text.trim().parse::<u64>().is_ok()
         {
-            let _ = fs::remove_file(entry.path());
+            let _ = fs::remove_file(path);
         }
     }
     Ok(())

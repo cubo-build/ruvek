@@ -331,6 +331,151 @@ fn corrupt_holder_metadata_fails_closed() {
 }
 
 #[test]
+fn surviving_grandchild_and_partial_proc_read_fail_closed() {
+    use super::ownership::{
+        OwnerStatus, ProcTableSnapshot, TreeIdentity, UnixProcEntry, evaluate_unix_tree_snapshot,
+    };
+
+    let identity = TreeIdentity {
+        pid: 100,
+        pgid: 50,
+        tree_isolated: false,
+        child_pid: 200,
+        child_pgid: 200,
+    };
+
+    // Both supervisor (pid=100) and direct child (child_pid=200) are absent,
+    // but a grandchild (pid=300, ppid=1, pgid=200) is still alive in child_pgid=200.
+    let grandchild_snapshot = ProcTableSnapshot {
+        entries: vec![UnixProcEntry {
+            pid: 300,
+            ppid: 1,
+            pgid: 200,
+            is_zombie: false,
+        }],
+        complete: true,
+    };
+    assert_eq!(
+        evaluate_unix_tree_snapshot(
+            identity,
+            OwnerStatus::Dead,
+            OwnerStatus::Alive,
+            &grandchild_snapshot,
+        ),
+        OwnerStatus::Alive
+    );
+
+    // Partial `/proc` or `ps` read with empty entries must NEVER prove the group dead.
+    let partial_snapshot = ProcTableSnapshot {
+        entries: Vec::new(),
+        complete: false,
+    };
+    assert_eq!(
+        evaluate_unix_tree_snapshot(
+            identity,
+            OwnerStatus::Dead,
+            OwnerStatus::Dead,
+            &partial_snapshot,
+        ),
+        OwnerStatus::Uncertain
+    );
+
+    // `kill(-child_pgid, 0)` reporting Alive without any zombie accounted for fails closed.
+    let empty_complete = ProcTableSnapshot {
+        entries: Vec::new(),
+        complete: true,
+    };
+    assert_eq!(
+        evaluate_unix_tree_snapshot(
+            identity,
+            OwnerStatus::Dead,
+            OwnerStatus::Alive,
+            &empty_complete,
+        ),
+        OwnerStatus::Alive
+    );
+
+    // Complete table with Dead probes and no matching entries proves the tree dead.
+    assert_eq!(
+        evaluate_unix_tree_snapshot(
+            identity,
+            OwnerStatus::Dead,
+            OwnerStatus::Dead,
+            &empty_complete,
+        ),
+        OwnerStatus::Dead
+    );
+}
+
+#[test]
+fn foreign_and_live_next_id_temp_files_are_preserved() {
+    let tmp = TempState::new("foreign-temps");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(2, 64 * MIB, 1).unwrap();
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    let foreign_name = gate.store.root().join(".next_id.foreign.tmp");
+    let live_pid_tmp = gate
+        .store
+        .root()
+        .join(format!(".next_id.{}.99.tmp", process::id()));
+    let foreign_content = gate.store.root().join(".next_id.999999.7.tmp");
+    let proven_stale = gate.store.root().join(".next_id.999999.1.tmp");
+
+    fs::write(&foreign_name, b"keep-me\n").unwrap();
+    fs::write(&live_pid_tmp, b"5\n").unwrap();
+    fs::write(&foreign_content, b"not-a-sequence\n").unwrap();
+    fs::write(&proven_stale, b"12\n").unwrap();
+
+    let req = AdmissionRequest::new(1, 16 * MIB).unwrap();
+    let res = gate.try_acquire(req).unwrap().expect("admit");
+    res.release().unwrap();
+
+    assert!(
+        foreign_name.exists(),
+        "foreign temp name must not be removed"
+    );
+    assert!(
+        live_pid_tmp.exists(),
+        "live-PID temp file must not be removed"
+    );
+    assert!(
+        foreign_content.exists(),
+        "non-sequence foreign temp file must not be removed"
+    );
+    assert!(
+        !proven_stale.exists(),
+        "proven dead-PID sequence temp file should be cleaned"
+    );
+}
+
+#[test]
+fn failed_spawning_write_before_spawn_releases_idle_reservation() {
+    let tmp = TempState::new("spawning-write-fail");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(2, 64 * MIB, 0).unwrap();
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    let req = AdmissionRequest::new(2, 64 * MIB).unwrap();
+    let mut res = gate.try_acquire(req).unwrap().expect("acquire idle");
+    let meta_path = gate
+        .store
+        .root()
+        .join(format!("holders/{:020}.meta", res.id()));
+
+    // Corrupt the meta file before `begin_supervised_launch` so persisting `Spawning` fails
+    // before any child process is spawned.
+    fs::write(&meta_path, "corrupt\n").unwrap();
+    assert!(res.begin_supervised_launch().is_err());
+
+    // Dropping the reservation must still release the Idle entry (no child was ever spawned).
+    drop(res);
+    let snap = gate.snapshot().unwrap();
+    assert_eq!(snap.active_holders(), 0);
+    assert_eq!(snap.unresolved_holders(), 0);
+}
+
+#[test]
 fn pre_cancelled_token_returns_cancelled_without_reserving() {
     let tmp = TempState::new("pre-cancel");
     let budget = Budget::new(2, 64 * MIB, 1)

@@ -579,6 +579,12 @@ pub(super) struct CleanupReport {
 }
 
 #[derive(Debug)]
+pub(super) enum SpawnError {
+    NotSpawned(io::Error),
+    AfterSpawn(io::Error),
+}
+
+#[derive(Debug)]
 pub(crate) enum SupervisedRunError {
     /// Process spawn itself failed; no child process was created.
     SpawnFailed(io::Error),
@@ -620,7 +626,7 @@ pub(crate) fn run_supervised_with_on_spawn<OnSpawn>(
     on_spawn: OnSpawn,
 ) -> Result<ProcessOutcome, SupervisedRunError>
 where
-    OnSpawn: FnOnce(u32) -> io::Result<()>,
+    OnSpawn: FnOnce(u32, bool) -> io::Result<()>,
 {
     run_supervised_core(
         command,
@@ -699,7 +705,7 @@ where
         spawn_stdout,
         spawn_stderr,
         try_wait,
-        |_| Ok(()),
+        |_, _| Ok(()),
     )
     .map_err(SupervisedRunError::into_io)
 }
@@ -719,7 +725,7 @@ where
     ErrSpawn:
         FnMut(std::process::ChildStderr, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
     WaitFn: FnMut(&mut PlatformSupervisor) -> io::Result<Option<ExitStatus>>,
-    OnSpawn: FnOnce(u32) -> io::Result<()>,
+    OnSpawn: FnOnce(u32, bool) -> io::Result<()>,
 {
     let mut state = ProcessStateMachine::new();
     let started_at = SystemTime::now();
@@ -746,14 +752,20 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let supervisor =
-        PlatformSupervisor::spawn(command, *policy).map_err(SupervisedRunError::SpawnFailed)?;
+    let supervisor = match PlatformSupervisor::spawn(command, *policy) {
+        Ok(supervisor) => supervisor,
+        Err(SpawnError::NotSpawned(error)) => return Err(SupervisedRunError::SpawnFailed(error)),
+        Err(SpawnError::AfterSpawn(error)) => {
+            return Err(SupervisedRunError::PostSpawnFailed(error));
+        }
+    };
+    let actually_contained = supervisor.is_contained();
     let mut guard = ArmedSupervisor::new(supervisor, policy.reap_grace());
     let child_pid = guard.supervisor_mut().child_mut().id();
     let pid = Some(child_pid);
     let _ = state.apply(ProcessEvent::Start);
 
-    if let Err(error) = on_spawn(child_pid) {
+    if let Err(error) = on_spawn(child_pid, actually_contained) {
         guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
         return Err(SupervisedRunError::PostSpawnFailed(error));
     }
@@ -1006,9 +1018,13 @@ struct PlatformSupervisor {
 
 #[cfg(not(any(unix, windows)))]
 impl PlatformSupervisor {
-    fn spawn(mut command: Command, _policy: ProcessPolicy) -> io::Result<Self> {
-        let child = command.spawn()?;
+    fn spawn(mut command: Command, _policy: ProcessPolicy) -> Result<Self, SpawnError> {
+        let child = command.spawn().map_err(SpawnError::NotSpawned)?;
         Ok(Self { child })
+    }
+
+    fn is_contained(&self) -> bool {
+        false
     }
 
     fn child_mut(&mut self) -> &mut Child {

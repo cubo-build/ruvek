@@ -40,7 +40,7 @@ pub(crate) fn current_pgid() -> u32 {
     }
 }
 
-/// Verify whether `pid` alone is still alive (used for waiters).
+/// Verify whether `pid` alone is still alive (used for waiters and temp-file ownership).
 pub(crate) fn check_owner(pid: u32) -> OwnerStatus {
     if pid == 0 {
         return OwnerStatus::Uncertain;
@@ -49,8 +49,8 @@ pub(crate) fn check_owner(pid: u32) -> OwnerStatus {
 }
 
 /// Verify that the holder `pid`, any tracked holder process group, and any
-/// linked supervised child (`child_pid` / `child_pgid` in its own separate
-/// process group, even if reparented to PID 1 on Unix) are all dead.
+/// linked supervised child tree (`child_pid` / `child_pgid`, including surviving
+/// grandchildren even when both `pid` and `child_pid` have exited) are all dead.
 pub(crate) fn check_owner_and_tree(
     pid: u32,
     pgid: u32,
@@ -76,10 +76,23 @@ pub(crate) fn check_owner_and_tree(
     {
         check_unix_tree(pid, pgid, tree_isolated, child_pid, child_pgid)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        // On Windows, `LaunchState::Running` is persisted only when a non-breakaway
+        // Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` was actually assigned,
+        // so OS termination of the supervisor closes the job handle and terminates
+        // the entire tree; any uncontained or breakaway run is persisted as `Incomplete`.
         let _ = (pgid, tree_isolated, child_pgid);
         OwnerStatus::Dead
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pgid, tree_isolated, child_pgid);
+        if child_pid != 0 {
+            OwnerStatus::Uncertain
+        } else {
+            OwnerStatus::Dead
+        }
     }
 }
 
@@ -115,13 +128,20 @@ fn check_owner_platform(pid: u32) -> OwnerStatus {
     check_unix_run_state(raw_pid)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug)]
-struct UnixProcEntry {
-    pid: u32,
-    ppid: u32,
-    pgid: u32,
-    is_zombie: bool,
+pub(crate) struct UnixProcEntry {
+    pub(crate) pid: u32,
+    pub(crate) ppid: u32,
+    pub(crate) pgid: u32,
+    pub(crate) is_zombie: bool,
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug)]
+pub(crate) struct ProcTableSnapshot {
+    pub(crate) entries: Vec<UnixProcEntry>,
+    pub(crate) complete: bool,
 }
 
 #[cfg(unix)]
@@ -145,6 +165,87 @@ fn probe_pgid_exists(pgid: u32) -> OwnerStatus {
     }
 }
 
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TreeIdentity {
+    pub(crate) pid: u32,
+    pub(crate) pgid: u32,
+    pub(crate) tree_isolated: bool,
+    pub(crate) child_pid: u32,
+    pub(crate) child_pgid: u32,
+}
+
+/// Evaluate whether a Unix holder tree (including grandchildren in a separate
+/// `child_pgid` when both `pid` and `child_pid` have already exited) is dead.
+///
+/// Fails closed (`Uncertain` or `Alive`) on any partial process-table read or
+/// any unexplained live PGID signal.
+#[cfg(any(unix, test))]
+pub(crate) fn evaluate_unix_tree_snapshot(
+    identity: TreeIdentity,
+    holder_pgid_probe: OwnerStatus,
+    child_pgid_probe: OwnerStatus,
+    snapshot: &ProcTableSnapshot,
+) -> OwnerStatus {
+    let TreeIdentity {
+        pid,
+        pgid,
+        tree_isolated,
+        child_pid,
+        child_pgid,
+    } = identity;
+    if holder_pgid_probe == OwnerStatus::Uncertain || child_pgid_probe == OwnerStatus::Uncertain {
+        return OwnerStatus::Uncertain;
+    }
+
+    let mut saw_holder_pgid_zombie = false;
+    let mut saw_child_pgid_zombie = false;
+
+    for entry in &snapshot.entries {
+        if entry.is_zombie {
+            if tree_isolated && pgid > 1 && entry.pgid == pgid {
+                saw_holder_pgid_zombie = true;
+            }
+            if child_pgid > 1 && entry.pgid == child_pgid {
+                saw_child_pgid_zombie = true;
+            }
+            continue;
+        }
+        if entry.ppid == pid {
+            return OwnerStatus::Alive;
+        }
+        if tree_isolated && pgid > 1 && entry.pgid == pgid {
+            return OwnerStatus::Alive;
+        }
+        if child_pid != 0 && (entry.pid == child_pid || entry.ppid == child_pid) {
+            return OwnerStatus::Alive;
+        }
+        if child_pgid > 1 && entry.pgid == child_pgid {
+            return OwnerStatus::Alive;
+        }
+    }
+
+    // A partial `/proc` or `ps` read can never prove a group or tree is dead.
+    if !snapshot.complete {
+        return OwnerStatus::Uncertain;
+    }
+
+    // If `kill(-pgid, 0)` reported a process in the group, we only accept it as
+    // dead when the complete table explicitly accounts for it as zombie-only.
+    if tree_isolated
+        && pgid > 1
+        && holder_pgid_probe == OwnerStatus::Alive
+        && !saw_holder_pgid_zombie
+    {
+        return OwnerStatus::Alive;
+    }
+    if child_pgid > 1 && child_pgid_probe == OwnerStatus::Alive && !saw_child_pgid_zombie {
+        return OwnerStatus::Alive;
+    }
+
+    OwnerStatus::Dead
+}
+
 #[cfg(unix)]
 fn check_unix_tree(
     pid: u32,
@@ -153,52 +254,40 @@ fn check_unix_tree(
     child_pid: u32,
     child_pgid: u32,
 ) -> OwnerStatus {
-    // Probe both the isolated holder PGID (if any) and the supervised child's
-    // distinct PGID (which survives even after the supervisor crashes and the
-    // child is reparented to PID 1).
-    let holder_pgid_active = if tree_isolated && pgid > 1 {
-        match probe_pgid_exists(pgid) {
-            OwnerStatus::Uncertain => return OwnerStatus::Uncertain,
-            OwnerStatus::Alive => true,
-            OwnerStatus::Dead => false,
-        }
+    // If a child was linked without an isolated child PGID, we cannot prove
+    // no grandchild survived after `child_pid` exited.
+    if child_pid != 0 && child_pgid <= 1 {
+        return OwnerStatus::Uncertain;
+    }
+
+    let holder_pgid_probe = if tree_isolated && pgid > 1 {
+        probe_pgid_exists(pgid)
     } else {
-        false
+        OwnerStatus::Dead
     };
 
-    let child_pgid_active = if child_pgid > 1 {
-        match probe_pgid_exists(child_pgid) {
-            OwnerStatus::Uncertain => return OwnerStatus::Uncertain,
-            OwnerStatus::Alive => true,
-            OwnerStatus::Dead => false,
-        }
+    let child_pgid_probe = if child_pgid > 1 {
+        probe_pgid_exists(child_pgid)
     } else {
-        false
+        OwnerStatus::Dead
     };
 
-    let Some(entries) = list_unix_processes() else {
+    let Some(snapshot) = list_unix_processes() else {
         return OwnerStatus::Uncertain;
     };
 
-    for entry in &entries {
-        if entry.is_zombie {
-            continue;
-        }
-        if entry.ppid == pid {
-            return OwnerStatus::Alive;
-        }
-        if holder_pgid_active && entry.pgid == pgid {
-            return OwnerStatus::Alive;
-        }
-        if child_pid != 0 && (entry.pid == child_pid || entry.ppid == child_pid) {
-            return OwnerStatus::Alive;
-        }
-        if child_pgid_active && entry.pgid == child_pgid {
-            return OwnerStatus::Alive;
-        }
-    }
-
-    OwnerStatus::Dead
+    evaluate_unix_tree_snapshot(
+        TreeIdentity {
+            pid,
+            pgid,
+            tree_isolated,
+            child_pid,
+            child_pgid,
+        },
+        holder_pgid_probe,
+        child_pgid_probe,
+        &snapshot,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -216,10 +305,15 @@ fn check_unix_run_state(pid: c_int) -> OwnerStatus {
 }
 
 #[cfg(target_os = "linux")]
-fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
+fn list_unix_processes() -> Option<ProcTableSnapshot> {
     let entries = fs::read_dir("/proc").ok()?;
     let mut result = Vec::new();
-    for entry in entries.flatten() {
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -227,19 +321,34 @@ fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
         let Ok(pid) = name_str.parse::<u32>() else {
             continue;
         };
-        let Ok(stat) = fs::read(entry.path().join("stat")) else {
-            continue;
+        let stat = match fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(ESRCH) =>
+            {
+                // Process exited concurrently while scanning `/proc`.
+                continue;
+            }
+            Err(_) => {
+                // Permission error or unreadable `/proc/<pid>/stat` makes the scan partial.
+                complete = false;
+                continue;
+            }
         };
         let text = String::from_utf8_lossy(&stat);
         let Some((_, rest)) = text.rsplit_once(") ") else {
+            complete = false;
             continue;
         };
         let mut parts = rest.split_whitespace();
         let (Some(state), Some(ppid_s), Some(pgid_s)) = (parts.next(), parts.next(), parts.next())
         else {
+            complete = false;
             continue;
         };
         let (Ok(ppid), Ok(pgid)) = (ppid_s.parse::<u32>(), pgid_s.parse::<u32>()) else {
+            complete = false;
             continue;
         };
         result.push(UnixProcEntry {
@@ -249,7 +358,10 @@ fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
             is_zombie: state == "Z",
         });
     }
-    Some(result)
+    Some(ProcTableSnapshot {
+        entries: result,
+        complete,
+    })
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -282,7 +394,7 @@ fn check_unix_run_state(pid: c_int) -> OwnerStatus {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
+fn list_unix_processes() -> Option<ProcTableSnapshot> {
     let output = Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid=,pgid=,stat="])
         .stdin(Stdio::null())
@@ -294,11 +406,16 @@ fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut result = Vec::new();
+    let mut complete = true;
     for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let mut parts = line.split_whitespace();
         let (Some(pid_s), Some(ppid_s), Some(pgid_s), Some(stat)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
+            complete = false;
             continue;
         };
         let (Ok(pid), Ok(ppid), Ok(pgid)) = (
@@ -306,6 +423,7 @@ fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
             ppid_s.parse::<u32>(),
             pgid_s.parse::<u32>(),
         ) else {
+            complete = false;
             continue;
         };
         result.push(UnixProcEntry {
@@ -315,7 +433,10 @@ fn list_unix_processes() -> Option<Vec<UnixProcEntry>> {
             is_zombie: stat.starts_with('Z'),
         });
     }
-    Some(result)
+    Some(ProcTableSnapshot {
+        entries: result,
+        complete,
+    })
 }
 
 #[cfg(windows)]

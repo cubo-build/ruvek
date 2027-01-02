@@ -162,11 +162,39 @@ fn run_fixture(mode: &str) -> i32 {
             let _ = stream.read(&mut buf);
             0
         }
+        "spawn-grandchild-and-exit" => {
+            let Ok(grandchild_addr) = env::var(FIXTURE_CHILD_ADDR_ENV) else {
+                return 2;
+            };
+            let mut grandchild = fixture_command("rendezvous");
+            grandchild
+                .env(FIXTURE_ADDR_ENV, grandchild_addr)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if grandchild.spawn().is_err() {
+                return 3;
+            }
+            // Wait until the parent signals us to exit while the grandchild stays alive.
+            if let Ok(child_addr) = env::var(FIXTURE_ADDR_ENV)
+                && let Ok(mut stream) = TcpStream::connect(&child_addr)
+            {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.write_all(b"C");
+                let mut go = [0_u8; 1];
+                let _ = stream.read_exact(&mut go);
+            }
+            0
+        }
         "supervise-child-until-killed" => {
             let Ok(state_dir) = env::var(FIXTURE_STATE_ENV) else {
                 return 2;
             };
-            let Ok(child_addr) = env::var(FIXTURE_CHILD_ADDR_ENV) else {
+            let Ok(child_addr) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let Ok(grandchild_addr) = env::var(FIXTURE_CHILD_ADDR_ENV) else {
                 return 2;
             };
             let cpu: u32 = env::var(FIXTURE_CPU_ENV)
@@ -189,9 +217,12 @@ fn run_fixture(mode: &str) -> i32 {
             };
 
             // Exercise the real supervisor path: `build::process::run_supervised`
-            // spawns the child in its own distinct process group (`process_group(0)`).
-            let mut child_cmd = fixture_command("rendezvous");
-            child_cmd.env(FIXTURE_ADDR_ENV, child_addr);
+            // spawns the child in its own distinct process group (`process_group(0)`),
+            // and the child spawns a grandchild in that same separate PGID.
+            let mut child_cmd = fixture_command("spawn-grandchild-and-exit");
+            child_cmd
+                .env(FIXTURE_ADDR_ENV, child_addr)
+                .env(FIXTURE_CHILD_ADDR_ENV, grandchild_addr);
             let policy = ProcessPolicy::new().with_total_deadline(Duration::from_secs(30));
             let cancel = CancellationToken::new();
             match gate.run_supervised(req, child_cmd, &policy, &cancel) {
@@ -566,12 +597,19 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
 
     let child_listener = TcpListener::bind("127.0.0.1:0").expect("bind child listener");
     let child_addr = child_listener.local_addr().expect("child addr").to_string();
+    let grandchild_listener = TcpListener::bind("127.0.0.1:0").expect("bind grandchild listener");
+    let grandchild_addr = grandchild_listener
+        .local_addr()
+        .expect("grandchild addr")
+        .to_string();
 
     // Spawn the real supervisor fixture WITHOUT forcing a shared process group:
-    // `gate.run_supervised` spawns the child in its own separate process group (`process_group(0)`).
+    // `gate.run_supervised` spawns the child in its own separate process group (`process_group(0)`),
+    // and the child spawns a grandchild in that same separate process group.
     let mut supervisor_child = fixture_command("supervise-child-until-killed")
         .env(FIXTURE_STATE_ENV, &state_dir)
-        .env(FIXTURE_CHILD_ADDR_ENV, &child_addr)
+        .env(FIXTURE_ADDR_ENV, &child_addr)
+        .env(FIXTURE_CHILD_ADDR_ENV, &grandchild_addr)
         .env(FIXTURE_CPU_ENV, "2")
         .env(FIXTURE_MEM_ENV, (64 * MIB).to_string())
         .stdin(Stdio::null())
@@ -580,20 +618,55 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
         .spawn()
         .expect("spawn external supervisor");
 
-    // Wait until the supervised child (in its separate PGID) is live and connected.
+    // Wait until both the supervised child and its grandchild are live and connected.
     let mut child_stream = accept_with_timeout(&child_listener, Duration::from_secs(10));
     let mut child_sig = [0_u8; 1];
     child_stream
         .read_exact(&mut child_sig)
         .expect("supervised child ready signal");
-    assert_eq!(child_sig, *b"R");
+    assert_eq!(child_sig, *b"C");
 
-    // Crash the supervisor abruptly and reap it: the supervised child survives in its
-    // separate process group and is reparented to PID 1.
+    let mut grandchild_stream = accept_with_timeout(&grandchild_listener, Duration::from_secs(10));
+    let mut grandchild_sig = [0_u8; 1];
+    grandchild_stream
+        .read_exact(&mut grandchild_sig)
+        .expect("grandchild ready signal");
+    assert_eq!(grandchild_sig, *b"R");
+
+    // Synchronize the crash with `launch_state=running` and linked `child_pgid` persisted on disk.
+    let holders_dir = state_dir.join("holders");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            fs::read_dir(&holders_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".meta"))
+                .any(|e| {
+                    fs::read_to_string(e.path())
+                        .map(|text| {
+                            text.contains("launch_state=running\n")
+                                && !text.contains("child_pgid=0\n")
+                        })
+                        .unwrap_or(false)
+                })
+        }),
+        "holder metadata must persist launch_state=running with non-zero child_pgid before crash"
+    );
+
+    // Crash the supervisor abruptly and reap it, then let the direct child exit so BOTH
+    // supervisor PID and direct child PID are dead while the grandchild survives in child_pgid.
     supervisor_child.kill().expect("crash supervisor");
     let _ = supervisor_child.wait().expect("reap supervisor");
 
-    // Reclamation MUST NOT succeed while the reparented child in its separate PGID is alive.
+    child_stream.write_all(b"G").expect("release direct child");
+    drop(child_stream);
+
+    // Wait briefly for the direct child to exit while the grandchild remains alive.
+    thread::sleep(Duration::from_millis(150));
+
+    // Reclamation MUST NOT succeed while the surviving grandchild in child_pgid is alive.
     let blocked_reclaim = gate.reclaim_stale().unwrap();
     assert_eq!(blocked_reclaim.reclaimed_holders(), 0);
     assert_eq!(blocked_reclaim.unresolved_holders(), 1);
@@ -601,12 +674,14 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
         gate.try_acquire(AdmissionRequest::new(1, 32 * MIB).unwrap())
             .unwrap()
             .is_none(),
-        "capacity must remain reserved while reparented supervised child is still alive"
+        "capacity must remain reserved while surviving grandchild in separate PGID is alive"
     );
 
-    // Release the surviving child so it exits cleanly and the linked PGID clears.
-    child_stream.write_all(b"G").expect("release Unix child");
-    drop(child_stream);
+    // Release the surviving grandchild so it exits cleanly and the linked PGID clears.
+    grandchild_stream
+        .write_all(b"G")
+        .expect("release surviving grandchild");
+    drop(grandchild_stream);
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -614,7 +689,7 @@ fn regression_unix_supervisor_crash_preserves_reservation_for_reparented_separat
                 .map(|r| r.reclaimed_holders() == 1 || r.unresolved_holders() == 0)
                 .unwrap_or(false)
         }),
-        "reservation should reclaim once the reparented child exits"
+        "reservation should reclaim once the surviving grandchild exits"
     );
 
     // Repeat the two-fitting-requests control on the same gate to prove clean recovery.

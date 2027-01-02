@@ -604,10 +604,17 @@ impl EntryStamp {
         self.has_identity && self.volume_or_dev != 0 && self.ctime != Timestamp::default()
     }
 
-    fn same_identity(&self, other: &Self) -> bool {
+    /// Physical directory identity plus status-change time for a traversed
+    /// ancestor. A transient parent-directory swap (rename the ancestor away,
+    /// read the replacement through the original path, then rename the original
+    /// back) restores the inode while leaving a later `ctime`; comparing `ctime`
+    /// as well as identity makes that swap fail the pre/post stability check
+    /// instead of silently matching on a restored inode.
+    fn same_dir_identity_and_ctime(&self, other: &Self) -> bool {
         self.volume_or_dev == other.volume_or_dev
             && self.inode_or_id == other.inode_or_id
             && self.creation_time == other.creation_time
+            && self.ctime == other.ctime
             && self.has_identity == other.has_identity
     }
 }
@@ -656,7 +663,7 @@ impl PartialEq for ChainStep {
     fn eq(&self, other: &Self) -> bool {
         match (&self.kind, &other.kind) {
             (ChainStepKind::TraversedDir, ChainStepKind::TraversedDir) => {
-                self.stamp.same_identity(&other.stamp)
+                self.stamp.same_dir_identity_and_ctime(&other.stamp)
             }
             (ChainStepKind::Symlink { target: ta }, ChainStepKind::Symlink { target: tb }) => {
                 self.stamp == other.stamp && ta == tb

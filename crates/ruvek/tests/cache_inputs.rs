@@ -253,6 +253,21 @@ fn perform_transient_aba_mutation(ws: &Path, aba_mode: &str) {
             }
             fs::remove_file(&ephemeral).expect("remove transient tree leaf before exit");
         }
+        "parent_dir_swap_restore" => {
+            let fixtures = ws.join("fixtures");
+            let staging = ws.join("fixtures.staging");
+            fs::rename(&fixtures, &staging).expect("rename fixtures directory out");
+            fs::create_dir_all(&fixtures).expect("create replacement fixtures directory");
+            fs::write(fixtures.join("payload.bin"), b"TARGET-B")
+                .expect("write replacement payload B");
+            let read_b =
+                fs::read(fixtures.join("payload.bin")).expect("read replacement payload B");
+            if read_b != b"TARGET-B" {
+                panic!("parent directory swap did not observe TARGET-B");
+            }
+            fs::remove_dir_all(&fixtures).expect("remove replacement fixtures directory");
+            fs::rename(&staging, &fixtures).expect("restore original fixtures directory");
+        }
         #[cfg(unix)]
         "symlink_swap_restore" => {
             use std::os::unix::fs::symlink;
@@ -2139,6 +2154,52 @@ fn refuses_transient_a_to_b_to_a_reads_across_files_absent_paths_and_trees() {
         err_tree,
         InputError::InputMutatedDuringRun { ref path } if path.as_str() == "tree_root"
     ));
+}
+
+#[test]
+fn refuses_transient_parent_directory_swap_during_run() {
+    let ws = TempDir::new("parent-dir-swap-ws");
+    let payload_path = ws.write("fixtures/payload.bin", b"PARENT-A");
+    let orig_mtime = fs::metadata(&payload_path)
+        .expect("payload metadata")
+        .modified()
+        .expect("payload mtime");
+
+    let sentinel_dir = TempDir::new("parent-dir-swap-sentinel");
+    let sentinel = sentinel_dir.path().join("done.sentinel");
+    let spec = build_run_spec(Some("a"), None, ColorMode::Conditional, Vec::new());
+
+    let (_exe, mut cmd) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd.env(TRANSIENT_ABA_ENV, "parent_dir_swap_restore");
+    let err = run_tracked_target(
+        next_invocation("parent-dir-swap"),
+        fixture_target(),
+        ws.path(),
+        &spec,
+        cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect_err("transient parent-directory rename swap must fail closed");
+
+    assert_eq!(
+        fs::read(&payload_path).unwrap(),
+        b"PARENT-A",
+        "original fixtures directory must be restored intact"
+    );
+    assert_eq!(
+        fs::metadata(&payload_path).unwrap().modified().unwrap(),
+        orig_mtime,
+        "original payload mtime must be preserved by the restore"
+    );
+    assert!(
+        matches!(
+            err,
+            InputError::InputMutatedDuringRun { ref path }
+                if path.as_str() == "fixtures/payload.bin"
+        ),
+        "expected InputMutatedDuringRun on fixtures/payload.bin, got {err:?}"
+    );
 }
 
 #[cfg(unix)]

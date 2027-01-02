@@ -3,6 +3,7 @@
 
 //! Supervised execution inside an allocated resource lease and deterministic JSON reporting.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -10,17 +11,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::build::process::{
     CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, TerminationReason,
     run_supervised,
 };
 
-use super::pool::{LeaseSnapshot, ResourcePool};
+use super::pool::{LeaseSnapshot, ResourcePool, SuperviseError};
 use super::types::{
-    AllocationRequest, ErrorKind, ExecutionProof, Generation, IsolationNotice, LeaseId,
-    LeaseRecovery, OwnerId, ResourceError,
+    AllocationRequest, ErrorKind, ExecutionId, ExecutionProof, Generation, IsolationNotice,
+    LeaseId, LeaseRecovery, LeaseToken, OwnerId, PoolId, ResourceError,
 };
 
 /// Environment variable set to the lease's private disposable scratch directory.
@@ -44,6 +45,82 @@ pub const ENV_ISOLATION: &str = "RUVEK_SANDBOX_ISOLATION";
 /// Current JSON report schema version for `ruvek sandbox run --json`.
 pub const SANDBOX_REPORT_SCHEMA_VERSION: u32 = 1;
 
+struct RetainedRunEntry {
+    pool: Arc<ResourcePool>,
+    token: LeaseToken,
+    execution_id: Option<ExecutionId>,
+    observed_pid: Option<u32>,
+    run_dir: PathBuf,
+    complete_proof: Option<ExecutionProof>,
+}
+
+static RETAINED_RUNS: Mutex<BTreeMap<(PoolId, LeaseId), RetainedRunEntry>> =
+    Mutex::new(BTreeMap::new());
+
+pub(crate) fn register_retained_run(pool: Arc<ResourcePool>, recovery: &LeaseRecovery) {
+    let key = (recovery.pool_id(), recovery.lease_id());
+    let entry = RetainedRunEntry {
+        pool,
+        token: recovery.token().clone(),
+        execution_id: recovery.execution_id(),
+        observed_pid: recovery.observed_pid(),
+        run_dir: recovery.run_dir().to_path_buf(),
+        complete_proof: recovery.complete_proof().cloned(),
+    };
+    let mut guard = RETAINED_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(key, entry);
+}
+
+pub(crate) fn remove_retained_run(pool_id: PoolId, lease_id: LeaseId) {
+    let mut guard = RETAINED_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(&(pool_id, lease_id));
+}
+
+pub(crate) fn has_retained_pool(pool_id: PoolId, lease_id: LeaseId) -> bool {
+    let guard = RETAINED_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.contains_key(&(pool_id, lease_id))
+}
+
+pub(crate) fn get_retained_pool(pool_id: PoolId, lease_id: LeaseId) -> Option<Arc<ResourcePool>> {
+    let guard = RETAINED_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .get(&(pool_id, lease_id))
+        .map(|entry| Arc::clone(&entry.pool))
+}
+
+/// Returns active [`LeaseRecovery`] handles pinned in the process-wide retained registry
+/// from [`execute_run`] outcomes that ended in [`RunStatus::CleanupIncomplete`].
+///
+/// Allows callers to inspect and recover retained resources even after the originating
+/// [`RunReport`] value has been dropped.
+#[must_use]
+pub fn retained_recoveries() -> Vec<LeaseRecovery> {
+    let guard = RETAINED_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .values()
+        .map(|entry| {
+            LeaseRecovery::new(
+                entry.token.clone(),
+                entry.execution_id,
+                entry.observed_pid,
+                entry.run_dir.clone(),
+                entry.complete_proof.clone(),
+                Some(Arc::clone(&entry.pool)),
+            )
+        })
+        .collect()
+}
+
 /// High-level outcome of a sandboxed resource run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -54,9 +131,9 @@ pub enum RunStatus {
     CommandFailed,
     /// Run was cancelled or stopped by a supervision limit, descendants accounted for, resources released.
     Interrupted,
-    /// Resource allocation, validation, or pre-spawn executable check failed before any child started.
+    /// Resource allocation, validation, or real spawn check failed before any child ran.
     AllocationFailed,
-    /// Command ended or failed after spawn without complete descendant cleanup proof.
+    /// Command ended or failed after spawn without complete descendant cleanup proof or directory removal.
     CleanupIncomplete,
 }
 
@@ -302,8 +379,9 @@ impl RunReport {
 
     /// Recovery handle when a lease was retained due to incomplete cleanup or post-spawn error.
     ///
-    /// For [`execute_run`], this handle keeps the owning [`ResourcePool`] alive so bound
-    /// loopback sockets and `lease.lock` remain held until proven collection.
+    /// For [`execute_run`], the owning [`ResourcePool`] is also pinned in the process-wide
+    /// retained registry so bound loopback sockets and `lease.lock` remain held even after
+    /// this [`RunReport`] is dropped, until explicit recovery completes.
     #[must_use]
     pub fn recovery(&self) -> Option<&LeaseRecovery> {
         self.recovery.as_ref()
@@ -446,9 +524,9 @@ pub fn apply_lease_env(command: &mut Command, lease: &LeaseSnapshot) {
 }
 
 /// Executes a command inside an existing pool under an active lease, restricting
-/// listener FD inheritance strictly to this child via `pre_exec` on Unix, separating
-/// proven pre-spawn executable errors from post-spawn failures, and releasing the lease
-/// only after supervised descendants stop cleanly.
+/// listener FD inheritance strictly to this child via `pre_exec` on Unix, classifying
+/// real spawn failures (respecting `env`, `PATH`, and `current_dir`) separately from
+/// post-spawn failures, and releasing the lease only after supervised descendants stop cleanly.
 pub fn run_in_pool(
     pool: &ResourcePool,
     request: AllocationRequest,
@@ -473,9 +551,8 @@ where
 {
     let owner_str = request.owner().as_str().to_owned();
 
-    // Pre-spawn check: verify the program exists (explicit path or PATH lookup) and has
-    // execute permission before allocating resources or spawning any child.
-    if let Err(error) = verify_program_pre_spawn(command.get_program()) {
+    // Pre-spawn check respecting `command`'s `env`, `PATH`/`PATHEXT`, and `current_dir`.
+    if let Err(error) = verify_command_pre_spawn(&command) {
         return RunReport::from_resource_error(owner_str, error);
     }
 
@@ -485,11 +562,31 @@ where
     };
 
     let (outcome, proof) =
-        match pool.supervise_lease_with(lease.token(), command, policy, cancel, runner) {
+        match pool.supervise_lease_internal(lease.token(), command, policy, cancel, runner) {
             Ok(pair) => pair,
-            Err(error) => {
+            Err(SuperviseError::PreSpawn(error)) => {
+                // Proven pre-spawn failure (no child process ever ran; lease stayed `Idle`):
+                // release the unused lease immediately and classify as `AllocationFailed`.
+                let _ = pool.release(lease.token());
+                return RunReport::from_resource_error(owner_str, error);
+            }
+            Err(SuperviseError::PostSpawn {
+                error,
+                execution_id,
+            }) => {
                 // Post-spawn or unproved failure: retain the lease, bound sockets, and
-                // `lease.lock` in `pool` (and keep `retained_pool` alive in `LeaseRecovery`).
+                // `lease.lock` in `pool`, and pin `retained_pool` beyond the report lifetime.
+                let recovery = LeaseRecovery::new(
+                    lease.token().clone(),
+                    Some(execution_id),
+                    None,
+                    lease.run_dir().to_path_buf(),
+                    None,
+                    retained_pool.clone(),
+                );
+                if let Some(pool_arc) = retained_pool {
+                    register_retained_run(pool_arc, &recovery);
+                }
                 return RunReport {
                     status: RunStatus::CleanupIncomplete,
                     owner: owner_str,
@@ -503,11 +600,7 @@ where
                     descendant_state: Some(DescendantState::Unknown),
                     termination_reason: None,
                     released: false,
-                    recovery: Some(LeaseRecovery::new(
-                        lease.token().clone(),
-                        lease.run_dir().to_path_buf(),
-                        retained_pool,
-                    )),
+                    recovery: Some(recovery),
                     error_kind: Some(error.kind()),
                     error_message: Some(error.to_string()),
                     stdout: Vec::new(),
@@ -520,21 +613,19 @@ where
 }
 
 #[cfg(unix)]
-pub(crate) fn configure_child_only_port_inheritance(
-    pool: &ResourcePool,
-    lease: &LeaseSnapshot,
+pub(crate) fn configure_child_only_port_inheritance_from_fds(
+    fds: &[(usize, i32)],
     command: &mut Command,
-) -> Result<(), ResourceError> {
+) {
     use std::os::unix::process::CommandExt as _;
 
-    let fds = pool.held_port_fds(lease.token())?;
     if fds.is_empty() {
-        return Ok(());
+        return;
     }
-    for &(idx, fd) in &fds {
+    for &(idx, fd) in fds {
         command.env(format!("{ENV_PORT_FD_PREFIX}{idx}"), fd.to_string());
     }
-    let raw_fds: Vec<i32> = fds.into_iter().map(|(_, fd)| fd).collect();
+    let raw_fds: Vec<i32> = fds.iter().map(|&(_, fd)| fd).collect();
     // SAFETY: `pre_exec` runs strictly in the forked child before `exec`.
     // In the parent process, all listener descriptors remain `FD_CLOEXEC`, so
     // concurrent child spawns on other threads never inherit this lease's sockets.
@@ -553,14 +644,15 @@ pub(crate) fn configure_child_only_port_inheritance(
             Ok(())
         });
     }
-    Ok(())
 }
 
 /// Opens a [`ResourcePool`] at `config.root()`, allocates a private lease, runs the
 /// configured command under process supervision, and releases resources after descendants stop.
 ///
-/// If the run ends in [`RunStatus::CleanupIncomplete`], the returned [`RunReport::recovery`]
-/// retains the owning [`ResourcePool`] so bound loopback sockets and `lease.lock` remain held.
+/// If the run ends in [`RunStatus::CleanupIncomplete`], the owning [`ResourcePool`] is
+/// pinned in a process-wide retained registry (in addition to [`RunReport::recovery`]) so
+/// bound loopback sockets and `lease.lock` remain held beyond the lifetime of the report
+/// until explicit recovery succeeds.
 #[must_use]
 pub fn execute_run(config: &RunConfig, cancel: &CancellationToken) -> RunReport {
     let owner_str = config.owner().to_owned();
@@ -613,13 +705,23 @@ fn finalize_run(
         Some(err) => (Some(err.kind()), Some(err.to_string())),
         None => (None, None),
     };
-    let recovery = (!released).then(|| {
-        LeaseRecovery::new(
+    let recovery = if released {
+        None
+    } else {
+        let complete_proof = proof.is_complete().then(|| proof.clone());
+        let handle = LeaseRecovery::new(
             lease.token().clone(),
+            Some(proof.execution_id()),
+            outcome.pid(),
             lease.run_dir().to_path_buf(),
-            retained_pool,
-        )
-    });
+            complete_proof,
+            retained_pool.clone(),
+        );
+        if let Some(pool_arc) = retained_pool {
+            register_retained_run(pool_arc, &handle);
+        }
+        Some(handle)
+    };
 
     RunReport {
         status,
@@ -642,52 +744,170 @@ fn finalize_run(
     }
 }
 
-/// Validates before allocation/spawn that `program` resolves to an existing executable
-/// (via explicit path or `PATH`), distinguishing proven absence of spawn from post-spawn
-/// supervision errors.
-fn verify_program_pre_spawn(program: &OsStr) -> Result<(), ResourceError> {
+/// Validates before allocation/spawn that `command`'s `current_dir` and `program` resolve
+/// to an existing executable respecting `command.get_envs()` (`PATH` and `PATHEXT`) and
+/// `command.get_current_dir()`.
+pub(crate) fn verify_command_pre_spawn(command: &Command) -> Result<(), ResourceError> {
+    let program = command.get_program();
     if program.is_empty() {
         return Err(ResourceError::SpawnFailed {
             reason: "program name is empty".to_owned(),
         });
     }
-    let path = Path::new(program);
-    if path.components().count() > 1 {
-        return check_executable_file(path);
+    if let Some(cwd) = command.get_current_dir() {
+        check_working_directory(cwd)?;
     }
 
-    let Some(path_var) = env::var_os("PATH") else {
+    #[cfg(unix)]
+    {
+        verify_unix_command_pre_spawn(command, program)
+    }
+    #[cfg(windows)]
+    {
+        verify_windows_command_pre_spawn(command, program)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let path = Path::new(program);
+        if path.components().count() > 1 {
+            return check_executable_file(path);
+        }
+        let (_, path_val) = lookup_command_env(command, "PATH");
+        let Some(path_var) = path_val.or_else(|| env::var_os("PATH")) else {
+            return Err(ResourceError::SpawnFailed {
+                reason: format!("program `{}` not found (PATH is unset)", path.display()),
+            });
+        };
+        for dir in env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return check_executable_file(&candidate);
+            }
+        }
+        Err(ResourceError::SpawnFailed {
+            reason: format!("program `{}` not found in PATH", path.display()),
+        })
+    }
+}
+
+fn check_working_directory(cwd: &Path) -> Result<(), ResourceError> {
+    if cwd.as_os_str().is_empty() {
         return Err(ResourceError::SpawnFailed {
-            reason: format!("program `{}` not found (PATH is unset)", path.display()),
+            reason: "working directory path is empty".to_owned(),
+        });
+    }
+    let meta = fs::metadata(cwd).map_err(|error| ResourceError::SpawnFailed {
+        reason: format!(
+            "working directory `{}` is unavailable: {error}",
+            cwd.display()
+        ),
+    })?;
+    if !meta.is_dir() {
+        return Err(ResourceError::SpawnFailed {
+            reason: format!("working directory `{}` is not a directory", cwd.display()),
+        });
+    }
+    #[cfg(unix)]
+    fs::metadata(cwd.join(".")).map_err(|error| ResourceError::SpawnFailed {
+        reason: format!(
+            "working directory `{}` is not traversable: {error}",
+            cwd.display()
+        ),
+    })?;
+    Ok(())
+}
+
+fn lookup_command_env(command: &Command, target_key: &str) -> (bool, Option<OsString>) {
+    let mut found: Option<Option<OsString>> = None;
+    for (key, value) in command.get_envs() {
+        #[cfg(windows)]
+        let matches = key.to_string_lossy().eq_ignore_ascii_case(target_key);
+        #[cfg(not(windows))]
+        let matches = key == OsStr::new(target_key);
+        if matches {
+            found = Some(value.map(OsStr::to_os_string));
+        }
+    }
+    match found {
+        Some(value) => (true, value),
+        None => (false, None),
+    }
+}
+
+#[cfg(unix)]
+fn verify_unix_command_pre_spawn(command: &Command, program: &OsStr) -> Result<(), ResourceError> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let bytes = program.as_bytes();
+    if bytes.contains(&b'/') {
+        if bytes.ends_with(b"/") {
+            return Err(ResourceError::SpawnFailed {
+                reason: format!(
+                    "program `{}` names a directory path",
+                    Path::new(program).display()
+                ),
+            });
+        }
+        let prog_path = Path::new(program);
+        let resolved = if prog_path.is_absolute() {
+            prog_path.to_path_buf()
+        } else {
+            unix_resolution_base_dir(command)?.join(prog_path)
+        };
+        return check_executable_file(&resolved);
+    }
+
+    let (path_overridden, path_override) = lookup_command_env(command, "PATH");
+    let effective_path = if path_overridden {
+        path_override
+    } else {
+        env::var_os("PATH")
+    };
+    let Some(path_var) = effective_path else {
+        return Err(ResourceError::SpawnFailed {
+            reason: format!(
+                "program `{}` not found (PATH is unset)",
+                Path::new(program).display()
+            ),
         });
     };
+    if path_var.is_empty() {
+        return Err(ResourceError::SpawnFailed {
+            reason: format!(
+                "program `{}` not found (PATH is empty)",
+                Path::new(program).display()
+            ),
+        });
+    }
 
+    let mut base_dir: Option<PathBuf> = None;
     let mut saw_non_executable = None;
     for dir in env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(program);
-        if candidate.is_file() {
+        let resolved_dir = if dir.as_os_str().is_empty() {
+            match &mut base_dir {
+                Some(base) => base.clone(),
+                None => base_dir.insert(unix_resolution_base_dir(command)?).clone(),
+            }
+        } else if dir.is_absolute() {
+            dir
+        } else {
+            let base = match &mut base_dir {
+                Some(base) => &*base,
+                None => base_dir.insert(unix_resolution_base_dir(command)?),
+            };
+            base.join(dir)
+        };
+
+        let candidate = resolved_dir.join(program);
+        if let Ok(meta) = fs::metadata(&candidate)
+            && meta.is_file()
+        {
             match check_executable_file(&candidate) {
                 Ok(()) => return Ok(()),
                 Err(err) => saw_non_executable = Some(err),
-            }
-        }
-        #[cfg(windows)]
-        if path.extension().is_none() {
-            let pathext =
-                env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".EXE;.CMD;.BAT;.COM"));
-            for ext in pathext.to_string_lossy().split(';') {
-                if ext.is_empty() {
-                    continue;
-                }
-                let mut with_ext = OsString::from(program);
-                with_ext.push(ext);
-                let ext_candidate = dir.join(with_ext);
-                if ext_candidate.is_file() {
-                    return Ok(());
-                }
             }
         }
     }
@@ -696,10 +916,176 @@ fn verify_program_pre_spawn(program: &OsStr) -> Result<(), ResourceError> {
         return Err(err);
     }
     Err(ResourceError::SpawnFailed {
-        reason: format!("program `{}` not found in PATH", path.display()),
+        reason: format!(
+            "program `{}` not found in PATH",
+            Path::new(program).display()
+        ),
     })
 }
 
+#[cfg(unix)]
+fn unix_resolution_base_dir(command: &Command) -> Result<PathBuf, ResourceError> {
+    if let Some(cwd) = command.get_current_dir() {
+        return Ok(cwd.to_path_buf());
+    }
+    env::current_dir().map_err(|error| ResourceError::SpawnFailed {
+        reason: format!("current working directory is unavailable: {error}"),
+    })
+}
+
+#[cfg(windows)]
+fn verify_windows_command_pre_spawn(
+    command: &Command,
+    program: &OsStr,
+) -> Result<(), ResourceError> {
+    let lossy = program.to_string_lossy();
+    let prog_path = Path::new(program);
+    let pathext = effective_windows_pathext(command);
+    let has_no_ext = prog_path.extension().is_none();
+    let has_sep = lossy.contains('\\')
+        || lossy.contains('/')
+        || prog_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::Prefix(_)));
+
+    if has_sep {
+        if lossy.ends_with(['/', '\\']) {
+            return Err(ResourceError::SpawnFailed {
+                reason: format!("program `{}` names a directory path", prog_path.display()),
+            });
+        }
+        let resolved = if prog_path.is_absolute() {
+            prog_path.to_path_buf()
+        } else {
+            windows_parent_cwd()?.join(prog_path)
+        };
+        return check_windows_executable(&resolved, has_no_ext, &pathext);
+    }
+
+    let (path_overridden, path_override) = lookup_command_env(command, "PATH");
+    if !path_overridden {
+        if let Ok(exe) = env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+            && check_windows_executable(&exe_dir.join(program), has_no_ext, &pathext).is_ok()
+        {
+            return Ok(());
+        }
+        if let Ok(cwd) = windows_parent_cwd()
+            && check_windows_executable(&cwd.join(program), has_no_ext, &pathext).is_ok()
+        {
+            return Ok(());
+        }
+        if let Some(sys_root) = env::var_os("SystemRoot") {
+            let sys_root_path = PathBuf::from(sys_root);
+            if check_windows_executable(
+                &sys_root_path.join("System32").join(program),
+                has_no_ext,
+                &pathext,
+            )
+            .is_ok()
+                || check_windows_executable(&sys_root_path.join(program), has_no_ext, &pathext)
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    let effective_path = if path_overridden {
+        path_override
+    } else {
+        env::var_os("PATH")
+    };
+    let Some(path_var) = effective_path else {
+        return Err(ResourceError::SpawnFailed {
+            reason: format!(
+                "program `{}` not found (PATH is unset)",
+                prog_path.display()
+            ),
+        });
+    };
+    if path_var.is_empty() {
+        return Err(ResourceError::SpawnFailed {
+            reason: format!(
+                "program `{}` not found (PATH is empty)",
+                prog_path.display()
+            ),
+        });
+    }
+
+    let mut parent_cwd: Option<PathBuf> = None;
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved_dir = if dir.is_absolute() {
+            dir
+        } else {
+            let base = match &mut parent_cwd {
+                Some(base) => &*base,
+                None => parent_cwd.insert(windows_parent_cwd()?),
+            };
+            base.join(dir)
+        };
+        if check_windows_executable(&resolved_dir.join(program), has_no_ext, &pathext).is_ok() {
+            return Ok(());
+        }
+    }
+
+    Err(ResourceError::SpawnFailed {
+        reason: format!("program `{}` not found in PATH", prog_path.display()),
+    })
+}
+
+#[cfg(windows)]
+fn effective_windows_pathext(command: &Command) -> OsString {
+    let (overridden, val) = lookup_command_env(command, "PATHEXT");
+    let chosen = if overridden {
+        val
+    } else {
+        env::var_os("PATHEXT")
+    };
+    chosen.unwrap_or_else(|| OsString::from(".EXE;.CMD;.BAT;.COM"))
+}
+
+#[cfg(windows)]
+fn windows_parent_cwd() -> Result<PathBuf, ResourceError> {
+    env::current_dir().map_err(|error| ResourceError::SpawnFailed {
+        reason: format!("current working directory is unavailable: {error}"),
+    })
+}
+
+#[cfg(windows)]
+fn check_windows_executable(
+    candidate: &Path,
+    has_no_ext: bool,
+    pathext: &OsStr,
+) -> Result<(), ResourceError> {
+    if fs::metadata(candidate).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    if has_no_ext {
+        for ext in pathext.to_string_lossy().split(';') {
+            let trimmed = ext.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut with_ext = candidate.as_os_str().to_os_string();
+            if !trimmed.starts_with('.') {
+                with_ext.push(".");
+            }
+            with_ext.push(trimmed);
+            if fs::metadata(Path::new(&with_ext)).is_ok_and(|meta| meta.is_file()) {
+                return Ok(());
+            }
+        }
+    }
+    Err(ResourceError::SpawnFailed {
+        reason: format!("program `{}` is unavailable", candidate.display()),
+    })
+}
+
+#[cfg(not(windows))]
 fn check_executable_file(path: &Path) -> Result<(), ResourceError> {
     let meta = fs::metadata(path).map_err(|error| ResourceError::SpawnFailed {
         reason: format!("program `{}` is unavailable: {error}", path.display()),
@@ -722,6 +1108,47 @@ fn check_executable_file(path: &Path) -> Result<(), ResourceError> {
         }
     }
     Ok(())
+}
+
+/// Classifies `io::Error` codes that can only arise from kernel `chdir`/`execve`/`CreateProcessW`
+/// launch failures inside `Command::spawn` before any target child program executes.
+pub(crate) fn is_proven_pre_spawn_io_error(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        const EXTRA: &[i32] = &[36, 40];
+        #[cfg(target_os = "macos")]
+        const EXTRA: &[i32] = &[62, 63];
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const EXTRA: &[i32] = &[];
+
+        // POSIX launch-only errnos: ENOENT (2), E2BIG (7), ENOEXEC (8), EACCES (13),
+        // ENOTDIR (20), EISDIR (21), ETXTBSY (26), plus platform ELOOP / ENAMETOOLONG.
+        if let Some(code) = error.raw_os_error()
+            && (matches!(code, 2 | 7 | 8 | 13 | 20 | 21 | 26) || EXTRA.contains(&code))
+        {
+            return true;
+        }
+        matches!(error.kind(), io::ErrorKind::NotFound)
+    }
+    #[cfg(windows)]
+    {
+        // Win32 CreateProcessW launch-only errors: ERROR_FILE_NOT_FOUND (2),
+        // ERROR_PATH_NOT_FOUND (3), ERROR_BAD_ENVIRONMENT (10), ERROR_BAD_FORMAT (11),
+        // ERROR_INVALID_NAME (123), ERROR_BAD_EXE_FORMAT (193),
+        // ERROR_FILENAME_EXCED_RANGE (206), ERROR_DIRECTORY (267),
+        // ERROR_ELEVATION_REQUIRED (740).
+        if let Some(code) = error.raw_os_error()
+            && matches!(code, 2 | 3 | 10 | 11 | 123 | 193 | 206 | 267 | 740)
+        {
+            return true;
+        }
+        matches!(error.kind(), io::ErrorKind::NotFound)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        matches!(error.kind(), io::ErrorKind::NotFound)
+    }
 }
 
 const fn descendant_state_str(state: DescendantState) -> &'static str {

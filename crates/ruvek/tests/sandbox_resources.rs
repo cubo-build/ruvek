@@ -818,6 +818,107 @@ fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
     assert_eq!(sdk_alloc.to_json(), cli_alloc_json.trim());
 }
 
+#[test]
+fn handoff_port_is_blocked_during_active_loopback_supervision_and_same_gen_proof_a_cannot_release_b()
+ {
+    let root = SyntheticRoot::new("loopback-supervision-guards");
+    let pool = Arc::new(ResourcePool::open(&root.0).unwrap());
+
+    let lease = pool
+        .allocate(AllocationRequest::new(OwnerId::new("supervised-port").unwrap()).with_ports(1))
+        .unwrap();
+    let token = lease.token().clone();
+    let port = lease.ports()[0];
+
+    let coord = bind_coordinator();
+    let coord_addr = coord.local_addr().unwrap().to_string();
+
+    let pool_worker = Arc::clone(&pool);
+    let token_worker = token.clone();
+    let worker = thread::spawn(move || {
+        let mut cmd = fixture_command("overlap-barrier");
+        cmd.env(FIXTURE_COORD_ADDR_ENV, coord_addr);
+        pool_worker.supervise_lease(
+            &token_worker,
+            cmd,
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+        )
+    });
+
+    // Wait until the synthetic child has bound/exercised resources and connected over loopback.
+    let (mut child_stream, _) = accept_with_deadline(&coord, ACCEPT_DEADLINE).unwrap();
+    child_stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+    let mut ready = [0_u8; 1];
+    child_stream.read_exact(&mut ready).unwrap();
+    assert_eq!(ready[0], b'r');
+
+    // While supervision is actively running, `handoff_port`, `handoff`, and `release` MUST fail closed.
+    assert!(matches!(
+        pool.handoff_port(&token, 0),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+    assert!(pool.is_port_held(&token, 0).unwrap());
+    assert!(matches!(
+        pool.handoff(&token, OwnerId::new("intruder").unwrap()),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+    assert!(matches!(
+        pool.release(&token),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+
+    // Release the loopback barrier so Run A exits cleanly and produces `proof_a`.
+    child_stream.write_all(b"q").unwrap();
+    let (outcome_a, proof_a) = worker.join().unwrap().unwrap();
+    assert_eq!(outcome_a.exit_code(), Some(0));
+    assert!(proof_a.is_complete());
+
+    // Run B in the SAME generation with `Uncontained` containment ends incomplete, superseding `proof_a`.
+    let (_, proof_b) = pool
+        .supervise_lease(
+            &token,
+            fixture_command("verify-env-ok"),
+            &ruvek::build::process::ProcessPolicy::new()
+                .with_containment(ruvek::build::process::ContainmentMode::Uncontained),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(!proof_b.is_complete());
+    assert_ne!(proof_a.execution_id(), proof_b.execution_id());
+    assert_eq!(
+        pool.release_with_proof(&proof_a).unwrap_err().kind(),
+        ErrorKind::ReleaseBlocked
+    );
+    assert!(matches!(
+        pool.handoff_port(&token, 0),
+        Err(ResourceError::ReleaseBlockedByDescendants { .. })
+    ));
+
+    // Recover Run B via its bound `LeaseRecovery` handle and verify port release + clean control repeat.
+    let recovery_b = pool.lease_recovery(&token).unwrap();
+    let receipt = recovery_b
+        .recover_after_external_collection_in(&pool)
+        .unwrap();
+    assert_eq!(receipt.released_ports(), &[port]);
+    assert_eq!(pool.active_count(), 0);
+    let rebound = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    assert!(rebound.is_ok(), "port {port} must be free after recovery");
+    drop(rebound);
+
+    // Clean post-recovery control run on the same pool.
+    let control = run_in_pool(
+        &pool,
+        AllocationRequest::new(OwnerId::new("post-guard-control").unwrap()).with_ports(1),
+        fixture_command("verify-env-ok"),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    );
+    assert_eq!(control.status(), RunStatus::Passed);
+    assert!(control.released());
+    assert_eq!(pool.active_count(), 0);
+}
+
 #[cfg(all(unix, feature = "check"))]
 #[test]
 fn cli_sigint_cancels_reaps_descendants_and_releases_resources() {

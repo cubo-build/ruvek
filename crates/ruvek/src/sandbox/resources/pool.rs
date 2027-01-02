@@ -11,27 +11,37 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::thread;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use crate::build::process::{
     CancellationToken, ProcessOutcome, ProcessPolicy, TerminationReason, run_supervised,
 };
 
 use super::ports::{PortHandoff, ReservedPort, bind_loopback_ports};
-use super::runner::apply_lease_env;
 #[cfg(unix)]
-use super::runner::configure_child_only_port_inheritance;
+use super::runner::configure_child_only_port_inheritance_from_fds;
+use super::runner::{
+    apply_lease_env, is_proven_pre_spawn_io_error, remove_retained_run, verify_command_pre_spawn,
+};
 use super::types::{
-    AllocationRequest, ExecutionProof, Generation, IsolationNotice, LeaseId, LeaseToken, OwnerId,
-    PoolId, PortLeaseState, ResourceError,
+    AllocationRequest, ExecutionId, ExecutionProof, Generation, IsolationNotice, LeaseId,
+    LeaseRecovery, LeaseToken, OwnerId, PoolId, PortLeaseState, ResourceError,
 };
 
 const RUNS_SUBDIR: &str = "runs";
 const SCRATCH_SUBDIR: &str = "scratch";
 const TARGET_SUBDIR: &str = "target";
 const METADATA_FILE: &str = "lease.meta";
+const METADATA_TMP_FILE: &str = "lease.meta.tmp";
 const LOCK_FILE: &str = "lease.lock";
+const RECOVERY_LOCK_FILE: &str = ".recovery.lock";
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CLEANUP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Exclusive OS-level advisory lock held for the lifetime of an active lease.
 ///
@@ -44,7 +54,10 @@ struct LeaseLock {
 
 impl LeaseLock {
     fn acquire_exclusive(run_dir: &Path) -> Result<Self, io::Error> {
-        let lock_path = run_dir.join(LOCK_FILE);
+        Self::acquire_path_nonblocking(&run_dir.join(LOCK_FILE))
+    }
+
+    fn acquire_path_nonblocking(lock_path: &Path) -> Result<Self, io::Error> {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -61,7 +74,7 @@ impl LeaseLock {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&lock_path)?;
+                .open(lock_path)?;
             // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
             if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -78,7 +91,7 @@ impl LeaseLock {
                 .create(true)
                 .truncate(false)
                 .share_mode(0)
-                .open(&lock_path)?;
+                .open(lock_path)?;
             Ok(Self { _file: file })
         }
         #[cfg(not(any(unix, windows)))]
@@ -88,8 +101,70 @@ impl LeaseLock {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&lock_path)?;
+                .open(lock_path)?;
             Ok(Self { _file: file })
+        }
+    }
+
+    fn acquire_path_blocking(lock_path: &Path) -> Result<Self, io::Error> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            const LOCK_EX: i32 = 2;
+            const EINTR: i32 = 4;
+
+            unsafe extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+            loop {
+                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+                if unsafe { flock(file.as_raw_fd(), LOCK_EX) } == 0 {
+                    return Ok(Self { _file: file });
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(0)
+                    .open(lock_path)
+                {
+                    Ok(file) => return Ok(Self { _file: file }),
+                    Err(error)
+                        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self::acquire_path_nonblocking(lock_path)
         }
     }
 }
@@ -97,14 +172,40 @@ impl LeaseLock {
 /// Execution lifecycle state of a lease inside [`ResourcePool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseExecutionState {
-    /// No supervised child process has been launched under this lease.
+    /// No supervised child process has been launched in the current generation.
     Idle,
     /// A supervised child process was launched (or attempted) and has not yet produced
-    /// complete termination proof; direct token release and generation handoff are blocked.
+    /// complete termination proof; direct token release, generation handoff, port handoff,
+    /// and unverified cleanup retries are blocked.
     AwaitingProof,
-    /// The supervised execution for this exact lease completed with verified
+    /// The latest supervised execution for this lease completed with verified
     /// `DescendantState::AccountedFor` and `TerminationProof::Complete`.
     ProvenStopped,
+    /// Lease is currently claimed for atomic filesystem directory removal.
+    Releasing,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SavedExecutionState {
+    exec_state: LeaseExecutionState,
+    execution_id: Option<ExecutionId>,
+    observed_pid: Option<u32>,
+}
+
+struct BeginSupervise {
+    snapshot: LeaseSnapshot,
+    saved: SavedExecutionState,
+    execution_id: ExecutionId,
+    #[cfg(unix)]
+    held_fds: Vec<(usize, i32)>,
+}
+
+pub(crate) enum SuperviseError {
+    PreSpawn(ResourceError),
+    PostSpawn {
+        error: ResourceError,
+        execution_id: ExecutionId,
+    },
 }
 
 /// Immutable snapshot of an active resource lease's paths, ports, and ownership.
@@ -256,7 +357,9 @@ struct ActiveLease {
     target_dir: PathBuf,
     ports: Vec<ReservedPort>,
     exec_state: LeaseExecutionState,
-    _lock: LeaseLock,
+    execution_id: Option<ExecutionId>,
+    observed_pid: Option<u32>,
+    lock: Option<LeaseLock>,
 }
 
 impl ActiveLease {
@@ -291,6 +394,22 @@ impl ActiveLease {
         }
         Ok(())
     }
+}
+
+enum ReleaseClaimMode<'a> {
+    IdleToken,
+    Proof(&'a ExecutionProof),
+    RetryProvenCleanup(&'a LeaseRecovery),
+    ExternalCollection(&'a LeaseRecovery),
+}
+
+struct ClaimedRelease {
+    lease_id: LeaseId,
+    run_dir: PathBuf,
+    prev_state: LeaseExecutionState,
+    consumed_proof: Option<ExecutionProof>,
+    #[cfg(windows)]
+    taken_lock: Option<LeaseLock>,
 }
 
 /// Thread-safe coordinator for private disposable directories and loopback port leases.
@@ -421,7 +540,9 @@ impl ResourcePool {
             target_dir,
             ports,
             exec_state: LeaseExecutionState::Idle,
-            _lock: lock,
+            execution_id: None,
+            observed_pid: None,
+            lock: Some(lock),
         };
         let snapshot = active.snapshot(self.pool_id, lease_id);
         let mut guard = self
@@ -452,11 +573,48 @@ impl ResourcePool {
         Ok(active.snapshot(self.pool_id, token.lease_id()))
     }
 
-    /// Hands off ownership of an idle active lease to `new_owner`, advancing its generation.
+    /// Builds a [`LeaseRecovery`] handle bound to the active supervised execution of `token`
+    /// so direct callers of [`Self::supervise_lease`] can recover after a post-spawn error.
+    ///
+    /// # Errors
+    /// Returns [`ResourceError::ForeignPool`], [`ResourceError::UnknownLease`],
+    /// [`ResourceError::StaleOwner`], or [`ResourceError::ReleaseBlockedByDescendants`] if
+    /// the lease is idle (no supervised execution to recover).
+    pub fn lease_recovery(&self, token: &LeaseToken) -> Result<LeaseRecovery, ResourceError> {
+        self.verify_pool_id(token)?;
+        let guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = guard
+            .get(&token.lease_id())
+            .ok_or(ResourceError::UnknownLease {
+                lease_id: token.lease_id(),
+            })?;
+        active.verify_token(self.pool_id, token)?;
+        if active.exec_state == LeaseExecutionState::Idle || active.execution_id.is_none() {
+            return Err(ResourceError::ReleaseBlockedByDescendants {
+                lease_id: token.lease_id(),
+                reason: "idle lease has no supervised execution to recover; use `release` instead"
+                    .to_owned(),
+            });
+        }
+        Ok(LeaseRecovery::new(
+            token.clone(),
+            active.execution_id,
+            active.observed_pid,
+            active.run_dir.clone(),
+            None,
+            None,
+        ))
+    }
+
+    /// Hands off ownership of an idle or proven-stopped active lease to `new_owner`,
+    /// advancing its generation and resetting execution tracking for the new generation.
     ///
     /// Fails closed if `token` is foreign or stale, if any port listener was already
     /// extracted ([`ResourceError::PortAlreadyHandedOff`]), or if a supervised child is
-    /// still awaiting termination proof ([`ResourceError::ReleaseBlockedByDescendants`]).
+    /// still running / awaiting termination proof ([`ResourceError::ReleaseBlockedByDescendants`]).
     ///
     /// # Errors
     /// Returns [`ResourceError`] on any ownership, port-handoff, or execution-state violation.
@@ -476,7 +634,10 @@ impl ResourcePool {
                 lease_id: token.lease_id(),
             })?;
         active.verify_token(self.pool_id, token)?;
-        if active.exec_state == LeaseExecutionState::AwaitingProof {
+        if matches!(
+            active.exec_state,
+            LeaseExecutionState::AwaitingProof | LeaseExecutionState::Releasing
+        ) {
             return Err(ResourceError::ReleaseBlockedByDescendants {
                 lease_id: token.lease_id(),
                 reason: "cannot hand off lease while supervised descendants lack termination proof"
@@ -497,26 +658,33 @@ impl ResourcePool {
             })?;
         write_metadata(
             &active.run_dir,
-            self.pool_id,
-            token.lease_id(),
-            &new_owner,
-            next_gen,
-            &active.ports,
+            MetadataRecord {
+                pool_id: self.pool_id,
+                lease_id: token.lease_id(),
+                owner: &new_owner,
+                generation: next_gen,
+                execution_id: None,
+                ports: &active.ports,
+            },
         )?;
         active.owner = new_owner;
         active.generation = next_gen;
+        active.exec_state = LeaseExecutionState::Idle;
+        active.execution_id = None;
+        active.observed_pid = None;
         Ok(active.snapshot(self.pool_id, token.lease_id()))
     }
 
     /// Hands off a bound loopback [`std::net::TcpListener`] at `port_index` to the caller.
     ///
     /// Returns `Ok(None)` if the listener at `port_index` was already handed off or out of range.
-    /// Slot indices remain stable after handoff; inspect [`LeaseSnapshot::port_states`] to
-    /// distinguish held vs handed-off slots.
+    /// Fails closed with [`ResourceError::ReleaseBlockedByDescendants`] while a supervised
+    /// execution is active or awaiting termination proof so held listeners cannot be
+    /// extracted and dropped before descendants stop.
     ///
     /// # Errors
-    /// Returns [`ResourceError::ForeignPool`], [`ResourceError::UnknownLease`], or
-    /// [`ResourceError::StaleOwner`].
+    /// Returns [`ResourceError::ForeignPool`], [`ResourceError::UnknownLease`],
+    /// [`ResourceError::StaleOwner`], or [`ResourceError::ReleaseBlockedByDescendants`].
     pub fn handoff_port(
         &self,
         token: &LeaseToken,
@@ -533,6 +701,17 @@ impl ResourcePool {
                 lease_id: token.lease_id(),
             })?;
         active.verify_token(self.pool_id, token)?;
+        if matches!(
+            active.exec_state,
+            LeaseExecutionState::AwaitingProof | LeaseExecutionState::Releasing
+        ) {
+            return Err(ResourceError::ReleaseBlockedByDescendants {
+                lease_id: token.lease_id(),
+                reason:
+                    "cannot hand off port listener while supervised execution is active or awaiting termination proof"
+                        .to_owned(),
+            });
+        }
         let Some(slot) = active.ports.get_mut(port_index) else {
             return Ok(None);
         };
@@ -577,10 +756,11 @@ impl ResourcePool {
     }
 
     /// Runs `command` under process supervision bound to `token`, returning both the
-    /// [`ProcessOutcome`] and an unforgeable [`ExecutionProof`] tied strictly to this lease.
+    /// [`ProcessOutcome`] and a single-use, execution-bound [`ExecutionProof`].
     ///
-    /// Marks the lease as awaiting termination proof before spawning so direct token
-    /// release is blocked unless supervision proves clean descendant collection.
+    /// Pre-spawn failures (respecting `command`'s `env`, `PATH`, and `current_dir`, as well
+    /// as kernel `exec`/`CreateProcessW` launch rejections before any child runs) leave the
+    /// lease in its prior state rather than poisoning it into `AwaitingProof`.
     ///
     /// # Errors
     /// Returns [`ResourceError`] if `token` is invalid, the lease is already awaiting proof,
@@ -592,77 +772,97 @@ impl ResourcePool {
         policy: &ProcessPolicy,
         cancel: &CancellationToken,
     ) -> Result<(ProcessOutcome, ExecutionProof), ResourceError> {
-        self.supervise_lease_with(token, command, policy, cancel, run_supervised)
+        self.supervise_lease_internal(token, command, policy, cancel, run_supervised)
+            .map_err(|failure| match failure {
+                SuperviseError::PreSpawn(error) | SuperviseError::PostSpawn { error, .. } => error,
+            })
     }
 
-    pub(crate) fn supervise_lease_with<F>(
+    pub(crate) fn supervise_lease_internal<F>(
         &self,
         token: &LeaseToken,
         mut command: Command,
         policy: &ProcessPolicy,
         cancel: &CancellationToken,
         runner: F,
-    ) -> Result<(ProcessOutcome, ExecutionProof), ResourceError>
+    ) -> Result<(ProcessOutcome, ExecutionProof), SuperviseError>
     where
         F: FnOnce(Command, &ProcessPolicy, &CancellationToken) -> io::Result<ProcessOutcome>,
     {
-        let snapshot = self.begin_supervised_execution(token)?;
-        apply_lease_env(&mut command, &snapshot);
+        self.precheck_supervise_token(token)
+            .map_err(SuperviseError::PreSpawn)?;
+        verify_command_pre_spawn(&command).map_err(SuperviseError::PreSpawn)?;
+
+        let started = self
+            .begin_supervised_execution(token)
+            .map_err(SuperviseError::PreSpawn)?;
+        apply_lease_env(&mut command, &started.snapshot);
 
         #[cfg(unix)]
-        if let Err(error) = configure_child_only_port_inheritance(self, &snapshot, &mut command) {
-            self.revert_idle_before_spawn(token);
-            return Err(error);
-        }
+        configure_child_only_port_inheritance_from_fds(&started.held_fds, &mut command);
 
         let outcome = match runner(command, policy, cancel) {
             Ok(outcome) => outcome,
-            Err(error) => {
-                // Fail closed: keep `AwaitingProof` so sockets, lockfile, and directories
-                // remain retained until proven collection.
-                return Err(ResourceError::SpawnFailed {
-                    reason: error.to_string(),
+            Err(io_error) => {
+                let resource_error = ResourceError::SpawnFailed {
+                    reason: io_error.to_string(),
+                };
+                if is_proven_pre_spawn_io_error(&io_error) {
+                    self.restore_pre_spawn_state(token, started.execution_id, started.saved);
+                    return Err(SuperviseError::PreSpawn(resource_error));
+                }
+                // Fail closed on post-spawn or unproven errors: keep `AwaitingProof` and
+                // `started.execution_id` so sockets, lockfile, and directories remain retained.
+                return Err(SuperviseError::PostSpawn {
+                    error: resource_error,
+                    execution_id: started.execution_id,
                 });
             }
         };
 
         let proof = ExecutionProof::new(
             token.clone(),
-            snapshot.run_dir().to_path_buf(),
+            started.execution_id,
+            started.snapshot.run_dir().to_path_buf(),
             outcome.pid(),
             outcome.reason(),
             outcome.descendant_state(),
             outcome.proof(),
         );
-        if proof.is_complete() {
-            self.mark_proven_stopped(token);
-        }
+        self.record_execution_outcome(
+            token,
+            started.execution_id,
+            outcome.pid(),
+            proof.is_complete(),
+        );
         Ok((outcome, proof))
     }
 
-    /// Releases an **idle** lease (one that never launched a supervised child process).
+    /// Releases an **idle** lease (one that has not launched a supervised child process in
+    /// the current generation).
     ///
-    /// Fails closed with [`ResourceError::ReleaseBlockedByDescendants`] if a supervised
-    /// child was launched under this lease without complete termination proof; use
-    /// [`Self::release_with_proof`] with the [`ExecutionProof`] from that run instead.
+    /// Fails closed with [`ResourceError::ReleaseBlockedByDescendants`] once a supervised
+    /// execution has run in the current generation; use [`Self::release_with_proof`] with
+    /// the single-use [`ExecutionProof`] from that exact execution instead.
     ///
     /// # Errors
     /// Returns [`ResourceError::ForeignPool`], [`ResourceError::UnknownLease`],
     /// [`ResourceError::StaleOwner`], [`ResourceError::ReleaseBlockedByDescendants`], or
     /// [`ResourceError::CleanupFailed`].
     pub fn release(&self, token: &LeaseToken) -> Result<ReleaseReceipt, ResourceError> {
-        self.release_inner(token, false)
+        self.claim_and_release(token, ReleaseClaimMode::IdleToken)
     }
 
-    /// Releases a lease using an [`ExecutionProof`] minted specifically for this lease's
-    /// supervised execution.
+    /// Releases a lease using a single-use [`ExecutionProof`] minted specifically for the
+    /// lease's latest supervised execution.
     ///
-    /// Rejects proofs from other pools, other leases, stale owners/generations, mismatched
-    /// run directories, incomplete proofs, or childless pre-cancelled proofs on a lease
-    /// that already launched a child.
+    /// Atomically validates and claims the lease under a single lock, rejecting proofs from
+    /// other pools, other leases, stale owners/generations, earlier executions in the same
+    /// generation, already-consumed proofs, mismatched run directories, incomplete proofs,
+    /// or childless pre-cancelled proofs on a lease awaiting proof.
     ///
     /// # Errors
-    /// Returns [`ResourceError`] if proof validation or directory cleanup fails.
+    /// Returns [`ResourceError`] if proof validation or atomic directory cleanup fails.
     pub fn release_with_proof(
         &self,
         proof: &ExecutionProof,
@@ -678,43 +878,54 @@ impl ResourcePool {
                 ),
             });
         }
-        {
-            let guard = self
-                .leases
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let active = guard
-                .get(&proof.lease_id())
-                .ok_or(ResourceError::UnknownLease {
-                    lease_id: proof.lease_id(),
-                })?;
-            active.verify_token(self.pool_id, proof.token())?;
-            if active.run_dir != proof.run_dir() {
-                return Err(ResourceError::InvalidRoot {
-                    path: proof.run_dir().to_path_buf(),
-                    reason: "execution proof run_dir does not match active lease".to_owned(),
-                });
-            }
-            if active.exec_state == LeaseExecutionState::AwaitingProof
-                && proof.pid().is_none()
-                && proof.reason() == TerminationReason::Cancelled
-            {
-                return Err(ResourceError::ReleaseBlockedByDescendants {
-                    lease_id: proof.lease_id(),
-                    reason: "cannot release a lease awaiting proof with a childless pre-cancelled outcome".to_owned(),
-                });
-            }
-        }
-        self.release_inner(proof.token(), true)
+        self.claim_and_release(proof.token(), ReleaseClaimMode::Proof(proof))
     }
 
-    /// Recovers and removes an orphaned run directory under a shared `runs/` root using
-    /// an [`ExecutionProof`] bound to that exact run after verifying:
-    /// 1. Complete termination proof (`AccountedFor` + `Complete`) with a real supervised
-    ///    execution (`pid.is_some()` or pre-cancelled before spawn);
-    /// 2. Exclusive acquisition of `run_dir/lease.lock`, guaranteeing no active pool or
-    ///    process still owns the lease;
-    /// 3. Exact match of `pool_id`, `lease_id`, `owner`, and `generation` in `lease.meta`.
+    /// Retries directory cleanup for a retained lease whose latest supervised execution
+    /// already achieved complete descendant termination proof.
+    ///
+    /// Fails closed with [`ResourceError::ReleaseBlockedByDescendants`] if descendant
+    /// termination was not proved complete or if a newer execution started.
+    ///
+    /// # Errors
+    /// Returns [`ResourceError`] on any ownership, execution-identity, proof, or cleanup failure.
+    pub fn retry_lease_cleanup(
+        &self,
+        recovery: &LeaseRecovery,
+    ) -> Result<ReleaseReceipt, ResourceError> {
+        self.claim_and_release(
+            recovery.token(),
+            ReleaseClaimMode::RetryProvenCleanup(recovery),
+        )
+    }
+
+    /// Recovers and releases a retained lease after the caller has externally collected or
+    /// verified termination of unproved descendants.
+    ///
+    /// Fails closed if `recovery` does not match the latest [`ExecutionId`], if the
+    /// recorded direct child PID is still alive in the OS, or if atomic directory removal
+    /// fails.
+    ///
+    /// # Errors
+    /// Returns [`ResourceError`] on any ownership, execution-identity, liveness, or cleanup failure.
+    pub fn recover_after_external_collection(
+        &self,
+        recovery: &LeaseRecovery,
+    ) -> Result<ReleaseReceipt, ResourceError> {
+        self.claim_and_release(
+            recovery.token(),
+            ReleaseClaimMode::ExternalCollection(recovery),
+        )
+    }
+
+    /// Recovers and atomically removes an orphaned run directory under a shared `runs/`
+    /// root using a single-use [`ExecutionProof`] bound to that exact execution after verifying:
+    /// 1. Complete termination proof (`AccountedFor` + `Complete`) with an observed child PID
+    ///    and an unconsumed [`ExecutionProof`];
+    /// 2. Exclusive acquisition of the root recovery lock and `run_dir/lease.lock`,
+    ///    guaranteeing no active pool or process still owns the lease;
+    /// 3. Exact match of `pool_id`, `lease_id`, `owner`, `generation`, and `execution_id`
+    ///    in `lease.meta`.
     ///
     /// # Errors
     /// Returns [`ResourceError::ReleaseBlockedByDescendants`], [`ResourceError::StaleOwner`],
@@ -737,6 +948,18 @@ impl ResourcePool {
                     .to_owned(),
             });
         }
+        if proof.is_consumed() {
+            return Err(ResourceError::ReleaseBlockedByDescendants {
+                lease_id: proof.lease_id(),
+                reason: "execution proof has already been consumed".to_owned(),
+            });
+        }
+
+        let recovery_lock = LeaseLock::acquire_path_blocking(&self.root.join(RECOVERY_LOCK_FILE))
+            .map_err(|error| ResourceError::CleanupFailed {
+            path: self.root.join(RECOVERY_LOCK_FILE),
+            reason: format!("failed to acquire root recovery lock: {error}"),
+        })?;
 
         let run_dir = proof.run_dir();
         let meta = fs::symlink_metadata(run_dir).map_err(|error| ResourceError::InvalidRoot {
@@ -777,7 +1000,7 @@ impl ResourcePool {
             }
         }
 
-        let lock = LeaseLock::acquire_exclusive(&canonical).map_err(|error| {
+        let lease_lock = LeaseLock::acquire_exclusive(&canonical).map_err(|error| {
             ResourceError::ReleaseBlockedByDescendants {
                 lease_id: proof.lease_id(),
                 reason: format!("lease lock is still held by an active pool or process: {error}"),
@@ -786,19 +1009,28 @@ impl ResourcePool {
 
         verify_metadata_matches(&canonical, proof)?;
 
-        drop(lock);
-        remove_real_dir(&canonical)?;
+        if !proof.try_consume() {
+            return Err(ResourceError::ReleaseBlockedByDescendants {
+                lease_id: proof.lease_id(),
+                reason: "execution proof has already been consumed".to_owned(),
+            });
+        }
+
+        #[cfg(windows)]
+        drop(lease_lock);
+
+        if let Err(error) = atomic_remove_run_dir(&runs_root, &canonical) {
+            proof.unconsume();
+            return Err(error);
+        }
+
+        #[cfg(not(windows))]
+        drop(lease_lock);
+        drop(recovery_lock);
         Ok(canonical)
     }
 
-    /// Returns `(slot_index, raw_fd)` for held loopback listeners on Unix.
-    /// The descriptors remain `FD_CLOEXEC` in the parent process; only the target child's
-    /// `pre_exec` hook clears `FD_CLOEXEC` after `fork()`.
-    #[cfg(unix)]
-    pub(crate) fn held_port_fds(
-        &self,
-        token: &LeaseToken,
-    ) -> Result<Vec<(usize, i32)>, ResourceError> {
+    fn precheck_supervise_token(&self, token: &LeaseToken) -> Result<(), ResourceError> {
         self.verify_pool_id(token)?;
         let guard = self
             .leases
@@ -810,19 +1042,23 @@ impl ResourcePool {
                 lease_id: token.lease_id(),
             })?;
         active.verify_token(self.pool_id, token)?;
-        let mut fds = Vec::new();
-        for (idx, slot) in active.ports.iter().enumerate() {
-            if let Some(fd) = slot.raw_fd() {
-                fds.push((idx, fd));
-            }
+        if matches!(
+            active.exec_state,
+            LeaseExecutionState::AwaitingProof | LeaseExecutionState::Releasing
+        ) {
+            return Err(ResourceError::ReleaseBlockedByDescendants {
+                lease_id: token.lease_id(),
+                reason: "lease already has a supervised execution awaiting termination proof"
+                    .to_owned(),
+            });
         }
-        Ok(fds)
+        Ok(())
     }
 
     fn begin_supervised_execution(
         &self,
         token: &LeaseToken,
-    ) -> Result<LeaseSnapshot, ResourceError> {
+    ) -> Result<BeginSupervise, ResourceError> {
         self.verify_pool_id(token)?;
         let mut guard = self
             .leases
@@ -834,96 +1070,324 @@ impl ResourcePool {
                 lease_id: token.lease_id(),
             })?;
         active.verify_token(self.pool_id, token)?;
-        if active.exec_state == LeaseExecutionState::AwaitingProof {
+        if matches!(
+            active.exec_state,
+            LeaseExecutionState::AwaitingProof | LeaseExecutionState::Releasing
+        ) {
             return Err(ResourceError::ReleaseBlockedByDescendants {
                 lease_id: token.lease_id(),
                 reason: "lease already has a supervised execution awaiting termination proof"
                     .to_owned(),
             });
         }
+
+        let execution_id =
+            ExecutionId::from_nonzero(NEXT_EXECUTION_ID.fetch_add(1, Ordering::Relaxed));
+        write_metadata(
+            &active.run_dir,
+            MetadataRecord {
+                pool_id: self.pool_id,
+                lease_id: token.lease_id(),
+                owner: &active.owner,
+                generation: active.generation,
+                execution_id: Some(execution_id),
+                ports: &active.ports,
+            },
+        )?;
+
+        #[cfg(unix)]
+        let held_fds = {
+            let mut fds = Vec::new();
+            for (idx, slot) in active.ports.iter().enumerate() {
+                if let Some(fd) = slot.raw_fd() {
+                    fds.push((idx, fd));
+                }
+            }
+            fds
+        };
+
+        let saved = SavedExecutionState {
+            exec_state: active.exec_state,
+            execution_id: active.execution_id,
+            observed_pid: active.observed_pid,
+        };
         active.exec_state = LeaseExecutionState::AwaitingProof;
-        Ok(active.snapshot(self.pool_id, token.lease_id()))
+        active.execution_id = Some(execution_id);
+        active.observed_pid = None;
+        let snapshot = active.snapshot(self.pool_id, token.lease_id());
+
+        Ok(BeginSupervise {
+            snapshot,
+            saved,
+            execution_id,
+            #[cfg(unix)]
+            held_fds,
+        })
     }
 
-    #[cfg(unix)]
-    fn revert_idle_before_spawn(&self, token: &LeaseToken) {
-        let mut guard = self
-            .leases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(active) = guard.get_mut(&token.lease_id())
-            && active.verify_token(self.pool_id, token).is_ok()
-        {
-            active.exec_state = LeaseExecutionState::Idle;
-        }
-    }
-
-    fn mark_proven_stopped(&self, token: &LeaseToken) {
-        let mut guard = self
-            .leases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(active) = guard.get_mut(&token.lease_id())
-            && active.verify_token(self.pool_id, token).is_ok()
-        {
-            active.exec_state = LeaseExecutionState::ProvenStopped;
-        }
-    }
-
-    fn release_inner(
+    fn restore_pre_spawn_state(
         &self,
         token: &LeaseToken,
-        proof_verified: bool,
+        attempted_id: ExecutionId,
+        saved: SavedExecutionState,
+    ) {
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = guard.get_mut(&token.lease_id())
+            && active.verify_token(self.pool_id, token).is_ok()
+            && active.execution_id == Some(attempted_id)
+        {
+            let _ = write_metadata(
+                &active.run_dir,
+                MetadataRecord {
+                    pool_id: self.pool_id,
+                    lease_id: token.lease_id(),
+                    owner: &active.owner,
+                    generation: active.generation,
+                    execution_id: saved.execution_id,
+                    ports: &active.ports,
+                },
+            );
+            active.exec_state = saved.exec_state;
+            active.execution_id = saved.execution_id;
+            active.observed_pid = saved.observed_pid;
+        }
+    }
+
+    fn record_execution_outcome(
+        &self,
+        token: &LeaseToken,
+        execution_id: ExecutionId,
+        pid: Option<u32>,
+        is_complete: bool,
+    ) {
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = guard.get_mut(&token.lease_id())
+            && active.verify_token(self.pool_id, token).is_ok()
+            && active.execution_id == Some(execution_id)
+        {
+            active.observed_pid = pid;
+            if is_complete {
+                active.exec_state = LeaseExecutionState::ProvenStopped;
+            }
+        }
+    }
+
+    fn claim_and_release(
+        &self,
+        token: &LeaseToken,
+        mode: ReleaseClaimMode<'_>,
     ) -> Result<ReleaseReceipt, ResourceError> {
         self.verify_pool_id(token)?;
-        let active = {
+        let claimed = self.claim_lease_for_release(token, mode)?;
+
+        #[cfg(windows)]
+        drop(claimed.taken_lock);
+
+        let runs_dir = self.root.join(RUNS_SUBDIR);
+        if let Err(cleanup_error) = atomic_remove_run_dir(&runs_dir, &claimed.run_dir) {
+            if let Some(proof) = &claimed.consumed_proof {
+                proof.unconsume();
+            }
             let mut guard = self
                 .leases
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let existing = guard
-                .get(&token.lease_id())
-                .ok_or(ResourceError::UnknownLease {
-                    lease_id: token.lease_id(),
-                })?;
-            existing.verify_token(self.pool_id, token)?;
-            if !proof_verified && existing.exec_state == LeaseExecutionState::AwaitingProof {
-                return Err(ResourceError::ReleaseBlockedByDescendants {
-                    lease_id: token.lease_id(),
-                    reason: "cannot release lease without supervised termination proof for its run"
-                        .to_owned(),
-                });
+            if let Some(active) = guard.get_mut(&claimed.lease_id) {
+                active.exec_state = claimed.prev_state;
+                #[cfg(windows)]
+                if active.lock.is_none() && active.run_dir.is_dir() {
+                    active.lock = LeaseLock::acquire_exclusive(&active.run_dir).ok();
+                }
             }
+            return Err(cleanup_error);
+        }
+
+        let removed = {
+            let mut guard = self
+                .leases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard
-                .remove(&token.lease_id())
+                .remove(&claimed.lease_id)
                 .ok_or(ResourceError::UnknownLease {
-                    lease_id: token.lease_id(),
+                    lease_id: claimed.lease_id,
                 })?
         };
 
         let mut released_ports = Vec::new();
         let mut handed_off_ports = Vec::new();
-        for slot in &active.ports {
+        for slot in &removed.ports {
             if slot.is_held() {
                 released_ports.push(slot.port());
             } else {
                 handed_off_ports.push(slot.port());
             }
         }
-        // Drop held listeners and OS lockfile before removing files (required on Windows).
-        drop(active.ports);
-        drop(active._lock);
-
-        remove_real_dir(&active.run_dir)?;
+        drop(removed.ports);
+        drop(removed.lock);
+        remove_retained_run(self.pool_id, claimed.lease_id);
 
         Ok(ReleaseReceipt {
             pool_id: self.pool_id,
-            lease_id: token.lease_id(),
-            owner: active.owner,
-            generation: active.generation,
-            removed_dir: active.run_dir,
+            lease_id: claimed.lease_id,
+            owner: removed.owner,
+            generation: removed.generation,
+            removed_dir: removed.run_dir,
             released_ports,
             handed_off_ports,
+        })
+    }
+
+    fn claim_lease_for_release(
+        &self,
+        token: &LeaseToken,
+        mode: ReleaseClaimMode<'_>,
+    ) -> Result<ClaimedRelease, ResourceError> {
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = guard
+            .get_mut(&token.lease_id())
+            .ok_or(ResourceError::UnknownLease {
+                lease_id: token.lease_id(),
+            })?;
+        active.verify_token(self.pool_id, token)?;
+
+        if active.exec_state == LeaseExecutionState::Releasing {
+            return Err(ResourceError::ReleaseBlockedByDescendants {
+                lease_id: token.lease_id(),
+                reason: "lease directory cleanup is already in progress".to_owned(),
+            });
+        }
+
+        let mut consumed_proof: Option<ExecutionProof> = None;
+        match mode {
+            ReleaseClaimMode::IdleToken => {
+                if active.exec_state != LeaseExecutionState::Idle {
+                    return Err(ResourceError::ReleaseBlockedByDescendants {
+                        lease_id: token.lease_id(),
+                        reason:
+                            "cannot release supervised lease without the execution proof for its latest run"
+                                .to_owned(),
+                    });
+                }
+            }
+            ReleaseClaimMode::Proof(proof) => {
+                if active.run_dir != proof.run_dir() {
+                    return Err(ResourceError::InvalidRoot {
+                        path: proof.run_dir().to_path_buf(),
+                        reason: "execution proof run_dir does not match active lease".to_owned(),
+                    });
+                }
+                if active.execution_id != Some(proof.execution_id()) {
+                    return Err(ResourceError::ReleaseBlockedByDescendants {
+                        lease_id: proof.lease_id(),
+                        reason: format!(
+                            "execution proof belongs to execution {}, not active execution {:?}",
+                            proof.execution_id(),
+                            active.execution_id.map(ExecutionId::get)
+                        ),
+                    });
+                }
+                if active.exec_state == LeaseExecutionState::AwaitingProof
+                    && proof.pid().is_none()
+                    && proof.reason() == TerminationReason::Cancelled
+                {
+                    return Err(ResourceError::ReleaseBlockedByDescendants {
+                        lease_id: proof.lease_id(),
+                        reason: "cannot release a lease awaiting proof with a childless pre-cancelled outcome".to_owned(),
+                    });
+                }
+                if !proof.try_consume() {
+                    return Err(ResourceError::ReleaseBlockedByDescendants {
+                        lease_id: proof.lease_id(),
+                        reason: "execution proof has already been consumed".to_owned(),
+                    });
+                }
+                consumed_proof = Some(proof.clone());
+            }
+            ReleaseClaimMode::RetryProvenCleanup(recovery) => {
+                if active.run_dir != recovery.run_dir() {
+                    return Err(ResourceError::InvalidRoot {
+                        path: recovery.run_dir().to_path_buf(),
+                        reason: "recovery handle run_dir does not match active lease".to_owned(),
+                    });
+                }
+                if active.execution_id.is_none() || active.execution_id != recovery.execution_id() {
+                    return Err(ResourceError::ReleaseBlockedByDescendants {
+                        lease_id: recovery.lease_id(),
+                        reason: "recovery handle does not match active lease execution".to_owned(),
+                    });
+                }
+                if active.exec_state != LeaseExecutionState::ProvenStopped {
+                    return Err(ResourceError::ReleaseBlockedByDescendants {
+                        lease_id: recovery.lease_id(),
+                        reason:
+                            "cannot retry cleanup without complete descendant termination proof; use external collection recovery after reaping descendants"
+                                .to_owned(),
+                    });
+                }
+                if let Some(proof) = recovery.complete_proof() {
+                    if !proof.try_consume() {
+                        return Err(ResourceError::ReleaseBlockedByDescendants {
+                            lease_id: recovery.lease_id(),
+                            reason: "execution proof has already been consumed".to_owned(),
+                        });
+                    }
+                    consumed_proof = Some(proof.clone());
+                }
+            }
+            ReleaseClaimMode::ExternalCollection(recovery) => {
+                if active.run_dir != recovery.run_dir() {
+                    return Err(ResourceError::InvalidRoot {
+                        path: recovery.run_dir().to_path_buf(),
+                        reason: "recovery handle run_dir does not match active lease".to_owned(),
+                    });
+                }
+                if active.exec_state == LeaseExecutionState::Idle
+                    || active.execution_id.is_none()
+                    || active.execution_id != recovery.execution_id()
+                {
+                    return Err(ResourceError::ReleaseBlockedByDescendants {
+                        lease_id: recovery.lease_id(),
+                        reason: "recovery handle does not match active lease execution".to_owned(),
+                    });
+                }
+                let pid_to_check = active.observed_pid.or(recovery.observed_pid());
+                if let Some(pid) = pid_to_check
+                    && is_os_process_alive(pid)
+                {
+                    return Err(ResourceError::ReleaseBlockedByDescendants {
+                        lease_id: recovery.lease_id(),
+                        reason: format!(
+                            "cannot recover lease while direct child PID {pid} is still alive"
+                        ),
+                    });
+                }
+                if let Some(proof) = recovery.complete_proof()
+                    && proof.try_consume()
+                {
+                    consumed_proof = Some(proof.clone());
+                }
+            }
+        }
+
+        let prev_state = active.exec_state;
+        active.exec_state = LeaseExecutionState::Releasing;
+        Ok(ClaimedRelease {
+            lease_id: token.lease_id(),
+            run_dir: active.run_dir.clone(),
+            prev_state,
+            consumed_proof,
+            #[cfg(windows)]
+            taken_lock: active.lock.take(),
         })
     }
 
@@ -1012,27 +1476,77 @@ fn verify_metadata_matches(run_dir: &Path, proof: &ExecutionProof) -> Result<(),
             actual_generation: proof.generation(),
         });
     }
+
+    let actual_exec = fields
+        .get("execution_id")
+        .and_then(|v| v.parse::<u64>().ok())
+        .and_then(ExecutionId::new);
+    if actual_exec != Some(proof.execution_id()) {
+        return Err(ResourceError::ReleaseBlockedByDescendants {
+            lease_id: proof.lease_id(),
+            reason: format!(
+                "lease.meta execution_id {:?} does not match execution proof {}",
+                actual_exec.map(ExecutionId::get),
+                proof.execution_id()
+            ),
+        });
+    }
     Ok(())
 }
 
-fn remove_real_dir(path: &Path) -> Result<(), ResourceError> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let meta = fs::symlink_metadata(path).map_err(|error| ResourceError::CleanupFailed {
-        path: path.to_path_buf(),
+fn atomic_remove_run_dir(runs_dir: &Path, run_dir: &Path) -> Result<(), ResourceError> {
+    let meta = fs::symlink_metadata(run_dir).map_err(|error| ResourceError::CleanupFailed {
+        path: run_dir.to_path_buf(),
         reason: error.to_string(),
     })?;
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(ResourceError::CleanupFailed {
-            path: path.to_path_buf(),
-            reason: "refusing to remove symbolic link".to_owned(),
+            path: run_dir.to_path_buf(),
+            reason: "refusing to remove non-directory or symbolic link".to_owned(),
         });
     }
-    fs::remove_dir_all(path).map_err(|error| ResourceError::CleanupFailed {
-        path: path.to_path_buf(),
+
+    let pid = std::process::id();
+    let staging = loop {
+        let nonce = NEXT_CLEANUP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = runs_dir.join(format!(".removing-p{pid}-{nonce}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            break candidate;
+        }
+    };
+
+    fs::rename(run_dir, &staging).map_err(|error| ResourceError::CleanupFailed {
+        path: run_dir.to_path_buf(),
         reason: error.to_string(),
-    })
+    })?;
+
+    match fs::symlink_metadata(&staging) {
+        Ok(staged_meta) if !staged_meta.file_type().is_symlink() && staged_meta.is_dir() => {}
+        Ok(_) => {
+            let _ = fs::rename(&staging, run_dir);
+            return Err(ResourceError::CleanupFailed {
+                path: run_dir.to_path_buf(),
+                reason: "refusing to remove symbolic link or non-directory".to_owned(),
+            });
+        }
+        Err(error) => {
+            return Err(ResourceError::CleanupFailed {
+                path: run_dir.to_path_buf(),
+                reason: error.to_string(),
+            });
+        }
+    }
+
+    if let Err(error) = fs::remove_dir_all(&staging) {
+        if fs::symlink_metadata(&staging).is_ok() && fs::symlink_metadata(run_dir).is_err() {
+            let _ = fs::rename(&staging, run_dir);
+        }
+        return Err(ResourceError::CleanupFailed {
+            path: run_dir.to_path_buf(),
+            reason: error.to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn create_lease_layout(
@@ -1057,39 +1571,155 @@ fn create_lease_layout(
         })?;
     write_metadata(
         run_dir,
-        token.pool_id(),
-        token.lease_id(),
-        token.owner(),
-        token.generation(),
-        ports,
+        MetadataRecord {
+            pool_id: token.pool_id(),
+            lease_id: token.lease_id(),
+            owner: token.owner(),
+            generation: token.generation(),
+            execution_id: None,
+            ports,
+        },
     )?;
     Ok(lock)
 }
 
-fn write_metadata(
-    run_dir: &Path,
+struct MetadataRecord<'a> {
     pool_id: PoolId,
     lease_id: LeaseId,
-    owner: &OwnerId,
+    owner: &'a OwnerId,
     generation: Generation,
-    ports: &[ReservedPort],
-) -> Result<(), ResourceError> {
+    execution_id: Option<ExecutionId>,
+    ports: &'a [ReservedPort],
+}
+
+fn write_metadata(run_dir: &Path, record: MetadataRecord<'_>) -> Result<(), ResourceError> {
     let meta_path = run_dir.join(METADATA_FILE);
-    let port_list = ports
+    let tmp_path = run_dir.join(METADATA_TMP_FILE);
+    let port_list = record
+        .ports
         .iter()
         .map(|slot| slot.port().to_string())
         .collect::<Vec<_>>()
         .join(",");
+    let exec_raw = record.execution_id.map_or(0, ExecutionId::get);
     let body = format!(
-        "pool_id={}\nlease_id={}\nowner={}\ngeneration={}\nports={port_list}\nisolation={}\n",
-        pool_id.get(),
-        lease_id.get(),
-        owner.as_str(),
-        generation.get(),
+        "pool_id={}\nlease_id={}\nowner={}\ngeneration={}\nexecution_id={exec_raw}\nports={port_list}\nisolation={}\n",
+        record.pool_id.get(),
+        record.lease_id.get(),
+        record.owner.as_str(),
+        record.generation.get(),
         IsolationNotice::NonHermeticLocalResources.as_str(),
     );
-    fs::write(&meta_path, body).map_err(|error| ResourceError::AllocationFailed {
-        path: meta_path,
+    fs::write(&tmp_path, body).map_err(|error| ResourceError::AllocationFailed {
+        path: tmp_path.clone(),
         reason: error.to_string(),
+    })?;
+    fs::rename(&tmp_path, &meta_path).map_err(|error| {
+        let _ = fs::remove_file(&tmp_path);
+        ResourceError::AllocationFailed {
+            path: meta_path,
+            reason: error.to_string(),
+        }
     })
+}
+
+#[cfg(unix)]
+fn is_os_process_alive(pid: u32) -> bool {
+    const ESRCH: i32 = 3;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 1 {
+        return false;
+    }
+    // SAFETY: `kill(raw_pid, 0)` probes process existence without delivering a signal.
+    let rc = unsafe { kill(raw_pid, 0) };
+    if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read(format!("/proc/{raw_pid}/stat"))
+        && let Some((_, fields)) = String::from_utf8_lossy(&stat).rsplit_once(") ")
+        && fields.starts_with("Z ")
+    {
+        return false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Ok(output) = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &raw_pid.to_string()])
+        .env("LC_ALL", "C")
+        .output()
+        && output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .starts_with('Z')
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn is_os_process_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(handle: Handle, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: Opening a Win32 process handle with query and synchronize access.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !handle.is_null() {
+        // SAFETY: `handle` is valid; zero timeout polls process completion non-blockingly.
+        let wait_rc = unsafe { WaitForSingleObject(handle, 0) };
+        // SAFETY: Closing the owned handle once.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return wait_rc == WAIT_TIMEOUT;
+    }
+    if io::Error::last_os_error().raw_os_error() != Some(ERROR_ACCESS_DENIED) {
+        return false;
+    }
+    // SAFETY: Fallback when `SYNCHRONIZE` is denied on a live privileged process.
+    let query_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if query_handle.is_null() {
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+    }
+    let mut code: u32 = 0;
+    // SAFETY: `query_handle` is valid and `code` is an initialized stack variable.
+    let ok = unsafe { GetExitCodeProcess(query_handle, &raw mut code) };
+    // SAFETY: Closing the owned handle once.
+    unsafe {
+        let _ = CloseHandle(query_handle);
+    }
+    ok != 0 && code == STILL_ACTIVE
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_os_process_alive(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn probe_lease_locked(run_dir: &Path) -> bool {
+    LeaseLock::acquire_exclusive(run_dir).is_err()
 }

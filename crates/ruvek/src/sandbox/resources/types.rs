@@ -6,10 +6,12 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::build::process::{DescendantState, TerminationProof, TerminationReason};
 
-use super::pool::ResourcePool;
+use super::pool::{ReleaseReceipt, ResourcePool};
+use super::runner::{get_retained_pool, has_retained_pool};
 
 /// Maximum length accepted for an [`OwnerId`].
 pub const MAX_OWNER_LEN: usize = 64;
@@ -231,25 +233,75 @@ impl PortLeaseState {
     }
 }
 
-/// Unforgeable supervised termination proof bound to a specific lease execution.
+/// Monotonic identifier assigned to each supervised execution on a lease.
+///
+/// Binds an [`ExecutionProof`] and [`LeaseRecovery`] to one specific supervised run so
+/// a proof from execution `A` cannot release or recover a subsequent execution `B`
+/// even within the same pool, lease, owner, and generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExecutionId(u64);
+
+impl ExecutionId {
+    /// Creates an execution identifier from a raw non-zero counter.
+    #[must_use]
+    pub const fn new(value: u64) -> Option<Self> {
+        if value == 0 { None } else { Some(Self(value)) }
+    }
+
+    pub(crate) const fn from_nonzero(value: u64) -> Self {
+        debug_assert!(value != 0);
+        Self(value)
+    }
+
+    /// Raw numeric execution identifier.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for ExecutionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Single-use, unforgeable supervised termination proof bound to one exact lease execution.
 ///
 /// Can only be minted by [`super::ResourcePool::supervise_lease`] (or [`super::run_in_pool`])
-/// for the exact `(pool_id, lease_id, owner, generation, run_dir)` that ran the supervised
-/// child, preventing unrelated commands or childless pre-cancelled outcomes from releasing
-/// an active lease.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// for the exact `(pool_id, lease_id, owner, generation, execution_id, run_dir)` that ran
+/// the supervised child, preventing earlier proofs in the same generation, unrelated
+/// commands, or childless pre-cancelled outcomes from releasing an active lease.
+#[derive(Clone, Debug)]
 pub struct ExecutionProof {
     token: LeaseToken,
+    execution_id: ExecutionId,
     run_dir: PathBuf,
     pid: Option<u32>,
     reason: TerminationReason,
     descendant_state: DescendantState,
     proof: TerminationProof,
+    consumed: Arc<AtomicBool>,
 }
+
+impl PartialEq for ExecutionProof {
+    fn eq(&self, other: &Self) -> bool {
+        self.token == other.token
+            && self.execution_id == other.execution_id
+            && self.run_dir == other.run_dir
+            && self.pid == other.pid
+            && self.reason == other.reason
+            && self.descendant_state == other.descendant_state
+            && self.proof == other.proof
+    }
+}
+
+impl Eq for ExecutionProof {}
 
 impl ExecutionProof {
     pub(crate) fn new(
         token: LeaseToken,
+        execution_id: ExecutionId,
         run_dir: PathBuf,
         pid: Option<u32>,
         reason: TerminationReason,
@@ -258,11 +310,13 @@ impl ExecutionProof {
     ) -> Self {
         Self {
             token,
+            execution_id,
             run_dir,
             pid,
             reason,
             descendant_state,
             proof,
+            consumed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -294,6 +348,12 @@ impl ExecutionProof {
     #[must_use]
     pub const fn generation(&self) -> Generation {
         self.token.generation()
+    }
+
+    /// Unique identifier of the supervised execution that produced this proof.
+    #[must_use]
+    pub const fn execution_id(&self) -> ExecutionId {
+        self.execution_id
     }
 
     /// Private run directory bound to this execution.
@@ -332,22 +392,47 @@ impl ExecutionProof {
         matches!(self.descendant_state, DescendantState::AccountedFor)
             && matches!(self.proof, TerminationProof::Complete)
     }
+
+    /// Returns `true` if this single-use proof has already been consumed to release or recover a lease.
+    #[must_use]
+    pub fn is_consumed(&self) -> bool {
+        self.consumed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_consume(&self) -> bool {
+        self.consumed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn unconsume(&self) {
+        self.consumed.store(false, Ordering::Release);
+    }
 }
 
 /// Recovery handle retained when a supervised run ends in `CleanupIncomplete`.
 ///
-/// When created by [`super::execute_run`], keeps the owning [`ResourcePool`] alive so
-/// bound loopback sockets and the OS `lease.lock` remain held until proven collection.
+/// For [`super::execute_run`], the owning [`ResourcePool`] is also pinned in a
+/// process-wide retained registry so bound loopback sockets and the OS `lease.lock`
+/// remain held even after [`super::RunReport`] (and this handle) is dropped, until
+/// explicit recovery succeeds via [`Self::retry_cleanup`] or
+/// [`Self::recover_after_external_collection`].
 #[derive(Clone, Debug)]
 pub struct LeaseRecovery {
     token: LeaseToken,
+    execution_id: Option<ExecutionId>,
+    observed_pid: Option<u32>,
     run_dir: PathBuf,
+    complete_proof: Option<ExecutionProof>,
     retained_pool: Option<Arc<ResourcePool>>,
 }
 
 impl PartialEq for LeaseRecovery {
     fn eq(&self, other: &Self) -> bool {
-        self.token == other.token && self.run_dir == other.run_dir
+        self.token == other.token
+            && self.execution_id == other.execution_id
+            && self.observed_pid == other.observed_pid
+            && self.run_dir == other.run_dir
     }
 }
 
@@ -356,14 +441,26 @@ impl Eq for LeaseRecovery {}
 impl LeaseRecovery {
     pub(crate) fn new(
         token: LeaseToken,
+        execution_id: Option<ExecutionId>,
+        observed_pid: Option<u32>,
         run_dir: PathBuf,
+        complete_proof: Option<ExecutionProof>,
         retained_pool: Option<Arc<ResourcePool>>,
     ) -> Self {
         Self {
             token,
+            execution_id,
+            observed_pid,
             run_dir,
+            complete_proof,
             retained_pool,
         }
+    }
+
+    /// Capability token identifying the retained lease.
+    #[must_use]
+    pub fn token(&self) -> &LeaseToken {
+        &self.token
     }
 
     /// Originating pool identifier.
@@ -390,16 +487,97 @@ impl LeaseRecovery {
         self.token.generation()
     }
 
+    /// Supervised execution identifier bound to this recovery handle, if one started.
+    #[must_use]
+    pub const fn execution_id(&self) -> Option<ExecutionId> {
+        self.execution_id
+    }
+
+    /// Direct child PID observed before cleanup failed or remained incomplete, if known.
+    #[must_use]
+    pub const fn observed_pid(&self) -> Option<u32> {
+        self.observed_pid
+    }
+
     /// Private run directory path retained pending proven collection.
     #[must_use]
     pub fn run_dir(&self) -> &Path {
         &self.run_dir
     }
 
-    /// Returns `true` if this handle is actively holding the owning pool (sockets + lockfile).
+    /// Returns `true` if this handle or the process-wide retained registry is actively
+    /// holding the owning pool (sockets + lockfile).
     #[must_use]
-    pub const fn holds_pool(&self) -> bool {
-        self.retained_pool.is_some()
+    pub fn holds_pool(&self) -> bool {
+        self.retained_pool.is_some() || has_retained_pool(self.pool_id(), self.lease_id())
+    }
+
+    pub(crate) fn complete_proof(&self) -> Option<&ExecutionProof> {
+        self.complete_proof.as_ref()
+    }
+
+    /// Retries directory cleanup and releases a retained [`super::execute_run`] lease
+    /// whose supervised execution **already** achieved complete descendant termination
+    /// proof (for example, after repairing a transient filesystem cleanup error).
+    ///
+    /// Fails closed with [`ResourceError::ReleaseBlockedByDescendants`] if descendant
+    /// termination was never proved complete.
+    ///
+    /// # Errors
+    /// Returns [`ResourceError`] if the pool is unknown, descendant termination was not
+    /// proved, a newer execution superseded this handle, or filesystem cleanup still fails.
+    pub fn retry_cleanup(&self) -> Result<ReleaseReceipt, ResourceError> {
+        let pool = self
+            .retained_pool
+            .clone()
+            .or_else(|| get_retained_pool(self.pool_id(), self.lease_id()))
+            .ok_or(ResourceError::UnknownLease {
+                lease_id: self.lease_id(),
+            })?;
+        pool.retry_lease_cleanup(self)
+    }
+
+    /// Retries directory cleanup in caller-owned `pool` when descendant termination was
+    /// already proved complete.
+    ///
+    /// # Errors
+    /// Returns [`ResourceError`] if `pool` does not own this lease, descendant termination
+    /// was not proved, a newer execution superseded this handle, or cleanup still fails.
+    pub fn retry_cleanup_in(&self, pool: &ResourcePool) -> Result<ReleaseReceipt, ResourceError> {
+        pool.retry_lease_cleanup(self)
+    }
+
+    /// Releases a retained [`super::execute_run`] lease after the caller has externally
+    /// collected or confirmed termination of unproved descendants.
+    ///
+    /// Fails closed if the recorded direct child PID is still alive in the OS, if a newer
+    /// execution superseded this handle in the same generation, or if atomic directory
+    /// removal fails (for example, while an open handle remains inside `run_dir` on Windows).
+    ///
+    /// # Errors
+    /// Returns [`ResourceError`] if ownership/execution identity fails validation, the
+    /// recorded child PID is still alive, or directory cleanup fails.
+    pub fn recover_after_external_collection(&self) -> Result<ReleaseReceipt, ResourceError> {
+        let pool = self
+            .retained_pool
+            .clone()
+            .or_else(|| get_retained_pool(self.pool_id(), self.lease_id()))
+            .ok_or(ResourceError::UnknownLease {
+                lease_id: self.lease_id(),
+            })?;
+        pool.recover_after_external_collection(self)
+    }
+
+    /// Releases a retained lease in caller-owned `pool` after external descendant collection.
+    ///
+    /// # Errors
+    /// Returns [`ResourceError`] if ownership/execution identity fails validation, the
+    /// recorded child PID is still alive, or directory cleanup fails.
+    pub fn recover_after_external_collection_in(
+        &self,
+        pool: &ResourcePool,
+    ) -> Result<ReleaseReceipt, ResourceError> {
+        pool.recover_after_external_collection(self)
     }
 }
 

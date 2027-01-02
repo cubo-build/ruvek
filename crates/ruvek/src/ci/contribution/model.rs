@@ -325,6 +325,11 @@ pub enum ContributionIncompleteReason {
         /// Unrecognized commit revision.
         revision: Revision,
     },
+    /// Verified commit inventory omitted commit subjects needed by enabled contribution rules.
+    MissingCommitSubjects {
+        /// 1-based positions of commits whose subject was absent (`None`).
+        commit_positions: Vec<usize>,
+    },
 }
 
 /// Sanitized report produced when contribution rules were evaluated against a verified inventory.

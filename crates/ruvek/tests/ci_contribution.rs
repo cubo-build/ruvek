@@ -524,3 +524,242 @@ fn repeated_control_after_failures_and_truncations_has_no_leaked_state() {
     assert_eq!(after.render_text(), before.render_text());
     assert_eq!(after.render_structured(), before.render_structured());
 }
+
+#[test]
+fn missing_commit_subject_returns_incomplete_while_empty_subject_is_judged() {
+    let checker = ContributionChecker::new();
+    let base = rev('1');
+    let c1 = rev('2');
+    let head = rev('3');
+
+    let conv_policy = build_pinned_policy(
+        base.clone(),
+        ContributionRules::new()
+            .with_conventional_commits(true)
+            .with_issue_reference(true),
+    );
+    let control_decision = reconcile_synthetic(
+        base.clone(),
+        head.clone(),
+        &conv_policy,
+        vec![
+            CommitRecord::new(c1.clone()).with_subject("feat(ci): SYNTH_CTRL_ONE"),
+            CommitRecord::new(head.clone()).with_subject("test(ci): SYNTH_CTRL_TWO"),
+        ],
+        false,
+        false,
+    );
+    let control_evidence =
+        ContributionEvidence::new(base.clone(), head.clone()).with_pull_request_body("Closes #88");
+    let before = checker.check_decision(&control_decision, &conv_policy, &control_evidence);
+    assert!(before.is_passed());
+
+    // 1. Missing subject (None, as produced by local Git rev-list completion) stops before judgment.
+    let missing_subject_decision = reconcile_synthetic(
+        base.clone(),
+        head.clone(),
+        &conv_policy,
+        vec![
+            CommitRecord::new(c1.clone()).with_subject("feat(ci): SYNTH_PRESENT_SUBJ"),
+            CommitRecord::new(head.clone()),
+        ],
+        false,
+        false,
+    );
+    let missing_outcome =
+        checker.check_decision(&missing_subject_decision, &conv_policy, &control_evidence);
+    let missing_inc = missing_outcome
+        .incomplete()
+        .expect("missing required commit subject must return Incomplete before content judgment");
+    assert!(!missing_inc.content_judged());
+    assert_eq!(missing_inc.policy_identity(), conv_policy.identity());
+    assert_eq!(
+        missing_inc.reasons(),
+        &[ContributionIncompleteReason::MissingCommitSubjects {
+            commit_positions: vec![2],
+        }]
+    );
+    assert!(
+        missing_outcome
+            .render_structured()
+            .contains("\"missing_commit_subjects\"")
+    );
+    assert_no_content_leak(&missing_outcome, &["SYNTH_PRESENT_SUBJ"]);
+
+    // 2. Issue-reference-only policy with missing subject and no reference elsewhere also fails closed
+    //    as Incomplete rather than fabricating MissingIssueReference.
+    let ref_only_policy = build_pinned_policy(
+        base.clone(),
+        ContributionRules::new().with_issue_reference(true),
+    );
+    let missing_ref_decision = reconcile_synthetic(
+        base.clone(),
+        head.clone(),
+        &ref_only_policy,
+        vec![
+            CommitRecord::new(c1.clone()).with_subject("SYNTH_NO_REF_SUBJ"),
+            CommitRecord::new(head.clone()),
+        ],
+        false,
+        false,
+    );
+    let no_ref_evidence = ContributionEvidence::new(base.clone(), head.clone());
+    let missing_ref_outcome =
+        checker.check_decision(&missing_ref_decision, &ref_only_policy, &no_ref_evidence);
+    let missing_ref_inc = missing_ref_outcome
+        .incomplete()
+        .expect("missing commit subject without external issue ref must fail closed");
+    assert!(!missing_ref_inc.content_judged());
+    assert_eq!(
+        missing_ref_inc.reasons(),
+        &[ContributionIncompleteReason::MissingCommitSubjects {
+            commit_positions: vec![2],
+        }]
+    );
+    // When a visible issue reference is already present in PR body, ref-only policy can pass.
+    assert!(
+        checker
+            .check_decision(&missing_ref_decision, &ref_only_policy, &control_evidence)
+            .is_passed()
+    );
+
+    // 3. Disabled policy does not require commit subjects at all.
+    let open_policy = build_pinned_policy(base.clone(), ContributionRules::new());
+    let open_missing_decision = reconcile_synthetic(
+        base.clone(),
+        head.clone(),
+        &open_policy,
+        vec![CommitRecord::new(head.clone())],
+        false,
+        false,
+    );
+    assert!(
+        checker
+            .check_decision(&open_missing_decision, &open_policy, &no_ref_evidence)
+            .is_passed()
+    );
+
+    // 4. Empty subject (Some("")) is present content and must be judged as InvalidConventionalSubject,
+    //    not Incomplete.
+    let empty_subject_decision = reconcile_synthetic(
+        base.clone(),
+        head.clone(),
+        &conv_policy,
+        vec![
+            CommitRecord::new(c1).with_subject("feat(ci): SYNTH_OK_FIRST"),
+            CommitRecord::new(head.clone()).with_subject(""),
+        ],
+        false,
+        false,
+    );
+    let empty_outcome =
+        checker.check_decision(&empty_subject_decision, &conv_policy, &control_evidence);
+    let empty_report = empty_outcome
+        .evaluated()
+        .expect("empty subject must be evaluated, not Incomplete");
+    assert!(!empty_report.passed());
+    assert_eq!(empty_report.offending_positions(), &[2]);
+    assert_eq!(empty_report.counts().conventional_violations(), 1);
+    assert_eq!(empty_report.counts().issue_reference_violations(), 0);
+    assert!(empty_report.findings().iter().any(|f| {
+        f.kind() == ContributionViolationKind::InvalidConventionalSubject
+            && f.commit_position() == Some(2)
+    }));
+
+    // Empty subject under ref-only policy with no issue ref is judged as MissingIssueReference.
+    let empty_ref_decision = reconcile_synthetic(
+        base,
+        head.clone(),
+        &ref_only_policy,
+        vec![CommitRecord::new(head).with_subject("")],
+        false,
+        false,
+    );
+    let empty_ref_outcome =
+        checker.check_decision(&empty_ref_decision, &ref_only_policy, &no_ref_evidence);
+    let empty_ref_report = empty_ref_outcome
+        .evaluated()
+        .expect("empty subject under ref-only policy must be judged");
+    assert!(!empty_ref_report.passed());
+    assert_eq!(empty_ref_report.counts().issue_reference_violations(), 1);
+
+    // Repeat control after failures to verify zero leaked state.
+    let after = checker.check_decision(&control_decision, &conv_policy, &control_evidence);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn closed_html_comments_hide_issue_references_uniformly_in_title_subject_and_body() {
+    let checker = ContributionChecker::new();
+    let base = rev('a');
+    let head = rev('b');
+    let ref_policy = build_pinned_policy(
+        base.clone(),
+        ContributionRules::new().with_issue_reference(true),
+    );
+
+    let plain_commit_decision = reconcile_synthetic(
+        base.clone(),
+        head.clone(),
+        &ref_policy,
+        vec![CommitRecord::new(head.clone()).with_subject("feat(ci): SYNTH_PLAIN_SUBJ")],
+        false,
+        false,
+    );
+
+    // Control: visible reference passes.
+    let visible_control = ContributionEvidence::new(base.clone(), head.clone())
+        .with_pull_request_title("feat(ci): <!-- SYNTH_COMMENT --> Fixes #88");
+    let before = checker.check_decision(&plain_commit_decision, &ref_policy, &visible_control);
+    assert!(before.is_passed());
+
+    // 1. Hidden reference in PR title only -> MissingIssueReference.
+    let hidden_in_title = ContributionEvidence::new(base.clone(), head.clone())
+        .with_pull_request_title("feat(ci): SYNTH_TITLE_HIDDEN <!-- Fixes #88 -->");
+    let title_outcome =
+        checker.check_decision(&plain_commit_decision, &ref_policy, &hidden_in_title);
+    let title_report = title_outcome.evaluated().expect("evaluated");
+    assert!(!title_report.passed());
+    assert_eq!(title_report.counts().issue_reference_violations(), 1);
+    assert_no_content_leak(&title_outcome, &["SYNTH_TITLE_HIDDEN", "SYNTH_PLAIN_SUBJ"]);
+
+    // 2. Hidden reference in commit subject only -> MissingIssueReference.
+    let hidden_subject_decision = reconcile_synthetic(
+        base.clone(),
+        head.clone(),
+        &ref_policy,
+        vec![
+            CommitRecord::new(head.clone())
+                .with_subject("feat(ci): SYNTH_SUBJ_HIDDEN <!-- Closes #88 -->"),
+        ],
+        false,
+        false,
+    );
+    let empty_evidence = ContributionEvidence::new(base.clone(), head.clone());
+    let subject_outcome =
+        checker.check_decision(&hidden_subject_decision, &ref_policy, &empty_evidence);
+    let subject_report = subject_outcome.evaluated().expect("evaluated");
+    assert!(!subject_report.passed());
+    assert_eq!(subject_report.counts().issue_reference_violations(), 1);
+    assert_no_content_leak(&subject_outcome, &["SYNTH_SUBJ_HIDDEN"]);
+
+    // 3. Hidden reference in PR body only -> MissingIssueReference.
+    let hidden_in_pr_body = ContributionEvidence::new(base.clone(), head.clone())
+        .with_pull_request_body("<!-- Resolves #88 -->\nSYNTH_PR_BODY_HIDDEN");
+    let pr_body_outcome =
+        checker.check_decision(&plain_commit_decision, &ref_policy, &hidden_in_pr_body);
+    assert!(!pr_body_outcome.is_passed());
+    assert_no_content_leak(&pr_body_outcome, &["SYNTH_PR_BODY_HIDDEN"]);
+
+    // 4. Hidden reference in commit body only -> MissingIssueReference.
+    let hidden_in_commit_body = ContributionEvidence::new(base, head.clone())
+        .with_commit_body(head, "<!-- Part of #88 -->\nSYNTH_COMMIT_BODY_HIDDEN");
+    let commit_body_outcome =
+        checker.check_decision(&plain_commit_decision, &ref_policy, &hidden_in_commit_body);
+    assert!(!commit_body_outcome.is_passed());
+    assert_no_content_leak(&commit_body_outcome, &["SYNTH_COMMIT_BODY_HIDDEN"]);
+
+    // Repeat control after all negative cases.
+    let after = checker.check_decision(&plain_commit_decision, &ref_policy, &visible_control);
+    assert_eq!(after, before);
+}

@@ -130,6 +130,38 @@ impl ContributionChecker {
         }
 
         let enforced_rules = policy.rules();
+        let commits = inventory.commits().commits();
+        let missing_subject_positions: Vec<usize> = commits
+            .iter()
+            .enumerate()
+            .filter_map(|(index, commit)| commit.subject().is_none().then_some(index + 1))
+            .collect();
+
+        if enforced_rules.require_conventional_commits() && !missing_subject_positions.is_empty() {
+            return ContributionOutcome::Incomplete(IncompleteContributionReport::new(
+                inventory.policy().clone(),
+                Vec::new(),
+                vec![ContributionIncompleteReason::MissingCommitSubjects {
+                    commit_positions: missing_subject_positions,
+                }],
+            ));
+        }
+
+        let has_ref =
+            enforced_rules.require_issue_reference() && has_issue_reference(inventory, evidence);
+        if enforced_rules.require_issue_reference()
+            && !has_ref
+            && !missing_subject_positions.is_empty()
+        {
+            return ContributionOutcome::Incomplete(IncompleteContributionReport::new(
+                inventory.policy().clone(),
+                Vec::new(),
+                vec![ContributionIncompleteReason::MissingCommitSubjects {
+                    commit_positions: missing_subject_positions,
+                }],
+            ));
+        }
+
         let mut findings = Vec::new();
         let mut offending_positions = BTreeSet::new();
         let mut conventional_violations = 0usize;
@@ -147,7 +179,6 @@ impl ContributionChecker {
             }
         }
 
-        let commits = inventory.commits().commits();
         if enforced_rules.require_conventional_commits() {
             if let Some(title) = evidence.pull_request_title()
                 && !is_conventional_subject(title)
@@ -162,8 +193,9 @@ impl ContributionChecker {
 
             for (index, commit) in commits.iter().enumerate() {
                 let position = index + 1;
-                let valid = commit.subject().is_some_and(is_conventional_subject);
-                if !valid {
+                if let Some(subject) = commit.subject()
+                    && !is_conventional_subject(subject)
+                {
                     conventional_violations += 1;
                     offending_positions.insert(position);
                     findings.push(ContributionFinding::new(
@@ -175,7 +207,7 @@ impl ContributionChecker {
             }
         }
 
-        if enforced_rules.require_issue_reference() && !has_issue_reference(inventory, evidence) {
+        if enforced_rules.require_issue_reference() && !has_ref {
             issue_reference_violations += 1;
             findings.push(ContributionFinding::new(
                 ContributionViolationKind::MissingIssueReference,
@@ -267,26 +299,25 @@ fn check_bindings(
 }
 
 fn has_issue_reference(inventory: &VerifiedInventory, evidence: &ContributionEvidence) -> bool {
-    if let Some(title) = evidence.pull_request_title()
-        && issue_ref::links(title)
-    {
+    let has_visible_link = |text: &str| issue_ref::links(&issue_ref::visible(text));
+
+    if evidence.pull_request_title().is_some_and(has_visible_link) {
         return true;
     }
 
-    if let Some(body) = evidence.pull_request_body()
-        && issue_ref::links(&issue_ref::visible(body))
-    {
+    if evidence.pull_request_body().is_some_and(has_visible_link) {
         return true;
     }
 
     for commit in inventory.commits().commits() {
-        if let Some(subject) = commit.subject()
-            && issue_ref::links(subject)
-        {
+        if commit.subject().is_some_and(has_visible_link) {
             return true;
         }
-        if let Some(body) = evidence.commit_bodies().get(commit.revision())
-            && issue_ref::links(&issue_ref::visible(body))
+        if evidence
+            .commit_bodies()
+            .get(commit.revision())
+            .map(String::as_str)
+            .is_some_and(has_visible_link)
         {
             return true;
         }

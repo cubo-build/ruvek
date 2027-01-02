@@ -220,6 +220,7 @@ fn reason_code(reason: &ContributionIncompleteReason) -> &'static str {
         ContributionIncompleteReason::PolicyDigestMissing => "policy_digest_missing",
         ContributionIncompleteReason::PolicyContentMismatch => "policy_content_mismatch",
         ContributionIncompleteReason::UnknownCommitBody { .. } => "unknown_commit_body",
+        ContributionIncompleteReason::MissingCommitSubjects { .. } => "missing_commit_subjects",
     }
 }
 

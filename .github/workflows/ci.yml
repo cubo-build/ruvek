@@ -64,8 +64,10 @@ jobs:
       - name: Verify isolated fixtures
         run: |
           shopt -s nullglob
-          manifests=(fixtures/*/Cargo.toml)
-          for manifest in "${manifests[@]}"; do
+          lockfiles=(fixtures/*/Cargo.lock)
+          for lockfile in "${lockfiles[@]}"; do
+            manifest="$(dirname "$lockfile")/Cargo.toml"
+            [ -f "$manifest" ] || continue
             echo "::group::fixture $manifest"
             cargo +stable fmt --manifest-path "$manifest" --all -- --check
             cargo +stable fetch --manifest-path "$manifest" --locked

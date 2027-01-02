@@ -6,9 +6,10 @@ license = "Apache-2.0"
 publish = false
 
 [features]
-default = ["check", "build", "ci", "sandbox"]
+default = ["check", "build", "cache", "ci", "sandbox"]
 check = ["dep:proc-macro2", "dep:syn"]
 build = []
+cache = ["build"]
 ci = []
 sandbox = ["build"]
 

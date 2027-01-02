@@ -30,7 +30,7 @@ use crate::build::process::{
     CancellationToken, ProcessOutcome, ProcessPolicy, TerminalRecord, Transition, run_supervised,
 };
 use config::{Environment, Settings, executable};
-use directories::{Workspace, check_target_overrides, locate_manifest};
+use directories::{Workspace, check_target_overrides, locate_manifest, locate_manifest_supervised};
 use options::CargoOptions;
 
 const ACTIVE: &str = "RUVEK_CARGO_ACTIVE";
@@ -91,12 +91,53 @@ impl Request {
         self.resolve(env::vars_os().collect(), env::home_dir())
     }
 
+    pub(crate) fn plan_supervised(
+        self,
+        policy: &ProcessPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Plan, SupervisedPlanError> {
+        self.resolve_supervised(env::vars_os().collect(), env::home_dir(), policy, cancel)
+    }
+
     pub(super) fn resolve(
         self,
         environment: Environment,
         system_home: Option<PathBuf>,
     ) -> Result<Plan, Error> {
-        let directory = self.directory.canonicalize()?;
+        self.resolve_with(environment, system_home, None)
+            .map_err(|error| match error {
+                SupervisedPlanError::Cargo(err) => err,
+                SupervisedPlanError::DiscoveryFailed {
+                    command,
+                    status,
+                    stderr,
+                    ..
+                } => Error::Discovery {
+                    command,
+                    status,
+                    stderr,
+                },
+                SupervisedPlanError::Supervision(outcome) => Error::Supervision(outcome),
+            })
+    }
+
+    fn resolve_supervised(
+        self,
+        environment: Environment,
+        system_home: Option<PathBuf>,
+        policy: &ProcessPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Plan, SupervisedPlanError> {
+        self.resolve_with(environment, system_home, Some((policy, cancel)))
+    }
+
+    fn resolve_with(
+        self,
+        environment: Environment,
+        system_home: Option<PathBuf>,
+        supervision: Option<(&ProcessPolicy, &CancellationToken)>,
+    ) -> Result<Plan, SupervisedPlanError> {
+        let directory = self.directory.canonicalize().map_err(Error::from)?;
         let mode = self.mode;
         let options = CargoOptions::new(&self.args).inspect()?;
         let config = Settings::read(
@@ -108,7 +149,7 @@ impl Request {
         let targets = config.target_overrides(&directory, &environment, &options.targets)?;
         check_target_overrides(&targets)?;
         if options.targets.len() > 1 {
-            return Err(Error::InvalidArgument("pass --target-dir only once".into()));
+            return Err(Error::InvalidArgument("pass --target-dir only once".into()).into());
         }
 
         let rustup = executable(OsStr::new("rustup"), &directory, &directory, &environment)
@@ -117,18 +158,26 @@ impl Request {
             })?;
         let launcher = rustup.with_file_name(if cfg!(windows) { "cargo.exe" } else { "cargo" });
         if !launcher.is_file() {
-            return Err(Error::Configuration(
-                "install the Cargo proxy alongside rustup".into(),
-            ));
+            return Err(
+                Error::Configuration("install the Cargo proxy alongside rustup".into()).into(),
+            );
         }
         config.check_wrappers(&directory, &environment, &launcher)?;
 
         let command = || cargo_command(&launcher, &directory, &environment);
         let manifest = match options.manifest {
-            Some(path) => directory.join(path).canonicalize()?,
-            None => locate_manifest(command())?,
+            Some(path) => directory.join(path).canonicalize().map_err(Error::from)?,
+            None => match supervision {
+                Some((policy, cancel)) => locate_manifest_supervised(command(), policy, cancel)?,
+                None => locate_manifest(command())?,
+            },
         };
-        let workspace = Workspace::discover(command(), &options.metadata_args)?;
+        let workspace = match supervision {
+            Some((policy, cancel)) => {
+                Workspace::discover_supervised(command(), &options.metadata_args, policy, cancel)?
+            }
+            None => Workspace::discover(command(), &options.metadata_args)?,
+        };
         let selected_target = options.targets.last().map(|&path| path.to_os_string());
         let target_directory = selected_target
             .as_deref()
@@ -463,6 +512,23 @@ fn cargo_command(launcher: &Path, cwd: &Path, environment: &Environment) -> Comm
     command
 }
 
+pub(crate) enum SupervisedPlanError {
+    Cargo(Error),
+    DiscoveryFailed {
+        command: &'static str,
+        status: ExitStatus,
+        stderr: Vec<u8>,
+        terminal: TerminalRecord,
+    },
+    Supervision(Box<ProcessOutcome>),
+}
+
+impl From<Error> for SupervisedPlanError {
+    fn from(error: Error) -> Self {
+        Self::Cargo(error)
+    }
+}
+
 fn probe(mut command: Command, name: &'static str) -> Result<Vec<u8>, Error> {
     let output = command.output()?;
     if output.status.success() {
@@ -473,5 +539,24 @@ fn probe(mut command: Command, name: &'static str) -> Result<Vec<u8>, Error> {
             status: output.status,
             stderr: output.stderr,
         })
+    }
+}
+
+fn probe_supervised(
+    command: Command,
+    name: &'static str,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, SupervisedPlanError> {
+    let supervised = run_supervised(command, policy, cancel).map_err(Error::from)?;
+    match supervised.into_complete_exit() {
+        Ok(complete) if complete.status.success() => Ok(complete.stdout),
+        Ok(complete) => Err(SupervisedPlanError::DiscoveryFailed {
+            command: name,
+            status: complete.status,
+            stderr: complete.stderr,
+            terminal: complete.terminal,
+        }),
+        Err(incomplete) => Err(SupervisedPlanError::Supervision(incomplete)),
     }
 }

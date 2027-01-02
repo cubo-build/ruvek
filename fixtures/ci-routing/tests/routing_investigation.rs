@@ -749,6 +749,134 @@ jobs:
     assert_eq!(dyn_both_opaque.unknowns, 0);
     assert_eq!(dyn_both_opaque.routed, 1);
     assert!(dyn_both_opaque.full_coverage);
+
+    // Unresolved matrix axis in dynamic cell (`os=linux` where `matrix.crate` cannot be resolved):
+    // must scan all 3 commands in the block, reject an unattributed capture, and remain Unknown
+    // even if captures are attached while `matrix.crate` stays unresolved.
+    let mut dyn_unresolved = input_with_workflow(
+        r#"name: Dynamic Cell Unresolved Matrix Axis
+on: [push]
+jobs:
+  dynamic-verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - id: verify
+        run: |
+          ruvek build --package ${{ matrix.crate }}
+          cargo xtask verify
+          cargo xtask verify
+"#,
+    );
+    dyn_unresolved.invocations.push(record(
+        "dynamic-verify",
+        Some("os=linux"),
+        "verify",
+        &["ruvek", "build", "--package", "core"],
+        true,
+    ));
+    let dyn_linux_unattributed = run_audit(&dyn_unresolved, Strategy::CandidateReconciled, &limits);
+    assert_eq!(dyn_linux_unattributed.routed, 0);
+    assert_eq!(dyn_linux_unattributed.unknowns, 1);
+    assert!(!dyn_linux_unattributed.full_coverage);
+    let linux_step = dyn_linux_unattributed
+        .find_cell_step("dynamic-verify", Some("os=linux"), "verify")
+        .expect("os=linux step");
+    assert_eq!(
+        linux_step.declared_commands,
+        vec![
+            "ruvek build --package ${{ matrix.crate }}".to_owned(),
+            "cargo xtask verify".to_owned(),
+            "cargo xtask verify".to_owned(),
+        ]
+    );
+    assert!(matches!(linux_step.verdict, StepVerdict::Unknown { .. }));
+
+    dyn_unresolved.invocations.push(record_for_command(
+        "dynamic-verify",
+        Some("os=linux"),
+        "verify",
+        "cargo xtask verify",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    dyn_unresolved.invocations.push(record_for_command(
+        "dynamic-verify",
+        Some("os=linux"),
+        "verify",
+        "cargo xtask verify",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    dyn_unresolved.invocations.push(record_for_command(
+        "dynamic-verify",
+        Some("os=linux"),
+        "verify",
+        "ruvek build --package ${{ matrix.crate }}",
+        &["ruvek", "build", "--package", "core"],
+        true,
+    ));
+    let dyn_linux_still_unresolved =
+        run_audit(&dyn_unresolved, Strategy::CandidateReconciled, &limits);
+    assert_eq!(dyn_linux_still_unresolved.routed, 0);
+    assert_eq!(dyn_linux_still_unresolved.unknowns, 1);
+    assert!(!dyn_linux_still_unresolved.full_coverage);
+
+    // Inverse control: once the dynamic cell includes `crate=core,os=linux` so `matrix.crate`
+    // resolves statically, unattributed or single bound xtask evidence still stays Unknown and
+    // two distinct bound xtask captures reconcile cleanly.
+    let mut dyn_resolved_linux = input_with_workflow(
+        r#"name: Dynamic Cell Resolved Multi-Axis
+on: [push]
+jobs:
+  dynamic-verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - id: verify
+        run: |
+          ruvek build --package ${{ matrix.crate }}
+          cargo xtask verify
+          cargo xtask verify
+"#,
+    );
+    dyn_resolved_linux.invocations.push(record(
+        "dynamic-verify",
+        Some("crate=core,os=linux"),
+        "verify",
+        &["ruvek", "build", "--package", "core"],
+        true,
+    ));
+    assert_eq!(
+        run_audit(&dyn_resolved_linux, Strategy::CandidateReconciled, &limits).unknowns,
+        1
+    );
+    dyn_resolved_linux.invocations.push(record_for_command(
+        "dynamic-verify",
+        Some("crate=core,os=linux"),
+        "verify",
+        "cargo xtask verify",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    assert_eq!(
+        run_audit(&dyn_resolved_linux, Strategy::CandidateReconciled, &limits).unknowns,
+        1
+    );
+    dyn_resolved_linux.invocations.push(record_for_command(
+        "dynamic-verify",
+        Some("crate=core,os=linux"),
+        "verify",
+        "cargo xtask verify",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let dyn_resolved_ok = run_audit(&dyn_resolved_linux, Strategy::CandidateReconciled, &limits);
+    assert_eq!(dyn_resolved_ok.unknowns, 0);
+    assert_eq!(dyn_resolved_ok.routed, 1);
+    assert!(dyn_resolved_ok.full_coverage);
 }
 
 #[test]
@@ -1064,6 +1192,288 @@ jobs:
     let tight_report = run_audit(&big_matrix, Strategy::CandidateReconciled, &tight);
     assert_eq!(tight_report.parse_errors.len(), 1);
     assert!(!tight_report.full_coverage);
+}
+
+#[test]
+fn regression_unresolved_expression_blocks_unattributed_and_scans_siblings() {
+    let limits = Limits::default();
+
+    // Static matrix cell (`os=linux`) referencing undefined `matrix.crate` alongside two
+    // `cargo xtask verify` commands: exercises `evaluate_step_candidate` and must keep Unknown
+    // (never accepting an unattributed capture or bound xtask captures while `matrix.crate`
+    // remains unresolved).
+    let mut static_unresolved = input_with_workflow(
+        r#"name: Static Matrix Unresolved Axis
+on: [push]
+jobs:
+  verify-job:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [linux]
+    steps:
+      - id: verify
+        run: |
+          ruvek build --package ${{ matrix.crate }}
+          cargo xtask verify
+          cargo xtask verify
+"#,
+    );
+    static_unresolved.invocations.push(record(
+        "verify-job",
+        Some("os=linux"),
+        "verify",
+        &["ruvek", "build", "--package", "core"],
+        true,
+    ));
+    let static_unattr = run_audit(&static_unresolved, Strategy::CandidateReconciled, &limits);
+    assert_eq!(static_unattr.routed, 0);
+    assert_eq!(static_unattr.unknowns, 1);
+    assert!(!static_unattr.full_coverage);
+    let step = static_unattr
+        .find_cell_step("verify-job", Some("os=linux"), "verify")
+        .expect("static os=linux step");
+    assert_eq!(step.declared_commands.len(), 3);
+    assert!(matches!(step.verdict, StepVerdict::Unknown { .. }));
+
+    static_unresolved.invocations.push(record_for_command(
+        "verify-job",
+        Some("os=linux"),
+        "verify",
+        "cargo xtask verify",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    static_unresolved.invocations.push(record_for_command(
+        "verify-job",
+        Some("os=linux"),
+        "verify",
+        "cargo xtask verify",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let static_with_xtasks = run_audit(&static_unresolved, Strategy::CandidateReconciled, &limits);
+    assert_eq!(static_with_xtasks.routed, 0);
+    assert_eq!(static_with_xtasks.unknowns, 1);
+    assert!(!static_with_xtasks.full_coverage);
+
+    // Per-command scanning preservation: a sibling static deviation (`cargo test --locked`) in the
+    // same `run:` block after an unresolved `${{ matrix.crate }}` line must still be caught as a
+    // Deviation rather than masked by an early bailout.
+    let mut unresolved_plus_dev = input_with_workflow(
+        r#"name: Unresolved Plus Sibling Deviation
+on: [push]
+jobs:
+  dynamic-verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - id: verify
+        run: |
+          ruvek build --package ${{ matrix.crate }}
+          cargo test --locked
+"#,
+    );
+    unresolved_plus_dev.invocations.push(record(
+        "dynamic-verify",
+        Some("os=linux"),
+        "verify",
+        &["ruvek", "build", "--package", "core"],
+        true,
+    ));
+    let sibling_dev = run_audit(&unresolved_plus_dev, Strategy::CandidateReconciled, &limits);
+    assert_eq!(sibling_dev.deviations, 1);
+    assert_eq!(sibling_dev.unknowns, 0);
+    assert!(!sibling_dev.full_coverage);
+}
+
+#[test]
+fn regression_active_stack_preserves_sequential_script_calls_and_rejects_cycles() {
+    let limits = Limits::default();
+
+    // 1. Two sequential calls to the same local script (`./scripts/xtask-helper.sh` twice):
+    // active-stack tracking must follow both calls (`scripts_followed == 2`) and record two
+    // distinct opaque occurrences so a single bound capture cannot clear both calls.
+    let mut sequential = input_with_workflow(
+        r#"name: Sequential Script Reuse
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - id: twice
+        run: |
+          ./scripts/xtask-helper.sh
+          ./scripts/xtask-helper.sh
+"#,
+    );
+    sequential.scripts.insert(
+        PathBuf::from("scripts/xtask-helper.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\ncargo xtask package\n".to_owned(),
+    );
+
+    let seq_no_ev = run_audit(&sequential, Strategy::CandidateReconciled, &limits);
+    assert_eq!(seq_no_ev.cost.scripts_followed, 2);
+    assert_eq!(seq_no_ev.unknowns, 1);
+    assert!(!seq_no_ev.full_coverage);
+
+    sequential.invocations.push(record_for_command(
+        "verify",
+        None,
+        "twice",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let seq_one_ev = run_audit(&sequential, Strategy::CandidateReconciled, &limits);
+    assert_eq!(seq_one_ev.cost.scripts_followed, 2);
+    assert_eq!(seq_one_ev.unknowns, 1);
+    assert!(!seq_one_ev.full_coverage);
+
+    // Inverse control: second distinct bound capture clears the second script call.
+    sequential.invocations.push(record_for_command(
+        "verify",
+        None,
+        "twice",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let seq_two_ev = run_audit(&sequential, Strategy::CandidateReconciled, &limits);
+    assert_eq!(seq_two_ev.cost.scripts_followed, 2);
+    assert_eq!(seq_two_ev.unknowns, 0);
+    assert_eq!(seq_two_ev.routed, 1);
+    assert!(seq_two_ev.full_coverage);
+
+    // 2. Diamond script reuse (`stage-a.sh -> shared.sh` and `stage-b.sh -> shared.sh`):
+    // both branches follow `shared.sh` (`scripts_followed == 4`) and require two distinct proofs.
+    let mut diamond = input_with_workflow(
+        r#"name: Diamond Script Reuse
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - id: diamond-step
+        run: |
+          ./scripts/stage-a.sh
+          ./scripts/stage-b.sh
+"#,
+    );
+    diamond.scripts.insert(
+        PathBuf::from("scripts/stage-a.sh"),
+        "#!/usr/bin/env bash\n./scripts/shared.sh\n".to_owned(),
+    );
+    diamond.scripts.insert(
+        PathBuf::from("scripts/stage-b.sh"),
+        "#!/usr/bin/env bash\n./scripts/shared.sh\n".to_owned(),
+    );
+    diamond.scripts.insert(
+        PathBuf::from("scripts/shared.sh"),
+        "#!/usr/bin/env bash\ncargo xtask package\n".to_owned(),
+    );
+    diamond.invocations.push(record_for_command(
+        "verify",
+        None,
+        "diamond-step",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let diamond_one = run_audit(&diamond, Strategy::CandidateReconciled, &limits);
+    assert_eq!(diamond_one.cost.scripts_followed, 4);
+    assert_eq!(diamond_one.unknowns, 1);
+    assert!(!diamond_one.full_coverage);
+
+    diamond.invocations.push(record_for_command(
+        "verify",
+        None,
+        "diamond-step",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let diamond_two = run_audit(&diamond, Strategy::CandidateReconciled, &limits);
+    assert_eq!(diamond_two.cost.scripts_followed, 4);
+    assert_eq!(diamond_two.unknowns, 0);
+    assert_eq!(diamond_two.routed, 1);
+    assert!(diamond_two.full_coverage);
+
+    // 3. Active-stack cycle rejection: mutual cycle (`cycle-a.sh -> cycle-b.sh -> cycle-a.sh`
+    // via normalized path) and direct self-cycle (`self-loop.sh -> self-loop.sh`) fail closed as
+    // Unknown even if a routed `ruvek build` capture is supplied.
+    let mut cyclic = input_with_workflow(
+        r#"name: Cyclic Scripts
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - id: mutual-cycle
+        run: ./scripts/cycle-a.sh
+      - id: self-cycle
+        run: bash scripts/self-loop.sh
+"#,
+    );
+    cyclic.scripts.insert(
+        PathBuf::from("scripts/cycle-a.sh"),
+        "#!/usr/bin/env bash\nruvek build --workspace --locked\n./scripts/cycle-b.sh\n".to_owned(),
+    );
+    cyclic.scripts.insert(
+        PathBuf::from("scripts/cycle-b.sh"),
+        "#!/usr/bin/env bash\n./scripts/../scripts/cycle-a.sh\n".to_owned(),
+    );
+    cyclic.scripts.insert(
+        PathBuf::from("scripts/self-loop.sh"),
+        "#!/usr/bin/env bash\nbash scripts/self-loop.sh\n".to_owned(),
+    );
+    cyclic.invocations.push(record(
+        "verify",
+        None,
+        "mutual-cycle",
+        &["ruvek", "build", "--workspace", "--locked"],
+        true,
+    ));
+    let cyclic_report = run_audit(&cyclic, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cyclic_report.routed, 0);
+    assert_eq!(cyclic_report.unknowns, 2);
+    assert!(!cyclic_report.full_coverage);
+    for step_id in ["mutual-cycle", "self-cycle"] {
+        let step = cyclic_report
+            .find_step("verify", step_id)
+            .expect("cycle step");
+        assert!(matches!(
+            &step.verdict,
+            StepVerdict::Unknown { reason, .. } if reason.contains("cycle")
+        ));
+    }
+
+    // 4. Deviation precedence after cycle edge: an unrouted `cargo test` following a rejected
+    // recursive call is still scanned and flagged as Deviation.
+    let mut cycle_then_dev = input_with_workflow(
+        r#"name: Cycle Then Deviation
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - id: cycle-dev
+        run: ./scripts/cycle-a.sh
+"#,
+    );
+    cycle_then_dev.scripts.insert(
+        PathBuf::from("scripts/cycle-a.sh"),
+        "#!/usr/bin/env bash\n./scripts/cycle-b.sh\n".to_owned(),
+    );
+    cycle_then_dev.scripts.insert(
+        PathBuf::from("scripts/cycle-b.sh"),
+        "#!/usr/bin/env bash\n./scripts/cycle-a.sh\ncargo test --locked\n".to_owned(),
+    );
+    let cycle_dev_report = run_audit(&cycle_then_dev, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cycle_dev_report.deviations, 1);
+    assert_eq!(cycle_dev_report.unknowns, 0);
+    assert!(!cycle_dev_report.full_coverage);
 }
 
 #[test]

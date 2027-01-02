@@ -318,62 +318,71 @@ fn evaluate_job_candidate(
                     } else if let Some(raw_run) = step.run.as_deref() {
                         let cell_values = parse_cell_values(cell_name);
                         let resolved_run = substitute_matrix(raw_run, &cell_values);
-                        let mut scanner = ScriptScanner {
-                            workflow_path,
-                            job_id: &job.id,
-                            step_label: &step_label,
-                            input,
-                            cost,
-                            visited: BTreeSet::new(),
-                            declared: Vec::new(),
-                            saw_routed: false,
-                            exempt_reasons: Vec::new(),
-                            deviation: None,
-                            unknowns: Vec::new(),
-                        };
-                        if contains_dynamic_expression(&resolved_run) {
-                            scanner.record_unknown(
-                                resolved_run.clone(),
-                                "unresolved dynamic expression in `run:` script".to_owned(),
+                        let effective_shell = step
+                            .shell
+                            .as_deref()
+                            .or(job.default_shell.as_deref())
+                            .map(|s| substitute_matrix(s, &cell_values));
+                        if let Some(shell_tpl) = effective_shell.as_deref()
+                            && !is_supported_posix_shell(shell_tpl)
+                        {
+                            declared_commands = vec![resolved_run.clone()];
+                            reconcile_non_posix_shell(
+                                shell_tpl,
+                                &resolved_run,
                                 &cell_source,
+                                workflow_path,
+                                &job.id,
+                                &step_label,
+                                &cell_records,
+                                &input.policy,
+                            )
+                        } else {
+                            let mut scanner = ScriptScanner::new(
+                                workflow_path,
+                                &job.id,
+                                &step_label,
+                                input,
+                                cost,
                             );
-                        } else {
-                            scanner.scan_script(&resolved_run, &cell_source, 0);
-                        }
-                        if !scanner.declared.is_empty() {
-                            declared_commands = scanner.declared;
-                        }
-                        if let Some(dev) = scanner.deviation {
-                            dev
-                        } else if !scanner.unknowns.is_empty() {
-                            let require_explicit =
-                                scanner.unknowns.len() > 1 || declared_commands.len() > 1;
-                            reconcile_observed_for_unknown(
-                                workflow_path,
-                                &job.id,
-                                &step_label,
-                                &cell_records,
-                                &input.policy,
-                                &scanner.unknowns,
-                                require_explicit,
-                            )
-                        } else {
-                            let unknown_item = UnknownItem {
-                                command: resolved_run,
-                                reason: format!(
-                                    "dynamic matrix cell `{cell_name}` lacks conclusive routed or exempt invocation evidence"
-                                ),
-                                source: cell_source,
-                            };
-                            reconcile_observed_for_unknown(
-                                workflow_path,
-                                &job.id,
-                                &step_label,
-                                &cell_records,
-                                &input.policy,
-                                &[unknown_item],
-                                false,
-                            )
+                            scanner.scan_top_level_run(&resolved_run, &cell_source);
+                            if !scanner.declared.is_empty() {
+                                declared_commands = scanner.declared;
+                            }
+                            if let Some(dev) = scanner.deviation {
+                                dev
+                            } else if !scanner.unknowns.is_empty() {
+                                let require_explicit =
+                                    scanner.unknowns.len() > 1 || declared_commands.len() > 1;
+                                reconcile_observed_for_unknown(
+                                    workflow_path,
+                                    &job.id,
+                                    &step_label,
+                                    &cell_records,
+                                    &input.policy,
+                                    &scanner.unknowns,
+                                    require_explicit,
+                                )
+                            } else {
+                                match reconcile_observed_only(
+                                    workflow_path,
+                                    &job.id,
+                                    &step_label,
+                                    &cell_records,
+                                    &input.policy,
+                                ) {
+                                    verdict @ (StepVerdict::Routed
+                                    | StepVerdict::Exempt { .. }
+                                    | StepVerdict::Deviation { .. }
+                                    | StepVerdict::Unknown { .. }) => verdict,
+                                    StepVerdict::Unrelated => StepVerdict::Unknown {
+                                        reason: format!(
+                                            "dynamic matrix cell `{cell_name}` lacks conclusive routed or exempt invocation evidence"
+                                        ),
+                                        source: cell_source,
+                                    },
+                                }
+                            }
                         }
                     } else {
                         reconcile_observed_only(
@@ -496,34 +505,20 @@ fn evaluate_step_candidate(
         None => format!("{workflow_path}:{}:{step_label}", job.id),
     };
 
-    // Check unsupported non-POSIX shell templates (fail closed unless conclusive invocation evidence exists).
+    // Check unsupported non-POSIX shell templates (fail closed unless single-command conclusive invocation evidence exists).
     if let Some(shell_tpl) = effective_shell.as_deref()
         && !is_supported_posix_shell(shell_tpl)
     {
-        let fallback_reason = format!(
-            "non-POSIX shell `{shell_tpl}` cannot be statically audited without captured invocation evidence"
+        let verdict = reconcile_non_posix_shell(
+            shell_tpl,
+            &resolved_run,
+            &step_source,
+            workflow_path,
+            &job.id,
+            &step_label,
+            &observed,
+            &input.policy,
         );
-        let verdict = if observed.is_empty() {
-            StepVerdict::Unknown {
-                reason: fallback_reason,
-                source: step_source,
-            }
-        } else {
-            let unknown_item = UnknownItem {
-                command: resolved_run.clone(),
-                reason: fallback_reason,
-                source: step_source,
-            };
-            reconcile_observed_for_unknown(
-                workflow_path,
-                &job.id,
-                &step_label,
-                &observed,
-                &input.policy,
-                &[unknown_item],
-                false,
-            )
-        };
         steps.push(StepAudit {
             workflow: workflow_path.to_owned(),
             job: job.id.clone(),
@@ -536,29 +531,8 @@ fn evaluate_step_candidate(
         return;
     }
 
-    let mut scanner = ScriptScanner {
-        workflow_path,
-        job_id: &job.id,
-        step_label: &step_label,
-        input,
-        cost,
-        visited: BTreeSet::new(),
-        declared: Vec::new(),
-        saw_routed: false,
-        exempt_reasons: Vec::new(),
-        deviation: None,
-        unknowns: Vec::new(),
-    };
-
-    if contains_dynamic_expression(&resolved_run) {
-        scanner.record_unknown(
-            resolved_run.clone(),
-            "unresolved dynamic expression in `run:` script".to_owned(),
-            &step_source,
-        );
-    } else {
-        scanner.scan_script(&resolved_run, &step_source, 0);
-    }
+    let mut scanner = ScriptScanner::new(workflow_path, &job.id, &step_label, input, cost);
+    scanner.scan_top_level_run(&resolved_run, &step_source);
 
     let declared_commands = scanner.declared;
     let unknown_items = scanner.unknowns;
@@ -604,6 +578,8 @@ struct UnknownItem {
     command: String,
     reason: String,
     source: String,
+    requires_explicit_binding: bool,
+    reconcilable: bool,
 }
 
 struct ScriptScanner<'a> {
@@ -612,7 +588,7 @@ struct ScriptScanner<'a> {
     step_label: &'a str,
     input: &'a AuditInput,
     cost: &'a mut AuditCost,
-    visited: BTreeSet<PathBuf>,
+    active_scripts: BTreeSet<PathBuf>,
     declared: Vec<String>,
     saw_routed: bool,
     exempt_reasons: Vec<String>,
@@ -621,9 +597,44 @@ struct ScriptScanner<'a> {
 }
 
 impl<'a> ScriptScanner<'a> {
+    fn new(
+        workflow_path: &'a str,
+        job_id: &'a str,
+        step_label: &'a str,
+        input: &'a AuditInput,
+        cost: &'a mut AuditCost,
+    ) -> Self {
+        Self {
+            workflow_path,
+            job_id,
+            step_label,
+            input,
+            cost,
+            active_scripts: BTreeSet::new(),
+            declared: Vec::new(),
+            saw_routed: false,
+            exempt_reasons: Vec::new(),
+            deviation: None,
+            unknowns: Vec::new(),
+        }
+    }
+
+    fn scan_top_level_run(&mut self, resolved_run: &str, origin: &str) {
+        self.scan_script(resolved_run, origin, 0);
+        if contains_unresolved_gha_expression(resolved_run)
+            && !self.unknowns.iter().any(|u| !u.reconcilable)
+        {
+            self.record_unreconcilable_unknown(
+                resolved_run.to_owned(),
+                "unresolved dynamic expression in `run:` script".to_owned(),
+                origin,
+            );
+        }
+    }
+
     fn scan_script(&mut self, script: &str, origin: &str, depth: usize) {
         if depth > MAX_SCRIPT_DEPTH {
-            self.record_unknown(
+            self.record_unreconcilable_unknown(
                 origin.to_owned(),
                 format!("nested script depth exceeded limit ({MAX_SCRIPT_DEPTH})"),
                 origin,
@@ -631,21 +642,56 @@ impl<'a> ScriptScanner<'a> {
             return;
         }
 
-        let mut iter = shell_commands(script);
+        let (masked, gha_originals) = mask_gha_expressions(script);
+        let mut iter = shell_commands(&masked);
         while let Some(command) = iter.next() {
             if self.deviation.is_some() {
                 return;
             }
-            let ShellCommand::Words(words) = command else {
+            let ShellCommand::Words(mut words) = command else {
                 continue;
             };
-            if command_enables_noexec(&words) {
+            restore_gha_expressions(&mut words, &gha_originals);
+            if command_enables_noexec(&words)
+                && !words.iter().any(|w| contains_unresolved_gha_expression(w))
+            {
                 skip_subshell(&mut iter);
                 continue;
             }
 
             self.cost.commands_inspected += 1;
             let invoked = invocation(&words);
+            if words.iter().any(|w| contains_unresolved_gha_expression(w)) {
+                let rendered = if invoked.is_empty() {
+                    words.join(" ")
+                } else {
+                    invoked.join(" ")
+                };
+                self.declared.push(rendered.clone());
+                if let Some(ShellCall::Inline(inline)) = parse_shell_call(&words)
+                    && words
+                        .iter()
+                        .filter(|w| w.as_str() != inline)
+                        .all(|w| !contains_unresolved_gha_expression(w))
+                {
+                    self.scan_script(inline, &format!("{origin} -> inline"), depth + 1);
+                    if !self.unknowns.iter().any(|u| !u.reconcilable) {
+                        self.record_unreconcilable_unknown(
+                            rendered,
+                            "unresolved dynamic expression in `run:` script".to_owned(),
+                            origin,
+                        );
+                    }
+                    continue;
+                }
+                self.record_unreconcilable_unknown(
+                    rendered,
+                    "unresolved dynamic expression in `run:` script".to_owned(),
+                    origin,
+                );
+                continue;
+            }
+
             if invoked.is_empty() {
                 continue;
             }
@@ -787,7 +833,15 @@ impl<'a> ScriptScanner<'a> {
             );
             return;
         };
-        if self.visited.contains(&norm) {
+        if self.active_scripts.contains(&norm) {
+            self.record_unreconcilable_unknown(
+                rendered_cmd.to_owned(),
+                format!(
+                    "recursive local script cycle detected at `{}`",
+                    norm.display()
+                ),
+                origin,
+            );
             return;
         }
         let Some(body) = self.input.scripts.get(&norm) else {
@@ -801,10 +855,11 @@ impl<'a> ScriptScanner<'a> {
             );
             return;
         };
-        self.visited.insert(norm.clone());
+        self.active_scripts.insert(norm.clone());
         self.cost.scripts_followed += 1;
         let next_origin = format!("{origin} -> {}", norm.display());
         self.scan_script(body, &next_origin, depth);
+        self.active_scripts.remove(&norm);
     }
 
     fn record_unknown(&mut self, command: String, reason: String, origin: &str) {
@@ -812,6 +867,18 @@ impl<'a> ScriptScanner<'a> {
             command,
             reason,
             source: origin.to_owned(),
+            requires_explicit_binding: false,
+            reconcilable: true,
+        });
+    }
+
+    fn record_unreconcilable_unknown(&mut self, command: String, reason: String, origin: &str) {
+        self.unknowns.push(UnknownItem {
+            command,
+            reason,
+            source: origin.to_owned(),
+            requires_explicit_binding: true,
+            reconcilable: false,
         });
     }
 }
@@ -952,21 +1019,31 @@ fn reconcile_observed_for_unknown(
         }
     }
 
+    if let Some(unreconcilable) = unknowns.iter().find(|item| !item.reconcilable) {
+        return StepVerdict::Unknown {
+            reason: unreconcilable.reason.clone(),
+            source: unreconcilable.source.clone(),
+        };
+    }
+
     if let Some(unk) = opaque_unknown {
         return unk;
     }
 
-    let must_bind = require_explicit_binding || unknowns.len() > 1;
+    let must_bind = require_explicit_binding
+        || unknowns.len() > 1
+        || unknowns.iter().any(|item| item.requires_explicit_binding);
     let mut used = vec![false; conclusive.len()];
     let mut saw_routed = false;
     let mut exempt_reason = None;
 
     for item in unknowns {
+        let item_must_bind = must_bind || item.requires_explicit_binding;
         let matched_idx = conclusive.iter().enumerate().find_map(|(idx, (rec, _))| {
             if used[idx] {
                 return None;
             }
-            let matches_cmd = if must_bind {
+            let matches_cmd = if item_must_bind {
                 rec.declared_command.as_deref() == Some(item.command.as_str())
             } else {
                 rec.declared_command
@@ -1257,6 +1334,102 @@ fn is_supported_posix_shell(shell_tpl: &str) -> bool {
         first,
         "bash" | "sh" | "/bin/bash" | "/bin/sh" | "/usr/bin/bash" | "/usr/bin/sh"
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_non_posix_shell(
+    shell_tpl: &str,
+    resolved_run: &str,
+    source: &str,
+    workflow: &str,
+    job: &str,
+    step: &str,
+    observed: &[&InvocationRecord],
+    policy: &RoutingPolicy,
+) -> StepVerdict {
+    let has_unresolved_expr = contains_unresolved_gha_expression(resolved_run);
+    let active_lines = resolved_run
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .count();
+    let multi_statement = active_lines > 1 || resolved_run.contains(';');
+    let fallback_reason = if has_unresolved_expr {
+        "unresolved dynamic expression in `run:` script".to_owned()
+    } else {
+        format!(
+            "non-POSIX shell `{shell_tpl}` cannot be statically audited without captured invocation evidence"
+        )
+    };
+    if observed.is_empty() {
+        return StepVerdict::Unknown {
+            reason: fallback_reason,
+            source: source.to_owned(),
+        };
+    }
+    let require_explicit = has_unresolved_expr || multi_statement;
+    let unknown_item = UnknownItem {
+        command: resolved_run.trim().to_owned(),
+        reason: fallback_reason,
+        source: source.to_owned(),
+        requires_explicit_binding: require_explicit,
+        reconcilable: !require_explicit,
+    };
+    reconcile_observed_for_unknown(
+        workflow,
+        job,
+        step,
+        observed,
+        policy,
+        &[unknown_item],
+        require_explicit,
+    )
+}
+
+fn contains_unresolved_gha_expression(text: &str) -> bool {
+    contains_dynamic_expression(text) || text.contains("${{")
+}
+
+fn mask_gha_expressions(script: &str) -> (String, Vec<String>) {
+    if !script.contains("${{") {
+        return (script.to_owned(), Vec::new());
+    }
+    let mut masked = String::with_capacity(script.len());
+    let mut originals = Vec::new();
+    let mut rest = script;
+    while let Some(start) = rest.find("${{") {
+        masked.push_str(&rest[..start]);
+        let after = &rest[start + 3..];
+        let idx = originals.len();
+        let placeholder = format!("__RUVEK_GHA_EXPR_{idx}__");
+        if let Some(end) = after.find("}}") {
+            let span_len = 3 + end + 2;
+            originals.push(rest[start..start + span_len].to_owned());
+            masked.push_str(&placeholder);
+            rest = &rest[start + span_len..];
+        } else {
+            let line_end = after.find('\n').map_or(rest.len() - start, |nl| 3 + nl);
+            originals.push(rest[start..start + line_end].to_owned());
+            masked.push_str(&placeholder);
+            rest = &rest[start + line_end..];
+        }
+    }
+    masked.push_str(rest);
+    (masked, originals)
+}
+
+fn restore_gha_expressions(words: &mut [String], originals: &[String]) {
+    if originals.is_empty() {
+        return;
+    }
+    for word in words {
+        for (idx, orig) in originals.iter().enumerate() {
+            let placeholder = format!("__RUVEK_GHA_EXPR_{idx}__");
+            if word.contains(&placeholder) {
+                *word = word.replace(&placeholder, orig);
+            }
+        }
+    }
 }
 
 fn skip_subshell(iter: &mut std::vec::IntoIter<ShellCommand>) {

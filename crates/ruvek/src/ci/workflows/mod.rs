@@ -30,7 +30,8 @@ use rules::{
     StepContext, check_checkout_credentials, check_permissions, check_run_script, check_uses_pin,
     collect_env,
 };
-use yaml::{Node, YamlError};
+use shell::classify_shell;
+use yaml::{Node, Value, YamlError};
 
 /// Default maximum workflow or action file size in bytes (1 MiB).
 pub const DEFAULT_MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -298,6 +299,8 @@ pub enum IncompleteKind {
     UnknownAlias { name: String },
     ParseError { message: String },
     UnresolvedLocalReference { reference: String },
+    UnsupportedShell { shell: String },
+    ShellDepthLimit { max_depth: usize },
 }
 
 /// Classification of a [`Finding`].
@@ -318,7 +321,11 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn incomplete(location: Location, kind: IncompleteKind, message: impl Into<String>) -> Self {
+    pub(crate) fn incomplete(
+        location: Location,
+        kind: IncompleteKind,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             location,
             rule: None,
@@ -400,7 +407,7 @@ impl Report {
                 .then(a.location.line.cmp(&b.location.line))
                 .then(a.message.cmp(&b.message))
         });
-        let outcome = if findings.iter().any(Finding::is_incomplete) {
+        let outcome = if findings.iter().any(Finding::is_incomplete) || files_checked == 0 {
             Outcome::Incomplete
         } else if findings.iter().any(Finding::is_violation) {
             Outcome::Violation
@@ -510,9 +517,18 @@ impl WorkflowChecker {
         for path in &workflow_paths {
             let text = by_path[path];
             match yaml::parse(text, self.policy.limits()) {
-                Ok(doc) => {
+                Ok(doc) if matches!(doc.value, Value::Map(_)) => {
                     summaries.insert(path.clone(), WorkflowSummary::from_doc(&doc));
                     parsed_workflows.insert(path.clone(), doc);
+                }
+                Ok(doc) => {
+                    findings.push(Finding::incomplete(
+                        Location::new(path, doc.line, None, None),
+                        IncompleteKind::ParseError {
+                            message: "workflow YAML root must be a mapping".to_owned(),
+                        },
+                        "workflow YAML root must be a mapping",
+                    ));
                 }
                 Err(error) => {
                     findings.push(yaml_error_finding(path, error));
@@ -594,10 +610,17 @@ impl WorkflowChecker {
                 .to_path_buf();
             match read_bounded(full_path, self.policy.limits().max_file_bytes()) {
                 ReadOutcome::Text(text) => match yaml::parse(&text, self.policy.limits()) {
-                    Ok(doc) => {
+                    Ok(doc) if matches!(doc.value, Value::Map(_)) => {
                         summaries.insert(rel.clone(), WorkflowSummary::from_doc(&doc));
                         parsed_workflows.insert(rel, doc);
                     }
+                    Ok(doc) => findings.push(Finding::incomplete(
+                        Location::new(&rel, doc.line, None, None),
+                        IncompleteKind::ParseError {
+                            message: "workflow YAML root must be a mapping".to_owned(),
+                        },
+                        "workflow YAML root must be a mapping",
+                    )),
                     Err(error) => findings.push(yaml_error_finding(&rel, error)),
                 },
                 ReadOutcome::TooLarge => findings.push(Finding::incomplete(
@@ -661,6 +684,7 @@ impl WorkflowChecker {
     ) {
         let mut workflow_env = BTreeMap::new();
         collect_env(doc.get("env"), &mut workflow_env);
+        let workflow_default_shell = default_run_shell(doc);
 
         let jobs = doc.get("jobs").map(Node::entries).unwrap_or(&[]);
         let mut reachable_jobs: Vec<(String, &Node)> = Vec::new();
@@ -714,15 +738,23 @@ impl WorkflowChecker {
 
             let mut job_env = workflow_env.clone();
             collect_env(job_node.get("env"), &mut job_env);
+            let job_default_shell = default_run_shell(job_node).or(workflow_default_shell);
+            let runs_on_windows = job_runs_on_windows(job_node);
 
             let Some(steps_node) = job_node.get("steps") else {
                 continue;
             };
             self.evaluate_steps(
-                path,
-                Some(&job_name),
+                StepScope {
+                    path,
+                    job_name: Some(&job_name),
+                    parent_env: &job_env,
+                    shell_defaults: ShellDefaults {
+                        default_shell: job_default_shell,
+                        runs_on_windows,
+                    },
+                },
                 steps_node.items(),
-                &job_env,
                 state,
                 resolve_local,
             );
@@ -731,13 +763,15 @@ impl WorkflowChecker {
 
     fn evaluate_steps(
         &self,
-        path: &Path,
-        job_name: Option<&str>,
+        scope: StepScope<'_>,
         steps: &[Node],
-        parent_env: &BTreeMap<String, String>,
         state: &mut EvalState,
         resolve_local: &mut LocalResolver<'_>,
     ) {
+        let path = scope.path;
+        let job_name = scope.job_name;
+        let parent_env = scope.parent_env;
+        let shell_defaults = scope.shell_defaults;
         for step_node in steps {
             let step_gate = Gate::from_node(step_node);
             if step_gate.reach() == Reach::Never {
@@ -794,11 +828,19 @@ impl WorkflowChecker {
             if let Some(run_node) = step_node.get("run") {
                 let mut step_env = parent_env.clone();
                 collect_env(step_node.get("env"), &mut step_env);
+                let effective_shell = step_node
+                    .get("shell")
+                    .and_then(Node::text)
+                    .or(shell_defaults.default_shell);
+                let step_shell = classify_shell(effective_shell, shell_defaults.runs_on_windows);
                 check_run_script(
-                    path,
-                    job_name,
-                    step_label,
+                    StepContext {
+                        path,
+                        job: job_name,
+                        step_name: step_label,
+                    },
                     run_node,
+                    &step_shell,
                     &step_env,
                     &self.policy,
                     &mut state.findings,
@@ -876,14 +918,20 @@ impl WorkflowChecker {
         state.files_checked += 1;
         let text = by_path[&action_path];
         match yaml::parse(text, self.policy.limits()) {
-            Ok(doc) => {
+            Ok(doc) if matches!(doc.value, Value::Map(_)) => {
                 if let Some(steps) = doc.get("runs").and_then(|runs| runs.get("steps")) {
                     let empty_env = BTreeMap::new();
                     self.evaluate_steps(
-                        &action_path,
-                        None,
+                        StepScope {
+                            path: &action_path,
+                            job_name: None,
+                            parent_env: &empty_env,
+                            shell_defaults: ShellDefaults {
+                                default_shell: None,
+                                runs_on_windows: false,
+                            },
+                        },
                         steps.items(),
-                        &empty_env,
                         state,
                         &mut |nested_call, state| {
                             self.resolve_memory_local(
@@ -897,6 +945,13 @@ impl WorkflowChecker {
                     );
                 }
             }
+            Ok(doc) => state.findings.push(Finding::incomplete(
+                Location::new(&action_path, doc.line, None, None),
+                IncompleteKind::ParseError {
+                    message: "action YAML root must be a mapping".to_owned(),
+                },
+                "action YAML root must be a mapping",
+            )),
             Err(error) => state.findings.push(yaml_error_finding(&action_path, error)),
         }
     }
@@ -953,14 +1008,20 @@ impl WorkflowChecker {
         state.files_checked += 1;
         match read_bounded(&full_action, self.policy.limits().max_file_bytes()) {
             ReadOutcome::Text(text) => match yaml::parse(&text, self.policy.limits()) {
-                Ok(doc) => {
+                Ok(doc) if matches!(doc.value, Value::Map(_)) => {
                     if let Some(steps) = doc.get("runs").and_then(|runs| runs.get("steps")) {
                         let empty_env = BTreeMap::new();
                         self.evaluate_steps(
-                            &rel_action,
-                            None,
+                            StepScope {
+                                path: &rel_action,
+                                job_name: None,
+                                parent_env: &empty_env,
+                                shell_defaults: ShellDefaults {
+                                    default_shell: None,
+                                    runs_on_windows: false,
+                                },
+                            },
                             steps.items(),
-                            &empty_env,
                             state,
                             &mut |nested_call, state| {
                                 self.resolve_disk_local(
@@ -974,6 +1035,13 @@ impl WorkflowChecker {
                         );
                     }
                 }
+                Ok(doc) => state.findings.push(Finding::incomplete(
+                    Location::new(&rel_action, doc.line, None, None),
+                    IncompleteKind::ParseError {
+                        message: "action YAML root must be a mapping".to_owned(),
+                    },
+                    "action YAML root must be a mapping",
+                )),
                 Err(error) => state.findings.push(yaml_error_finding(&rel_action, error)),
             },
             ReadOutcome::TooLarge => state.findings.push(Finding::incomplete(
@@ -1000,6 +1068,42 @@ impl WorkflowChecker {
             )),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StepScope<'a> {
+    path: &'a Path,
+    job_name: Option<&'a str>,
+    parent_env: &'a BTreeMap<String, String>,
+    shell_defaults: ShellDefaults<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShellDefaults<'a> {
+    default_shell: Option<&'a str>,
+    runs_on_windows: bool,
+}
+
+fn default_run_shell(node: &Node) -> Option<&str> {
+    node.get("defaults")
+        .and_then(|defaults| defaults.get("run"))
+        .and_then(|run| run.get("shell"))
+        .and_then(Node::text)
+        .map(str::trim)
+        .filter(|shell| !shell.is_empty())
+}
+
+fn job_runs_on_windows(job_node: &Node) -> bool {
+    let Some(runs_on) = job_node.get("runs-on") else {
+        return false;
+    };
+    if let Some(text) = runs_on.text() {
+        return text.to_ascii_lowercase().contains("windows");
+    }
+    runs_on.items().iter().any(|item| {
+        item.text()
+            .is_some_and(|text| text.to_ascii_lowercase().contains("windows"))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

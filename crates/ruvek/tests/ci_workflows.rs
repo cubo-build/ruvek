@@ -214,3 +214,52 @@ runs:
         })
     );
 }
+
+#[test]
+fn repository_fixture_empty_yaml_executable_heredoc_and_shell_inheritance() {
+    let checker = WorkflowChecker::default();
+
+    let empty_repo = TempRepo::new("empty-yaml");
+    empty_repo.write(".github/workflows/empty.yml", "# only a comment\n");
+    let empty_report = checker.check_repository(empty_repo.path());
+    assert_eq!(empty_report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        empty_report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+    ));
+
+    let shell_repo = TempRepo::new("shell-inherit");
+    shell_repo.write(
+        ".github/workflows/ci.yml",
+        "\
+on: issues
+permissions: write-all
+defaults:
+  run:
+    shell: bash -n {0}
+jobs:
+  checked:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Inherited noexec ignores command
+        run: echo ${{ github.event.issue.title }}
+      - name: Explicit bash executes heredoc
+        shell: bash
+        run: |
+          bash <<'EOF'
+          echo ${{ github.event.issue.title }}
+          EOF
+",
+    );
+    let report = checker.check_repository(shell_repo.path());
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(report.findings()[0].rule(), Some(Rule::UntrustedExpressions));
+    assert_eq!(report.findings()[0].location().line(), 18);
+    assert_eq!(
+        report.findings()[0].location().step(),
+        Some("Explicit bash executes heredoc")
+    );
+}

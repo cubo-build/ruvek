@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::shell::{ActiveCommand, executable_commands, is_assignment};
+use super::shell::{ActiveCommand, StepShell, executable_commands, is_assignment};
 use super::yaml::Node;
-use super::{Finding, FindingKind, Location, Policy, Rule, ViolationKind};
+use super::{Finding, FindingKind, IncompleteKind, Location, Policy, Rule, ViolationKind};
 
-/// Checks workflow-level and job-level `permissions` inheritance.
+/// Checks effective workflow-level and job-level `permissions` after overrides.
 pub(crate) fn check_permissions(
     path: &Path,
     doc: &Node,
@@ -19,20 +19,6 @@ pub(crate) fn check_permissions(
         return;
     }
     let workflow_perms = doc.get("permissions");
-    if let Some(perms) = workflow_perms
-        && perms
-            .text()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("write-all"))
-    {
-        findings.push(Finding::violation(
-            Location::new(path, perms.line, None, None),
-            Rule::JobPermissions,
-            ViolationKind::ExcessivePermissions {
-                value: "write-all".to_owned(),
-            },
-            "workflow declares `permissions: write-all`; declare least-privilege permissions",
-        ));
-    }
 
     if reachable_jobs.is_empty() {
         if workflow_perms.is_none() && doc.get("jobs").is_some_and(|j| j.entries().is_empty()) {
@@ -47,25 +33,26 @@ pub(crate) fn check_permissions(
     }
 
     for (job_name, job_node) in reachable_jobs {
-        match job_node.get("permissions") {
-            Some(job_perms) => {
-                if job_perms
+        let effective = job_node.get("permissions").or(workflow_perms);
+        match effective {
+            Some(perms)
+                if perms
                     .text()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("write-all"))
-                {
-                    findings.push(Finding::violation(
-                        Location::new(path, job_perms.line, Some(job_name.clone()), None),
-                        Rule::JobPermissions,
-                        ViolationKind::ExcessivePermissions {
-                            value: "write-all".to_owned(),
-                        },
-                        format!(
-                            "job `{job_name}` declares `permissions: write-all`; declare least-privilege permissions"
-                        ),
-                    ));
-                }
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("write-all")) =>
+            {
+                findings.push(Finding::violation(
+                    Location::new(path, perms.line, Some(job_name.clone()), None),
+                    Rule::JobPermissions,
+                    ViolationKind::ExcessivePermissions {
+                        value: "write-all".to_owned(),
+                    },
+                    format!(
+                        "job `{job_name}` resolves to `permissions: write-all`; declare least-privilege permissions"
+                    ),
+                ));
             }
-            None if workflow_perms.is_none() => {
+            Some(_) => {}
+            None => {
                 findings.push(Finding::violation(
                     Location::new(path, job_node.line, Some(job_name.clone()), None),
                     Rule::JobPermissions,
@@ -75,7 +62,6 @@ pub(crate) fn check_permissions(
                     ),
                 ));
             }
-            None => {}
         }
     }
 }
@@ -220,12 +206,12 @@ fn is_checkout_action(reference: &str) -> bool {
 }
 
 /// Checks active executable shell commands in a `run:` step for untrusted
-/// expressions and overridden reference variables.
+/// expressions and overridden reference variables, respecting the resolved
+/// explicit or inherited `shell:`.
 pub(crate) fn check_run_script(
-    path: &Path,
-    job: Option<&str>,
-    step_name: Option<&str>,
+    ctx: StepContext<'_>,
     run_node: &Node,
+    step_shell: &StepShell,
     inherited_env: &BTreeMap<String, String>,
     policy: &Policy,
     findings: &mut Vec<Finding>,
@@ -233,29 +219,94 @@ pub(crate) fn check_run_script(
     let Some(script) = run_node.text() else {
         return;
     };
-    let commands = executable_commands(script);
     let base_line = run_node.content_line;
 
+    match step_shell {
+        StepShell::PosixNoExec => return,
+        StepShell::Unsupported(shell_name) => {
+            if policy.is_enabled(Rule::UntrustedExpressions) {
+                check_raw_untrusted_expressions(ctx, base_line, script, findings);
+            }
+            findings.push(Finding::incomplete(
+                Location::new(
+                    ctx.path,
+                    run_node.line,
+                    ctx.job.map(str::to_owned),
+                    ctx.step_name.map(str::to_owned),
+                ),
+                IncompleteKind::UnsupportedShell {
+                    shell: shell_name.clone(),
+                },
+                format!(
+                    "shell `{shell_name}` execution boundaries are not supported; evaluation is incomplete"
+                ),
+            ));
+            return;
+        }
+        StepShell::Posix => {}
+    }
+
+    let commands = match executable_commands(script) {
+        Ok(commands) => commands,
+        Err(exceeded) => {
+            findings.push(Finding::incomplete(
+                Location::new(
+                    ctx.path,
+                    base_line + exceeded.line_offset,
+                    ctx.job.map(str::to_owned),
+                    ctx.step_name.map(str::to_owned),
+                ),
+                IncompleteKind::ShellDepthLimit {
+                    max_depth: exceeded.max_depth,
+                },
+                format!(
+                    "nested shell evaluation exceeds the limit of {} levels",
+                    exceeded.max_depth
+                ),
+            ));
+            return;
+        }
+    };
+
     if policy.is_enabled(Rule::UntrustedExpressions) {
-        check_untrusted_expressions(path, job, step_name, base_line, &commands, findings);
+        check_untrusted_expressions(ctx, base_line, &commands, findings);
     }
     if policy.is_enabled(Rule::OverriddenReferences) {
-        check_overridden_references(
-            path,
-            job,
-            step_name,
-            base_line,
-            &commands,
-            inherited_env,
-            findings,
-        );
+        check_overridden_references(ctx, base_line, &commands, inherited_env, findings);
+    }
+}
+
+fn check_raw_untrusted_expressions(
+    ctx: StepContext<'_>,
+    base_line: usize,
+    script: &str,
+    findings: &mut Vec<Finding>,
+) {
+    for (offset, line) in script.lines().enumerate() {
+        for expr in extract_expressions(line) {
+            if let Some(untrusted) = first_untrusted_context(expr) {
+                findings.push(Finding::violation(
+                    Location::new(
+                        ctx.path,
+                        base_line + offset,
+                        ctx.job.map(str::to_owned),
+                        ctx.step_name.map(str::to_owned),
+                    ),
+                    Rule::UntrustedExpressions,
+                    ViolationKind::UntrustedExpression {
+                        expression: untrusted.to_owned(),
+                    },
+                    format!(
+                        "active command interpolates untrusted expression `${{{{ {untrusted} }}}}`; pass it via `env:` instead"
+                    ),
+                ));
+            }
+        }
     }
 }
 
 fn check_untrusted_expressions(
-    path: &Path,
-    job: Option<&str>,
-    step_name: Option<&str>,
+    ctx: StepContext<'_>,
     base_line: usize,
     commands: &[ActiveCommand],
     findings: &mut Vec<Finding>,
@@ -266,10 +317,10 @@ fn check_untrusted_expressions(
                 if let Some(untrusted) = first_untrusted_context(expr) {
                     findings.push(Finding::violation(
                         Location::new(
-                            path,
+                            ctx.path,
                             base_line + cmd.line_offset,
-                            job.map(str::to_owned),
-                            step_name.map(str::to_owned),
+                            ctx.job.map(str::to_owned),
+                            ctx.step_name.map(str::to_owned),
                         ),
                         Rule::UntrustedExpressions,
                         ViolationKind::UntrustedExpression {
@@ -289,14 +340,34 @@ fn extract_expressions(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some((_, after)) = rest.split_once("${{") {
-        if let Some((expr, tail)) = after.split_once("}}") {
-            out.push(expr.trim());
-            rest = tail;
-        } else {
+        let Some(close) = find_expression_end(after) else {
             break;
-        }
+        };
+        out.push(after[..close].trim());
+        rest = &after[close + 2..];
     }
     out
+}
+
+fn find_expression_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut in_single_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                if in_single_quote && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single_quote = !in_single_quote;
+            }
+            b'}' if !in_single_quote && bytes.get(i + 1) == Some(&b'}') => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn first_untrusted_context(expr: &str) -> Option<&'static str> {
@@ -384,9 +455,7 @@ const UNTRUSTED_CONTEXTS: &[&str] = &[
 ];
 
 fn check_overridden_references(
-    path: &Path,
-    job: Option<&str>,
-    step_name: Option<&str>,
+    ctx: StepContext<'_>,
     base_line: usize,
     commands: &[ActiveCommand],
     inherited_env: &BTreeMap<String, String>,
@@ -418,10 +487,10 @@ fn check_overridden_references(
                 {
                     findings.push(Finding::violation(
                         Location::new(
-                            path,
+                            ctx.path,
                             base_line + cmd.line_offset,
-                            job.map(str::to_owned),
-                            step_name.map(str::to_owned),
+                            ctx.job.map(str::to_owned),
+                            ctx.step_name.map(str::to_owned),
                         ),
                         Rule::OverriddenReferences,
                         ViolationKind::OverriddenReference {

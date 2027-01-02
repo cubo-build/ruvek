@@ -519,3 +519,273 @@ runs:
     assert_eq!(report.files_checked(), 3);
     assert_eq!(report.reachable_steps(), 2);
 }
+
+#[test]
+fn unquoted_event_expressions_with_spaces_do_not_fragment() {
+    let workflow = "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Unquoted spaced expression
+        run: |
+          echo ${{ github.event.issue.title }}
+          echo ${{ format('}}', github.event.pull_request.title) }}
+";
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/unquoted.yml", workflow);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 2);
+    assert_eq!(report.findings()[0].rule(), Some(Rule::UntrustedExpressions));
+    assert_eq!(report.findings()[0].location().line(), 10);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Violation(ViolationKind::UntrustedExpression {
+            expression: "github.event.issue.title".to_owned(),
+        })
+    );
+    assert_eq!(report.findings()[1].rule(), Some(Rule::UntrustedExpressions));
+    assert_eq!(report.findings()[1].location().line(), 11);
+    assert_eq!(
+        report.findings()[1].kind(),
+        &FindingKind::Violation(ViolationKind::UntrustedExpression {
+            expression: "github.event.pull_request.title".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn executable_heredoc_input_blocks_while_inert_heredoc_passes() {
+    let workflow = format!(
+        "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  heredocs:
+    runs-on: ubuntu-latest
+    env:
+      TOOL_REF: {PINNED_SHA}
+    steps:
+      - name: Inert cat heredoc and semicolon shell
+        run: |
+          cat <<'NOTE'; bash -n
+          TOOL_REF=main
+          echo \"${{{{ github.event.issue.title }}}}\"
+          NOTE
+      - name: Direct bash heredoc
+        run: |
+          bash <<'EOF'
+          echo ${{{{ github.event.issue.title }}}}
+          EOF
+      - name: Piped sh heredoc
+        run: |
+          cat <<'EOF' | sh
+          TOOL_REF=main
+          EOF
+      - name: Noexec bash heredoc
+        run: |
+          bash -n <<'EOF'
+          echo ${{{{ github.event.issue.body }}}}
+          EOF
+"
+    );
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/heredocs.yml", &workflow);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 2);
+
+    assert_eq!(report.findings()[0].rule(), Some(Rule::UntrustedExpressions));
+    assert_eq!(report.findings()[0].location().line(), 19);
+    assert_eq!(
+        report.findings()[0].location().step(),
+        Some("Direct bash heredoc")
+    );
+
+    assert_eq!(report.findings()[1].rule(), Some(Rule::OverriddenReferences));
+    assert_eq!(report.findings()[1].location().line(), 24);
+    assert_eq!(
+        report.findings()[1].location().step(),
+        Some("Piped sh heredoc")
+    );
+}
+
+#[test]
+fn explicit_and_inherited_shell_settings_are_respected() {
+    let checker = WorkflowChecker::default();
+
+    let inherited_noexec = "\
+on: issues
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash -n {0}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inherits workflow noexec shell
+        run: echo ${{ github.event.issue.title }}
+      - name: Explicit step override executes
+        shell: bash -e {0}
+        run: echo ${{ github.event.issue.title }}
+";
+    let report = checker.check_str(".github/workflows/shells.yml", inherited_noexec);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].location().step(),
+        Some("Explicit step override executes")
+    );
+    assert_eq!(report.findings()[0].location().line(), 15);
+
+    let unsupported_shell = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - name: Default pwsh on Windows
+        run: Write-Output ok
+";
+    let report = checker.check_str(".github/workflows/win.yml", unsupported_shell);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Incomplete(IncompleteKind::UnsupportedShell {
+            shell: "pwsh".to_owned(),
+        })
+    );
+
+    let job_bash_on_windows = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  win:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Inherited bash on Windows
+        run: echo ok
+";
+    let report = checker.check_str(".github/workflows/win-bash.yml", job_bash_on_windows);
+    assert_eq!(report.outcome(), Outcome::Passed, "{:?}", report.findings());
+}
+
+#[test]
+fn empty_and_non_mapping_yaml_documents_are_incomplete() {
+    let checker = WorkflowChecker::default();
+    for (name, content) in [
+        ("empty.yml", ""),
+        ("comments.yml", "   \n# only comments\n"),
+        ("scalar.yml", "not-a-workflow\n"),
+        ("seq.yml", "- item\n"),
+    ] {
+        let report = checker.check_str(format!(".github/workflows/{name}"), content);
+        assert_eq!(
+            report.outcome(),
+            Outcome::Incomplete,
+            "{name}: {:?}",
+            report.findings()
+        );
+        assert!(matches!(
+            report.findings()[0].kind(),
+            FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+        ));
+    }
+}
+
+#[test]
+fn workflow_write_all_overridden_by_all_reachable_jobs_passes() {
+    let checker = WorkflowChecker::default();
+
+    let all_overridden = "\
+on: push
+permissions: write-all
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: echo ok
+  disabled:
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo skipped
+";
+    let report = checker.check_str(".github/workflows/overridden-perms.yml", all_overridden);
+    assert_eq!(report.outcome(), Outcome::Passed, "{:?}", report.findings());
+
+    let one_inherits = "\
+on: push
+permissions: write-all
+jobs:
+  restricted:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: echo ok
+  inherited:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo broad
+";
+    let report = checker.check_str(".github/workflows/inherited-perms.yml", one_inherits);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(report.findings()[0].location().job(), Some("inherited"));
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Violation(ViolationKind::ExcessivePermissions {
+            value: "write-all".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn nested_shell_depth_limit_fails_closed_as_incomplete() {
+    let mut script = String::from("echo ok\n");
+    for level in (0..18).rev() {
+        script = format!("bash <<'L{level}'\n{script}L{level}\n");
+    }
+    let indented = script
+        .lines()
+        .map(|line| format!("          {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let workflow = format!(
+        "\
+on: push
+permissions:
+  contents: read
+jobs:
+  deep:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deeply nested shell
+        run: |
+{indented}
+"
+    );
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/deep-shell.yml", &workflow);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Incomplete(IncompleteKind::ShellDepthLimit { max_depth: 16 })
+    );
+}

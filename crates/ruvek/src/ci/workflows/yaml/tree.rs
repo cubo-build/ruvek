@@ -64,7 +64,7 @@ impl Node {
 pub(super) fn parse(text: &str, max_depth: usize) -> Result<Node, YamlError> {
     let lines = logical_lines(text)?;
     let Some(first) = lines.first() else {
-        return Ok(Node::scalar(1, ""));
+        return Err(YamlError::parse(1, "YAML document is empty"));
     };
     let indent = first.indent;
     let mut parser = Parser {

@@ -188,6 +188,9 @@ impl CheckDiagnostic {
     pub fn action(&self) -> &'static str {
         match self.error_kind {
             None if self.rule == RULE_ID => "Verify an outcome on every successful path.",
+            None if self.rule == crate::check::comments::COMMENT_POLICY_ID => {
+                "Remove the comment, move it to public documentation, or configure an explicit exception."
+            }
             None => "Resolve the reported quality violation and retry.",
             Some(CheckErrorKind::Discovery) => "Provide a readable directory and retry.",
             Some(CheckErrorKind::Read) => "Restore the readable UTF-8 Rust source and retry.",
@@ -318,6 +321,7 @@ impl PolicySummary {
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
+    default_rule: &'static str,
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
     policy: Option<PolicySummary>,
@@ -326,12 +330,21 @@ pub struct CheckReport {
 
 impl CheckReport {
     pub(in crate::check) fn new() -> Self {
+        Self::for_rule(RULE_ID)
+    }
+
+    pub(in crate::check) fn for_rule(default_rule: &'static str) -> Self {
         Self {
+            default_rule,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: None,
             tool_evidence: None,
         }
+    }
+
+    pub(in crate::check) fn default_rule(&self) -> &'static str {
+        self.default_rule
     }
 
     pub(in crate::check) fn with_policy(mut self, policy: PolicySummary) -> Self {
@@ -341,6 +354,7 @@ impl CheckReport {
 
     pub(in crate::check) fn disabled(policy: PolicySummary) -> Self {
         Self {
+            default_rule: RULE_ID,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: Some(policy),
@@ -350,6 +364,7 @@ impl CheckReport {
 
     pub(in crate::check) fn new_tools() -> Self {
         Self {
+            default_rule: RULE_ID,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: None,
@@ -374,6 +389,17 @@ impl CheckReport {
         error_kind: Option<CheckErrorKind>,
         message: impl Into<String>,
     ) {
+        self.record_for_rule(self.default_rule, path, source, error_kind, message);
+    }
+
+    pub(in crate::check) fn record_for_rule(
+        &mut self,
+        rule: &'static str,
+        path: &Path,
+        source: Option<(&Snapshot<'_>, Range<usize>)>,
+        error_kind: Option<CheckErrorKind>,
+        message: impl Into<String>,
+    ) {
         match error_kind {
             Some(CheckErrorKind::Discovery) => self.coverage.discovery_errors += 1,
             Some(CheckErrorKind::Read) => self.coverage.read_errors += 1,
@@ -391,7 +417,7 @@ impl CheckReport {
                 start,
                 bytes,
             },
-            rule: Cow::Borrowed(RULE_ID),
+            rule: Cow::Borrowed(rule),
             error_kind,
             message: message.into(),
             excerpt,

@@ -806,19 +806,18 @@ fn report_pre_swap_temp_failure(rel_path: &Path, tmp_path: &Path, detail: &str) 
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn classify_precommit_target_change(target: &SwapTarget<'_>) -> SuggestionError {
-    if let Ok(live_file) = open_regular_no_follow(target.target_abs, target.rel_path) {
-        match read_and_verify_digest(
+    if let Ok(live_file) = open_regular_no_follow(target.target_abs, target.rel_path)
+        && let Err(
+            change_err @ (SuggestionError::SourceChanged { .. }
+            | SuggestionError::AlreadyApplied { .. }),
+        ) = read_and_verify_digest(
             &live_file,
             target.rel_path,
             target.expected_sha256,
             target.proposed_sha256,
-        ) {
-            Err(
-                change_err @ (SuggestionError::SourceChanged { .. }
-                | SuggestionError::AlreadyApplied { .. }),
-            ) => return change_err,
-            Ok(()) | Err(_) => {}
-        }
+        )
+    {
+        return change_err;
     }
     SuggestionError::Io {
         path: Some(target.rel_path.to_path_buf()),

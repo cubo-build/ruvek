@@ -1604,6 +1604,13 @@ fn chained_local_aliases_resolve_in_function_bodies_with_lexical_scope_shadowing
                 "    let _ = safe_root;\n",
                 "    let _ = closed_safe::allowed::Order;\n",
                 "}\n",
+                "pub fn nested_block_closure() {\n",
+                "    use ext_b::x as a;\n",
+                "    {\n",
+                "        use a::y as ext_b;\n",
+                "        let _ = ext_b::Item;\n",
+                "    }\n",
+                "}\n",
                 "pub fn scope_a() {\n",
                 "    use crate::domain_outer as scoped_only;\n",
                 "    let _ = scoped_only::inner::allowed::Order;\n",
@@ -1632,7 +1639,7 @@ fn chained_local_aliases_resolve_in_function_bodies_with_lexical_scope_shadowing
     for cyclic_fn in [
         "pub fn f() { use a as a; use a::Db; }\n",
         "use crate::domain_outer as a;\npub fn f() { use b::x as a; use a::y as b; use a::Db; }\n",
-        "pub fn f() { use b::x as a; { use a::y as b; use b::Db; } }\n",
+        "pub fn f() { use crate::domain_outer as a; { use b::x as a; use c::y as b; use a::z as c; let _ = c::Db; } }\n",
     ] {
         let cyclic_files = sources(&[
             ("src/lib.rs", "pub mod domain;\npub mod domain_outer;\n"),

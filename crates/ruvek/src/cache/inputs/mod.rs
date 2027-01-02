@@ -10,7 +10,10 @@
 //! - Separates **declared** and **observed** reads per process
 //!   ([`ProcessInputRecord`]), including absent paths and environment names.
 //! - Captures execution inputs immutably at run time via [`run_tracked_target`]
-//!   into [`CapturedProcessInputs`] bound to the supervised `run_id`.
+//!   into [`CapturedProcessInputs`] bound before spawn to [`ToolSettings`],
+//!   [`crate::build::process::ProcessPolicy`], and the supervised `run_id`,
+//!   while refusing transient `A -> B -> A` mid-run mutations lacking stable
+//!   proof.
 //! - Fingerprints content and relevant [`ToolSettings`] separately from
 //!   checkout paths ([`PortableIdentity`]) so equivalent checkouts share a
 //!   matching portable key.

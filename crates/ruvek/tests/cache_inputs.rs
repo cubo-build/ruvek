@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ruvek::build::process::{CancellationToken, ProcessPolicy};
 use ruvek::cache::completion::{
@@ -30,6 +30,8 @@ const WORKSPACE_ENV: &str = "RUVEK_INPUTS_FIXTURE_WS";
 const SENTINEL_ENV: &str = "RUVEK_INPUTS_FIXTURE_SENTINEL";
 const COLOR_MODE_ENV: &str = "RUVEK_INPUTS_COLOR_MODE";
 const CREATE_OVERRIDE_ENV: &str = "RUVEK_INPUTS_CREATE_OVERRIDE";
+const TRANSIENT_ABA_ENV: &str = "RUVEK_INPUTS_TRANSIENT_ABA";
+const AMBIENT_NOCOLOR_CHILD_ENV: &str = "RUVEK_AMBIENT_NOCOLOR_CHILD";
 const MODE_ENV: &str = "MODE";
 const NO_COLOR_ENV: &str = "NO_COLOR";
 
@@ -99,10 +101,15 @@ fn default_tool_settings(color_mode: ColorMode) -> ToolSettings {
 
 /// Synthetic child-process test body invoked by the integration tests below.
 ///
-/// Only activates when `RUVEK_INPUTS_FIXTURE_WS` is set; otherwise exits
-/// cleanly as a no-op during normal `cargo test` execution.
+/// Only activates when `RUVEK_INPUTS_FIXTURE_WS` or
+/// `RUVEK_AMBIENT_NOCOLOR_CHILD` is set; otherwise exits cleanly as a no-op
+/// during normal `cargo test` execution.
 #[test]
 fn synthetic_input_probe() {
+    if env::var_os(AMBIENT_NOCOLOR_CHILD_ENV).is_some() {
+        run_ambient_no_color_parent_harness();
+        return;
+    }
     let Ok(ws) = env::var(WORKSPACE_ENV) else {
         return;
     };
@@ -148,6 +155,10 @@ fn synthetic_input_probe() {
             .expect("child creates override.txt");
     }
 
+    if let Ok(aba_mode) = env::var(TRANSIENT_ABA_ENV) {
+        perform_transient_aba_mutation(&ws, &aba_mode);
+    }
+
     if mode_state == "b" {
         panic!("{DELIBERATE_FAILURE_MARKER}");
     }
@@ -160,6 +171,167 @@ fn synthetic_input_probe() {
             .expect("open sentinel file");
         writeln!(file, "DONE:synthetic_input_probe").expect("write sentinel");
         file.sync_all().expect("sync sentinel");
+    }
+}
+
+fn perform_transient_aba_mutation(ws: &Path, aba_mode: &str) {
+    match aba_mode {
+        "inplace_restore_mtime" => {
+            let target = ws.join("fixtures/payload.bin");
+            let orig_bytes = fs::read(&target).expect("read original payload");
+            let orig_mtime = fs::metadata(&target)
+                .expect("payload metadata")
+                .modified()
+                .expect("payload mtime");
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&target)
+                    .expect("open payload for transient B");
+                f.write_all(b"TRANSIEN").expect("write transient B");
+                f.sync_all().expect("sync transient B");
+            }
+            let transient_read = fs::read(&target).expect("read transient B");
+            if transient_read != b"TRANSIEN" {
+                panic!("transient B read did not observe TRANSIEN");
+            }
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&target)
+                    .expect("open payload to restore A");
+                f.write_all(&orig_bytes).expect("restore original A");
+                f.sync_all().expect("sync restored A");
+                f.set_modified(orig_mtime).expect("restore original mtime");
+            }
+        }
+        "atomic_restore_mtime" => {
+            let target = ws.join("fixtures/payload.bin");
+            let staged = ws.join("fixtures/payload.aba.staged");
+            let orig_bytes = fs::read(&target).expect("read original payload");
+            let orig_mtime = fs::metadata(&target)
+                .expect("payload metadata")
+                .modified()
+                .expect("payload mtime");
+            fs::write(&staged, b"TRANSIEN").expect("stage transient B");
+            fs::rename(&staged, &target).expect("atomic swap to B");
+            let transient_read = fs::read(&target).expect("read transient B");
+            if transient_read != b"TRANSIEN" {
+                panic!("atomic transient B read did not observe TRANSIEN");
+            }
+            {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&staged)
+                    .expect("stage restored A");
+                f.write_all(&orig_bytes).expect("write restored A");
+                f.sync_all().expect("sync restored A");
+                f.set_modified(orig_mtime)
+                    .expect("restore original mtime on staged A");
+            }
+            fs::rename(&staged, &target).expect("atomic swap back to A");
+        }
+        "absent_create_remove" => {
+            let absent_target = ws.join("fixtures/override.txt");
+            fs::write(&absent_target, b"transient-override").expect("create transient absent file");
+            let read_back = fs::read(&absent_target).expect("read transient absent file");
+            if read_back != b"transient-override" {
+                panic!("transient absent file read mismatch");
+            }
+            fs::remove_file(&absent_target).expect("remove transient absent file before exit");
+        }
+        "tree_nested_aba" => {
+            let ephemeral = ws.join("tree_root/sub/ephemeral.txt");
+            fs::write(&ephemeral, b"transient-tree-leaf").expect("create transient tree leaf");
+            let read_back = fs::read(&ephemeral).expect("read transient tree leaf");
+            if read_back != b"transient-tree-leaf" {
+                panic!("transient tree leaf read mismatch");
+            }
+            fs::remove_file(&ephemeral).expect("remove transient tree leaf before exit");
+        }
+        other => panic!("unknown transient ABA mode: {other}"),
+    }
+}
+
+fn run_ambient_no_color_parent_harness() {
+    if env::var_os(NO_COLOR_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        panic!("ambient parent harness expected NO_COLOR=1 in process environment");
+    }
+    let ws = TempDir::new("ambient-nocolor-ws");
+    ws.write("fixtures/payload.bin", b"AMB-NC01");
+    let sentinel_dir = TempDir::new("ambient-nocolor-sentinel");
+    let sentinel = sentinel_dir.path().join("done.sentinel");
+    let spec = TrackedRunSpec::new(default_tool_settings(ColorMode::Conditional))
+        .with_declared_path(
+            RelativePath::new("fixtures/payload.bin").unwrap(),
+            PathKind::File,
+        )
+        .with_observed_path(
+            RelativePath::new("fixtures/override.txt").unwrap(),
+            PathKind::File,
+        )
+        .with_observed_env(MODE_ENV, Some("a"));
+
+    // 1. Explicit `cmd.env_remove("NO_COLOR")` must NOT be overwritten by ambient `NO_COLOR=1`.
+    let (_exe_rem, mut cmd_removed) =
+        build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd_removed.env_remove(NO_COLOR_ENV);
+    let (bound_rem, cap_rem) = run_tracked_target(
+        next_invocation("ambient-removed"),
+        fixture_target(),
+        ws.path(),
+        &spec,
+        cmd_removed,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect("tracked target with Command::env_remove(NO_COLOR) succeeds");
+    if !bound_rem.outcome().is_success() {
+        panic!("grandchild with removed NO_COLOR failed");
+    }
+    if extract_status_line(bound_rem.outcome().stdout().bytes()) != ANSI_STATUS_OK {
+        panic!(
+            "Command::env_remove(NO_COLOR) must re-enable ANSI color despite ambient NO_COLOR=1"
+        );
+    }
+    let clean_removed = run_clean_comparator(ws.path(), Some("a"), None, ColorMode::Conditional);
+    if extract_status_line(bound_rem.outcome().stdout().bytes()) != clean_removed.status_line {
+        panic!("removed NO_COLOR output diverged from clean comparator");
+    }
+    let rec_rem_fp = cap_rem.record().observed_env()[NO_COLOR_ENV];
+    if !rec_rem_fp.is_absent() {
+        panic!(
+            "Command::env_remove(NO_COLOR) must fingerprint NO_COLOR as absent, got {rec_rem_fp}"
+        );
+    }
+
+    // 2. Untouched Command without spec override inherits ambient `NO_COLOR=1` and fingerprints it.
+    let sentinel_inh = sentinel_dir.path().join("inh.sentinel");
+    let (_exe_inh, cmd_inherited) =
+        build_probe_command(ws.path(), &sentinel_inh, ColorMode::Conditional);
+    let (bound_inh, cap_inh) = run_tracked_target(
+        next_invocation("ambient-inherited"),
+        fixture_target(),
+        ws.path(),
+        &spec,
+        cmd_inherited,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect("tracked target inheriting ambient NO_COLOR=1 succeeds");
+    if !bound_inh.outcome().is_success() {
+        panic!("grandchild inheriting ambient NO_COLOR=1 failed");
+    }
+    if extract_status_line(bound_inh.outcome().stdout().bytes()) != PLAIN_STATUS_OK {
+        panic!("untouched Command must inherit ambient NO_COLOR=1");
+    }
+    let rec_inh_fp = cap_inh.record().observed_env()[NO_COLOR_ENV];
+    if rec_inh_fp != EnvValueFingerprint::from_str_opt(NO_COLOR_ENV, Some("1")) {
+        panic!("inherited ambient NO_COLOR=1 fingerprint mismatch: {rec_inh_fp}");
     }
 }
 
@@ -217,7 +389,21 @@ fn build_run_spec(
     color_mode: ColorMode,
     extra_effects: Vec<ObservedEffect>,
 ) -> TrackedRunSpec {
-    let mut spec = TrackedRunSpec::new(color_mode)
+    build_run_spec_with_tool(
+        default_tool_settings(color_mode),
+        mode_env,
+        no_color_env,
+        extra_effects,
+    )
+}
+
+fn build_run_spec_with_tool(
+    tool: ToolSettings,
+    mode_env: Option<&str>,
+    no_color_env: Option<&str>,
+    extra_effects: Vec<ObservedEffect>,
+) -> TrackedRunSpec {
+    let mut spec = TrackedRunSpec::new(tool)
         .with_declared_path(
             RelativePath::new("fixtures/payload.bin").unwrap(),
             PathKind::File,
@@ -321,7 +507,7 @@ fn run_tracked_and_commit(
         workspace,
         spec,
         cmd,
-        &ProcessPolicy::new(),
+        spec.tool().process_policy(),
         &CancellationToken::new(),
     )
     .expect("tracked target executes");
@@ -388,10 +574,25 @@ fn run_tracked_and_commit(
 }
 
 fn certify_single_run(outcome: &TrackedRunOutcome, tool: ToolSettings) -> InputReceipt {
+    assert_eq!(
+        outcome.captured.binding().run_id(),
+        outcome.bound.run_id(),
+        "captured inputs must bind the exact supervised BoundProcessOutcome run_id"
+    );
+    assert_eq!(
+        outcome.captured.binding().tool(),
+        &tool,
+        "captured inputs must bind the exact pre-spawn ToolSettings and ProcessPolicy"
+    );
     let completion = outcome
         .completion
         .clone()
         .expect("passing run must produce completion receipt");
+    assert_eq!(
+        completion.targets()[outcome.bound.target()].run_id(),
+        Some(outcome.bound.run_id()),
+        "completion receipt must carry the tracker-proven run_id"
+    );
     let snapshot = InputSnapshot::from_captured(
         completion.invocation().clone(),
         tool,
@@ -1359,10 +1560,10 @@ fn refuses_unknown_effects_and_redacts_all_synthetic_markers_in_debug_and_errors
     let unknown_effect = ObservedEffect::unknown(UnknownEffectKind::Network, secret_tag);
 
     // 1. Real execution with secret_env and an unknown effect fails closed at certify.
-    let spec_unknown = build_run_spec(
+    let spec_unknown = build_run_spec_with_tool(
+        tool.clone(),
         Some(secret_env),
         None,
-        ColorMode::Conditional,
         vec![unknown_effect.clone()],
     );
     let run_unknown = run_tracked_and_commit(
@@ -1391,7 +1592,7 @@ fn refuses_unknown_effects_and_redacts_all_synthetic_markers_in_debug_and_errors
     ));
 
     // 2. Real passing execution WITH secret_env (never reusing a MODE=a pass!) certifies cleanly.
-    let spec_clean = build_run_spec(Some(secret_env), None, ColorMode::Conditional, Vec::new());
+    let spec_clean = build_run_spec_with_tool(tool.clone(), Some(secret_env), None, Vec::new());
     let run_clean = run_tracked_and_commit(
         ws.path(),
         &store,
@@ -1530,7 +1731,7 @@ fn run_tracked_target_unifies_env_preserves_generic_no_color_and_rejects_mid_run
     let sentinel_dir = TempDir::new("generic-nocolor-sentinel");
     let sentinel = sentinel_dir.path().join("done.sentinel");
     let (_exe, cmd) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
-    let spec_generic_nc = TrackedRunSpec::new(ColorMode::Conditional)
+    let spec_generic_nc = TrackedRunSpec::new(default_tool_settings(ColorMode::Conditional))
         .with_declared_path(
             RelativePath::new("fixtures/payload.bin").unwrap(),
             PathKind::File,
@@ -1560,7 +1761,7 @@ fn run_tracked_target_unifies_env_preserves_generic_no_color_and_rejects_mid_run
 
     // 2. Conflicting env value between observed_env and with_no_color fails closed before spawn.
     let (_exe2, cmd2) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
-    let spec_conflict = TrackedRunSpec::new(ColorMode::Conditional)
+    let spec_conflict = TrackedRunSpec::new(default_tool_settings(ColorMode::Conditional))
         .with_observed_env(NO_COLOR_ENV, Some("1"))
         .with_no_color(None::<&str>);
     assert!(matches!(
@@ -1593,5 +1794,363 @@ fn run_tracked_target_unifies_env_preserves_generic_no_color_and_rejects_mid_run
     assert!(matches!(
         err,
         InputError::InputMutatedDuringRun { ref path } if path.as_str() == "fixtures/override.txt"
+    ));
+}
+
+#[test]
+fn tool_settings_and_process_policy_are_bound_before_spawn_and_validated_on_lookup() {
+    let ws = TempDir::new("pre-spawn-policy-ws");
+    let store_dir = TempDir::new("pre-spawn-policy-store");
+    let store = ReceiptStore::new(store_dir.path());
+    ws.write("fixtures/payload.bin", b"POLICY01");
+
+    let custom_policy = ProcessPolicy::new()
+        .with_max_stdout_bytes(32 * 1024)
+        .with_total_deadline(Duration::from_secs(30));
+    let custom_tool = default_tool_settings(ColorMode::Forced).with_process_policy(custom_policy);
+    let spec_custom =
+        build_run_spec_with_tool(custom_tool.clone(), Some("a"), Some("1"), Vec::new());
+
+    // 1. Passing a ProcessPolicy to run_tracked_target that disagrees with spec.tool()
+    //    fails closed BEFORE spawning the child process.
+    let unspawned_sentinel_dir = TempDir::new("unspawned-policy-sentinel");
+    let unspawned_sentinel = unspawned_sentinel_dir.path().join("never.sentinel");
+    let (_exe_bad, cmd_bad) =
+        build_probe_command(ws.path(), &unspawned_sentinel, ColorMode::Forced);
+    let policy_err = run_tracked_target(
+        next_invocation("policy-mismatch-pre-spawn"),
+        fixture_target(),
+        ws.path(),
+        &spec_custom,
+        cmd_bad,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect_err("mismatched ProcessPolicy must fail closed before spawn");
+    assert!(matches!(policy_err, InputError::PolicyMismatch));
+    assert!(
+        !unspawned_sentinel.exists(),
+        "child process must not spawn when pre-spawn ProcessPolicy disagrees with ToolSettings"
+    );
+
+    // 2. Executing with matching pre-spawn ToolSettings and ProcessPolicy succeeds,
+    //    while post-spawn tampering of ColorMode, ProcessPolicy, flags, or empty capture fails closed.
+    let run_forced = run_tracked_and_commit(
+        ws.path(),
+        &store,
+        fixture_target(),
+        ColorMode::Forced,
+        &spec_custom,
+    );
+    assert!(run_forced.passed);
+    let inv = run_forced
+        .completion
+        .as_ref()
+        .expect("completion")
+        .invocation()
+        .clone();
+
+    let tampered_color = custom_tool.clone().with_color_mode(ColorMode::Conditional);
+    assert!(matches!(
+        InputSnapshot::from_captured(inv.clone(), tampered_color, [run_forced.captured.clone()]),
+        Err(InputError::PolicyMismatch)
+    ));
+
+    let tampered_policy = custom_tool
+        .clone()
+        .with_process_policy(ProcessPolicy::new());
+    assert!(matches!(
+        InputSnapshot::from_captured(
+            inv.clone(),
+            tampered_policy.clone(),
+            [run_forced.captured.clone()],
+        ),
+        Err(InputError::PolicyMismatch)
+    ));
+
+    let tampered_flags = custom_tool.clone().with_flags(["--test-threads=2"]);
+    assert!(matches!(
+        InputSnapshot::from_captured(inv.clone(), tampered_flags, [run_forced.captured.clone()]),
+        Err(InputError::ToolSettingsMismatch)
+    ));
+
+    assert!(matches!(
+        InputSnapshot::from_captured(inv, custom_tool.clone(), std::iter::empty()),
+        Err(InputError::ToolSettingsMismatch)
+    ));
+
+    // 3. ProcessPolicy participates in PortableIdentity, evaluate_cache, and revalidate_against_workspace.
+    let certified = certify_single_run(&run_forced, custom_tool.clone());
+    let matching_lookup =
+        build_lookup_snapshot(ws.path(), Some("a"), Some("1"), ColorMode::Forced, None);
+    // Default lookup snapshot uses ProcessPolicy::new(), which must miss against custom_policy!
+    let CacheDecision::Miss { report } = evaluate_cache(&certified, &matching_lookup) else {
+        panic!("different ProcessPolicy must miss in evaluate_cache");
+    };
+    assert_eq!(report.first_class(), InputClass::ToolSettings);
+    assert_eq!(report.first_mismatch().subject(), "process_policy");
+
+    let mut custom_lookup = InputSnapshot::for_lookup(custom_tool);
+    custom_lookup
+        .insert_process(run_forced.captured.record().clone())
+        .expect("matching record inserts");
+    assert!(matches!(
+        evaluate_cache(&certified, &custom_lookup),
+        CacheDecision::Hit { .. }
+    ));
+
+    let env_map = BTreeMap::from([(MODE_ENV.to_owned(), OsString::from("a"))]);
+    let CacheDecision::Miss { report: ws_report } = revalidate_against_workspace(
+        &certified,
+        ws.path(),
+        &tampered_policy,
+        |_, name| env_map.get(name).cloned(),
+        &[],
+        ValidationMode::ContentAlways,
+    ) else {
+        panic!("different ProcessPolicy must miss in revalidate_against_workspace");
+    };
+    assert_eq!(ws_report.first_class(), InputClass::ToolSettings);
+    assert_eq!(ws_report.first_mismatch().subject(), "process_policy");
+
+    // 4. Conditional lookup snapshot omitting NO_COLOR or mixing Forced color observations fails closed.
+    let mut mixed_proc = ProcessInputRecord::for_lookup(fixture_target());
+    mixed_proc
+        .record_terminal_color_env(
+            ColorMode::Forced,
+            EnvValueFingerprint::from_str_opt(NO_COLOR_ENV, Some("1")),
+        )
+        .unwrap();
+    let mut cond_lookup = InputSnapshot::for_lookup(default_tool_settings(ColorMode::Conditional));
+    assert!(matches!(
+        cond_lookup.insert_process(mixed_proc),
+        Err(InputError::PolicyMismatch)
+    ));
+
+    let bare_proc = ProcessInputRecord::for_lookup(fixture_target());
+    cond_lookup.insert_process(bare_proc).unwrap();
+    assert!(matches!(
+        cond_lookup.portable_identity(),
+        Err(UncacheableReason::UnfingerprintedEffect {
+            kind: EffectKind::ObservedEnv,
+            ..
+        })
+    ));
+    assert!(matches!(
+        evaluate_cache(&certified, &cond_lookup),
+        CacheDecision::Uncacheable {
+            reason: UncacheableReason::UnfingerprintedEffect {
+                kind: EffectKind::ObservedEnv,
+                ..
+            }
+        }
+    ));
+}
+
+#[test]
+fn command_no_color_is_respected_including_removal_and_conflicts_fail_closed() {
+    let ws = TempDir::new("cmd-nocolor-ws");
+    ws.write("fixtures/payload.bin", b"CMDNC-01");
+    let sentinel_dir = TempDir::new("cmd-nocolor-sentinel");
+    let sentinel = sentinel_dir.path().join("done.sentinel");
+
+    let spec_without_nc = TrackedRunSpec::new(default_tool_settings(ColorMode::Conditional))
+        .with_declared_path(
+            RelativePath::new("fixtures/payload.bin").unwrap(),
+            PathKind::File,
+        )
+        .with_observed_path(
+            RelativePath::new("fixtures/override.txt").unwrap(),
+            PathKind::File,
+        )
+        .with_observed_env(MODE_ENV, Some("a"));
+
+    // 1. Explicit `cmd.env("NO_COLOR", "1")` on Command (without spec.with_no_color) is honored and fingerprinted.
+    let (_exe1, mut cmd_set) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd_set.env(NO_COLOR_ENV, "1");
+    let (bound_set, cap_set) = run_tracked_target(
+        next_invocation("cmd-nc-set"),
+        fixture_target(),
+        ws.path(),
+        &spec_without_nc,
+        cmd_set,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect("Command::env(NO_COLOR, 1) succeeds");
+    assert!(bound_set.outcome().is_success());
+    assert_eq!(
+        extract_status_line(bound_set.outcome().stdout().bytes()),
+        PLAIN_STATUS_OK
+    );
+    let clean_set = run_clean_comparator(ws.path(), Some("a"), Some("1"), ColorMode::Conditional);
+    assert_eq!(
+        extract_status_line(bound_set.outcome().stdout().bytes()),
+        clean_set.status_line
+    );
+    assert_eq!(
+        cap_set.record().observed_env()[NO_COLOR_ENV],
+        EnvValueFingerprint::from_str_opt(NO_COLOR_ENV, Some("1"))
+    );
+
+    // 2. Conflicting Command NO_COLOR vs TrackedRunSpec::with_no_color fails closed before spawn.
+    let (_exe2, mut cmd_conflict_set) =
+        build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd_conflict_set.env(NO_COLOR_ENV, "1");
+    let spec_conflict_none = spec_without_nc.clone().with_no_color(None::<&str>);
+    assert!(matches!(
+        run_tracked_target(
+            next_invocation("cmd-nc-conflict-1"),
+            fixture_target(),
+            ws.path(),
+            &spec_conflict_none,
+            cmd_conflict_set,
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+        ),
+        Err(InputError::ConflictingEnvRecord { ref name }) if name == NO_COLOR_ENV
+    ));
+
+    let (_exe3, mut cmd_conflict_rem) =
+        build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd_conflict_rem.env_remove(NO_COLOR_ENV);
+    let spec_conflict_some = spec_without_nc.with_no_color(Some("1"));
+    assert!(matches!(
+        run_tracked_target(
+            next_invocation("cmd-nc-conflict-2"),
+            fixture_target(),
+            ws.path(),
+            &spec_conflict_some,
+            cmd_conflict_rem,
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+        ),
+        Err(InputError::ConflictingEnvRecord { ref name }) if name == NO_COLOR_ENV
+    ));
+
+    // 3. Isolated subprocess born with ambient `NO_COLOR=1` verifies `cmd.env_remove("NO_COLOR")`
+    //    removes inherited `NO_COLOR=1` and fingerprints it as absent without unsafe global mutation.
+    let exe = env::current_exe().expect("current test binary");
+    let child_output = Command::new(exe)
+        .args([
+            "--exact",
+            "synthetic_input_probe",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(AMBIENT_NOCOLOR_CHILD_ENV, "1")
+        .env(NO_COLOR_ENV, "1")
+        .output()
+        .expect("spawn isolated ambient NO_COLOR=1 parent harness");
+    assert!(
+        child_output.status.success(),
+        "ambient NO_COLOR=1 removal harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&child_output.stdout),
+        String::from_utf8_lossy(&child_output.stderr)
+    );
+}
+
+#[test]
+fn refuses_transient_a_to_b_to_a_reads_across_files_absent_paths_and_trees() {
+    let ws = TempDir::new("transient-aba-ws");
+    let payload_path = ws.write("fixtures/payload.bin", b"MIDRUN01");
+    fs::create_dir_all(ws.path().join("tree_root/sub")).expect("create tree_root/sub");
+    ws.write("tree_root/sub/leaf.txt", b"LEAF-001");
+
+    let orig_mtime = fs::metadata(&payload_path)
+        .expect("payload metadata")
+        .modified()
+        .expect("payload mtime");
+    let sentinel_dir = TempDir::new("transient-aba-sentinel");
+    let sentinel = sentinel_dir.path().join("done.sentinel");
+    let base_spec = build_run_spec(Some("a"), None, ColorMode::Conditional, Vec::new());
+
+    // 1. In-place A -> B -> A with preserved size and restored mtime fails closed.
+    let (_exe1, mut cmd_inplace) =
+        build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd_inplace.env(TRANSIENT_ABA_ENV, "inplace_restore_mtime");
+    let err_inplace = run_tracked_target(
+        next_invocation("aba-inplace"),
+        fixture_target(),
+        ws.path(),
+        &base_spec,
+        cmd_inplace,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect_err("in-place A -> B -> A with restored mtime must fail closed");
+    assert_eq!(fs::read(&payload_path).unwrap(), b"MIDRUN01");
+    assert_eq!(
+        fs::metadata(&payload_path).unwrap().modified().unwrap(),
+        orig_mtime
+    );
+    assert!(matches!(
+        err_inplace,
+        InputError::InputMutatedDuringRun { ref path } if path.as_str() == "fixtures/payload.bin"
+    ));
+
+    // 2. Atomic rename A -> B -> A with preserved size and restored mtime fails closed.
+    let (_exe2, mut cmd_atomic) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd_atomic.env(TRANSIENT_ABA_ENV, "atomic_restore_mtime");
+    let err_atomic = run_tracked_target(
+        next_invocation("aba-atomic"),
+        fixture_target(),
+        ws.path(),
+        &base_spec,
+        cmd_atomic,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect_err("atomic rename A -> B -> A with restored mtime must fail closed");
+    assert_eq!(fs::read(&payload_path).unwrap(), b"MIDRUN01");
+    assert_eq!(
+        fs::metadata(&payload_path).unwrap().modified().unwrap(),
+        orig_mtime
+    );
+    assert!(matches!(
+        err_atomic,
+        InputError::InputMutatedDuringRun { ref path } if path.as_str() == "fixtures/payload.bin"
+    ));
+
+    // 3. Previously absent path transiently created, read, and removed (Absent -> B -> Absent) fails closed.
+    let (_exe3, mut cmd_absent) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd_absent.env(TRANSIENT_ABA_ENV, "absent_create_remove");
+    let err_absent = run_tracked_target(
+        next_invocation("aba-absent"),
+        fixture_target(),
+        ws.path(),
+        &base_spec,
+        cmd_absent,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect_err("transient Absent -> B -> Absent read must fail closed");
+    assert!(!ws.path().join("fixtures/override.txt").exists());
+    assert!(matches!(
+        err_absent,
+        InputError::InputMutatedDuringRun { ref path } if path.as_str() == "fixtures/override.txt"
+    ));
+
+    // 4. Nested directory Tree transient A -> B -> A (ephemeral leaf created and deleted) fails closed.
+    let tree_spec = TrackedRunSpec::new(default_tool_settings(ColorMode::Conditional))
+        .with_declared_path(RelativePath::new("tree_root").unwrap(), PathKind::Tree)
+        .with_observed_env(MODE_ENV, Some("a"))
+        .with_no_color(None::<&str>);
+    let (_exe4, mut cmd_tree) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd_tree.env(TRANSIENT_ABA_ENV, "tree_nested_aba");
+    let err_tree = run_tracked_target(
+        next_invocation("aba-tree"),
+        fixture_target(),
+        ws.path(),
+        &tree_spec,
+        cmd_tree,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect_err("transient nested Tree A -> B -> A read must fail closed");
+    assert!(!ws.path().join("tree_root/sub/ephemeral.txt").exists());
+    assert!(matches!(
+        err_tree,
+        InputError::InputMutatedDuringRun { ref path } if path.as_str() == "tree_root"
     ));
 }

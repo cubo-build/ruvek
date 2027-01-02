@@ -15,9 +15,9 @@ use crate::cache::completion::{CompletionReceipt, InvocationId, TargetId};
 use super::capture::{InputError, PathValidation, ValidationMode, revalidate_path};
 use super::digest::{Framer, InputDigest};
 use super::model::{
-    CapturedProcessInputs, EffectKind, EnvValueFingerprint, ExecutionBinding, ObservedEffect,
-    PathPresence, ProcessInputRecord, RelativePath, ToolSettings, TrackedPath, UnknownEffectKind,
-    normalize_env_name,
+    CapturedProcessInputs, ColorMode, EffectKind, EnvValueFingerprint, ExecutionBinding,
+    ObservedEffect, PathPresence, ProcessInputRecord, RelativePath, ToolSettings, TrackedPath,
+    UnknownEffectKind, normalize_env_name,
 };
 
 const PORTABLE_DECLARED_DOMAIN: &str = "ruvek-cache-declared-v1";
@@ -343,9 +343,17 @@ impl InputSnapshot {
     /// immutable [`CapturedProcessInputs`] produced by
     /// [`super::run_tracked_target`].
     ///
+    /// Verifies that at least one captured process is supplied and that every
+    /// captured process was bound **before spawn** to `tool` (including its
+    /// [`ColorMode`] and [`crate::build::process::ProcessPolicy`]).
+    ///
     /// # Errors
-    /// Returns [`InputError::DuplicateProcessRecord`] if the same target
-    /// appears more than once with conflicting contents or bindings.
+    /// Returns [`InputError::PolicyMismatch`] if `tool`'s color or supervision
+    /// policy differs from a captured process's pre-spawn binding,
+    /// [`InputError::ToolSettingsMismatch`] if `captured` is empty or `tool`
+    /// differs from the pre-spawn [`ToolSettings`], or
+    /// [`InputError::DuplicateProcessRecord`] if the same target appears more
+    /// than once with conflicting contents or bindings.
     pub fn from_captured<I>(
         invocation: InvocationId,
         tool: ToolSettings,
@@ -358,6 +366,14 @@ impl InputSnapshot {
         let mut bindings = BTreeMap::new();
         for item in captured {
             let (binding, record) = item.into_parts();
+            if binding.tool().process_policy() != tool.process_policy()
+                || binding.tool().color_mode() != tool.color_mode()
+            {
+                return Err(InputError::PolicyMismatch);
+            }
+            if binding.tool() != &tool {
+                return Err(InputError::ToolSettingsMismatch);
+            }
             let key = record.process().clone();
             match (processes.get(&key), bindings.get(&key)) {
                 (None, None) => {
@@ -368,6 +384,9 @@ impl InputSnapshot {
                     if existing_rec == &record && existing_bind == &binding => {}
                 _ => return Err(InputError::DuplicateProcessRecord { target: key }),
             }
+        }
+        if processes.is_empty() {
+            return Err(InputError::ToolSettingsMismatch);
         }
         Ok(Self {
             invocation: Some(invocation),
@@ -398,11 +417,18 @@ impl InputSnapshot {
     ///
     /// # Errors
     /// Returns [`InputError::SealedSnapshot`] if called on a captured snapshot,
-    /// or [`InputError::DuplicateProcessRecord`] if the target already exists
-    /// with different inputs or effects.
+    /// [`InputError::PolicyMismatch`] if `record` recorded terminal color
+    /// observations under a [`ColorMode`] different from `self.tool()`, or
+    /// [`InputError::DuplicateProcessRecord`] if the target already exists with
+    /// different inputs or effects.
     pub fn insert_process(&mut self, record: ProcessInputRecord) -> Result<(), InputError> {
         if self.invocation.is_some() {
             return Err(InputError::SealedSnapshot);
+        }
+        if let Some(recorded_mode) = record.terminal_color_mode()
+            && recorded_mode != self.tool.color_mode()
+        {
+            return Err(InputError::PolicyMismatch);
         }
         let key = record.process().clone();
         match self.processes.get(&key) {
@@ -452,8 +478,36 @@ impl InputSnapshot {
     /// Returns [`UncacheableReason::UnknownEffect`] or
     /// [`UncacheableReason::UnfingerprintedEffect`].
     pub fn portable_identity(&self) -> Result<PortableIdentity, UncacheableReason> {
+        let no_color_key = normalize_env_name("NO_COLOR");
         for (process, proc_rec) in &self.processes {
             validate_process_effects(process, proc_rec)?;
+            if self.invocation.is_some() {
+                let Some(binding) = self.bindings.get(process) else {
+                    return Err(UncacheableReason::ExecutionBindingMismatch {
+                        detail: format!(
+                            "sealed snapshot process '{process}' lacks pre-spawn execution binding"
+                        ),
+                    });
+                };
+                if binding.tool() != &self.tool {
+                    return Err(UncacheableReason::ExecutionBindingMismatch {
+                        detail: format!(
+                            "sealed snapshot process '{process}' tool settings or supervision policy diverged from pre-spawn capture"
+                        ),
+                    });
+                }
+            }
+            if self.tool.color_mode() == ColorMode::Conditional
+                && !proc_rec.observed_env().contains_key(&no_color_key)
+                && !proc_rec.declared_env().contains_key(&no_color_key)
+            {
+                let effect = ObservedEffect::new(EffectKind::ObservedEnv, "NO_COLOR");
+                return Err(UncacheableReason::UnfingerprintedEffect {
+                    process: process.clone(),
+                    kind: EffectKind::ObservedEnv,
+                    subject_digest: effect.subject_digest(),
+                });
+            }
         }
 
         let tool_digest = self.tool.fingerprint();
@@ -700,6 +754,13 @@ impl InputReceipt {
                     ),
                 });
             }
+            if binding.tool() != &snapshot.tool {
+                return Err(UncacheableReason::ExecutionBindingMismatch {
+                    detail: format!(
+                        "input record for target '{target_id}' was not captured under the snapshot's tool settings and supervision policy"
+                    ),
+                });
+            }
         }
 
         for target_id in snapshot.processes().keys() {
@@ -787,11 +848,14 @@ impl fmt::Debug for CacheDecision {
 /// mismatched class or [`CacheDecision::Hit`] when portable identities agree.
 #[must_use]
 pub fn evaluate_cache(cached: &InputReceipt, current: &InputSnapshot) -> CacheDecision {
+    if let Err(reason) = cached.snapshot().portable_identity() {
+        return CacheDecision::Uncacheable { reason };
+    }
     let current_identity = match current.portable_identity() {
         Ok(id) => id,
         Err(reason) => return CacheDecision::Uncacheable { reason },
     };
-    if current_identity == cached.identity() {
+    if current_identity == cached.identity() && current.tool() == cached.snapshot().tool() {
         return CacheDecision::Hit {
             identity: current_identity,
             receipt: cached.completion().clone(),
@@ -1057,6 +1121,14 @@ fn compare_tool_settings(old: &ToolSettings, new: &ToolSettings, out: &mut Vec<I
             None,
             "flags",
             "compiler or harness flags changed",
+        ));
+    }
+    if old.process_policy() != new.process_policy() {
+        out.push(InputMismatch::new(
+            InputClass::ToolSettings,
+            None,
+            "process_policy",
+            "process supervision policy changed",
         ));
     }
     if old.extra() != new.extra() {

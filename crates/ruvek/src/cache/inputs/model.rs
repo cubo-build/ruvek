@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+use crate::build::process::{ContainmentMode, ProcessPolicy};
 use crate::cache::completion::{BoundProcessOutcome, InvocationId, TargetId};
 
 use super::capture::InputError;
@@ -399,6 +401,7 @@ pub struct ToolSettings {
     profile: String,
     flags: Vec<String>,
     color_mode: ColorMode,
+    process_policy: ProcessPolicy,
     extra: BTreeMap<String, String>,
 }
 
@@ -408,6 +411,7 @@ impl fmt::Debug for ToolSettings {
             .field("target_triple", &self.target_triple)
             .field("profile", &self.profile)
             .field("color_mode", &self.color_mode)
+            .field("containment", &self.process_policy.containment())
             .field("flag_count", &self.flags.len())
             .field("extra_keys", &self.extra.keys().collect::<Vec<_>>())
             .field("fingerprint", &self.fingerprint())
@@ -429,6 +433,7 @@ impl ToolSettings {
             profile: profile.into(),
             flags: Vec::new(),
             color_mode: ColorMode::Conditional,
+            process_policy: ProcessPolicy::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -448,6 +453,14 @@ impl ToolSettings {
     #[must_use]
     pub const fn with_color_mode(mut self, mode: ColorMode) -> Self {
         self.color_mode = mode;
+        self
+    }
+
+    /// Sets the supervised process execution policy bound to these tool
+    /// settings.
+    #[must_use]
+    pub const fn with_process_policy(mut self, policy: ProcessPolicy) -> Self {
+        self.process_policy = policy;
         self
     }
 
@@ -488,13 +501,20 @@ impl ToolSettings {
         self.color_mode
     }
 
+    /// Supervised process execution policy bound to these tool settings.
+    #[must_use]
+    pub const fn process_policy(&self) -> &ProcessPolicy {
+        &self.process_policy
+    }
+
     /// Extra named tool settings.
     #[must_use]
     pub fn extra(&self) -> &BTreeMap<String, String> {
         &self.extra
     }
 
-    /// Computes the portable SHA-256 fingerprint of these tool settings.
+    /// Computes the portable SHA-256 fingerprint of these tool settings and
+    /// their bound process supervision policy.
     #[must_use]
     pub fn fingerprint(&self) -> InputDigest {
         let mut framer = Framer::new(TOOL_SETTINGS_DOMAIN);
@@ -507,11 +527,55 @@ impl ToolSettings {
         for flag in &self.flags {
             framer.text("flag", flag);
         }
+        hash_process_policy(&mut framer, &self.process_policy);
         framer.number("extra_count", self.extra.len() as u64);
         for (key, value) in &self.extra {
             framer.text("extra_key", key).text("extra_val", value);
         }
         framer.finish()
+    }
+}
+
+fn hash_process_policy(framer: &mut Framer, policy: &ProcessPolicy) {
+    hash_optional_duration(framer, "policy_total_deadline", policy.total_deadline());
+    hash_optional_duration(framer, "policy_idle_deadline", policy.idle_deadline());
+    hash_duration(framer, "policy_grace_period", policy.grace_period());
+    hash_duration(framer, "policy_reap_grace", policy.reap_grace());
+    framer
+        .number("policy_max_stdout_bytes", policy.max_stdout_bytes() as u64)
+        .number("policy_max_stderr_bytes", policy.max_stderr_bytes() as u64)
+        .text(
+            "policy_containment",
+            containment_label(policy.containment()),
+        )
+        .number(
+            "policy_allow_breakaway",
+            u64::from(policy.allow_breakaway()),
+        );
+}
+
+fn hash_optional_duration(framer: &mut Framer, tag: &str, value: Option<Duration>) {
+    match value {
+        None => {
+            framer.text(tag, "none");
+        }
+        Some(duration) => {
+            framer.text(tag, "some");
+            hash_duration(framer, tag, duration);
+        }
+    }
+}
+
+fn hash_duration(framer: &mut Framer, tag: &str, duration: Duration) {
+    framer
+        .number(tag, duration.as_secs())
+        .number(tag, u64::from(duration.subsec_nanos()));
+}
+
+const fn containment_label(mode: ContainmentMode) -> &'static str {
+    match mode {
+        ContainmentMode::Isolated => "isolated",
+        ContainmentMode::Uncontained => "uncontained",
     }
 }
 
@@ -650,20 +714,23 @@ fn hash_effect_subject(kind: EffectKind, subject_tag: &str) -> InputDigest {
 }
 
 /// Immutable execution binding tying captured inputs to a specific supervised
-/// [`BoundProcessOutcome`].
+/// [`BoundProcessOutcome`] and the pre-spawn [`ToolSettings`] (including
+/// [`ColorMode`] and [`ProcessPolicy`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionBinding {
     invocation: InvocationId,
     run_id: u64,
     succeeded: bool,
+    tool: ToolSettings,
 }
 
 impl ExecutionBinding {
-    pub(crate) fn from_bound(bound: &BoundProcessOutcome) -> Self {
+    pub(crate) fn from_bound(bound: &BoundProcessOutcome, tool: ToolSettings) -> Self {
         Self {
             invocation: bound.invocation().clone(),
             run_id: bound.run_id(),
             succeeded: bound.outcome().is_success(),
+            tool,
         }
     }
 
@@ -683,6 +750,13 @@ impl ExecutionBinding {
     #[must_use]
     pub const fn succeeded(&self) -> bool {
         self.succeeded
+    }
+
+    /// Tool settings and process supervision policy bound before spawning the
+    /// child process.
+    #[must_use]
+    pub fn tool(&self) -> &ToolSettings {
+        &self.tool
     }
 }
 
@@ -732,6 +806,7 @@ pub struct ProcessInputRecord {
     declared_env: BTreeMap<String, EnvValueFingerprint>,
     observed_env: BTreeMap<String, EnvValueFingerprint>,
     effects: Vec<ObservedEffect>,
+    terminal_color_mode: Option<ColorMode>,
 }
 
 impl fmt::Debug for ProcessInputRecord {
@@ -743,6 +818,7 @@ impl fmt::Debug for ProcessInputRecord {
             .field("declared_env", &self.declared_env)
             .field("observed_env", &self.observed_env)
             .field("effects", &self.effects)
+            .field("terminal_color_mode", &self.terminal_color_mode)
             .finish()
     }
 }
@@ -761,6 +837,7 @@ impl ProcessInputRecord {
             declared_env: BTreeMap::new(),
             observed_env: BTreeMap::new(),
             effects: Vec::new(),
+            terminal_color_mode: None,
         }
     }
 
@@ -835,18 +912,30 @@ impl ProcessInputRecord {
     ///   color-invalidating input.
     ///
     /// # Errors
-    /// Returns [`InputError::ConflictingEnvRecord`] if `NO_COLOR` was already
-    /// recorded with a different fingerprint.
+    /// Returns [`InputError::PolicyMismatch`] if called with conflicting
+    /// [`ColorMode`]s on the same record, or
+    /// [`InputError::ConflictingEnvRecord`] if `NO_COLOR` was already recorded
+    /// with a different fingerprint.
     pub fn record_terminal_color_env(
         &mut self,
         color_mode: ColorMode,
         no_color: EnvValueFingerprint,
     ) -> Result<(), InputError> {
+        if let Some(existing_mode) = self.terminal_color_mode
+            && existing_mode != color_mode
+        {
+            return Err(InputError::PolicyMismatch);
+        }
+        self.terminal_color_mode = Some(color_mode);
         if color_mode == ColorMode::Conditional {
             self.record_observed_env("NO_COLOR", no_color)?;
             self.record_effect(ObservedEffect::new(EffectKind::ObservedEnv, "NO_COLOR"));
         }
         Ok(())
+    }
+
+    pub(crate) const fn terminal_color_mode(&self) -> Option<ColorMode> {
+        self.terminal_color_mode
     }
 
     /// Records an observed process effect.

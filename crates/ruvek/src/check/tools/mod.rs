@@ -305,7 +305,7 @@ pub fn check_tools_with_runner(
     };
 
     let any_tool_ready =
-        matches!(format_probe, Some(Ok(true))) || matches!(clippy_probe, Some(Ok(true)));
+        matches!(format_probe, Some(Ok(true))) || matches!(clippy_probe, Some(Ok(Some(_))));
 
     let workspace = if any_tool_ready {
         Some(WorkspaceMetadata::load(root, &config.targets, runner))
@@ -351,9 +351,16 @@ pub fn check_tools_with_runner(
 
     let clippy_result = match clippy_probe {
         None => ToolRunResult::disabled(ToolId::Clippy),
-        Some(Ok(true)) => {
+        Some(Ok(Some(version_stdout))) => {
             if let Some(metadata) = metadata_ref {
-                clippy::run_clippy_probed(root, &config.targets, &config.rules, metadata, runner)
+                clippy::run_clippy_probed(
+                    root,
+                    &config.targets,
+                    &config.rules,
+                    metadata,
+                    &version_stdout,
+                    runner,
+                )
             } else {
                 ToolRunResult::new(ToolId::Clippy, BTreeSet::new())
             }

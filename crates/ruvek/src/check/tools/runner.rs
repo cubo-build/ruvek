@@ -61,23 +61,31 @@ pub(crate) fn cargo_subcommand_missing(probe: &ToolOutput, subcommand: &str) -> 
         || stderr.contains(&format!("component '{subcommand}' for target"))
 }
 
+pub(crate) fn probe_cargo_subcommand_output(
+    root: &Path,
+    subcommand: &str,
+    runner: &dyn CommandRunner,
+) -> Result<Option<ToolOutput>, String> {
+    match runner.run(root, "cargo", &[subcommand, "--version"]) {
+        Ok(output) if output.succeeded() => Ok(Some(output)),
+        Ok(output) if cargo_subcommand_missing(&output, subcommand) => Ok(None),
+        Ok(output) => {
+            let detail = first_non_empty_line(&output.stderr).unwrap_or("unknown probe error");
+            Err(format!("`cargo {subcommand} --version` failed: {detail}"))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "`cargo {subcommand} --version` could not run: {error}"
+        )),
+    }
+}
+
 pub(crate) fn probe_cargo_subcommand(
     root: &Path,
     subcommand: &str,
     runner: &dyn CommandRunner,
 ) -> Result<bool, String> {
-    match runner.run(root, "cargo", &[subcommand, "--version"]) {
-        Ok(output) if output.succeeded() => Ok(true),
-        Ok(output) if cargo_subcommand_missing(&output, subcommand) => Ok(false),
-        Ok(output) => {
-            let detail = first_non_empty_line(&output.stderr).unwrap_or("unknown probe error");
-            Err(format!("`cargo {subcommand} --version` failed: {detail}"))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!(
-            "`cargo {subcommand} --version` could not run: {error}"
-        )),
-    }
+    probe_cargo_subcommand_output(root, subcommand, runner).map(|output| output.is_some())
 }
 
 pub(crate) fn first_non_empty_line(text: &str) -> Option<&str> {

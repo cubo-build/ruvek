@@ -17,11 +17,11 @@ use groups::{
     load_lint_catalog as fetch_lint_catalog, normalize_lint_name, resolve_effective_rule_state,
 };
 #[cfg(test)]
-pub(crate) use groups::{LintCatalog, load_lint_catalog};
+pub(crate) use groups::{LintCatalog, load_lint_catalog, load_lint_catalog_with_paths};
 use invocations::build_invocations;
 use parse::{DedupKey, InvocationParseContext, parse_invocation};
 
-use super::runner::{CommandRunner, probe_cargo_subcommand};
+use super::runner::{CommandRunner, probe_cargo_subcommand_output};
 use super::workspace::{CargoTarget, TargetIdentity, TargetRequest, WorkspaceMetadata};
 use super::{DiagnosticLevel, TargetCoverage, ToolId, ToolIssue, ToolRunResult, ToolStatus};
 use crate::check::CheckErrorKind;
@@ -69,14 +69,17 @@ pub struct RuleSelection {
     pub extra_args: Vec<String>,
 }
 
-pub(crate) fn probe_clippy(root: &Path, runner: &dyn CommandRunner) -> Result<bool, String> {
-    probe_cargo_subcommand(root, "clippy", runner)
+pub(crate) fn probe_clippy(
+    root: &Path,
+    runner: &dyn CommandRunner,
+) -> Result<Option<String>, String> {
+    probe_cargo_subcommand_output(root, "clippy", runner).map(|opt| opt.map(|output| output.stdout))
 }
 
-pub(crate) fn probe_failure(probe: Result<bool, String>) -> ToolRunResult {
+pub(crate) fn probe_failure(probe: Result<Option<String>, String>) -> ToolRunResult {
     let mut result = ToolRunResult::new(ToolId::Clippy, BTreeSet::new());
     match probe {
-        Ok(false) => {
+        Ok(None) => {
             result.issues.push(ToolIssue::new(
                 CheckErrorKind::ToolMissing,
                 "clippy",
@@ -92,7 +95,7 @@ pub(crate) fn probe_failure(probe: Result<bool, String>) -> ToolRunResult {
                 message,
             ));
         }
-        Ok(true) => {}
+        Ok(Some(_)) => {}
     }
     result.status = ToolStatus::Incomplete;
     result
@@ -107,6 +110,7 @@ pub(crate) fn run_clippy_probed(
     request: &TargetRequest,
     rules: &RuleSelection,
     workspace: &WorkspaceMetadata,
+    clippy_version_stdout: &str,
     runner: &dyn CommandRunner,
 ) -> ToolRunResult {
     let (required_targets, request_errors) = workspace.resolve_targets(request);
@@ -295,6 +299,7 @@ pub(crate) fn run_clippy_probed(
 
     let verify_ctx = RuleVerificationContext {
         root,
+        clippy_version_stdout,
         runner,
         rules,
         expected_slots: &expected_slots,
@@ -332,6 +337,7 @@ pub(crate) enum CliLintLevel {
 
 struct RuleVerificationContext<'a> {
     root: &'a Path,
+    clippy_version_stdout: &'a str,
     runner: &'a dyn CommandRunner,
     rules: &'a RuleSelection,
     expected_slots: &'a [(String, CargoTarget)],
@@ -430,8 +436,9 @@ fn verify_required_rules(ctx: &RuleVerificationContext<'_>, issues: &mut Vec<Too
                     );
                     incomplete = true;
                 } else {
-                    let loaded =
-                        catalog.get_or_insert_with(|| fetch_lint_catalog(ctx.root, ctx.runner));
+                    let loaded = catalog.get_or_insert_with(|| {
+                        fetch_lint_catalog(ctx.root, ctx.clippy_version_stdout, ctx.runner)
+                    });
                     let cat = match loaded {
                         Ok(cat) => cat,
                         Err(reason) => {
@@ -569,8 +576,9 @@ fn verify_required_rules(ctx: &RuleVerificationContext<'_>, issues: &mut Vec<Too
                     push_unverified_warn_issue(required, unverified_slot, &default_inv, issues);
                     incomplete = true;
                 } else {
-                    let loaded =
-                        catalog.get_or_insert_with(|| fetch_lint_catalog(ctx.root, ctx.runner));
+                    let loaded = catalog.get_or_insert_with(|| {
+                        fetch_lint_catalog(ctx.root, ctx.clippy_version_stdout, ctx.runner)
+                    });
                     let cat = match loaded {
                         Ok(cat) => cat,
                         Err(reason) => {

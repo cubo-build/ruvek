@@ -4,9 +4,9 @@
 //! Issue 10 control, format, target-coverage, disabled-tool, lockfile and Clippy regression tests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::clippy::{LintCatalog, load_lint_catalog};
+use super::clippy::{LintCatalog, load_lint_catalog, load_lint_catalog_with_paths};
 use super::json::Json;
 use super::runner::fake::FakeCommandRunner;
 use super::{
@@ -39,6 +39,8 @@ const EXAMPLE_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"de
 const BUILD_OK: &str = r#"{"reason":"build-finished","success":true}"#;
 const BUILD_FAIL: &str = r#"{"reason":"build-finished","success":false}"#;
 
+const FAKE_CLIPPY_VERSION: &str = "clippy 0.1.101 (20ddd01716 2026-11-25)";
+
 const FAKE_CLIPPY_HELP: &str = "\
 Available lint options:
     -W <foo>           Warn about <foo>
@@ -48,17 +50,22 @@ Lint checks provided by rustc:
     name  default  meaning
     ----  -------  -------
     unknown-lints  warn  unknown lint
+    unused-imports  warn  unused imports
 
 Lint groups provided by rustc:
 
     name  sub-lints
     ----  ---------
     warnings  all lints that are set to issue warnings
+    unused  unused-imports
 
 Lint checks loaded by this crate:
 
     name  default  meaning
     ----  -------  -------
+    clippy::absurd-extreme-comparisons  deny  extreme comparison
+    clippy::almost-complete-range  warn  almost complete range
+    clippy::box-collection  warn  box collection
     clippy::cargo-common-metadata  allow  missing cargo metadata
     clippy::cognitive-complexity  allow  cognitive complexity
     clippy::collapsible-if  warn  collapsible if
@@ -73,11 +80,14 @@ Lint groups loaded by this crate:
     ----  ---------
     clippy::cargo  clippy::cargo-common-metadata
     clippy::complexity  clippy::map-identity
-    clippy::default  clippy::collapsible-if, clippy::map-identity, clippy::needless-return
+    clippy::correctness  clippy::absurd-extreme-comparisons
+    clippy::default  clippy::absurd-extreme-comparisons, clippy::almost-complete-range, clippy::box-collection, clippy::collapsible-if, clippy::map-identity, clippy::needless-return
     clippy::nursery  clippy::redundant-clone
     clippy::pedantic  clippy::doc-markdown
+    clippy::perf  clippy::box-collection
     clippy::restriction  clippy::cognitive-complexity
     clippy::style  clippy::collapsible-if, clippy::needless-return
+    clippy::suspicious  clippy::almost-complete-range
 ";
 
 fn clippy_only_config() -> ToolsConfig {
@@ -950,7 +960,8 @@ fn cli_allow_or_cap_lints_cannot_neutralize_required_deny_rule() {
         ),
     ] {
         let runner = FakeCommandRunner::new()
-            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+            .respond("clippy-driver --version", 0, FAKE_CLIPPY_VERSION)
             .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
             .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
             .respond("cargo clippy --message-format=json", 0, &clean_stream);
@@ -1708,7 +1719,8 @@ fn unknown_lints_fails_closed_and_non_pertinent_group_allow_respects_precedence(
         ),
     ] {
         let runner = FakeCommandRunner::new()
-            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+            .respond("clippy-driver --version", 0, FAKE_CLIPPY_VERSION)
             .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
             .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
             .respond("cargo clippy --message-format=json", 0, &clean_stream);
@@ -1747,7 +1759,8 @@ fn out_of_scope_dependency_warning_does_not_invalidate_requested_target_deny() {
         "\n",
     );
     let runner = FakeCommandRunner::new()
-        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+        .respond("clippy-driver --version", 0, FAKE_CLIPPY_VERSION)
         .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
         .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
         .respond(
@@ -2127,7 +2140,8 @@ fn warnings_pseudo_group_resolves_on_final_warn_rules_without_freezing_earlier_p
         ),
     ] {
         let runner = FakeCommandRunner::new()
-            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+            .respond("clippy-driver --version", 0, FAKE_CLIPPY_VERSION)
             .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
             .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
             .respond("cargo clippy --message-format=json", 0, &clean_stream);
@@ -2657,7 +2671,11 @@ fn custom_build_present_in_first_invocation_and_missing_in_second_points_to_seco
 
 #[test]
 fn live_clippy_driver_help_catalog_matches_active_toolchain_with_zero_divergences() {
-    let live = load_lint_catalog(Path::new("."), &OsCommandRunner)
+    let probe = OsCommandRunner
+        .run(Path::new("."), "cargo", &["clippy", "--version"])
+        .expect("active toolchain cargo clippy --version must run");
+    assert!(probe.succeeded(), "{probe:?}");
+    let live = load_lint_catalog(Path::new("."), &probe.stdout, &OsCommandRunner)
         .expect("active toolchain clippy-driver -W help must load");
 
     // Independently fetch raw `clippy-driver -W help` output from the active toolchain.
@@ -2824,7 +2842,7 @@ fn unprovable_required_rule_fails_explicitly_when_catalog_missing_or_rule_unknow
 
     // 2. Missing `clippy-driver -W help` (and missing sysroot fallback) fails explicitly with ToolCoverage.
     let missing_catalog_runner = FakeCommandRunner::new()
-        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
         .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
         .respond("cargo clippy --message-format=json", 0, &clean_stream);
     let missing_cat = check_tools_with_runner(
@@ -2847,7 +2865,8 @@ fn unprovable_required_rule_fails_explicitly_when_catalog_missing_or_rule_unknow
 
     // 3. Malformed / non-Clippy `-W help` output fails explicitly with ToolCoverage.
     let non_clippy_help_runner = FakeCommandRunner::new()
-        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+        .respond("clippy-driver --version", 0, FAKE_CLIPPY_VERSION)
         .respond(
             "clippy-driver -W help",
             0,
@@ -2867,7 +2886,7 @@ fn unprovable_required_rule_fails_explicitly_when_catalog_missing_or_rule_unknow
     assert_eq!(non_clippy_res.outcome(), CheckOutcome::Incomplete);
     assert_eq!(non_clippy_res.exit_code(), 2);
 
-    // 4. Sysroot fallback succeeds when `clippy-driver` is absent from PATH.
+    // 4. Sysroot driver succeeds when `clippy-driver` is absent from PATH.
     let sysroot_bin = Path::new("/fake/sysroot")
         .join("bin")
         .join(if cfg!(windows) {
@@ -2875,11 +2894,14 @@ fn unprovable_required_rule_fails_explicitly_when_catalog_missing_or_rule_unknow
         } else {
             "clippy-driver"
         });
+    let sysroot_ver_cmd = format!("{} --version", sysroot_bin.to_string_lossy());
     let sysroot_cmd = format!("{} -W help", sysroot_bin.to_string_lossy());
     let sysroot_runner = FakeCommandRunner::new()
-        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+        .missing("clippy-driver --version")
         .missing("clippy-driver -W help")
         .respond("rustc --print sysroot", 0, "/fake/sysroot\n")
+        .respond(&sysroot_ver_cmd, 0, FAKE_CLIPPY_VERSION)
         .respond(&sysroot_cmd, 0, FAKE_CLIPPY_HELP)
         .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
         .respond("cargo clippy --message-format=json", 0, &clean_stream);
@@ -2919,7 +2941,8 @@ fn unprovable_required_rule_fails_explicitly_when_catalog_missing_or_rule_unknow
         ),
     ] {
         let runner = FakeCommandRunner::new()
-            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+            .respond("clippy-driver --version", 0, FAKE_CLIPPY_VERSION)
             .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
             .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
             .respond("cargo clippy --message-format=json", 0, &clean_stream);
@@ -3211,4 +3234,504 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
     let unc_sum_err = String::from_utf8(unc_sum_err).unwrap();
     let expected_unc_sum = format!("violation [rustfmt::format] {unc_raw_path}:7:1");
     assert!(unc_sum_err.contains(&expected_unc_sum), "{unc_sum_err}");
+}
+
+#[test]
+fn real_truncated_clippy_help_at_complexity_map_iden_fails_closed_across_orders_and_repeats_complete_controls()
+ {
+    let probe = OsCommandRunner
+        .run(Path::new("."), "cargo", &["clippy", "--version"])
+        .expect("active cargo clippy --version must run");
+    assert!(probe.succeeded(), "{probe:?}");
+    let real_version = probe.stdout;
+
+    let real_help = match OsCommandRunner.run(Path::new("."), "clippy-driver", &["-W", "help"]) {
+        Ok(out) if out.succeeded() => out.stdout,
+        _ => {
+            let sys = OsCommandRunner
+                .run(Path::new("."), "rustc", &["--print", "sysroot"])
+                .unwrap();
+            let bin = if cfg!(windows) {
+                "clippy-driver.exe"
+            } else {
+                "clippy-driver"
+            };
+            let driver = Path::new(sys.stdout.trim()).join("bin").join(bin);
+            OsCommandRunner
+                .run(Path::new("."), &driver.to_string_lossy(), &["-W", "help"])
+                .unwrap()
+                .stdout
+        }
+    };
+
+    let clean_stream = format!("{LIB_ARTIFACT}\n{BUILD_OK}\n");
+    let map_cfg = |extra_args: &[&str]| ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection {
+            required_rules: vec![RequiredRule {
+                id: "clippy::map_identity".to_owned(),
+                level: RuleLevel::Deny,
+            }],
+            active_rules: BTreeMap::new(),
+            extra_args: extra_args.iter().copied().map(str::to_owned).collect(),
+        },
+    };
+    let run_with_help = |help_stdout: &str, extra_args: &[&str]| {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, &real_version)
+            .respond("clippy-driver --version", 0, &real_version)
+            .respond("clippy-driver -W help", 0, help_stdout)
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo clippy --message-format=json", 0, &clean_stream);
+        check_tools_with_runner(Path::new("."), &map_cfg(extra_args), &runner)
+    };
+
+    // 1. Pre-failure complete controls (both group orders) on the full real `-W help` stream.
+    let pre_neutralized = run_with_help(
+        &real_help,
+        &["-Dclippy::map_identity", "-Aclippy::complexity"],
+    );
+    assert_eq!(pre_neutralized.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(pre_neutralized.exit_code(), 2);
+
+    let pre_inverted = run_with_help(
+        &real_help,
+        &["-Aclippy::complexity", "-Dclippy::map_identity"],
+    );
+    assert_eq!(pre_inverted.outcome(), CheckOutcome::Passed);
+    assert_eq!(pre_inverted.exit_code(), 0);
+    let mut pre_inverted_json = Vec::new();
+    pre_inverted
+        .report()
+        .write_json(&mut pre_inverted_json)
+        .unwrap();
+
+    let pre_style = run_with_help(&real_help, &["-Dclippy::map_identity", "-Aclippy::style"]);
+    assert_eq!(pre_style.outcome(), CheckOutcome::Passed);
+    assert_eq!(pre_style.exit_code(), 0);
+    let mut pre_style_json = Vec::new();
+    pre_style.report().write_json(&mut pre_style_json).unwrap();
+
+    // 2. Real `-W help` truncated mid-`clippy::complexity` after `manual-find` at `map-iden`
+    // (after `clippy::map-identity` was already listed in `Lint checks loaded by this crate:`),
+    // even when the subprocess exits with status 0.
+    let checks_header = real_help
+        .find("Lint checks loaded by this crate:")
+        .expect("real help must contain Clippy checks section");
+    let groups_header = real_help
+        .find("Lint groups loaded by this crate:")
+        .expect("real help must contain Clippy groups section");
+    assert!(checks_header < groups_header);
+    assert!(real_help[checks_header..groups_header].contains("clippy::map-identity"));
+
+    let complexity_offset = groups_header
+        + real_help[groups_header..]
+            .find("clippy::complexity")
+            .expect("real help must list clippy::complexity group");
+    let manual_find_offset = complexity_offset
+        + real_help[complexity_offset..]
+            .find("clippy::manual-find")
+            .expect("clippy::complexity must contain clippy::manual-find");
+    let map_id_offset = complexity_offset
+        + real_help[complexity_offset..]
+            .find("clippy::map-identity")
+            .expect("clippy::complexity must contain clippy::map-identity");
+    assert!(manual_find_offset < map_id_offset);
+
+    let truncated_no_nl = &real_help[..map_id_offset + "clippy::map-iden".len()];
+    let truncated_with_nl = format!("{truncated_no_nl}\n");
+    let truncated_after_manual_find = format!(
+        "{}\n",
+        &real_help[..manual_find_offset + "clippy::manual-find".len()]
+    );
+
+    for truncated in [
+        truncated_no_nl,
+        truncated_with_nl.as_str(),
+        truncated_after_manual_find.as_str(),
+    ] {
+        assert!(
+            LintCatalog::parse_clippy_help(truncated).is_err(),
+            "truncated catalog must be rejected"
+        );
+        for flags in [
+            ["-Dclippy::map_identity", "-Aclippy::complexity"],
+            ["-Aclippy::complexity", "-Dclippy::map_identity"],
+            ["-Dclippy::map_identity", "-Aclippy::style"],
+        ] {
+            let res = run_with_help(truncated, &flags);
+            assert_eq!(res.outcome(), CheckOutcome::Incomplete, "flags={flags:?}");
+            assert_eq!(res.exit_code(), 2, "flags={flags:?}");
+            assert!(res.report().diagnostics().iter().any(|item| {
+                item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+                    && item.rule() == "clippy::map_identity"
+            }));
+        }
+    }
+
+    // 3. Inverted section order (`Lint groups` before `Lint checks`) validates members against
+    // independent checks: complete inverted catalog succeeds, while truncated `map-iden` fails.
+    let inverted_complete = "\
+Lint groups provided by rustc:
+
+    name  sub-lints
+    ----  ---------
+    warnings  all lints that are set to issue warnings
+    unused  unused-imports
+
+Lint groups loaded by this crate:
+
+    name  sub-lints
+    ----  ---------
+    clippy::complexity  clippy::manual-find, clippy::map-identity
+    clippy::style  clippy::needless-return
+
+Lint checks provided by rustc:
+
+    name  default  meaning
+    ----  -------  -------
+    unused-imports  warn  unused imports
+
+Lint checks loaded by this crate:
+
+    name  default  meaning
+    ----  -------  -------
+    clippy::manual-find  warn  manual find
+    clippy::map-identity  warn  map identity
+    clippy::needless-return  warn  needless return
+";
+    let parsed_inverted = LintCatalog::parse_clippy_help(inverted_complete).unwrap();
+    assert!(!parsed_inverted.contains_lint("clippy::map_iden"));
+    assert_eq!(
+        parsed_inverted.group_contains("clippy::complexity", "clippy::map_identity"),
+        Some(true)
+    );
+    let inverted_truncated =
+        inverted_complete.replace("clippy::map-identity\n", "clippy::map-iden\n");
+    assert!(LintCatalog::parse_clippy_help(&inverted_truncated).is_err());
+
+    // 4. Repeat complete controls on the full real `-W help` stream and verify byte-for-byte parity.
+    let post_inverted = run_with_help(
+        &real_help,
+        &["-Aclippy::complexity", "-Dclippy::map_identity"],
+    );
+    assert_eq!(post_inverted.outcome(), CheckOutcome::Passed);
+    assert_eq!(post_inverted.exit_code(), 0);
+    let mut post_inverted_json = Vec::new();
+    post_inverted
+        .report()
+        .write_json(&mut post_inverted_json)
+        .unwrap();
+    assert_eq!(pre_inverted_json, post_inverted_json);
+
+    let post_style = run_with_help(&real_help, &["-Dclippy::map_identity", "-Aclippy::style"]);
+    assert_eq!(post_style.outcome(), CheckOutcome::Passed);
+    assert_eq!(post_style.exit_code(), 0);
+    let mut post_style_json = Vec::new();
+    post_style
+        .report()
+        .write_json(&mut post_style_json)
+        .unwrap();
+    assert_eq!(pre_style_json, post_style_json);
+
+    let post_neutralized = run_with_help(
+        &real_help,
+        &["-Dclippy::map_identity", "-Aclippy::complexity"],
+    );
+    assert_eq!(post_neutralized.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(post_neutralized.exit_code(), 2);
+}
+
+#[test]
+fn catalog_binds_to_effective_cargo_clippy_driver_version_and_commit_with_single_query_per_run() {
+    let exe = if cfg!(windows) {
+        "clippy-driver.exe"
+    } else {
+        "clippy-driver"
+    };
+    let clean_stream = format!("{LIB_ARTIFACT}\n{BUILD_OK}\n");
+
+    // Poisoned catalog for an unrelated driver on PATH that misplaces `map-identity` under `style`.
+    let poisoned_path_help = FAKE_CLIPPY_HELP
+        .replace(
+            "    clippy::complexity  clippy::map-identity\n",
+            "    clippy::complexity  clippy::collapsible-if\n",
+        )
+        .replace(
+            "    clippy::style  clippy::collapsible-if, clippy::needless-return\n",
+            "    clippy::style  clippy::map-identity, clippy::needless-return\n",
+        );
+
+    // 1. First `clippy-driver` on PATH diverges (`0.1.99`), while active sysroot driver matches
+    // `cargo clippy --version` (`0.1.101 (20ddd01716)`): Ruvek binds to sysroot and never queries
+    // `-W help` on the shadowed PATH driver.
+    let sysroot_driver = Path::new("/active/sysroot").join("bin").join(exe);
+    let sysroot_ver_cmd = format!("{} --version", sysroot_driver.to_string_lossy());
+    let sysroot_help_cmd = format!("{} -W help", sysroot_driver.to_string_lossy());
+
+    for (flags, expected_outcome, expected_code) in [
+        (
+            vec!["-Dclippy::map_identity", "-Aclippy::complexity"],
+            CheckOutcome::Incomplete,
+            2u8,
+        ),
+        (
+            vec!["-Aclippy::complexity", "-Dclippy::map_identity"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+    ] {
+        let shadowed_runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+            .respond(
+                "clippy-driver --version",
+                0,
+                "clippy 0.1.99 (1111111111 2026-06-01)",
+            )
+            .respond("clippy-driver -W help", 0, &poisoned_path_help)
+            .respond("rustc --print sysroot", 0, "/active/sysroot\n")
+            .respond(&sysroot_ver_cmd, 0, FAKE_CLIPPY_VERSION)
+            .respond(&sysroot_help_cmd, 0, FAKE_CLIPPY_HELP)
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo clippy --message-format=json", 0, &clean_stream);
+        let cfg = ToolsConfig {
+            format: FormatConfig { enabled: false },
+            clippy: ClippyConfig { enabled: true },
+            targets: TargetRequest {
+                locked: Some(false),
+                ..TargetRequest::default()
+            },
+            rules: RuleSelection {
+                required_rules: vec![RequiredRule {
+                    id: "clippy::map_identity".to_owned(),
+                    level: RuleLevel::Deny,
+                }],
+                active_rules: BTreeMap::new(),
+                extra_args: flags.into_iter().map(str::to_owned).collect(),
+            },
+        };
+        let res = check_tools_with_runner(Path::new("."), &cfg, &shadowed_runner);
+        assert_eq!(res.outcome(), expected_outcome);
+        assert_eq!(res.exit_code(), expected_code);
+        assert!(
+            !shadowed_runner
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call == "clippy-driver -W help")
+        );
+        let help_queries = shadowed_runner
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.ends_with(" -W help"))
+            .count();
+        assert_eq!(help_queries, 1);
+    }
+
+    // 2. Even if both sysroot and first PATH entry have the same version `0.1.101` with a different
+    // commit (`aaaaaaaaaa`), `load_lint_catalog_with_paths` rejects both without running `-W help`
+    // on them and binds to the secondary PATH directory whose version AND commit match.
+    let shadow_sysroot_bin = Path::new("/shadow/sysroot").join("bin").join(exe);
+    let shadow_path_dir = PathBuf::from("/shadow/path/bin");
+    let active_path_dir = PathBuf::from("/active/path/bin");
+    let shadow_path_bin = shadow_path_dir.join(exe);
+    let active_path_bin = active_path_dir.join(exe);
+
+    let multi_path_runner = FakeCommandRunner::new()
+        .respond("rustc --print sysroot", 0, "/shadow/sysroot\n")
+        .respond(
+            &format!("{} --version", shadow_sysroot_bin.to_string_lossy()),
+            0,
+            "clippy 0.1.101 (aaaaaaaaaa 2026-11-25)",
+        )
+        .respond(
+            "clippy-driver --version",
+            0,
+            "clippy 0.1.101 (aaaaaaaaaa 2026-11-25)",
+        )
+        .respond(
+            &format!("{} --version", shadow_path_bin.to_string_lossy()),
+            0,
+            "clippy 0.1.101 (aaaaaaaaaa 2026-11-25)",
+        )
+        .respond(
+            &format!("{} --version", active_path_bin.to_string_lossy()),
+            0,
+            FAKE_CLIPPY_VERSION,
+        )
+        .respond(
+            &format!("{} -W help", active_path_bin.to_string_lossy()),
+            0,
+            FAKE_CLIPPY_HELP,
+        );
+    let bound_cat = load_lint_catalog_with_paths(
+        Path::new("."),
+        FAKE_CLIPPY_VERSION,
+        &[shadow_path_dir, active_path_dir],
+        &multi_path_runner,
+    )
+    .expect("must bind to secondary PATH driver with matching version and commit");
+    assert_eq!(
+        bound_cat.group_contains("clippy::complexity", "clippy::map_identity"),
+        Some(true)
+    );
+    let multi_help_calls = multi_path_runner
+        .calls
+        .borrow()
+        .iter()
+        .filter(|call| call.ends_with(" -W help"))
+        .count();
+    assert_eq!(multi_help_calls, 1);
+
+    // 3. Deliberate version mismatch, commit-only mismatch, or missing commit metadata fails closed
+    // (`Incomplete`, exit 2, `ToolCoverage`) and caches the single probe across multiple required rules.
+    for (cargo_ver, driver_ver, expected_snippet) in [
+        (
+            FAKE_CLIPPY_VERSION,
+            "clippy 0.1.100 (20ddd01716 2026-11-25)",
+            "does not match active `cargo clippy`",
+        ),
+        (
+            FAKE_CLIPPY_VERSION,
+            "clippy 0.1.101 (9999999999 2026-11-25)",
+            "does not match active `cargo clippy`",
+        ),
+        (
+            FAKE_CLIPPY_VERSION,
+            "clippy 0.1.101",
+            "missing commit hash metadata",
+        ),
+        (
+            "clippy 0.1.101",
+            FAKE_CLIPPY_VERSION,
+            "could not verify active `cargo clippy` version",
+        ),
+    ] {
+        let mismatch_runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, cargo_ver)
+            .respond("clippy-driver --version", 0, driver_ver)
+            .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo clippy --message-format=json", 0, &clean_stream);
+        let multi_rule_cfg = ToolsConfig {
+            format: FormatConfig { enabled: false },
+            clippy: ClippyConfig { enabled: true },
+            targets: TargetRequest {
+                locked: Some(false),
+                ..TargetRequest::default()
+            },
+            rules: RuleSelection {
+                required_rules: vec![
+                    RequiredRule {
+                        id: "clippy::map_identity".to_owned(),
+                        level: RuleLevel::Deny,
+                    },
+                    RequiredRule {
+                        id: "clippy::needless_return".to_owned(),
+                        level: RuleLevel::Deny,
+                    },
+                ],
+                active_rules: BTreeMap::new(),
+                extra_args: vec![
+                    "-Dclippy::map_identity".to_owned(),
+                    "-Dclippy::needless_return".to_owned(),
+                ],
+            },
+        };
+        let res = check_tools_with_runner(Path::new("."), &multi_rule_cfg, &mismatch_runner);
+        assert_eq!(res.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(res.exit_code(), 2);
+        assert!(res.report().diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+                && item.message().contains(expected_snippet)
+        }));
+        assert!(
+            !mismatch_runner
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.ends_with(" -W help")),
+            "mismatched driver must never have `-W help` queried"
+        );
+        let driver_ver_calls = mismatch_runner
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| call.as_str() == "clippy-driver --version")
+            .count();
+        assert!(
+            driver_ver_calls <= 1,
+            "catalog failure must be cached across required rules"
+        );
+    }
+
+    // 4. Multi-target (lib + feature-gated example) and multi-rule execution queries `-W help`
+    // and `cargo clippy --version` strictly once for the entire run.
+    let multi_target_runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, FAKE_CLIPPY_VERSION)
+        .respond("rustc --print sysroot", 0, "/active/sysroot\n")
+        .respond(&sysroot_ver_cmd, 0, FAKE_CLIPPY_VERSION)
+        .respond(&sysroot_help_cmd, 0, FAKE_CLIPPY_HELP)
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond(
+            "cargo clippy --message-format=json --package demo --lib --features extra",
+            0,
+            &format!("{LIB_EXTRA_ARTIFACT}\n{BUILD_OK}\n"),
+        )
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &format!("{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+        );
+    let multi_target_cfg = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            features: BTreeSet::from(["extra".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection {
+            required_rules: vec![
+                RequiredRule {
+                    id: "clippy::map_identity".to_owned(),
+                    level: RuleLevel::Deny,
+                },
+                RequiredRule {
+                    id: "clippy::needless_return".to_owned(),
+                    level: RuleLevel::Deny,
+                },
+            ],
+            active_rules: BTreeMap::new(),
+            extra_args: vec![
+                "-Dclippy::map_identity".to_owned(),
+                "-Dclippy::needless_return".to_owned(),
+                "-Aclippy::cargo".to_owned(),
+            ],
+        },
+    };
+    let multi_ok = check_tools_with_runner(Path::new("."), &multi_target_cfg, &multi_target_runner);
+    assert_eq!(multi_ok.outcome(), CheckOutcome::Passed);
+    assert_eq!(multi_ok.exit_code(), 0);
+    let calls = multi_target_runner.calls.borrow();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.as_str() == "cargo clippy --version")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.ends_with(" -W help"))
+            .count(),
+        1
+    );
 }

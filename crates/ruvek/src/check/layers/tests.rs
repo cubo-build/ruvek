@@ -5,9 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::escape::wire_path;
 use super::{
-    LayerPolicy, LayersRuleModule, RULE_DESCRIPTOR, RULE_ID, check, check_sources,
-    check_with_profile, evaluate_effective_snapshot, evaluate_snapshot, register,
+    LayerPolicy, LayersRuleModule, RULE_DESCRIPTOR, RULE_ID, check, check_captured_files,
+    check_sources, check_with_profile, evaluate_effective_snapshot, evaluate_snapshot, register,
 };
 use crate::check::profiles::{
     AnalysisSnapshot, InvocationOverrides, PlanCache, ProjectProfile, RuleEvaluation, RuleRegistry,
@@ -238,22 +239,309 @@ fn aliased_import_to_missing_item_in_empty_facade_is_incomplete() {
 #[test]
 fn inline_module_path_attribute_resolves_under_inline_module_dir_not_src_root() {
     let policy = standard_policy();
-    let files = sources(&[
-        (
-            "src/lib.rs",
-            "pub mod domain { #[path = \"impl.rs\"] pub mod child; }\n",
-        ),
-        ("src/impl.rs", "pub struct WrongLocation;\n"),
-    ]);
 
-    let report = check_sources(&files, &policy);
-    assert_eq!(report.outcome(), CheckOutcome::Incomplete);
-    assert!(report.diagnostics().iter().any(|item| {
+    // 1. Missing `src/domain/impl.rs`: `src/impl.rs` at the crate root never satisfies
+    //    `pub mod domain { #[path = "impl.rs"] pub mod child; }`, and the discovery diagnostic
+    //    formats normalized `/` separators on every OS (including multi-component native PathBufs).
+    assert_eq!(
+        wire_path(&Path::new("src").join("domain").join("impl.rs")),
+        "src/domain/impl.rs"
+    );
+    let missing_files = vec![
+        (
+            Path::new("src").join("lib.rs"),
+            "pub mod domain { #[path = \"impl.rs\"] pub mod child; }\n".to_owned(),
+        ),
+        (
+            Path::new("src").join("impl.rs"),
+            "pub struct WrongLocation;\n".to_owned(),
+        ),
+    ];
+    let missing_report = check_sources(&missing_files, &policy);
+    assert_eq!(missing_report.outcome(), CheckOutcome::Incomplete);
+    assert!(missing_report.diagnostics().iter().any(|item| {
         item.error_kind() == Some(CheckErrorKind::Discovery)
             && item
                 .message()
                 .contains("missing required module `crate::domain::child` at src/domain/impl.rs")
     }));
+
+    // Same proof with Windows-style backslash separators inside `#[path = "sub\\impl.rs"]`
+    // and on a real filesystem directory scan.
+    let backslash_missing = sources(&[
+        (
+            "src/lib.rs",
+            "pub mod domain { #[path = \"sub\\\\impl.rs\"] pub mod child; }\n",
+        ),
+        ("src/sub/impl.rs", "pub struct WrongRootSubdir;\n"),
+    ]);
+    let backslash_report = check_sources(&backslash_missing, &policy);
+    assert_eq!(backslash_report.outcome(), CheckOutcome::Incomplete);
+    assert!(backslash_report.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item.message().contains(
+                "missing required module `crate::domain::child` at src/domain/sub/impl.rs",
+            )
+    }));
+
+    let ws_missing = TempWorkspace::new("inline-path-missing");
+    ws_missing.write(
+        "src/lib.rs",
+        "pub mod domain { #[path = \"impl.rs\"] pub mod child; }\n",
+    );
+    ws_missing.write("src/impl.rs", "pub struct WrongLocation;\n");
+    let ws_missing_report = check(ws_missing.path(), &policy);
+    assert_eq!(ws_missing_report.outcome(), CheckOutcome::Incomplete);
+    assert!(ws_missing_report.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("missing required module `crate::domain::child` at src/domain/impl.rs")
+    }));
+
+    // 2. Present `src/domain/impl.rs`: satisfies `crate::domain::child`, resolves imports and
+    //    nested child modules under `src/domain/`, and binds the file exclusively to
+    //    `crate::domain::child` (without inventing a duplicate `crate::domain::impl` module).
+    let clean_files = sources(&[
+        (
+            "src/lib.rs",
+            "pub mod domain { #[path = \"impl.rs\"] pub mod child; }\npub mod infra;\n",
+        ),
+        ("src/impl.rs", "pub struct UnrelatedRootModule;\n"),
+        (
+            "src/domain/impl.rs",
+            "pub mod sub;\npub struct Order(pub sub::Line);\n",
+        ),
+        ("src/domain/sub.rs", "pub struct Line;\n"),
+        (
+            "src/infra.rs",
+            "use crate::domain::child::Order;\npub fn save(_: Order) {}\n",
+        ),
+    ]);
+    let clean_report = check_sources(&clean_files, &policy);
+    assert_eq!(
+        clean_report.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        clean_report.diagnostics()
+    );
+    assert!(clean_report.diagnostics().is_empty());
+
+    // Missing nested module `sub` inside `#[path]`-loaded `src/domain/impl.rs` still fails closed.
+    let missing_nested = sources(&[
+        (
+            "src/lib.rs",
+            "pub mod domain { #[path = \"impl.rs\"] pub mod child; }\n",
+        ),
+        ("src/domain/impl.rs", "pub mod sub;\n"),
+    ]);
+    let missing_nested_report = check_sources(&missing_nested, &policy);
+    assert_eq!(missing_nested_report.outcome(), CheckOutcome::Incomplete);
+    assert!(missing_nested_report.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("missing required module `crate::domain::child::sub`")
+    }));
+
+    // Reverse dependency inside `src/domain/impl.rs` produces exactly ONE violation attributed
+    // to `crate::domain::child` (and exact exception on `domain::child` exempts it, whereas an
+    // exception on `domain::impl` does NOT exempt it).
+    let violating_files = sources(&[
+        (
+            "src/lib.rs",
+            "pub mod domain { #[path = \"sub\\\\impl.rs\"] pub mod child; }\npub mod infra;\n",
+        ),
+        (
+            "src/domain/sub/impl.rs",
+            "use crate::infra::Db;\npub fn bad(_: Db) {}\n",
+        ),
+        ("src/infra.rs", "pub struct Db;\n"),
+    ]);
+    let violating_report = check_sources(&violating_files, &policy);
+    assert_eq!(violating_report.outcome(), CheckOutcome::Violation);
+    let [finding] = violating_report.diagnostics() else {
+        panic!(
+            "expected single violation for crate::domain::child, got {:?}",
+            violating_report.diagnostics()
+        );
+    };
+    assert_eq!(finding.rule(), RULE_ID);
+    assert_eq!(
+        finding.location().path(),
+        Path::new("src/domain/sub/impl.rs")
+    );
+    assert!(
+        finding
+            .message()
+            .contains("crate::domain::child (src/domain/sub/impl.rs:1:1) -> crate::infra"),
+        "{}",
+        finding.message()
+    );
+
+    let wrong_exception =
+        policy
+            .clone()
+            .with_exception("domain::impl", "infra", "wrong module path must not exempt");
+    assert_eq!(
+        check_sources(&violating_files, &wrong_exception).outcome(),
+        CheckOutcome::Violation
+    );
+
+    let exact_exception =
+        policy
+            .clone()
+            .with_exception("domain::child", "infra", "exact module path exempts");
+    assert_eq!(
+        check_sources(&violating_files, &exact_exception).outcome(),
+        CheckOutcome::Passed
+    );
+
+    // Real filesystem + `CapturedFiles` snapshot parity for resolved `src/domain/impl.rs`.
+    let ws_resolved = TempWorkspace::new("inline-path-resolved");
+    ws_resolved.write(
+        "src/lib.rs",
+        "pub mod domain { #[path = \"impl.rs\"] pub mod child; }\npub mod infra;\n",
+    );
+    ws_resolved.write(
+        "src/domain/impl.rs",
+        "use crate::infra::Db;\npub fn bad(_: Db) {}\n",
+    );
+    ws_resolved.write("src/infra.rs", "pub struct Db;\n");
+    let disk_viol = check(ws_resolved.path(), &policy);
+    assert_eq!(disk_viol.outcome(), CheckOutcome::Violation);
+    assert_eq!(disk_viol.diagnostics().len(), 1);
+    assert!(
+        disk_viol.diagnostics()[0]
+            .message()
+            .contains("crate::domain::child (src/domain/impl.rs:1:1) -> crate::infra")
+    );
+    let snap = AnalysisSnapshot::from_input_files(
+        ws_resolved.path(),
+        ["src/lib.rs", "src/domain/impl.rs", "src/infra.rs"],
+    )
+    .unwrap();
+    let mut cache = PlanCache::new();
+    let registry = RuleRegistry::builtin();
+    let profile = policy.apply_to_profile(
+        ProjectProfile::new()
+            .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+            .with_rule(RULE_ID, RuleState::Blocking),
+    );
+    let _ = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snap),
+            &profile,
+            &InvocationOverrides::new(),
+            |_, rule_snap| {
+                rule_snap
+                    .evaluate_files(|captured| {
+                        let rep = check_captured_files(captured, &policy);
+                        assert_eq!(rep.outcome(), CheckOutcome::Violation);
+                        assert_eq!(rep.diagnostics().len(), 1);
+                        rep.outcome()
+                    })
+                    .unwrap()
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn path_attribute_dir_ownership_matches_rustc_for_inline_and_non_mod_rs_modules() {
+    let policy = standard_policy();
+
+    // 1. `#[path = "custom"]` on an inline module redirects both plain and `#[path]` children
+    //    to `src/custom/`, rejecting `src/domain/...`.
+    let inline_dir_missing = sources(&[
+        (
+            "src/lib.rs",
+            "#[path = \"custom\"] pub mod domain { pub mod child; #[path = \"alt_impl.rs\"] pub mod alt; }\n",
+        ),
+        ("src/domain/child.rs", "pub struct WrongDir;\n"),
+        ("src/domain/alt_impl.rs", "pub struct WrongAltDir;\n"),
+    ]);
+    let inline_dir_missing_rep = check_sources(&inline_dir_missing, &policy);
+    assert_eq!(inline_dir_missing_rep.outcome(), CheckOutcome::Incomplete);
+    assert!(inline_dir_missing_rep.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("missing required module `crate::domain::child`")
+    }));
+    assert!(inline_dir_missing_rep.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("missing required module `crate::domain::alt` at src/custom/alt_impl.rs")
+    }));
+
+    let inline_dir_ok = sources(&[
+        (
+            "src/lib.rs",
+            "#[path = \"custom\"] pub mod domain { pub mod child; #[path = \"alt_impl.rs\"] pub mod alt; }\n",
+        ),
+        ("src/custom/child.rs", "pub struct Item;\n"),
+        ("src/custom/alt_impl.rs", "pub struct Alt;\n"),
+    ]);
+    assert_eq!(
+        check_sources(&inline_dir_ok, &policy).outcome(),
+        CheckOutcome::Passed
+    );
+
+    // 2. Inside non-`mod.rs` `src/domain.rs`, top-level `#[path = "flat.rs"] mod direct;`
+    //    resolves at `src/flat.rs`, while `pub mod inner { #[path = "deep.rs"] pub mod sub; }`
+    //    resolves at `src/domain/inner/deep.rs`.
+    let non_mod_rs_wrong = sources(&[
+        ("src/lib.rs", "pub mod domain;\n"),
+        (
+            "src/domain.rs",
+            "#[path = \"flat.rs\"] pub mod direct;\npub mod inner { #[path = \"deep.rs\"] pub mod sub; }\n",
+        ),
+        ("src/domain/flat.rs", "pub struct WrongForDirect;\n"),
+        ("src/inner/deep.rs", "pub struct WrongForNested;\n"),
+    ]);
+    let non_mod_rs_wrong_rep = check_sources(&non_mod_rs_wrong, &policy);
+    assert_eq!(non_mod_rs_wrong_rep.outcome(), CheckOutcome::Incomplete);
+    assert!(non_mod_rs_wrong_rep.diagnostics().iter().any(|item| {
+        item.message()
+            .contains("missing required module `crate::domain::direct` at src/flat.rs")
+    }));
+    assert!(non_mod_rs_wrong_rep.diagnostics().iter().any(|item| {
+        item.message().contains(
+            "missing required module `crate::domain::inner::sub` at src/domain/inner/deep.rs",
+        )
+    }));
+
+    let non_mod_rs_viol = sources(&[
+        ("src/lib.rs", "pub mod domain;\npub mod infra;\n"),
+        (
+            "src/domain.rs",
+            "#[path = \"flat.rs\"] pub mod direct;\npub mod inner { #[path = \"deep.rs\"] pub mod sub; }\n",
+        ),
+        ("src/flat.rs", "pub struct DirectOk;\n"),
+        (
+            "src/domain/inner/deep.rs",
+            "use crate::infra::Db;\npub fn bad(_: Db) {}\n",
+        ),
+        ("src/infra.rs", "pub struct Db;\n"),
+    ]);
+    let non_mod_rs_viol_rep = check_sources(&non_mod_rs_viol, &policy);
+    assert_eq!(non_mod_rs_viol_rep.outcome(), CheckOutcome::Violation);
+    assert_eq!(non_mod_rs_viol_rep.diagnostics().len(), 1);
+    assert!(
+        non_mod_rs_viol_rep.diagnostics()[0]
+            .message()
+            .contains("crate::domain::inner::sub (src/domain/inner/deep.rs:1:1) -> crate::infra")
+    );
+
+    // 3. Cyclic `#[path = "lib.rs"]` module inclusion terminates without infinite expansion.
+    let cyclic_path = sources(&[("src/lib.rs", "#[path = \"lib.rs\"] pub mod again;\n")]);
+    assert_eq!(
+        check_sources(&cyclic_path, &policy).outcome(),
+        CheckOutcome::Passed
+    );
 }
 
 #[test]

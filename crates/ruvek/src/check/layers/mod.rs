@@ -38,7 +38,7 @@ use super::profiles::{
     ProjectProfile, ResolutionError, RuleDescriptor, RuleEvaluation, RuleExamples, RuleModule,
     RuleRegistry, RuleSnapshot, RuleState, TEST_CONDITIONAL_ASSERTION_ID, resolve,
 };
-use super::report::{PolicySummary, Snapshot};
+use super::report::Snapshot;
 use super::sources::{self, DiscoveredFile};
 use super::{
     CheckErrorKind, CheckReport, check_assertion_file, failed_parse_prefix, original_bytes,
@@ -298,22 +298,8 @@ pub fn check_with_profile(
     };
 
     let report = run_single_pass(root, run_assertions, resolved_policy.as_ref())
-        .with_policy(plan_policy_summary(&plan));
+        .with_policy(plan.policy_summary());
     Ok((plan, Some(report)))
-}
-
-fn plan_policy_summary(plan: &EffectivePlan) -> PolicySummary {
-    let preset = plan
-        .framework_preset()
-        .map_or_else(|| plan.preset().as_str(), |preset| preset.as_str());
-    let blocking_rules = plan.blocking_rules().map(EffectiveRule::id).collect();
-    let off_rules = plan.off_rules().map(EffectiveRule::id).collect();
-    PolicySummary::new(
-        preset,
-        plan.check_module_enabled(),
-        blocking_rules,
-        off_rules,
-    )
 }
 
 pub(in crate::check) fn run_single_pass(

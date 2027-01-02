@@ -10,7 +10,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::check::report::PolicySummary;
 use crate::check::sources::{
     DiscoveredFile, collect_verifiable_roots, collect_verifiable_single_root,
     validate_requested_root,
@@ -584,18 +583,8 @@ fn execute_builtin_roots(
     Ok((report, true))
 }
 
-fn policy_summary(plan: &EffectivePlan) -> PolicySummary {
-    let preset = plan
-        .framework_preset()
-        .map_or_else(|| plan.preset().as_str(), |preset| preset.as_str());
-    let blocking_rules = plan.blocking_rules().map(EffectiveRule::id).collect();
-    let off_rules = plan.off_rules().map(EffectiveRule::id).collect();
-    PolicySummary::new(
-        preset,
-        plan.check_module_enabled(),
-        blocking_rules,
-        off_rules,
-    )
+fn policy_summary(plan: &EffectivePlan) -> crate::check::report::PolicySummary {
+    plan.policy_summary()
 }
 
 fn is_unreadable_root_dir(error: &InitError, root: &Path) -> bool {

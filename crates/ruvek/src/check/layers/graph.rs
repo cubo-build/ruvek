@@ -10,9 +10,9 @@ use syn::{Expr, ImplItem, Item, Stmt, TraitItem, Visibility};
 
 use super::RULE_ID;
 use super::escape::{
-    collect_escape_findings, collect_include_paths, escaping_symlink_issue, expr_attrs,
-    impl_item_attrs, is_test_only, item_attrs, path_attr_values, path_escapes_root, stmt_attrs,
-    trait_item_attrs,
+    ModDir, collect_escape_findings, collect_include_paths, escaping_symlink_issue, expr_attrs,
+    impl_item_attrs, is_test_only, item_attrs, normalize_relative, path_attr_values,
+    path_escapes_root, stmt_attrs, trait_item_attrs, wire_path,
 };
 use super::policy::LayerPolicy;
 use super::uses::leaves_of;
@@ -56,12 +56,28 @@ struct ModuleData {
 }
 
 struct ExternalMod {
-    parent_module: String,
+    parent_mod_dir: ModDir,
     child_module: String,
     ident: String,
     file_idx: usize,
+    ancestors: BTreeSet<usize>,
     site: EdgeSite,
     path_attrs: Vec<(String, proc_macro2::Span)>,
+}
+
+struct WorkItem {
+    file_idx: usize,
+    module_name: String,
+    mod_dir: ModDir,
+    ancestors: BTreeSet<usize>,
+}
+
+struct WalkState {
+    modules: BTreeMap<String, ModuleData>,
+    reached_files: BTreeSet<usize>,
+    visited_bindings: BTreeSet<(usize, String)>,
+    checked_include_files: BTreeSet<usize>,
+    checked_escapes: BTreeSet<(usize, ModDir)>,
 }
 
 type Adjacency = BTreeMap<String, BTreeMap<String, EdgeSite>>;
@@ -93,91 +109,129 @@ pub(super) fn analyze(
         if is_test_only(&file.ast.attrs) {
             continue;
         }
-        let module_name = module_name_for_path(&file.path, src_prefix);
-        let base_dir = file.path.parent().unwrap_or_else(|| Path::new(""));
+        let norm_path = normalize_relative(&file.path);
+        let module_name = module_name_for_path(&norm_path, src_prefix);
+        let mod_dir = ModDir::for_file_by_path(&norm_path, src_prefix);
         collect_test_only_mods(
             &module_name,
-            base_dir,
+            &mod_dir,
             &file.ast.items,
             &mut test_only_modules,
             &mut test_only_paths,
         );
     }
 
-    let mut modules: BTreeMap<String, ModuleData> = BTreeMap::new();
-    let mut external_mods: Vec<ExternalMod> = Vec::new();
+    let mut state = WalkState {
+        modules: BTreeMap::new(),
+        reached_files: BTreeSet::new(),
+        visited_bindings: BTreeSet::new(),
+        checked_include_files: BTreeSet::new(),
+        checked_escapes: BTreeSet::new(),
+    };
+    let mut queue: VecDeque<WorkItem> = VecDeque::new();
 
+    // Seed crate roots first so explicit `#[path]` declarations claim their backing files under
+    // their true Rust module paths before fallback scanning of unlinked files.
     for (idx, file) in parsed.iter().enumerate() {
-        let module_name = module_name_for_path(&file.path, src_prefix);
-        let normalized_path = normalize_relative(&file.path);
-        if is_test_only(&file.ast.attrs)
-            || is_excluded_test_module(&module_name, &test_only_modules)
-            || test_only_paths.contains(&normalized_path)
-        {
+        if is_file_excluded(
+            idx,
+            parsed,
+            src_prefix,
+            &test_only_modules,
+            &test_only_paths,
+        ) {
             continue;
         }
-
-        let base_dir = file.path.parent().unwrap_or_else(|| Path::new(""));
-        let depth = base_dir.components().count();
-        for (span, message) in collect_escape_findings(&file.ast, depth) {
-            report.record_for_rule(
-                RULE_ID,
-                &file.path,
-                Some((&snapshots[idx], original_bytes(span, file.prefix))),
-                Some(CheckErrorKind::Read),
-                message,
-            );
+        let norm_path = normalize_relative(&file.path);
+        let module_name = module_name_for_path(&norm_path, src_prefix);
+        if module_name == "crate" && state.visited_bindings.insert((idx, module_name.clone())) {
+            queue.push_back(WorkItem {
+                file_idx: idx,
+                module_name,
+                mod_dir: ModDir::for_file_by_path(&norm_path, src_prefix),
+                ancestors: BTreeSet::from([idx]),
+            });
         }
-
-        if let Some(root_dir) = file.root.as_deref().or(root) {
-            let rel_base_dir = file.root_relative.parent().unwrap_or_else(|| Path::new(""));
-            for (span, raw_path) in collect_include_paths(&file.ast) {
-                if path_escapes_root(&raw_path, depth) {
-                    continue;
-                }
-                let target = normalize_relative(&rel_base_dir.join(raw_path.replace('\\', "/")));
-                if let Some(issue) = escaping_symlink_issue(root_dir, &target) {
-                    report.record_for_rule(
-                        RULE_ID,
-                        &file.path,
-                        Some((&snapshots[idx], original_bytes(span, file.prefix))),
-                        Some(CheckErrorKind::Discovery),
-                        format!("{issue}: {}", target.display()),
-                    );
-                }
-            }
-        }
-
-        modules.entry(module_name.clone()).or_default();
-        collect_module_items(
-            &module_name,
-            idx,
-            file.prefix,
-            &file.ast.items,
-            &mut modules,
-            &mut external_mods,
-        );
     }
 
-    resolve_external_mods(
+    drain_worklist(
         root,
-        src_prefix,
         parsed,
         &snapshots,
         &path_to_idx,
-        &external_mods,
-        &mut modules,
+        &mut queue,
+        &mut state,
+        &mut test_only_modules,
+        &mut test_only_paths,
         report,
     );
 
-    check_required_modules(root, src_prefix, policy, &modules, report);
+    // Fallback pass for partial/unlinked source sets (such as standalone snippets without
+    // `src/lib.rs` or unreferenced auxiliary files), ordered shallowest and `mod.rs` first.
+    let mut fallback_indices: Vec<usize> = (0..parsed.len())
+        .filter(|&idx| {
+            !state.reached_files.contains(&idx)
+                && !is_file_excluded(
+                    idx,
+                    parsed,
+                    src_prefix,
+                    &test_only_modules,
+                    &test_only_paths,
+                )
+        })
+        .collect();
+    fallback_indices.sort_by_key(|&idx| {
+        let norm_path = normalize_relative(&parsed[idx].path);
+        let depth = norm_path
+            .parent()
+            .map_or(0, |parent| parent.components().count());
+        let not_mod_rs = norm_path.file_stem().and_then(|s| s.to_str()) != Some("mod");
+        (depth, not_mod_rs, idx)
+    });
+
+    for idx in fallback_indices {
+        if state.reached_files.contains(&idx)
+            || is_file_excluded(
+                idx,
+                parsed,
+                src_prefix,
+                &test_only_modules,
+                &test_only_paths,
+            )
+        {
+            continue;
+        }
+        let norm_path = normalize_relative(&parsed[idx].path);
+        let module_name = module_name_for_path(&norm_path, src_prefix);
+        if state.visited_bindings.insert((idx, module_name.clone())) {
+            queue.push_back(WorkItem {
+                file_idx: idx,
+                module_name,
+                mod_dir: ModDir::for_file_by_path(&norm_path, src_prefix),
+                ancestors: BTreeSet::from([idx]),
+            });
+            drain_worklist(
+                root,
+                parsed,
+                &snapshots,
+                &path_to_idx,
+                &mut queue,
+                &mut state,
+                &mut test_only_modules,
+                &mut test_only_paths,
+                report,
+            );
+        }
+    }
+
+    check_required_modules(root, src_prefix, policy, &state.modules, report);
 
     let mut adjacency: Adjacency = BTreeMap::new();
     let mut resolved_chains: ResolvedChains = BTreeMap::new();
     resolve_all_edges(
         parsed,
         &snapshots,
-        &modules,
+        &state.modules,
         &mut adjacency,
         &mut resolved_chains,
         report,
@@ -192,9 +246,115 @@ pub(super) fn analyze(
     );
 }
 
+fn is_file_excluded(
+    idx: usize,
+    parsed: &[ParsedFile],
+    src_prefix: Option<&Path>,
+    test_only_modules: &BTreeSet<String>,
+    test_only_paths: &BTreeSet<PathBuf>,
+) -> bool {
+    let file = &parsed[idx];
+    let norm_path = normalize_relative(&file.path);
+    let module_name = module_name_for_path(&norm_path, src_prefix);
+    is_test_only(&file.ast.attrs)
+        || is_excluded_test_module(&module_name, test_only_modules)
+        || test_only_paths.contains(&norm_path)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading read-only analysis inputs and worklist state"
+)]
+fn drain_worklist(
+    root: Option<&Path>,
+    parsed: &[ParsedFile],
+    snapshots: &[Snapshot<'_>],
+    path_to_idx: &BTreeMap<PathBuf, usize>,
+    queue: &mut VecDeque<WorkItem>,
+    state: &mut WalkState,
+    test_only_modules: &mut BTreeSet<String>,
+    test_only_paths: &mut BTreeSet<PathBuf>,
+    report: &mut CheckReport,
+) {
+    while let Some(item) = queue.pop_front() {
+        state.reached_files.insert(item.file_idx);
+        let file = &parsed[item.file_idx];
+        collect_test_only_mods(
+            &item.module_name,
+            &item.mod_dir,
+            &file.ast.items,
+            test_only_modules,
+            test_only_paths,
+        );
+
+        let base_dir = file.path.parent().unwrap_or_else(|| Path::new(""));
+        let file_depth = base_dir.components().count();
+        let first_include_check = state.checked_include_files.insert(item.file_idx);
+
+        if state
+            .checked_escapes
+            .insert((item.file_idx, item.mod_dir.clone()))
+        {
+            for (span, message) in
+                collect_escape_findings(&file.ast, file_depth, &item.mod_dir, first_include_check)
+            {
+                report.record_for_rule(
+                    RULE_ID,
+                    &file.path,
+                    Some((&snapshots[item.file_idx], original_bytes(span, file.prefix))),
+                    Some(CheckErrorKind::Read),
+                    message,
+                );
+            }
+        }
+
+        if first_include_check && let Some(root_dir) = file.root.as_deref().or(root) {
+            let rel_base_dir = file.root_relative.parent().unwrap_or_else(|| Path::new(""));
+            for (span, raw_path) in collect_include_paths(&file.ast) {
+                if path_escapes_root(&raw_path, file_depth) {
+                    continue;
+                }
+                let target = normalize_relative(&rel_base_dir.join(raw_path.replace('\\', "/")));
+                if let Some(issue) = escaping_symlink_issue(root_dir, &target) {
+                    report.record_for_rule(
+                        RULE_ID,
+                        &file.path,
+                        Some((&snapshots[item.file_idx], original_bytes(span, file.prefix))),
+                        Some(CheckErrorKind::Discovery),
+                        format!("{issue}: {}", wire_path(&target)),
+                    );
+                }
+            }
+        }
+
+        state.modules.entry(item.module_name.clone()).or_default();
+        let mut external_mods = Vec::new();
+        collect_module_items(
+            &item.module_name,
+            &item.mod_dir,
+            item.file_idx,
+            &item.ancestors,
+            file.prefix,
+            &file.ast.items,
+            &mut state.modules,
+            &mut external_mods,
+        );
+        resolve_external_mods(
+            root,
+            parsed,
+            snapshots,
+            path_to_idx,
+            &external_mods,
+            queue,
+            state,
+            report,
+        );
+    }
+}
+
 fn collect_test_only_mods(
     module_name: &str,
-    base_dir: &Path,
+    mod_dir: &ModDir,
     items: &[Item],
     test_only_modules: &mut BTreeSet<String>,
     test_only_paths: &mut BTreeSet<PathBuf>,
@@ -203,20 +363,38 @@ fn collect_test_only_mods(
         let Item::Mod(item_mod) = item else {
             continue;
         };
-        let child_module = format!("{module_name}::{}", item_mod.ident);
+        let ident = item_mod.ident.to_string();
+        let child_module = format!("{module_name}::{ident}");
+        let path_attrs = path_attr_values(&item_mod.attrs);
+        let mod_depth = mod_dir.path_attr_base().components().count();
         if is_test_only(&item_mod.attrs) {
             if item_mod.content.is_none() {
                 test_only_modules.insert(child_module);
-                for (raw_path, _) in path_attr_values(&item_mod.attrs) {
-                    test_only_paths.insert(normalize_relative(
-                        &base_dir.join(raw_path.replace('\\', "/")),
-                    ));
+                if path_attrs.is_empty() {
+                    let search_dir = mod_dir.child_search_dir();
+                    test_only_paths
+                        .insert(normalize_relative(&search_dir.join(format!("{ident}.rs"))));
+                    test_only_paths
+                        .insert(normalize_relative(&search_dir.join(&ident).join("mod.rs")));
+                } else {
+                    for (raw_path, _) in path_attrs {
+                        if !path_escapes_root(&raw_path, mod_depth) {
+                            test_only_paths.insert(normalize_relative(
+                                &mod_dir.path_attr_base().join(raw_path.replace('\\', "/")),
+                            ));
+                        }
+                    }
                 }
             }
         } else if let Some((_, inline_items)) = &item_mod.content {
+            let inline_attr = path_attrs
+                .first()
+                .map(|(value, _)| value.as_str())
+                .filter(|value| !path_escapes_root(value, mod_depth));
+            let child_dir = mod_dir.enter_inline(&ident, inline_attr);
             collect_test_only_mods(
                 &child_module,
-                base_dir,
+                &child_dir,
                 inline_items,
                 test_only_modules,
                 test_only_paths,
@@ -235,34 +413,22 @@ fn is_excluded_test_module(module_name: &str, test_only_modules: &BTreeSet<Strin
 }
 
 fn detect_src_prefix(parsed: &[ParsedFile]) -> Option<&'static Path> {
-    let has_src_root = parsed
-        .iter()
-        .any(|file| file.path == Path::new("src/lib.rs") || file.path == Path::new("src/main.rs"));
+    let src_lib = Path::new("src").join("lib.rs");
+    let src_main = Path::new("src").join("main.rs");
+    let has_src_root = parsed.iter().any(|file| {
+        let norm = normalize_relative(&file.path);
+        norm == src_lib || norm == src_main
+    });
     if has_src_root
         || (!parsed.is_empty()
             && parsed
                 .iter()
-                .all(|file| file.path.starts_with(Path::new("src"))))
+                .all(|file| normalize_relative(&file.path).starts_with(Path::new("src"))))
     {
         Some(Path::new("src"))
     } else {
         None
     }
-}
-
-fn normalize_relative(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => normalized.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::RootDir | Component::Prefix(_) => normalized.push(component),
-        }
-    }
-    normalized
 }
 
 fn module_name_for_path(path: &Path, src_prefix: Option<&Path>) -> String {
@@ -296,9 +462,15 @@ fn module_name_for_path(path: &Path, src_prefix: Option<&Path>) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading module directory ownership and ancestor cycle state"
+)]
 fn collect_module_items(
     module_name: &str,
+    mod_dir: &ModDir,
     file_idx: usize,
+    ancestors: &BTreeSet<usize>,
     prefix: usize,
     items: &[Item],
     modules: &mut BTreeMap<String, ModuleData>,
@@ -317,28 +489,41 @@ fn collect_module_items(
         }
         match item {
             Item::Mod(item_mod) => {
-                let child_module = format!("{module_name}::{}", item_mod.ident);
+                let ident = item_mod.ident.to_string();
+                let child_module = format!("{module_name}::{ident}");
+                let path_attrs = path_attr_values(&item_mod.attrs);
                 if let Some((_, inline_items)) = &item_mod.content {
+                    let mod_depth = mod_dir.path_attr_base().components().count();
+                    let escaped = path_attrs
+                        .iter()
+                        .any(|(value, _)| path_escapes_root(value, mod_depth));
                     modules.entry(child_module.clone()).or_default();
-                    collect_module_items(
-                        &child_module,
-                        file_idx,
-                        prefix,
-                        inline_items,
-                        modules,
-                        external_mods,
-                    );
+                    if !escaped {
+                        let inline_attr = path_attrs.first().map(|(value, _)| value.as_str());
+                        let child_dir = mod_dir.enter_inline(&ident, inline_attr);
+                        collect_module_items(
+                            &child_module,
+                            &child_dir,
+                            file_idx,
+                            ancestors,
+                            prefix,
+                            inline_items,
+                            modules,
+                            external_mods,
+                        );
+                    }
                 } else {
                     external_mods.push(ExternalMod {
-                        parent_module: module_name.to_owned(),
+                        parent_mod_dir: mod_dir.clone(),
                         child_module,
-                        ident: item_mod.ident.to_string(),
+                        ident,
                         file_idx,
+                        ancestors: ancestors.clone(),
                         site: EdgeSite {
                             file_idx,
                             bytes: original_bytes(item_mod.ident.span(), prefix),
                         },
-                        path_attrs: path_attr_values(&item_mod.attrs),
+                        path_attrs,
                     });
                 }
             }
@@ -497,31 +682,31 @@ fn declared_item_name(item: &Item) -> Option<String> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper threading read-only analysis inputs"
+    reason = "internal helper threading read-only analysis inputs and worklist state"
 )]
 fn resolve_external_mods(
     root: Option<&Path>,
-    src_prefix: Option<&Path>,
     parsed: &[ParsedFile],
     snapshots: &[Snapshot<'_>],
     path_to_idx: &BTreeMap<PathBuf, usize>,
     external_mods: &[ExternalMod],
-    modules: &mut BTreeMap<String, ModuleData>,
+    queue: &mut VecDeque<WorkItem>,
+    state: &mut WalkState,
     report: &mut CheckReport,
 ) {
     for ext in external_mods {
         let host = &parsed[ext.file_idx];
-        let mod_dir = module_dir(&ext.parent_module, src_prefix);
-        let depth = mod_dir.components().count();
         let file_root = host.root.as_deref().or(root);
 
         if !ext.path_attrs.is_empty() {
+            let base_dir = ext.parent_mod_dir.path_attr_base();
+            let depth = base_dir.components().count();
             for (raw_path, span) in &ext.path_attrs {
                 if path_escapes_root(raw_path, depth) {
                     // Already recorded by collect_escape_findings.
                     continue;
                 }
-                let target = normalize_relative(&mod_dir.join(raw_path.replace('\\', "/")));
+                let target = normalize_relative(&base_dir.join(raw_path.replace('\\', "/")));
                 if let Some(root_dir) = file_root
                     && let Some(issue) = escaping_symlink_issue(root_dir, &target)
                 {
@@ -530,22 +715,27 @@ fn resolve_external_mods(
                         &host.path,
                         Some((&snapshots[ext.file_idx], original_bytes(*span, host.prefix))),
                         Some(CheckErrorKind::Discovery),
-                        format!("{issue}: {}", target.display()),
+                        format!("{issue}: {}", wire_path(&target)),
                     );
                     continue;
                 }
                 if let Some(&target_idx) = path_to_idx.get(&target) {
-                    if !modules.contains_key(&ext.child_module) {
-                        modules.entry(ext.child_module.clone()).or_default();
-                        let mut nested = Vec::new();
-                        collect_module_items(
-                            &ext.child_module,
-                            target_idx,
-                            parsed[target_idx].prefix,
-                            &parsed[target_idx].ast.items,
-                            modules,
-                            &mut nested,
-                        );
+                    state.reached_files.insert(target_idx);
+                    state.modules.entry(ext.child_module.clone()).or_default();
+                    if !is_test_only(&parsed[target_idx].ast.attrs)
+                        && !ext.ancestors.contains(&target_idx)
+                        && state
+                            .visited_bindings
+                            .insert((target_idx, ext.child_module.clone()))
+                    {
+                        let mut next_ancestors = ext.ancestors.clone();
+                        next_ancestors.insert(target_idx);
+                        queue.push_back(WorkItem {
+                            file_idx: target_idx,
+                            module_name: ext.child_module.clone(),
+                            mod_dir: ModDir::for_pathed_file(&target),
+                            ancestors: next_ancestors,
+                        });
                     }
                 } else {
                     report.record_for_rule(
@@ -556,7 +746,7 @@ fn resolve_external_mods(
                         format!(
                             "missing required module `{}` at {}",
                             ext.child_module,
-                            target.display()
+                            wire_path(&target)
                         ),
                     );
                 }
@@ -564,9 +754,20 @@ fn resolve_external_mods(
             continue;
         }
 
-        let candidates = external_mod_candidates(&ext.parent_module, src_prefix, &ext.ident);
+        let search_dir = ext.parent_mod_dir.child_search_dir();
+        let file_candidate = (
+            normalize_relative(&search_dir.join(format!("{}.rs", ext.ident))),
+            ModDir::for_unowned_mod_file(&search_dir, &ext.ident),
+        );
+        let mod_dir_path = normalize_relative(&search_dir.join(&ext.ident));
+        let mod_candidate = (
+            normalize_relative(&mod_dir_path.join("mod.rs")),
+            ModDir::for_owned_mod_dir(&mod_dir_path),
+        );
+        let candidates = [file_candidate, mod_candidate];
+
         if let Some(root_dir) = file_root
-            && let Some((candidate, issue)) = candidates.iter().find_map(|candidate| {
+            && let Some((candidate, issue)) = candidates.iter().find_map(|(candidate, _)| {
                 escaping_symlink_issue(root_dir, candidate).map(|issue| (candidate, issue))
             })
         {
@@ -575,16 +776,35 @@ fn resolve_external_mods(
                 &host.path,
                 Some((&snapshots[ext.file_idx], ext.site.bytes.clone())),
                 Some(CheckErrorKind::Discovery),
-                format!("{issue}: {}", candidate.display()),
+                format!("{issue}: {}", wire_path(candidate)),
             );
             continue;
         }
 
-        let found = candidates
-            .iter()
-            .any(|candidate| path_to_idx.contains_key(candidate))
-            || modules.contains_key(&ext.child_module);
-        if !found {
+        let mut found = false;
+        for (candidate, child_mod_dir) in &candidates {
+            if let Some(&target_idx) = path_to_idx.get(candidate) {
+                found = true;
+                state.reached_files.insert(target_idx);
+                state.modules.entry(ext.child_module.clone()).or_default();
+                if !is_test_only(&parsed[target_idx].ast.attrs)
+                    && !ext.ancestors.contains(&target_idx)
+                    && state
+                        .visited_bindings
+                        .insert((target_idx, ext.child_module.clone()))
+                {
+                    let mut next_ancestors = ext.ancestors.clone();
+                    next_ancestors.insert(target_idx);
+                    queue.push_back(WorkItem {
+                        file_idx: target_idx,
+                        module_name: ext.child_module.clone(),
+                        mod_dir: child_mod_dir.clone(),
+                        ancestors: next_ancestors,
+                    });
+                }
+            }
+        }
+        if !found && !state.modules.contains_key(&ext.child_module) {
             report.record_for_rule(
                 RULE_ID,
                 &host.path,
@@ -594,28 +814,6 @@ fn resolve_external_mods(
             );
         }
     }
-}
-
-fn module_dir(parent_module: &str, src_prefix: Option<&Path>) -> PathBuf {
-    let mut search_dir = src_prefix.map(Path::to_path_buf).unwrap_or_default();
-    if let Some(tail) = parent_module.strip_prefix("crate::") {
-        for part in tail.split("::") {
-            search_dir.push(part);
-        }
-    }
-    search_dir
-}
-
-fn external_mod_candidates(
-    parent_module: &str,
-    src_prefix: Option<&Path>,
-    ident: &str,
-) -> [PathBuf; 2] {
-    let search_dir = module_dir(parent_module, src_prefix);
-    [
-        normalize_relative(&search_dir.join(format!("{ident}.rs"))),
-        normalize_relative(&search_dir.join(ident).join("mod.rs")),
-    ]
 }
 
 fn check_required_modules(
@@ -1169,11 +1367,4 @@ fn format_path_chain(
         out.push_str(&format!(" ({loc}) -> {to}"));
     }
     out
-}
-
-fn wire_path(path: &Path) -> String {
-    path.components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
 }

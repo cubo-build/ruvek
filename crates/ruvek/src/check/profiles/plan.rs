@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Write as _};
 
+use crate::check::report::PolicySummary;
 use crate::sdk::init::{Preset as FrameworkPreset, ProjectConfig};
 
 use super::aliases::RuleAlias;
@@ -414,6 +415,20 @@ impl EffectivePlan {
         self.blocking_rules()
             .map(|rule| (rule.id, rule.supported_scope))
             .collect()
+    }
+
+    pub(in crate::check) fn policy_summary(&self) -> PolicySummary {
+        let preset = self
+            .framework_preset()
+            .map_or_else(|| self.preset().as_str(), |preset| preset.as_str());
+        let blocking_rules = self.blocking_rules().map(EffectiveRule::id).collect();
+        let off_rules = self.off_rules().map(EffectiveRule::id).collect();
+        PolicySummary::new(
+            preset,
+            self.check_module_enabled(),
+            blocking_rules,
+            off_rules,
+        )
     }
 
     /// Deterministic snapshot of the resolved preset, rule states, settings, and active scopes.

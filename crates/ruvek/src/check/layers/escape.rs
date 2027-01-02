@@ -11,6 +11,131 @@ use syn::{Attribute, Expr, File, ImplItem, Item, Lit, Meta, Stmt, Token, TraitIt
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DirOwnership {
+    Owned,
+    UnownedViaMod { sub: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ModDir {
+    dir_path: PathBuf,
+    ownership: DirOwnership,
+}
+
+impl ModDir {
+    pub(super) fn for_file_by_path(file_path: &Path, src_prefix: Option<&Path>) -> Self {
+        let dir_path = normalize_relative(file_path.parent().unwrap_or_else(|| Path::new("")));
+        let relative = src_prefix
+            .and_then(|prefix| file_path.strip_prefix(prefix).ok())
+            .unwrap_or(file_path);
+        let stem = relative.file_stem().and_then(|name| name.to_str());
+        let has_parent_segments = relative.parent().is_some_and(|parent| {
+            parent
+                .components()
+                .any(|component| matches!(component, Component::Normal(_)))
+        });
+        let ownership = match stem {
+            Some("lib" | "main") if !has_parent_segments => DirOwnership::Owned,
+            Some("mod") => DirOwnership::Owned,
+            Some(name) => DirOwnership::UnownedViaMod {
+                sub: name.to_owned(),
+            },
+            None => DirOwnership::Owned,
+        };
+        Self {
+            dir_path,
+            ownership,
+        }
+    }
+
+    pub(super) fn for_pathed_file(target_path: &Path) -> Self {
+        Self {
+            dir_path: normalize_relative(target_path.parent().unwrap_or_else(|| Path::new(""))),
+            ownership: DirOwnership::Owned,
+        }
+    }
+
+    pub(super) fn for_unowned_mod_file(search_dir: &Path, ident: &str) -> Self {
+        Self {
+            dir_path: normalize_relative(search_dir),
+            ownership: DirOwnership::UnownedViaMod {
+                sub: ident.to_owned(),
+            },
+        }
+    }
+
+    pub(super) fn for_owned_mod_dir(dir_path: &Path) -> Self {
+        Self {
+            dir_path: normalize_relative(dir_path),
+            ownership: DirOwnership::Owned,
+        }
+    }
+
+    pub(super) fn path_attr_base(&self) -> &Path {
+        &self.dir_path
+    }
+
+    pub(super) fn child_search_dir(&self) -> PathBuf {
+        match &self.ownership {
+            DirOwnership::Owned => self.dir_path.clone(),
+            DirOwnership::UnownedViaMod { sub } => normalize_relative(&self.dir_path.join(sub)),
+        }
+    }
+
+    pub(super) fn enter_inline(&self, ident: &str, path_attr: Option<&str>) -> Self {
+        let dir_path = match path_attr {
+            Some(raw) => normalize_relative(&self.dir_path.join(raw.replace('\\', "/"))),
+            None => normalize_relative(&self.child_search_dir().join(ident)),
+        };
+        Self {
+            dir_path,
+            ownership: DirOwnership::Owned,
+        }
+    }
+}
+
+pub(super) fn normalize_relative(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::RootDir | Component::Prefix(_) => normalized.push(component),
+        }
+    }
+    normalized
+}
+
+pub(super) fn wire_path(path: &Path) -> String {
+    let mut out = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                out.push_str(&prefix.as_os_str().to_string_lossy());
+            }
+            Component::RootDir => {
+                out.push('/');
+            }
+            Component::CurDir => {
+                if out.is_empty() {
+                    out.push('.');
+                }
+            }
+            other => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(&other.as_os_str().to_string_lossy());
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn path_escapes_root(value: &str, mut depth: usize) -> bool {
     let path = value.replace('\\', "/");
     if path.as_bytes().get(1) == Some(&b':') {
@@ -212,13 +337,17 @@ fn collect_path_meta(meta: &Meta, out: &mut Vec<(String, proc_macro2::Span)>) {
 
 pub(super) fn collect_escape_findings(
     file: &File,
-    depth: usize,
+    file_depth: usize,
+    mod_dir: &ModDir,
+    check_includes: bool,
 ) -> Vec<(proc_macro2::Span, String)> {
     if is_test_only(&file.attrs) {
         return Vec::new();
     }
     let mut scan = EscapeScan {
-        depth,
+        file_depth,
+        mod_dir: mod_dir.clone(),
+        check_includes,
         findings: Vec::new(),
         includes: Vec::new(),
     };
@@ -231,7 +360,9 @@ pub(super) fn collect_include_paths(file: &File) -> Vec<(proc_macro2::Span, Stri
         return Vec::new();
     }
     let mut scan = EscapeScan {
-        depth: 0,
+        file_depth: 0,
+        mod_dir: ModDir::for_owned_mod_dir(Path::new("")),
+        check_includes: false,
         findings: Vec::new(),
         includes: Vec::new(),
     };
@@ -240,14 +371,16 @@ pub(super) fn collect_include_paths(file: &File) -> Vec<(proc_macro2::Span, Stri
 }
 
 struct EscapeScan {
-    depth: usize,
+    file_depth: usize,
+    mod_dir: ModDir,
+    check_includes: bool,
     findings: Vec<(proc_macro2::Span, String)>,
     includes: Vec<(proc_macro2::Span, String)>,
 }
 
 impl EscapeScan {
-    fn check_literal(&mut self, value: &str, span: proc_macro2::Span) {
-        if path_escapes_root(value, self.depth) {
+    fn check_literal(&mut self, value: &str, depth: usize, span: proc_macro2::Span) {
+        if path_escapes_root(value, depth) {
             self.findings
                 .push((span, format!("source path `{value}` escapes the scan root")));
         }
@@ -258,6 +391,35 @@ impl<'ast> Visit<'ast> for EscapeScan {
     fn visit_item(&mut self, node: &'ast Item) {
         if !is_test_only(item_attrs(node)) {
             visit::visit_item(self, node);
+        }
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if is_test_only(&node.attrs) {
+            return;
+        }
+        let mod_depth = self.mod_dir.path_attr_base().components().count();
+        let path_attrs = path_attr_values(&node.attrs);
+        let mut escaped = false;
+        for (value, span) in &path_attrs {
+            if path_escapes_root(value, mod_depth) {
+                self.findings.push((
+                    *span,
+                    format!("source path `{value}` escapes the scan root"),
+                ));
+                escaped = true;
+            }
+        }
+        if let Some((_, items)) = &node.content {
+            let saved = self.mod_dir.clone();
+            let inline_attr = (!escaped)
+                .then(|| path_attrs.first().map(|(value, _)| value.as_str()))
+                .flatten();
+            self.mod_dir = saved.enter_inline(&node.ident.to_string(), inline_attr);
+            for item in items {
+                self.visit_item(item);
+            }
+            self.mod_dir = saved;
         }
     }
 
@@ -290,10 +452,11 @@ impl<'ast> Visit<'ast> for EscapeScan {
     fn visit_item_extern_crate(&mut self, _: &'ast syn::ItemExternCrate) {}
 
     fn visit_attribute(&mut self, node: &'ast Attribute) {
+        let mod_depth = self.mod_dir.path_attr_base().components().count();
         let mut values = Vec::new();
         collect_path_meta(&node.meta, &mut values);
         for (value, span) in values {
-            self.check_literal(&value, span);
+            self.check_literal(&value, mod_depth, span);
         }
     }
 
@@ -314,7 +477,9 @@ impl<'ast> Visit<'ast> for EscapeScan {
         }) {
             let value = lit.value();
             self.includes.push((lit.span(), value.clone()));
-            self.check_literal(&value, lit.span());
+            if self.check_includes {
+                self.check_literal(&value, self.file_depth, lit.span());
+            }
         }
     }
 }

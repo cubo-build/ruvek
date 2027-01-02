@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{
-    CleanupReport, ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy,
+    CleanupReport, ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy, SpawnError,
     TerminationProof,
 };
 
@@ -218,7 +218,7 @@ pub(super) struct WindowsSupervisor {
 }
 
 impl WindowsSupervisor {
-    pub(super) fn spawn(mut command: Command, policy: ProcessPolicy) -> io::Result<Self> {
+    pub(super) fn spawn(mut command: Command, policy: ProcessPolicy) -> Result<Self, SpawnError> {
         let isolate = policy.containment() == ContainmentMode::Isolated;
         let job = if isolate {
             JobHandle::create(policy.allow_breakaway()).ok()
@@ -229,7 +229,7 @@ impl WindowsSupervisor {
         if suspended {
             command.creation_flags(CREATE_SUSPENDED);
         }
-        let mut child = command.spawn()?;
+        let mut child = command.spawn().map_err(SpawnError::NotSpawned)?;
         let containment = match (policy.containment(), job) {
             (ContainmentMode::Uncontained, _) => Containment::Unsupported,
             (ContainmentMode::Isolated, Some(job)) => match job.assign(&child) {
@@ -241,9 +241,13 @@ impl WindowsSupervisor {
         if suspended && let Err(error) = resume_process_threads(child.id()) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(error);
+            return Err(SpawnError::AfterSpawn(error));
         }
         Ok(Self { child, containment })
+    }
+
+    pub(super) fn is_contained(&self) -> bool {
+        matches!(self.containment, Containment::Job(_))
     }
 
     pub(super) fn child_mut(&mut self) -> &mut Child {

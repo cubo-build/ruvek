@@ -21,6 +21,8 @@ use crate::check::{CheckErrorKind, CheckReport, original_bytes};
 
 pub(super) struct ParsedFile {
     pub(super) path: PathBuf,
+    pub(super) root: Option<PathBuf>,
+    pub(super) root_relative: PathBuf,
     pub(super) text: String,
     pub(super) prefix: usize,
     pub(super) ast: syn::File,
@@ -42,7 +44,6 @@ struct UseRef {
 struct PathRef {
     segments: Vec<String>,
     site: EdgeSite,
-    mandatory: bool,
 }
 
 #[derive(Default)]
@@ -128,12 +129,13 @@ pub(super) fn analyze(
             );
         }
 
-        if let Some(root_dir) = root {
+        if let Some(root_dir) = file.root.as_deref().or(root) {
+            let rel_base_dir = file.root_relative.parent().unwrap_or_else(|| Path::new(""));
             for (span, raw_path) in collect_include_paths(&file.ast) {
                 if path_escapes_root(&raw_path, depth) {
                     continue;
                 }
-                let target = normalize_relative(&base_dir.join(raw_path.replace('\\', "/")));
+                let target = normalize_relative(&rel_base_dir.join(raw_path.replace('\\', "/")));
                 if let Some(issue) = escaping_symlink_issue(root_dir, &target) {
                     report.record_for_rule(
                         RULE_ID,
@@ -378,10 +380,6 @@ fn record_use_item(
         if segments.is_empty() {
             continue;
         }
-        let mandatory = matches!(
-            segments.first().map(String::as_str),
-            Some("crate" | "self" | "super")
-        );
         if is_reexport {
             let use_ref = UseRef {
                 segments: segments.clone(),
@@ -405,7 +403,6 @@ fn record_use_item(
         data.references.push(PathRef {
             segments,
             site: site.clone(),
-            mandatory,
         });
     }
 }
@@ -469,17 +466,12 @@ impl<'ast> Visit<'ast> for PathCollector<'_> {
                 .iter()
                 .map(|segment| segment.ident.to_string())
                 .collect();
-            let mandatory = matches!(
-                segments.first().map(String::as_str),
-                Some("crate" | "self" | "super")
-            );
             self.data.references.push(PathRef {
                 segments,
                 site: EdgeSite {
                     file_idx: self.file_idx,
                     bytes: original_bytes(first.ident.span(), self.prefix),
                 },
-                mandatory,
             });
         }
         visit::visit_path(self, path);
@@ -519,8 +511,9 @@ fn resolve_external_mods(
 ) {
     for ext in external_mods {
         let host = &parsed[ext.file_idx];
-        let base_dir = host.path.parent().unwrap_or_else(|| Path::new(""));
-        let depth = base_dir.components().count();
+        let mod_dir = module_dir(&ext.parent_module, src_prefix);
+        let depth = mod_dir.components().count();
+        let file_root = host.root.as_deref().or(root);
 
         if !ext.path_attrs.is_empty() {
             for (raw_path, span) in &ext.path_attrs {
@@ -528,8 +521,8 @@ fn resolve_external_mods(
                     // Already recorded by collect_escape_findings.
                     continue;
                 }
-                let target = normalize_relative(&base_dir.join(raw_path.replace('\\', "/")));
-                if let Some(root_dir) = root
+                let target = normalize_relative(&mod_dir.join(raw_path.replace('\\', "/")));
+                if let Some(root_dir) = file_root
                     && let Some(issue) = escaping_symlink_issue(root_dir, &target)
                 {
                     report.record_for_rule(
@@ -572,7 +565,7 @@ fn resolve_external_mods(
         }
 
         let candidates = external_mod_candidates(&ext.parent_module, src_prefix, &ext.ident);
-        if let Some(root_dir) = root
+        if let Some(root_dir) = file_root
             && let Some((candidate, issue)) = candidates.iter().find_map(|candidate| {
                 escaping_symlink_issue(root_dir, candidate).map(|issue| (candidate, issue))
             })
@@ -603,17 +596,22 @@ fn resolve_external_mods(
     }
 }
 
-fn external_mod_candidates(
-    parent_module: &str,
-    src_prefix: Option<&Path>,
-    ident: &str,
-) -> [PathBuf; 2] {
+fn module_dir(parent_module: &str, src_prefix: Option<&Path>) -> PathBuf {
     let mut search_dir = src_prefix.map(Path::to_path_buf).unwrap_or_default();
     if let Some(tail) = parent_module.strip_prefix("crate::") {
         for part in tail.split("::") {
             search_dir.push(part);
         }
     }
+    search_dir
+}
+
+fn external_mod_candidates(
+    parent_module: &str,
+    src_prefix: Option<&Path>,
+    ident: &str,
+) -> [PathBuf; 2] {
+    let search_dir = module_dir(parent_module, src_prefix);
     [
         normalize_relative(&search_dir.join(format!("{ident}.rs"))),
         normalize_relative(&search_dir.join(ident).join("mod.rs")),
@@ -683,7 +681,7 @@ fn resolve_all_edges(
         for reference in &data.references {
             let outcome =
                 resolve_reference(module_name, reference, modules, adjacency, resolved_chains);
-            if outcome == ResolveOutcome::Unresolved && reference.mandatory {
+            if outcome == ResolveOutcome::Unresolved {
                 let file = &parsed[reference.site.file_idx];
                 report.record_for_rule(
                     RULE_ID,
@@ -969,9 +967,9 @@ fn resolve_reference(
         }
     }
 
-    if any_resolved || hit_cycle {
+    if any_resolved {
         ResolveOutcome::Resolved
-    } else if any_unresolved {
+    } else if any_unresolved || hit_cycle {
         ResolveOutcome::Unresolved
     } else {
         ResolveOutcome::External

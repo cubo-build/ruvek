@@ -15,6 +15,7 @@ use ruvek::check::layers::{
 use ruvek::check::profiles::{
     AnalysisSnapshot, InvocationOverrides as RuleInvocationOverrides, PlanCache, ProjectProfile,
     RuleEvaluation, RuleRegistry, RuleState, TEST_CONDITIONAL_ASSERTION_ID, check_project,
+    check_roots_with_profile,
 };
 use ruvek::check::{CheckErrorKind, CheckOutcome};
 use ruvek::sdk::init::InvocationOverrides as ConfigInvocationOverrides;
@@ -242,7 +243,7 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
         .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
         .with_rule(RULE_ID, RuleState::Blocking);
     let profile_with_exemption = policy_with_exemption.apply_to_profile(base_profile.clone());
-    let profile_without_exemption = policy_without_exemption.apply_to_profile(base_profile.clone());
+    let profile_without_exemption = policy_without_exemption.apply_to_profile(base_profile);
     let invocation = RuleInvocationOverrides::new();
 
     let snapshot = AnalysisSnapshot::from_input_files(
@@ -254,9 +255,11 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
     // Mutate disk after snapshot capture.
     project.write("src/domain.rs", "pub struct Order;\n");
 
-    // 1. Same snapshot with exception -> Passed (verified & cached); removing exception -> Violation.
+    // 1. Same cache, same snapshot, same profile_with_exemption: switching from
+    //    evaluate_effective_snapshot (Passed) to evaluate_snapshot with policy_without_exemption
+    //    must NEVER reuse Passed and must return Violation on the captured bytes.
     let mut cache = PlanCache::new();
-    let mut verified_runs = 0usize;
+    let mut runs = 0usize;
     let (res1, _) = cache
         .run_with_snapshot(
             &registry,
@@ -264,18 +267,20 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
             &profile_with_exemption,
             &invocation,
             |rule, snap| {
-                verified_runs += 1;
+                runs += 1;
                 let (report, eval) = evaluate_effective_snapshot(rule, snap).unwrap();
                 assert_eq!(report.outcome(), CheckOutcome::Passed);
-                assert!(eval.is_verified());
+                assert!(!eval.is_verified());
                 eval
             },
         )
         .unwrap();
     assert_eq!(res1.outcome(), CheckOutcome::Passed);
-    assert_eq!(verified_runs, 1);
+    assert_eq!(runs, 1);
+    assert_eq!(cache.cached_outcome(), None);
 
-    // Identical snapshot + bound policy reuses verified outcome.
+    // Keep profile_with_exemption on the exact same cache & snapshot, but evaluate
+    // policy_without_exemption: must run callback and block.
     let (res2, _) = cache
         .run_with_snapshot(
             &registry,
@@ -283,57 +288,7 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
             &profile_with_exemption,
             &invocation,
             |rule, snap| {
-                verified_runs += 1;
-                evaluate_effective_snapshot(rule, snap).unwrap().1
-            },
-        )
-        .unwrap();
-    assert_eq!(res2.outcome(), CheckOutcome::Passed);
-    assert_eq!(verified_runs, 1);
-
-    // Removing the exception on the exact same snapshot must NOT reuse Passed.
-    let (res3, _) = cache
-        .run_with_snapshot(
-            &registry,
-            Some(&snapshot),
-            &profile_without_exemption,
-            &invocation,
-            |rule, snap| {
-                verified_runs += 1;
-                let (report, eval) = evaluate_effective_snapshot(rule, snap).unwrap();
-                assert_eq!(report.outcome(), CheckOutcome::Violation);
-                assert!(eval.is_verified());
-                eval
-            },
-        )
-        .unwrap();
-    assert_eq!(res3.outcome(), CheckOutcome::Violation);
-    assert_eq!(verified_runs, 2);
-
-    // 2. Out-of-band external policy is never cached across runs on the same snapshot.
-    let mut unbound_cache = PlanCache::new();
-    let (u1, _) = unbound_cache
-        .run_with_snapshot(
-            &registry,
-            Some(&snapshot),
-            &base_profile,
-            &invocation,
-            |rule, snap| {
-                let (report, eval) = evaluate_snapshot(rule, snap, &policy_with_exemption).unwrap();
-                assert_eq!(report.outcome(), CheckOutcome::Passed);
-                assert!(!eval.is_verified());
-                eval
-            },
-        )
-        .unwrap();
-    assert_eq!(u1.outcome(), CheckOutcome::Passed);
-    let (u2, _) = unbound_cache
-        .run_with_snapshot(
-            &registry,
-            Some(&snapshot),
-            &base_profile,
-            &invocation,
-            |rule, snap| {
+                runs += 1;
                 let (report, eval) =
                     evaluate_snapshot(rule, snap, &policy_without_exemption).unwrap();
                 assert_eq!(report.outcome(), CheckOutcome::Violation);
@@ -342,9 +297,31 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
             },
         )
         .unwrap();
-    assert_eq!(u2.outcome(), CheckOutcome::Violation);
+    assert_eq!(res2.outcome(), CheckOutcome::Violation);
+    assert_eq!(runs, 2);
+    assert_eq!(cache.cached_outcome(), None);
 
-    // 3. Unverified external filesystem read is never cached.
+    // Removing the exception in the profile also blocks on the captured bytes.
+    let (res3, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &profile_without_exemption,
+            &invocation,
+            |rule, snap| {
+                runs += 1;
+                let (report, eval) = evaluate_effective_snapshot(rule, snap).unwrap();
+                assert_eq!(report.outcome(), CheckOutcome::Violation);
+                assert!(!eval.is_verified());
+                eval
+            },
+        )
+        .unwrap();
+    assert_eq!(res3.outcome(), CheckOutcome::Violation);
+    assert_eq!(runs, 3);
+    assert_eq!(cache.cached_outcome(), None);
+
+    // 2. Unverified external filesystem read is never cached.
     let mut external_cache = PlanCache::new();
     let mut external_runs = 0usize;
     for _ in 0..2 {
@@ -366,7 +343,7 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
     }
     assert_eq!(external_runs, 2);
 
-    // 4. Non-UTF-8 captured file produces Incomplete and is never verified/cached.
+    // 3. Non-UTF-8 captured file produces Incomplete and is never verified/cached.
     project.write("src/bad.rs", [0xff_u8, 0xfe]);
     let bad_snapshot =
         AnalysisSnapshot::from_input_files(&project.0, ["src/lib.rs", "src/bad.rs"]).unwrap();
@@ -393,4 +370,40 @@ fn sdk_plan_cache_invalidates_when_exception_removed_and_refuses_unverified_exte
         .unwrap();
     assert_eq!(bad_res.outcome(), CheckOutcome::Incomplete);
     assert_eq!(bad_cache.cached_outcome(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_roots_detect_escaping_include_symlink_without_reading_external_content() {
+    use std::os::unix::fs::symlink;
+
+    let root_a = TempProject::new("two-roots-a");
+    let root_b = TempProject::new("two-roots-b");
+    let outside = TempProject::new("two-roots-outside");
+    outside.write("secret.rs", "invalid rust syntax ((((\n");
+    root_a.write("src/lib.rs", "pub fn clean_a() {}\n");
+    root_b.write("src/lib.rs", "pub mod domain;\n");
+    root_b.write("src/domain.rs", "include!(\"link.rs\");\n");
+    symlink(outside.0.join("secret.rs"), root_b.0.join("src/link.rs")).unwrap();
+
+    let profile = standard_policy().apply_to_profile(
+        ProjectProfile::new()
+            .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+            .with_rule(RULE_ID, RuleState::Blocking),
+    );
+    let outcome = check_roots_with_profile(
+        [&root_a.0, &root_b.0],
+        &profile,
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.exit_code(), 2);
+    assert_eq!(outcome.report().outcome(), CheckOutcome::Incomplete);
+    assert!(outcome.report().diagnostics().iter().any(|item| {
+        item.rule() == RULE_ID
+            && item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("source symlink escapes the scan root")
+    }));
 }

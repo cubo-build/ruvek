@@ -258,6 +258,11 @@ impl LayerPolicy {
                 .collect();
             policy = policy.with_layer(name, prefixes, allowed);
         }
+        if policy.layers.is_empty() {
+            return Err(format!(
+                "`{LAYERS_SETTING_KEY}` setting for `{RULE_ID}` must declare at least one layer"
+            ));
+        }
 
         if let Some(exceptions_setting) = rule.setting(EXCEPTIONS_SETTING_KEY) {
             for entry in exceptions_setting.value().split(';') {

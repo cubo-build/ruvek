@@ -38,7 +38,7 @@ use super::profiles::{
     ProjectProfile, ResolutionError, RuleDescriptor, RuleEvaluation, RuleExamples, RuleModule,
     RuleRegistry, RuleSnapshot, RuleState, TEST_CONDITIONAL_ASSERTION_ID, resolve,
 };
-use super::report::Snapshot;
+use super::report::{PolicySummary, Snapshot};
 use super::sources::{self, DiscoveredFile};
 use super::{
     CheckErrorKind, CheckReport, check_assertion_file, failed_parse_prefix, original_bytes,
@@ -94,10 +94,12 @@ pub fn register(registry: &mut RuleRegistry) -> Result<(), DuplicateRuleError> {
 /// Evaluate [`RULE_ID`] directly over the immutable bytes captured in `snapshot`, deriving the
 /// effective [`LayerPolicy`] from `rule` settings.
 ///
-/// Because both the captured bytes (via `snapshot` digest) and the full effective policy (via
-/// `rule` settings in [`super::profiles::PlanCache`]) are proven, complete outcomes (`Passed` or
-/// `Violation`) produce a verified [`RuleEvaluation`] eligible for cache reuse. Invalid or missing
-/// policy settings and `Incomplete` outcomes are never cached.
+/// Analysis reads only the captured bytes inside [`CapturedFiles`] via [`check_captured_files`]
+/// and never touches the filesystem. Because [`super::profiles::PlanCache`] checks cached per-rule
+/// outcomes before invoking a caller's closure (and therefore cannot prove that a subsequent
+/// closure will not substitute a different policy on the same snapshot), the returned
+/// [`RuleEvaluation`] is marked [`RuleEvaluation::unverified`] so `PlanCache` preserves plan
+/// caching while refusing unverified outcome reuse.
 #[must_use]
 pub fn evaluate_effective_snapshot(
     rule: &EffectiveRule,
@@ -127,20 +129,16 @@ pub fn evaluate_effective_snapshot(
 /// and never touches the filesystem. Returns `None` if `snapshot` is not bound to [`RULE_ID`] or
 /// does not contain a captured file set.
 ///
-/// Complete outcomes (`Passed` or `Violation`) produce a verified [`RuleEvaluation`] eligible for
-/// [`super::profiles::PlanCache`] reuse **only** when `policy` matches the effective policy bound
-/// into `rule` (via [`LayerPolicy::from_effective_rule`]). If `policy` was supplied out-of-band
-/// without matching `rule`, the evaluation is returned as [`RuleEvaluation::unverified`] so
-/// `PlanCache` refuses to reuse stale outcomes when policy settings (such as exceptions) change.
+/// Because [`super::profiles::PlanCache`] checks cached per-rule outcomes before invoking a
+/// caller's closure, outcome reuse is disabled by returning [`RuleEvaluation::unverified`] so a
+/// different `policy` (for example after removing an exception) on the same cache, profile, and
+/// snapshot can never reuse a stale `Passed` result.
 #[must_use]
 pub fn evaluate_snapshot(
-    rule: &EffectiveRule,
+    _rule: &EffectiveRule,
     snapshot: &RuleSnapshot<'_>,
     policy: &LayerPolicy,
 ) -> Option<(CheckReport, RuleEvaluation)> {
-    let policy_bound_to_rule = LayerPolicy::from_effective_rule(rule)
-        .ok()
-        .is_some_and(|bound| &bound == policy);
     let mut captured_report = None;
     let evaluation = snapshot.evaluate_files(|files| {
         let report = check_captured_files(files, policy);
@@ -149,12 +147,7 @@ pub fn evaluate_snapshot(
         outcome
     })?;
     let report = captured_report?;
-    let evaluation = if policy_bound_to_rule {
-        evaluation
-    } else {
-        RuleEvaluation::unverified(evaluation.outcome())
-    };
-    Some((report, evaluation))
+    Some((report, RuleEvaluation::unverified(evaluation.outcome())))
 }
 
 /// Analyze immutable in-memory [`CapturedFiles`] against a consumer-supplied [`LayerPolicy`].
@@ -211,6 +204,8 @@ pub fn check_captured_files(files: &CapturedFiles, policy: &LayerPolicy) -> Chec
                 let prefix = bom_len + ast.shebang.as_ref().map_or(0, String::len);
                 parsed.push(ParsedFile {
                     path: path.to_path_buf(),
+                    root: None,
+                    root_relative: path.to_path_buf(),
                     text: text.to_owned(),
                     prefix,
                     ast,
@@ -302,8 +297,23 @@ pub fn check_with_profile(
         None
     };
 
-    let report = run_single_pass(root, run_assertions, resolved_policy.as_ref());
+    let report = run_single_pass(root, run_assertions, resolved_policy.as_ref())
+        .with_policy(plan_policy_summary(&plan));
     Ok((plan, Some(report)))
+}
+
+fn plan_policy_summary(plan: &EffectivePlan) -> PolicySummary {
+    let preset = plan
+        .framework_preset()
+        .map_or_else(|| plan.preset().as_str(), |preset| preset.as_str());
+    let blocking_rules = plan.blocking_rules().map(EffectiveRule::id).collect();
+    let off_rules = plan.off_rules().map(EffectiveRule::id).collect();
+    PolicySummary::new(
+        preset,
+        plan.check_module_enabled(),
+        blocking_rules,
+        off_rules,
+    )
 }
 
 pub(in crate::check) fn run_single_pass(
@@ -312,17 +322,19 @@ pub(in crate::check) fn run_single_pass(
     layer_policy: Option<&LayerPolicy>,
 ) -> CheckReport {
     let root: PathBuf = root.components().collect();
-    let summary_rule = if run_assertions {
+    let default_rule = if run_assertions {
         TEST_CONDITIONAL_ASSERTION_ID
     } else {
         RULE_ID
     };
-    let mut report = CheckReport::for_rule(summary_rule);
+    let mut report = CheckReport::for_rule(default_rule);
     let discovery = sources::discover_single_root(&root, &mut report);
+    let root_slice = [root.clone()];
     let parsed = parse_discovered_files(
         discovery.files,
+        &root_slice,
         &mut report,
-        summary_rule,
+        default_rule,
         run_assertions,
         layer_policy.is_some(),
         |path| fs::read_to_string(path),
@@ -344,17 +356,18 @@ pub(in crate::check) fn run_roots_single_pass(
         .iter()
         .map(|root| root.components().collect())
         .collect();
-    let summary_rule = if run_assertions {
+    let default_rule = if run_assertions {
         TEST_CONDITIONAL_ASSERTION_ID
     } else {
         RULE_ID
     };
-    let mut report = CheckReport::for_rule(summary_rule);
+    let mut report = CheckReport::for_rule(default_rule);
     let discovery = sources::discover_roots(&roots, &mut report);
     let parsed = parse_discovered_files(
         discovery.files,
+        &roots,
         &mut report,
-        summary_rule,
+        default_rule,
         run_assertions,
         layer_policy.is_some(),
         |path| fs::read_to_string(path),
@@ -427,7 +440,9 @@ pub fn check_sources(sources: &[(PathBuf, String)], policy: &LayerPolicy) -> Che
                 report.examined_file();
                 let prefix = bom_len + ast.shebang.as_ref().map_or(0, String::len);
                 parsed.push(ParsedFile {
-                    path,
+                    path: path.clone(),
+                    root: None,
+                    root_relative: path,
                     text: text.to_owned(),
                     prefix,
                     ast,
@@ -456,8 +471,13 @@ pub fn check_sources(sources: &[(PathBuf, String)], policy: &LayerPolicy) -> Che
     report
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading discovery roots and parsing callbacks"
+)]
 fn parse_discovered_files(
     files: Vec<DiscoveredFile>,
+    roots: &[PathBuf],
     report: &mut CheckReport,
     error_rule: &'static str,
     run_assertions: bool,
@@ -470,6 +490,10 @@ fn parse_discovered_files(
     } else {
         Vec::new()
     };
+    let canonical_roots: Vec<(PathBuf, Option<PathBuf>)> = roots
+        .iter()
+        .map(|root| (root.clone(), fs::canonicalize(root).ok()))
+        .collect();
     for file in files {
         let text = match read(&file.disk_path) {
             Ok(text) => text,
@@ -495,8 +519,12 @@ fn parse_discovered_files(
                     check_assertion_file(&file.display_path, &snapshot, prefix, &ast, report);
                 }
                 if collect_for_layers {
+                    let (file_root, root_relative) =
+                        resolve_file_root(&file.disk_path, &file.display_path, &canonical_roots);
                     parsed.push(ParsedFile {
                         path: file.display_path,
+                        root: file_root,
+                        root_relative,
                         text,
                         prefix,
                         ast,
@@ -521,4 +549,26 @@ fn parse_discovered_files(
         }
     }
     parsed
+}
+
+fn resolve_file_root(
+    disk_path: &Path,
+    display_path: &Path,
+    roots: &[(PathBuf, Option<PathBuf>)],
+) -> (Option<PathBuf>, PathBuf) {
+    let canonical_file = fs::canonicalize(disk_path).ok();
+    for (root, canonical_root) in roots {
+        if let Ok(rel) = disk_path.strip_prefix(root) {
+            return (Some(root.clone()), rel.to_path_buf());
+        }
+        if let (Some(cf), Some(cr)) = (&canonical_file, canonical_root)
+            && let Ok(rel) = cf.strip_prefix(cr)
+        {
+            return (Some(cr.clone()), rel.to_path_buf());
+        }
+    }
+    (
+        roots.first().map(|(root, _)| root.clone()),
+        display_path.to_path_buf(),
+    )
 }

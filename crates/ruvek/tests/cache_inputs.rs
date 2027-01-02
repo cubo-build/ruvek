@@ -614,8 +614,7 @@ fn run_tracked_and_commit(
     let exit_code = bound.outcome().terminal_record().exit_code();
 
     let sentinel_seen = fs::read_to_string(&sentinel_path)
-        .map(|text| text.trim() == "DONE:synthetic_input_probe")
-        .unwrap_or(false);
+        .is_ok_and(|text| text.trim() == "DONE:synthetic_input_probe");
 
     if !bound.outcome().is_success() {
         let mut combined = String::from_utf8_lossy(stdout_bytes).into_owned();

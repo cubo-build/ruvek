@@ -1297,12 +1297,18 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         )
         .unwrap_err();
         assert!(matches!(prebind_swap_err, SuggestionError::Io { .. }));
+        assert!(
+            prebind_swap_err
+                .to_string()
+                .contains("before ownership bind"),
+            "expected pre-bind path verification refusal: {prebind_swap_err}"
+        );
         assert_eq!(project.read_lib(), original);
         let preserved_prebind_swap = count_suggest_temps();
         assert_eq!(
             preserved_prebind_swap.len(),
             1,
-            "Drop with owned=None must preserve file swapped onto tmp_path before bind_owned"
+            "Drop with owned=None must preserve file swapped onto tmp_path before bind_owned: {prebind_swap_err}"
         );
         assert!(
             prebind_swap_err.to_string().contains(
@@ -1348,12 +1354,18 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         )
         .unwrap_err();
         assert!(matches!(prebind_trunc_err, SuggestionError::Io { .. }));
+        assert!(
+            prebind_trunc_err
+                .to_string()
+                .contains("before ownership bind"),
+            "expected pre-bind digest verification refusal: {prebind_trunc_err}"
+        );
         assert_eq!(project.read_lib(), original);
         let preserved_prebind_trunc = count_suggest_temps();
         assert_eq!(
             preserved_prebind_trunc.len(),
             1,
-            "Drop with owned=None must preserve divergent bytes written before bind_owned"
+            "Drop with owned=None must preserve divergent bytes written before bind_owned: {prebind_trunc_err}"
         );
         assert!(
             prebind_trunc_err.to_string().contains(

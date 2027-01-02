@@ -571,13 +571,30 @@ pub(super) struct CommitExchangeHooks<
     pub(super) before_rollback_swap: BeforeRollbackSwap,
 }
 
+struct LockedTargetFile(File);
+
+impl LockedTargetFile {
+    fn as_file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockedTargetFile {
+    fn drop(&mut self) {
+        // Release the OS advisory lock (`flock` / `UnlockFileEx`) explicitly before closing the
+        // descriptor so a concurrent `fork` or `posix_spawn` in another thread of the process
+        // cannot retain an open-file-description lock between `fork` and `execve`.
+        let _ = self.0.unlock();
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct PreparedSwap {
-    locked_target: File,
     initial_fp: FileFingerprint,
     tmp_path: PathBuf,
     proposed_fp: FileFingerprint,
     guard: TempFileGuard,
+    locked_target: LockedTargetFile,
 }
 
 pub(super) fn refuse_unsupported_atomic_exchange(
@@ -600,7 +617,7 @@ pub(super) fn refuse_unsupported_atomic_exchange(
 
 fn lock_and_verify_initial_target(
     target: &SwapTarget<'_>,
-) -> Result<(File, FileFingerprint, fs::Permissions), SuggestionError> {
+) -> Result<(LockedTargetFile, FileFingerprint, fs::Permissions), SuggestionError> {
     if target.target_abs.parent().is_none() {
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
@@ -610,15 +627,17 @@ fn lock_and_verify_initial_target(
 
     // Open and acquire a non-blocking advisory exclusive lock on the live target file;
     // refuse immediately if another cooperative writer holds the lock.
-    let locked_target = open_regular_no_follow(target.target_abs, target.rel_path)?;
-    if let Err(error) = locked_target.try_lock() {
+    let file = open_regular_no_follow(target.target_abs, target.rel_path)?;
+    if let Err(error) = file.try_lock() {
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
             message: format!("refusing swap because target file is busy or lock failed: {error}"),
         });
     }
+    let locked_target = LockedTargetFile(file);
 
     let initial_meta = locked_target
+        .as_file()
         .metadata()
         .map_err(|error| SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
@@ -627,7 +646,7 @@ fn lock_and_verify_initial_target(
     let initial_fp = fingerprint_from_metadata(&initial_meta, target.rel_path)?;
     let permissions = initial_meta.permissions();
     read_and_verify_digest(
-        &locked_target,
+        locked_target.as_file(),
         target.rel_path,
         target.expected_sha256,
         target.proposed_sha256,
@@ -817,7 +836,6 @@ where
         .and_then(|()| tmp_file.set_permissions(permissions))
         .and_then(|()| tmp_file.sync_all())
     {
-        guard.disarm();
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
             message: format!(
@@ -830,9 +848,9 @@ where
     before_temp_bind(&tmp_path);
 
     // Verify synced temporary file bytes and on-disk fingerprint before binding ownership.
-    // On any failure before `bind_owned`, preserve `tmp_path` on disk and report its path.
+    // On any failure before `bind_owned`, `guard` drops with `owned == None`, preserving
+    // `tmp_path` on disk while reporting its path.
     if let Err(error) = tmp_file.seek(SeekFrom::Start(0)) {
-        guard.disarm();
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
             message: format!(
@@ -843,7 +861,6 @@ where
     }
     let mut synced_bytes = Vec::with_capacity(new_bytes.len());
     if let Err(error) = tmp_file.read_to_end(&mut synced_bytes) {
-        guard.disarm();
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
             message: format!(
@@ -853,7 +870,6 @@ where
         });
     }
     if sha256::digest(&synced_bytes) != *target.proposed_sha256 {
-        guard.disarm();
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
             message: format!(
@@ -866,7 +882,6 @@ where
     let proposed_meta = match tmp_file.metadata() {
         Ok(meta) => meta,
         Err(error) => {
-            guard.disarm();
             return Err(SuggestionError::Io {
                 path: Some(target.rel_path.to_path_buf()),
                 message: format!(
@@ -879,7 +894,6 @@ where
     let proposed_lstat = match fs::symlink_metadata(&tmp_path) {
         Ok(meta) => meta,
         Err(error) => {
-            guard.disarm();
             return Err(SuggestionError::Io {
                 path: Some(target.rel_path.to_path_buf()),
                 message: format!(
@@ -892,14 +906,12 @@ where
     let proposed_fp = match fingerprint_from_metadata(&proposed_meta, &tmp_path) {
         Ok(fp) => fp,
         Err(error) => {
-            guard.disarm();
             return Err(attach_preserved_path(error, &tmp_path));
         }
     };
     let proposed_lstat_fp = match fingerprint_from_metadata(&proposed_lstat, &tmp_path) {
         Ok(fp) => fp,
         Err(error) => {
-            guard.disarm();
             return Err(attach_preserved_path(error, &tmp_path));
         }
     };
@@ -907,7 +919,6 @@ where
         || !proposed_lstat.file_type().is_file()
         || proposed_lstat_fp != proposed_fp
     {
-        guard.disarm();
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
             message: format!(
@@ -958,7 +969,7 @@ where
         ));
     }
     if let Err(error) = read_and_verify_digest(
-        &locked_target,
+        locked_target.as_file(),
         target.rel_path,
         target.expected_sha256,
         target.proposed_sha256,
@@ -1088,7 +1099,7 @@ impl PreparedSwap {
                 // the displaced original so any write completed while verifying `target_abs`
                 // (or missing link/metadata proof) prevents `unlink` and triggers recovery.
                 match remove_displaced_if_verified_unchanged(
-                    &self.locked_target,
+                    self.locked_target.as_file(),
                     &self.tmp_path,
                     self.initial_fp,
                     target,

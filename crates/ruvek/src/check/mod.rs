@@ -43,6 +43,33 @@ where
     report
 }
 
+pub(crate) fn check_captured_sources(files: &[profiles::CapturedRustFile]) -> CheckReport {
+    let discovered = files
+        .iter()
+        .map(|file| sources::DiscoveredFile {
+            disk_path: file.disk_path.clone(),
+            display_path: file.display_path.clone(),
+        })
+        .collect();
+    let lookup: std::collections::BTreeMap<&Path, &str> = files
+        .iter()
+        .map(|file| (file.disk_path.as_path(), file.source()))
+        .collect();
+    let mut report = CheckReport::new();
+    scan_files(
+        discovered,
+        &mut report,
+        |path| {
+            lookup
+                .get(path)
+                .map(|text| (*text).to_owned())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing snapshot entry"))
+        },
+        syn::parse_file,
+    );
+    report
+}
+
 fn read_source(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
 }

@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
+use std::path::PathBuf;
 
 use ruvek::check::profiles::{
-    AnalysisIdentity, DuplicateRuleError, InvocationOverrides as RuleInvocationOverrides,
+    AnalysisSnapshot, DuplicateRuleError, InvocationOverrides as RuleInvocationOverrides,
     PlanCache, Precedence, ProfileError, ProjectCheckError, ProjectProfile, RuleAlias,
     RuleDescriptor, RuleExamples, RuleModule, RuleRegistry, RuleState, SetupRequirement,
     TEST_CONDITIONAL_ASSERTION_ID, check_project, check_project_roots, check_roots_with_profile,
@@ -142,7 +143,7 @@ fn shared_project_config_disables_check_without_reading_malformed_sources() {
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, _| {
                 callbacks += 1;
                 CheckOutcome::Incomplete
             },
@@ -610,7 +611,7 @@ fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_sele
     let mut builtin_runs = 0usize;
     let mut layer_runs = 0usize;
 
-    // 1. Clean Project A with layers rule off runs built-in rule once.
+    // 1. Clean Project A with layers rule off runs built-in rule once over immutable snapshot.
     let (_, _, exec_a, _) = cache
         .run_project(
             &project_a.0,
@@ -618,10 +619,10 @@ fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_sele
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |rule| {
+            |rule, snapshot| {
                 assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
                 builtin_runs += 1;
-                ruvek::check::check(&project_a.0).outcome()
+                snapshot.verify_rust_outcome().unwrap()
             },
         )
         .unwrap();
@@ -636,7 +637,7 @@ fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_sele
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, _| {
                 builtin_runs += 1;
                 CheckOutcome::Incomplete
             },
@@ -655,10 +656,10 @@ fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_sele
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |rule| {
+            |rule, snapshot| {
                 assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
                 builtin_runs += 1;
-                ruvek::check::check(&project_b.0).outcome()
+                snapshot.verify_rust_outcome().unwrap()
             },
         )
         .unwrap();
@@ -668,19 +669,20 @@ fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_sele
 
     // 4. Selective recomputation on Project A via `run_identified_project`: enabling
     //    `arch-layer-boundaries` after caching Project A runs ONLY `arch-layer-boundaries`.
-    let id_a_clean = AnalysisIdentity::from_rust_sources(&project_a.0)
+    let snap_a_clean = AnalysisSnapshot::from_rust_sources(&project_a.0)
         .unwrap()
-        .with_rule_bytes(STUB_LAYERS_RULE_ID, b"domain -> app");
+        .with_rule_bytes(STUB_LAYERS_RULE_ID, b"domain -> app")
+        .unwrap();
     let (_, _, exec_a_identified, _) = cache
         .run_identified_project(
-            &id_a_clean,
+            &snap_a_clean,
             &registry,
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, snapshot| {
                 builtin_runs += 1;
-                ruvek::check::check(&project_a.0).outcome()
+                snapshot.verify_rust_outcome().unwrap()
             },
         )
         .unwrap();
@@ -692,15 +694,20 @@ fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_sele
         .with_setting(STUB_LAYERS_RULE_ID, "layers_map", "domain -> app");
     let (_, _, exec_selective, diff_selective) = cache
         .run_identified_project(
-            &id_a_clean,
+            &snap_a_clean,
             &registry,
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &enable_layers,
-            |rule| {
+            |rule, snapshot| {
                 assert_eq!(rule.id(), STUB_LAYERS_RULE_ID);
                 layer_runs += 1;
-                CheckOutcome::Passed
+                snapshot
+                    .evaluate_bytes(|bytes| {
+                        assert_eq!(bytes, b"domain -> app");
+                        CheckOutcome::Passed
+                    })
+                    .unwrap()
             },
         )
         .unwrap();
@@ -711,20 +718,21 @@ fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_sele
 
     // 5. Editing Project A's Rust source with the exact same plan invalidates the built-in rule.
     project_a.write("src/lib.rs", BYPASS);
-    let id_a_edited = AnalysisIdentity::from_rust_sources(&project_a.0)
+    let snap_a_edited = AnalysisSnapshot::from_rust_sources(&project_a.0)
         .unwrap()
-        .with_rule_bytes(STUB_LAYERS_RULE_ID, b"domain -> app");
+        .with_rule_bytes(STUB_LAYERS_RULE_ID, b"domain -> app")
+        .unwrap();
     let (_, _, exec_after_edit, diff_after_edit) = cache
         .run_identified_project(
-            &id_a_edited,
+            &snap_a_edited,
             &registry,
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &enable_layers,
-            |rule| {
+            |rule, snapshot| {
                 assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
                 builtin_runs += 1;
-                ruvek::check::check(&project_a.0).outcome()
+                snapshot.verify_rust_outcome().unwrap()
             },
         )
         .unwrap();
@@ -762,9 +770,9 @@ fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomple
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, snapshot| {
                 callbacks += 1;
-                check(&workspace.0).outcome()
+                snapshot.verify_rust_or_else(|| check(&workspace.0).outcome())
             },
         )
         .unwrap();
@@ -778,7 +786,7 @@ fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomple
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, _| {
                 callbacks += 1;
                 CheckOutcome::Incomplete
             },
@@ -798,9 +806,9 @@ fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomple
             &ConfigInvocationOverrides::new(),
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, snapshot| {
                 callbacks += 1;
-                check(&workspace.0).outcome()
+                snapshot.verify_rust_or_else(|| check(&workspace.0).outcome())
             },
         )
         .unwrap();
@@ -833,9 +841,9 @@ fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomple
             &registry,
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, snapshot| {
                 root_callbacks += 1;
-                check_roots([&sub]).outcome()
+                snapshot.verify_rust_or_else(|| check_roots([&sub]).outcome())
             },
         )
         .unwrap();
@@ -848,7 +856,7 @@ fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomple
             &registry,
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, _| {
                 root_callbacks += 1;
                 CheckOutcome::Incomplete
             },
@@ -860,16 +868,16 @@ fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomple
     assert_eq!(root_callbacks, 1);
 
     // Adding empty `parent` alongside clean `sub` must invalidate `[sub]` and report `Incomplete`.
-    assert!(AnalysisIdentity::from_rust_roots([&parent, &sub]).is_none());
+    assert!(AnalysisSnapshot::from_rust_roots([&parent, &sub]).is_none());
     let (parent_and_sub, parent_sub_diff) = roots_cache
         .run_roots(
             [&parent, &sub],
             &registry,
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, snapshot| {
                 root_callbacks += 1;
-                check_roots([&parent, &sub]).outcome()
+                snapshot.verify_rust_or_else(|| check_roots([&parent, &sub]).outcome())
             },
         )
         .unwrap();
@@ -885,9 +893,10 @@ fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomple
             &registry,
             &ProjectProfile::new(),
             &RuleInvocationOverrides::new(),
-            |_| {
+            |_, snapshot| {
                 root_callbacks += 1;
-                check_roots([&violating_sibling, &parent]).outcome()
+                snapshot
+                    .verify_rust_or_else(|| check_roots([&violating_sibling, &parent]).outcome())
             },
         )
         .unwrap();
@@ -933,4 +942,305 @@ fn multi_root_common_discovery_preserves_zero_reads_per_root_checks_and_incomple
     )
     .unwrap_err();
     assert_eq!(invalid_disabled.exit_code(), 2);
+}
+
+#[test]
+fn plan_cache_prevents_stale_pass_when_callback_overwrites_violation_before_reading_and_restores_after()
+ {
+    let project = Project::new();
+    let clean = "#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n";
+    project.write("ruvek.toml", "version = 1\npreset = \"recommended\"\n");
+    project.write("src/lib.rs", BYPASS);
+
+    let registry = RuleRegistry::builtin();
+    let cfg_overrides = ConfigInvocationOverrides::new();
+    let proj_rules = ProjectProfile::new();
+    let inv_rules = RuleInvocationOverrides::new();
+
+    // 1. Callback re-reading disk (`check`): enter with violation, save clean code inside callback
+    //    before reading, restore violation after execution, and repeat -> never returns stale pass.
+    let mut cache = PlanCache::new();
+    let (_, _, run1, _) = cache
+        .run_project(
+            &project.0,
+            &registry,
+            &cfg_overrides,
+            &proj_rules,
+            &inv_rules,
+            |_, _| {
+                project.write("src/lib.rs", clean);
+                check(&project.0).outcome()
+            },
+        )
+        .unwrap();
+    assert_eq!(run1.outcome(), CheckOutcome::Passed);
+    assert_eq!(cache.cached_outcome(), None);
+
+    project.write("src/lib.rs", BYPASS);
+    let (_, _, run2, diff2) = cache
+        .run_project(
+            &project.0,
+            &registry,
+            &cfg_overrides,
+            &proj_rules,
+            &inv_rules,
+            |_, _| check(&project.0).outcome(),
+        )
+        .unwrap();
+    assert!(diff2.is_empty());
+    assert_eq!(run2.executed_rules(), &[TEST_CONDITIONAL_ASSERTION_ID]);
+    assert_eq!(run2.outcome(), CheckOutcome::Violation);
+    assert_eq!(run2.exit_code(), 1);
+
+    // 2. Callback mutating and restoring violation inside the same callback (`BYPASS -> clean -> BYPASS`)
+    //    so pre- and post-execution disk hashes match: still refuses reuse and reports violation on repeat.
+    let (_, _, flip_run, _) = cache
+        .run_project(
+            &project.0,
+            &registry,
+            &cfg_overrides,
+            &proj_rules,
+            &inv_rules,
+            |_, _| {
+                project.write("src/lib.rs", clean);
+                let result = check(&project.0).outcome();
+                project.write("src/lib.rs", BYPASS);
+                result
+            },
+        )
+        .unwrap();
+    assert_eq!(flip_run.outcome(), CheckOutcome::Passed);
+    assert_eq!(cache.cached_outcome(), None);
+
+    let (_, _, repeat_flip, repeat_flip_diff) = cache
+        .run_project(
+            &project.0,
+            &registry,
+            &cfg_overrides,
+            &proj_rules,
+            &inv_rules,
+            |_, snapshot| snapshot.verify_rust_outcome().unwrap(),
+        )
+        .unwrap();
+    assert!(repeat_flip_diff.is_empty());
+    assert_eq!(repeat_flip.outcome(), CheckOutcome::Violation);
+    assert_eq!(repeat_flip.exit_code(), 1);
+
+    // 3. Snapshot-bound evaluation (`run_roots` and `run_with_snapshot`): overwriting disk with
+    //    clean code inside callback before reading the snapshot evaluates the immutable snapshot.
+    let mut roots_cache = PlanCache::new();
+    let (roots_snap1, _) = roots_cache
+        .run_roots(
+            [&project.0],
+            &registry,
+            &proj_rules,
+            &inv_rules,
+            |_, snap| {
+                project.write("src/lib.rs", clean);
+                snap.verify_rust_outcome().unwrap()
+            },
+        )
+        .unwrap();
+    assert_eq!(roots_snap1.outcome(), CheckOutcome::Violation);
+    assert_eq!(roots_snap1.exit_code(), 1);
+
+    project.write("src/lib.rs", BYPASS);
+    let (roots_snap2, roots_diff2) = roots_cache
+        .run_roots(
+            [&project.0],
+            &registry,
+            &proj_rules,
+            &inv_rules,
+            |_, snap| snap.verify_rust_outcome().unwrap(),
+        )
+        .unwrap();
+    assert!(roots_diff2.is_empty());
+    assert!(roots_snap2.executed_rules().is_empty());
+    assert_eq!(roots_snap2.outcome(), CheckOutcome::Violation);
+    assert_eq!(roots_snap2.exit_code(), 1);
+}
+
+#[test]
+fn disabled_rules_validate_roots_with_exit_2_across_cli_sdk_and_callbacks_without_reading_sources()
+{
+    let workspace = Project::new();
+    let valid_root = workspace.0.join("valid");
+    let clean_root = workspace.0.join("clean");
+    let missing_root = workspace.0.join("missing-dir");
+    fs::create_dir_all(valid_root.join("src")).unwrap();
+    fs::create_dir_all(clean_root.join("src")).unwrap();
+    // Non-UTF-8 `.rs` file proves disabled rules never read source files inside valid roots.
+    workspace.write("valid/src/broken.rs", [0xff, 0xfe, 0x00]);
+    workspace.write(
+        "clean/src/lib.rs",
+        "#[test]\nfn ok() {\n    assert_eq!(2, 2);\n}\n",
+    );
+    let not_a_dir = workspace.write("plain-file.txt", "not a directory\n");
+
+    let disabled =
+        RuleInvocationOverrides::new().with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off);
+
+    // 1. CLI: missing or non-directory root with disabled rule exits 2; valid root with unreadable
+    //    source and disabled rule exits 0 without reading sources.
+    let cli_missing = command()
+        .current_dir(&workspace.0)
+        .arg(&missing_root)
+        .args(["--rule", "test-conditional-assertion=off"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_missing.status.code(), Some(2), "{cli_missing:?}");
+    assert!(stdout(&cli_missing).is_empty(), "{cli_missing:?}");
+    assert!(!stderr(&cli_missing).is_empty(), "{cli_missing:?}");
+
+    let cli_file_root = command()
+        .current_dir(&workspace.0)
+        .arg(&not_a_dir)
+        .args(["--rule", "test-conditional-assertion=off"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_file_root.status.code(), Some(2), "{cli_file_root:?}");
+
+    let cli_valid_disabled = command()
+        .current_dir(&workspace.0)
+        .arg(&valid_root)
+        .args(["--rule", "test-conditional-assertion=off"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_valid_disabled.status.code(),
+        Some(0),
+        "{cli_valid_disabled:?}"
+    );
+    assert!(
+        stdout(&cli_valid_disabled).contains("all rules disabled"),
+        "{cli_valid_disabled:?}"
+    );
+
+    // 2. SDK (`check_roots_with_profile` and `check_project_roots`): empty list and missing root
+    //    fail with exit 2; valid root with disabled rule returns Passed (0) without scanning.
+    let sdk_empty =
+        check_roots_with_profile(Vec::<PathBuf>::new(), &ProjectProfile::new(), &disabled)
+            .unwrap_err();
+    assert_eq!(sdk_empty.exit_code(), 2);
+    assert!(matches!(sdk_empty, ProjectCheckError::Config(_)));
+
+    let sdk_missing = check_roots_with_profile(
+        [&valid_root, &missing_root],
+        &ProjectProfile::new(),
+        &disabled,
+    )
+    .unwrap_err();
+    assert_eq!(sdk_missing.exit_code(), 2);
+    assert!(matches!(sdk_missing, ProjectCheckError::Config(_)));
+
+    let sdk_control =
+        check_roots_with_profile([&valid_root], &ProjectProfile::new(), &disabled).unwrap();
+    assert!(!sdk_control.scanned());
+    assert_eq!(sdk_control.exit_code(), 0);
+    assert_eq!(sdk_control.outcome(), CheckOutcome::Passed);
+
+    let proj_empty = check_project_roots(
+        &workspace.0,
+        Vec::<PathBuf>::new(),
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &disabled,
+    )
+    .unwrap_err();
+    assert_eq!(proj_empty.exit_code(), 2);
+
+    let proj_control = check_project_roots(
+        &workspace.0,
+        [&valid_root],
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &disabled,
+    )
+    .unwrap();
+    assert!(!proj_control.scanned());
+    assert_eq!(proj_control.exit_code(), 0);
+
+    // 3. Callbacks (`PlanCache::run_roots`): empty list and missing root with disabled rule
+    //    propagate exit 2, invoke 0 callbacks, and clear cached plan/outcomes; valid root with
+    //    disabled rule returns Passed (0) with 0 callbacks and 0 source reads.
+    let registry = RuleRegistry::builtin();
+    let mut cache = PlanCache::new();
+    let (warm, _) = cache
+        .run_roots(
+            [&clean_root],
+            &registry,
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_, snap| snap.verify_rust_outcome().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(warm.exit_code(), 0);
+    assert!(cache.last_plan().is_some());
+    assert_eq!(cache.cached_outcome(), Some(CheckOutcome::Passed));
+
+    let mut callbacks = 0usize;
+    let cb_empty_err = cache
+        .run_roots(
+            Vec::<PathBuf>::new(),
+            &registry,
+            &ProjectProfile::new(),
+            &disabled,
+            |_, _| {
+                callbacks += 1;
+                CheckOutcome::Passed
+            },
+        )
+        .unwrap_err();
+    assert_eq!(cb_empty_err.exit_code(), 2);
+    assert!(matches!(cb_empty_err, ProjectCheckError::Config(_)));
+    assert_eq!(callbacks, 0);
+    assert_eq!(cache.last_plan(), None);
+    assert_eq!(cache.cached_outcome(), None);
+
+    let _ = cache
+        .run_roots(
+            [&clean_root],
+            &registry,
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_, snap| snap.verify_rust_outcome().unwrap(),
+        )
+        .unwrap();
+    assert!(cache.last_plan().is_some());
+    assert_eq!(cache.cached_outcome(), Some(CheckOutcome::Passed));
+
+    let cb_missing_err = cache
+        .run_roots(
+            [&valid_root, &missing_root],
+            &registry,
+            &ProjectProfile::new(),
+            &disabled,
+            |_, _| {
+                callbacks += 1;
+                CheckOutcome::Passed
+            },
+        )
+        .unwrap_err();
+    assert_eq!(cb_missing_err.exit_code(), 2);
+    assert!(matches!(cb_missing_err, ProjectCheckError::Config(_)));
+    assert_eq!(callbacks, 0);
+    assert_eq!(cache.last_plan(), None);
+    assert_eq!(cache.cached_outcome(), None);
+
+    let (cb_control, _) = cache
+        .run_roots(
+            [&valid_root],
+            &registry,
+            &ProjectProfile::new(),
+            &disabled,
+            |_, _| {
+                callbacks += 1;
+                CheckOutcome::Incomplete
+            },
+        )
+        .unwrap();
+    assert_eq!(cb_control.exit_code(), 0);
+    assert_eq!(cb_control.outcome(), CheckOutcome::Passed);
+    assert!(cb_control.executed_rules().is_empty());
+    assert_eq!(callbacks, 0);
 }

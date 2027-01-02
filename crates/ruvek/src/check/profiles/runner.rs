@@ -7,6 +7,8 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::check::report::PolicySummary;
 use crate::check::sources::{
@@ -439,7 +441,7 @@ where
         }
         (report, true)
     } else {
-        validate_disabled_root_arguments(&requested_roots)?;
+        validate_root_arguments(&requested_roots)?;
         (CheckReport::disabled(policy_summary(&plan)), false)
     };
     Ok(ProjectCheckOutcome {
@@ -491,7 +493,7 @@ where
         }
         (report, true)
     } else {
-        validate_disabled_root_arguments(&requested_roots)?;
+        validate_root_arguments(&requested_roots)?;
         (CheckReport::disabled(policy_summary(&plan)), false)
     };
     Ok(ProjectCheckOutcome {
@@ -503,7 +505,7 @@ where
     })
 }
 
-fn validate_disabled_root_arguments(roots: &[PathBuf]) -> Result<Vec<PathBuf>, ProjectCheckError> {
+fn validate_root_arguments(roots: &[PathBuf]) -> Result<Vec<PathBuf>, ProjectCheckError> {
     if roots.is_empty() {
         return Err(ProjectCheckError::Config(InitError::InvalidRoot {
             path: PathBuf::new(),
@@ -551,48 +553,157 @@ fn is_unreadable_root_dir(error: &InitError, root: &Path) -> bool {
     }
 }
 
-/// Explicit, content-verified identity of one or more project roots and rule inputs.
-///
-/// [`PlanCache`] reuses cached per-rule [`CheckOutcome`] values only when an
-/// [`AnalysisIdentity`] is supplied (or derived from verified project sources by
-/// [`PlanCache::run_project`] / [`PlanCache::run_roots`]) and both the canonical root set
-/// and the rule's input content digest match the cached run. When identity is absent or
-/// cannot be established reliably (including when any requested root fails discovery or is
-/// empty), [`PlanCache`] preserves plan-resolution caching while re-executing blocking rules.
+/// One regular Rust (`.rs`) source file captured once into an immutable [`AnalysisSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AnalysisIdentity {
-    canonical_roots: Vec<PathBuf>,
-    workspace_digest: Option<[u8; 32]>,
-    rule_digests: BTreeMap<&'static str, [u8; 32]>,
+pub struct CapturedRustFile {
+    pub(crate) disk_path: PathBuf,
+    pub(crate) display_path: PathBuf,
+    pub(crate) source: Arc<str>,
 }
 
-impl AnalysisIdentity {
-    /// Builds an identity by validating `root` and hashing all discovered regular Rust (`.rs`)
-    /// source files under `root` through the shared discovery engine (honoring `.gitignore`,
-    /// nested `.git` boundaries, excluded directories, and symbolic link exclusions).
+impl CapturedRustFile {
+    /// Display path relative to the discovered root scope.
+    #[must_use]
+    pub fn display_path(&self) -> &Path {
+        &self.display_path
+    }
+
+    /// Exact UTF-8 Rust source text captured into memory when the snapshot was built.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+/// Immutable in-memory snapshot of relative regular input files captured under a project root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedFiles {
+    files: BTreeMap<PathBuf, Arc<[u8]>>,
+}
+
+impl CapturedFiles {
+    /// Number of captured files.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether no files are present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Raw immutable bytes captured for `relative_path`, if present in the snapshot.
+    #[must_use]
+    pub fn get(&self, relative_path: impl AsRef<Path>) -> Option<&[u8]> {
+        self.files.get(relative_path.as_ref()).map(Arc::as_ref)
+    }
+
+    /// UTF-8 view of the captured bytes for `relative_path`, if present and valid UTF-8.
+    #[must_use]
+    pub fn get_utf8(&self, relative_path: impl AsRef<Path>) -> Option<&str> {
+        std::str::from_utf8(self.get(relative_path)?).ok()
+    }
+
+    /// Iterates over `(relative_path, captured_bytes)` in deterministic lexicographical order.
+    pub fn iter(&self) -> impl Iterator<Item = (&Path, &[u8])> {
+        self.files
+            .iter()
+            .map(|(path, bytes)| (path.as_path(), bytes.as_ref()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RustSourceSnapshot {
+    files: Arc<[CapturedRustFile]>,
+    digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BytesInputSnapshot {
+    bytes: Arc<[u8]>,
+    digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilesInputSnapshot {
+    files: Arc<CapturedFiles>,
+    digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CustomInputSnapshot {
+    Bytes(BytesInputSnapshot),
+    Files(FilesInputSnapshot),
+}
+
+impl CustomInputSnapshot {
+    const fn digest(&self) -> [u8; 32] {
+        match self {
+            Self::Bytes(snapshot) => snapshot.digest,
+            Self::Files(snapshot) => snapshot.digest,
+        }
+    }
+}
+
+/// Immutable, content-verified in-memory snapshot of one or more project roots and rule inputs.
+///
+/// Every input file or byte slice included in an [`AnalysisSnapshot`] is read once into immutable
+/// memory and hashed directly from those captured bytes. [`PlanCache`] stores and reuses a cached
+/// per-rule [`CheckOutcome`] only when evaluation ran directly against that immutable snapshot
+/// (producing a verified [`RuleEvaluation`]) and both the canonical root set and the rule's
+/// snapshot digest match the cached run. When evaluation cannot prove the exact bytes it analyzed,
+/// [`PlanCache`] preserves plan-resolution caching while refusing outcome reuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalysisSnapshot {
+    canonical_roots: Vec<PathBuf>,
+    rust_sources: Option<RustSourceSnapshot>,
+    workspace_custom: Option<CustomInputSnapshot>,
+    rule_custom: BTreeMap<&'static str, CustomInputSnapshot>,
+}
+
+impl AnalysisSnapshot {
+    const fn empty_for_roots(canonical_roots: Vec<PathBuf>) -> Self {
+        Self {
+            canonical_roots,
+            rust_sources: None,
+            workspace_custom: None,
+            rule_custom: BTreeMap::new(),
+        }
+    }
+
+    /// Builds an immutable snapshot by validating `root`, reading all discovered regular UTF-8
+    /// Rust (`.rs`) source files under `root` once through the shared discovery engine (honoring
+    /// `.gitignore`, nested `.git` boundaries, excluded directories, and symbolic link
+    /// exclusions), and hashing the exact captured bytes.
     ///
     /// Returns `None` if `root` is missing, is not a directory, is empty, traverses symbolic links,
-    /// escapes the workspace, is excluded/gitignored, or encounters any discovery or read error.
+    /// escapes the workspace, is excluded/gitignored, or encounters any discovery, UTF-8, or read
+    /// error.
     #[must_use]
     pub fn from_rust_sources(root: impl AsRef<Path>) -> Option<Self> {
         let verified = collect_verifiable_single_root(root.as_ref())?;
-        let digest = hash_discovered_files(
+        let rust_sources = capture_rust_snapshot(
             &verified.canonical_roots,
             b"rust-single-root",
-            &verified.files,
+            verified.files,
         )?;
         Some(Self {
             canonical_roots: verified.canonical_roots,
-            workspace_digest: Some(digest),
-            rule_digests: BTreeMap::new(),
+            rust_sources: Some(rust_sources),
+            workspace_custom: None,
+            rule_custom: BTreeMap::new(),
         })
     }
 
-    /// Builds an identity across one or more source `roots` through the shared multi-root
-    /// discovery engine, requiring every requested root to be independently valid and non-empty.
+    /// Builds an immutable snapshot across one or more source `roots` through the shared
+    /// multi-root discovery engine, requiring every requested root to be independently valid and
+    /// non-empty, reading each selected regular UTF-8 `.rs` file once into memory, and hashing the
+    /// exact captured bytes.
     ///
     /// Returns `None` if no roots were requested, if any root fails discovery or is empty, or if
-    /// any selected `.rs` file cannot be read.
+    /// any selected `.rs` file cannot be read as UTF-8.
     #[must_use]
     pub fn from_rust_roots<I, P>(roots: I) -> Option<Self>
     where
@@ -600,22 +711,24 @@ impl AnalysisIdentity {
         P: AsRef<Path>,
     {
         let verified = collect_verifiable_roots(roots)?;
-        let digest = hash_discovered_files(
+        let rust_sources = capture_rust_snapshot(
             &verified.canonical_roots,
             b"rust-multi-root",
-            &verified.files,
+            verified.files,
         )?;
         Some(Self {
             canonical_roots: verified.canonical_roots,
-            workspace_digest: Some(digest),
-            rule_digests: BTreeMap::new(),
+            rust_sources: Some(rust_sources),
+            workspace_custom: None,
+            rule_custom: BTreeMap::new(),
         })
     }
 
-    /// Builds an identity from an explicit set of relative regular input files under `root`.
+    /// Builds an immutable custom-rule snapshot by reading an explicit non-empty set of relative
+    /// regular input files under `root` once into memory and hashing those captured bytes.
     ///
-    /// Returns `None` if `root` fails scope validation or if any path is absolute, traverses `..`,
-    /// is a symlink or directory, or cannot be read.
+    /// Returns `None` if `root` fails scope validation, if `relative_files` is empty, or if any
+    /// path is absolute, traverses `..`, is a symlink or directory, or cannot be read.
     #[must_use]
     pub fn from_input_files<I, P>(root: impl AsRef<Path>, relative_files: I) -> Option<Self>
     where
@@ -625,7 +738,7 @@ impl AnalysisIdentity {
         let canonical_root = validate_requested_root(root.as_ref()).ok()?;
         let files = normalize_relative_file_list(relative_files)?;
         let canonical_roots = vec![canonical_root];
-        let digest = hash_relative_files(
+        let captured = capture_relative_files(
             &canonical_roots[0],
             &canonical_roots,
             b"input-files",
@@ -633,32 +746,35 @@ impl AnalysisIdentity {
         )?;
         Some(Self {
             canonical_roots,
-            workspace_digest: Some(digest),
-            rule_digests: BTreeMap::new(),
+            rust_sources: None,
+            workspace_custom: Some(CustomInputSnapshot::Files(captured)),
+            rule_custom: BTreeMap::new(),
         })
     }
 
-    /// Builds an identity from a verified project directory `root` and an explicit in-memory
-    /// input payload.
+    /// Builds an immutable custom-rule snapshot from a verified project directory `root` and an
+    /// explicit in-memory byte payload.
     ///
     /// Returns `None` if `root` fails directory scope validation.
     #[must_use]
     pub fn from_root_and_bytes(root: impl AsRef<Path>, input_bytes: &[u8]) -> Option<Self> {
         let canonical_root = validate_requested_root(root.as_ref()).ok()?;
         let canonical_roots = vec![canonical_root];
-        let digest = hash_roots_and_bytes(&canonical_roots, b"workspace-bytes", input_bytes);
+        let captured = capture_bytes(&canonical_roots, b"workspace-bytes", input_bytes);
         Some(Self {
             canonical_roots,
-            workspace_digest: Some(digest),
-            rule_digests: BTreeMap::new(),
+            rust_sources: None,
+            workspace_custom: Some(CustomInputSnapshot::Bytes(captured)),
+            rule_custom: BTreeMap::new(),
         })
     }
 
-    /// Attaches a rule-specific content digest computed from relative regular input files under
-    /// [`Self::canonical_root`] (requires a single-root identity).
+    /// Captures an immutable rule-specific file set from relative regular input files under
+    /// [`Self::canonical_root`] for a custom extension rule (requires a single-root snapshot).
     ///
-    /// Returns `None` if this identity spans multiple roots or if any specified file is missing,
-    /// unreadable, non-regular, or escapes root.
+    /// Returns `None` for [`TEST_CONDITIONAL_ASSERTION_ID`], if this snapshot spans multiple
+    /// roots, if `relative_files` is empty, or if any specified file is missing, unreadable,
+    /// non-regular, or escapes root.
     #[must_use]
     pub fn with_rule_input_files<I, P>(
         mut self,
@@ -669,46 +785,241 @@ impl AnalysisIdentity {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
-        if self.canonical_roots.len() != 1 {
+        if rule_id == TEST_CONDITIONAL_ASSERTION_ID || self.canonical_roots.len() != 1 {
             return None;
         }
         let files = normalize_relative_file_list(relative_files)?;
-        let digest = hash_relative_files(
+        let captured = capture_relative_files(
             &self.canonical_roots[0],
             &self.canonical_roots,
             rule_id.as_bytes(),
             &files,
         )?;
-        self.rule_digests.insert(rule_id, digest);
+        self.rule_custom
+            .insert(rule_id, CustomInputSnapshot::Files(captured));
         Some(self)
     }
 
-    /// Attaches a rule-specific content digest computed from an explicit in-memory payload bound
-    /// to [`Self::canonical_roots`].
+    /// Captures an immutable rule-specific byte payload bound to [`Self::canonical_roots`] for a
+    /// custom extension rule.
+    ///
+    /// Returns `None` for [`TEST_CONDITIONAL_ASSERTION_ID`], whose verified snapshot always comes
+    /// from full Rust source discovery.
     #[must_use]
-    pub fn with_rule_bytes(mut self, rule_id: &'static str, input_bytes: &[u8]) -> Self {
-        let digest = hash_roots_and_bytes(&self.canonical_roots, rule_id.as_bytes(), input_bytes);
-        self.rule_digests.insert(rule_id, digest);
-        self
+    pub fn with_rule_bytes(mut self, rule_id: &'static str, input_bytes: &[u8]) -> Option<Self> {
+        if rule_id == TEST_CONDITIONAL_ASSERTION_ID {
+            return None;
+        }
+        let captured = capture_bytes(&self.canonical_roots, rule_id.as_bytes(), input_bytes);
+        self.rule_custom
+            .insert(rule_id, CustomInputSnapshot::Bytes(captured));
+        Some(self)
     }
 
-    /// Primary canonical project root bound to this identity.
+    /// Primary canonical project root bound to this snapshot.
     #[must_use]
     pub fn canonical_root(&self) -> &Path {
         &self.canonical_roots[0]
     }
 
-    /// Sorted, deduplicated canonical roots bound to this identity.
+    /// Sorted, deduplicated canonical roots bound to this snapshot.
     #[must_use]
     pub fn canonical_roots(&self) -> &[PathBuf] {
         &self.canonical_roots
     }
 
+    /// Immutable Rust source files captured in this snapshot, when present.
+    #[must_use]
+    pub fn rust_files(&self) -> Option<&[CapturedRustFile]> {
+        self.rust_sources.as_ref().map(|rust| rust.files.as_ref())
+    }
+
     fn digest_for_rule(&self, rule_id: &str) -> Option<[u8; 32]> {
-        self.rule_digests
+        if rule_id == TEST_CONDITIONAL_ASSERTION_ID {
+            return self.rust_sources.as_ref().map(|rust| rust.digest);
+        }
+        self.rule_custom
             .get(rule_id)
-            .copied()
-            .or(self.workspace_digest)
+            .or(self.workspace_custom.as_ref())
+            .map(CustomInputSnapshot::digest)
+    }
+}
+
+static NEXT_EVAL_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Result of evaluating a blocking rule within [`PlanCache`].
+///
+/// A [`RuleEvaluation`] is marked verified only when produced directly from an immutable
+/// [`RuleSnapshot`] (via [`RuleSnapshot::check_rust`], [`RuleSnapshot::verify_rust_outcome`],
+/// [`RuleSnapshot::evaluate_bytes`], or [`RuleSnapshot::evaluate_files`]) and its outcome is
+/// complete. Unverified evaluations (including bare [`CheckOutcome`] values from callbacks that
+/// read external filesystem state) still contribute to the current [`ExecutionResult`], while
+/// [`PlanCache`] refuses to store or reuse them on subsequent runs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RuleEvaluation {
+    outcome: CheckOutcome,
+    verified: Option<(u64, [u8; 32])>,
+}
+
+impl RuleEvaluation {
+    /// Wraps an outcome whose evaluated input bytes were not proven against an immutable
+    /// [`RuleSnapshot`]. [`PlanCache`] never caches or reuses unverified outcomes.
+    #[must_use]
+    pub const fn unverified(outcome: CheckOutcome) -> Self {
+        Self {
+            outcome,
+            verified: None,
+        }
+    }
+
+    const fn verified(token: u64, digest: [u8; 32], outcome: CheckOutcome) -> Self {
+        let verified = match outcome {
+            CheckOutcome::Passed | CheckOutcome::Violation => Some((token, digest)),
+            CheckOutcome::Incomplete => None,
+        };
+        Self { outcome, verified }
+    }
+
+    /// Evaluated [`CheckOutcome`].
+    #[must_use]
+    pub const fn outcome(&self) -> CheckOutcome {
+        self.outcome
+    }
+
+    /// Whether this evaluation is bound to an immutable [`RuleSnapshot`] and eligible for
+    /// [`PlanCache`] reuse.
+    #[must_use]
+    pub const fn is_verified(&self) -> bool {
+        self.verified.is_some()
+    }
+}
+
+impl From<CheckOutcome> for RuleEvaluation {
+    fn from(outcome: CheckOutcome) -> Self {
+        Self::unverified(outcome)
+    }
+}
+
+/// Immutable per-rule input view passed to [`PlanCache`] callbacks.
+///
+/// Evaluating rules through [`RuleSnapshot`] guarantees that analysis operates on the exact
+/// immutable in-memory bytes whose SHA-256 digest was captured in [`AnalysisSnapshot`], never on a
+/// subsequent filesystem re-read.
+#[derive(Debug)]
+pub struct RuleSnapshot<'a> {
+    rule_id: &'static str,
+    token: u64,
+    snapshot: Option<&'a AnalysisSnapshot>,
+}
+
+impl<'a> RuleSnapshot<'a> {
+    fn new(rule_id: &'static str, snapshot: Option<&'a AnalysisSnapshot>) -> Self {
+        Self {
+            rule_id,
+            token: NEXT_EVAL_TOKEN.fetch_add(1, Ordering::Relaxed),
+            snapshot,
+        }
+    }
+
+    /// Canonical roots bound to the underlying [`AnalysisSnapshot`], if available.
+    #[must_use]
+    pub fn canonical_roots(&self) -> Option<&'a [PathBuf]> {
+        self.snapshot.map(AnalysisSnapshot::canonical_roots)
+    }
+
+    /// Immutable Rust source files captured in memory when evaluating
+    /// [`TEST_CONDITIONAL_ASSERTION_ID`], if available.
+    #[must_use]
+    pub fn rust_files(&self) -> Option<&'a [CapturedRustFile]> {
+        if self.rule_id != TEST_CONDITIONAL_ASSERTION_ID {
+            return None;
+        }
+        self.snapshot.and_then(AnalysisSnapshot::rust_files)
+    }
+
+    /// Evaluates [`TEST_CONDITIONAL_ASSERTION_ID`] directly over the captured immutable in-memory
+    /// Rust source files without reading the filesystem.
+    #[must_use]
+    pub fn check_rust(&self) -> Option<(CheckReport, RuleEvaluation)> {
+        if self.rule_id != TEST_CONDITIONAL_ASSERTION_ID {
+            return None;
+        }
+        let rust = self.snapshot?.rust_sources.as_ref()?;
+        let report = crate::check::check_captured_sources(&rust.files);
+        let evaluation = RuleEvaluation::verified(self.token, rust.digest, report.outcome());
+        Some((report, evaluation))
+    }
+
+    /// Evaluates [`TEST_CONDITIONAL_ASSERTION_ID`] against the captured immutable Rust source
+    /// snapshot and returns its verified [`RuleEvaluation`], if a complete snapshot is present.
+    #[must_use]
+    pub fn verify_rust_outcome(&self) -> Option<RuleEvaluation> {
+        self.check_rust().map(|(_, evaluation)| evaluation)
+    }
+
+    /// Evaluates [`TEST_CONDITIONAL_ASSERTION_ID`] against the captured immutable snapshot when
+    /// available, or runs `fallback` as an unverified evaluation (for example to surface discovery
+    /// or empty-root `Incomplete` diagnostics without caching).
+    pub fn verify_rust_or_else<F>(&self, fallback: F) -> RuleEvaluation
+    where
+        F: FnOnce() -> CheckOutcome,
+    {
+        self.verify_rust_outcome()
+            .unwrap_or_else(|| RuleEvaluation::unverified(fallback()))
+    }
+
+    /// Evaluates a custom extension rule over its captured immutable in-memory byte payload.
+    ///
+    /// Returns `None` for [`TEST_CONDITIONAL_ASSERTION_ID`] or if no byte snapshot was captured
+    /// for this rule.
+    pub fn evaluate_bytes<F>(&self, evaluate: F) -> Option<RuleEvaluation>
+    where
+        F: FnOnce(&[u8]) -> CheckOutcome,
+    {
+        if self.rule_id == TEST_CONDITIONAL_ASSERTION_ID {
+            return None;
+        }
+        let snapshot = self.snapshot?;
+        let custom = snapshot
+            .rule_custom
+            .get(self.rule_id)
+            .or(snapshot.workspace_custom.as_ref())?;
+        let CustomInputSnapshot::Bytes(bytes_snapshot) = custom else {
+            return None;
+        };
+        let outcome = evaluate(&bytes_snapshot.bytes);
+        Some(RuleEvaluation::verified(
+            self.token,
+            bytes_snapshot.digest,
+            outcome,
+        ))
+    }
+
+    /// Evaluates a custom extension rule over its captured immutable in-memory file set.
+    ///
+    /// Returns `None` for [`TEST_CONDITIONAL_ASSERTION_ID`] or if no file-set snapshot was
+    /// captured for this rule.
+    pub fn evaluate_files<F>(&self, evaluate: F) -> Option<RuleEvaluation>
+    where
+        F: FnOnce(&CapturedFiles) -> CheckOutcome,
+    {
+        if self.rule_id == TEST_CONDITIONAL_ASSERTION_ID {
+            return None;
+        }
+        let snapshot = self.snapshot?;
+        let custom = snapshot
+            .rule_custom
+            .get(self.rule_id)
+            .or(snapshot.workspace_custom.as_ref())?;
+        let CustomInputSnapshot::Files(files_snapshot) = custom else {
+            return None;
+        };
+        let outcome = evaluate(&files_snapshot.files);
+        Some(RuleEvaluation::verified(
+            self.token,
+            files_snapshot.digest,
+            outcome,
+        ))
     }
 }
 
@@ -733,10 +1044,11 @@ struct CachedRuleOutcome {
 }
 
 /// Incremental planner that caches resolved plans, computes rule-level diffs, and reuses per-rule
-/// analysis outcomes only when both the canonical root and rule input digests are explicitly
-/// verified and unchanged.
+/// analysis outcomes only when evaluation is bound to an immutable [`AnalysisSnapshot`] with
+/// matching canonical roots and input digests.
 ///
-/// Any invalid or conflicting configuration clears all cached plan and analysis state.
+/// Any invalid or conflicting configuration or root argument clears all cached plan and analysis
+/// state.
 #[derive(Clone, Debug, Default)]
 pub struct PlanCache {
     last_plan: Option<CachedPlan>,
@@ -758,8 +1070,8 @@ impl PlanCache {
     }
 
     /// Aggregated cached outcome across the blocking rules of the last valid plan when backed by a
-    /// verified root set and per-rule input digests, or `None` if no verified run is cached or if
-    /// any blocking rule lacks a verified cached outcome.
+    /// verified root set and immutable per-rule snapshot digests, or `None` if no verified run is
+    /// cached or if any blocking rule lacks a verified cached outcome.
     #[must_use]
     pub fn cached_outcome(&self) -> Option<CheckOutcome> {
         let plan = self.last_plan()?;
@@ -869,20 +1181,51 @@ impl PlanCache {
         self.resolve_cached(registry, Some(effective_config), project, invocation)
     }
 
-    fn execute_cached<F>(
+    fn execute_unverified<F>(
         &mut self,
         plan: EffectivePlan,
         diff: PlanDiff,
-        identity: Option<&AnalysisIdentity>,
         mut run_rule: F,
     ) -> (ExecutionResult, PlanDiff)
     where
         F: FnMut(&EffectiveRule) -> CheckOutcome,
     {
-        match identity {
-            Some(id) => {
-                if self.last_roots.as_deref() != Some(id.canonical_roots()) {
-                    self.last_roots = Some(id.canonical_roots().to_vec());
+        self.last_roots = None;
+        self.rule_outcomes.clear();
+
+        let mut executed_rules = Vec::new();
+        let mut outcome = CheckOutcome::Passed;
+
+        for rule in plan.blocking_rules() {
+            executed_rules.push(rule.id());
+            outcome = combine_outcome(outcome, run_rule(rule));
+        }
+
+        (
+            ExecutionResult {
+                plan,
+                executed_rules,
+                outcome,
+            },
+            diff,
+        )
+    }
+
+    fn execute_snapshot<F, R>(
+        &mut self,
+        plan: EffectivePlan,
+        diff: PlanDiff,
+        snapshot: Option<&AnalysisSnapshot>,
+        mut run_rule: F,
+    ) -> (ExecutionResult, PlanDiff)
+    where
+        F: FnMut(&EffectiveRule, &RuleSnapshot<'_>) -> R,
+        R: Into<RuleEvaluation>,
+    {
+        match snapshot {
+            Some(snap) => {
+                if self.last_roots.as_deref() != Some(snap.canonical_roots()) {
+                    self.last_roots = Some(snap.canonical_roots().to_vec());
                     self.rule_outcomes.clear();
                 }
             }
@@ -896,7 +1239,7 @@ impl PlanCache {
         let mut outcome = CheckOutcome::Passed;
 
         for rule in plan.blocking_rules() {
-            let expected_digest = identity.and_then(|id| id.digest_for_rule(rule.id()));
+            let expected_digest = snapshot.and_then(|snap| snap.digest_for_rule(rule.id()));
             let cached = expected_digest.and_then(|digest| {
                 self.rule_outcomes
                     .get(rule.id())
@@ -909,19 +1252,22 @@ impl PlanCache {
             } else {
                 self.rule_outcomes.remove(rule.id());
                 executed_rules.push(rule.id());
-                let computed = run_rule(rule);
+                let rule_snapshot = RuleSnapshot::new(rule.id(), snapshot);
+                let token = rule_snapshot.token;
+                let evaluation = run_rule(rule, &rule_snapshot).into();
                 if let Some(digest) = expected_digest
-                    && computed != CheckOutcome::Incomplete
+                    && evaluation.verified == Some((token, digest))
+                    && evaluation.outcome != CheckOutcome::Incomplete
                 {
                     self.rule_outcomes.insert(
                         rule.id(),
                         CachedRuleOutcome {
                             input_digest: digest,
-                            outcome: computed,
+                            outcome: evaluation.outcome,
                         },
                     );
                 }
-                computed
+                evaluation.outcome
             };
             outcome = combine_outcome(outcome, rule_outcome);
         }
@@ -936,11 +1282,13 @@ impl PlanCache {
         )
     }
 
-    /// Recomputes (or reuses) the plan without root/input identity and executes all blocking rules.
+    /// Recomputes (or reuses) the plan without an [`AnalysisSnapshot`] and executes all blocking
+    /// rules.
     ///
-    /// Because no [`AnalysisIdentity`] is supplied, analysis outcomes are never reused across calls;
-    /// use [`Self::run_with_identity`], [`Self::run_project`], or [`Self::run_identified_project`]
-    /// when verified root and input digests are available.
+    /// Because no immutable snapshot is bound to `run_rule`, analysis outcomes are never cached or
+    /// reused across calls; use [`Self::run_with_snapshot`], [`Self::run_project`],
+    /// [`Self::run_identified_project`], or [`Self::run_roots`] when evaluating against a verified
+    /// immutable snapshot.
     ///
     /// # Errors
     /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
@@ -954,34 +1302,39 @@ impl PlanCache {
     where
         F: FnMut(&EffectiveRule) -> CheckOutcome,
     {
-        self.run_with_identity(registry, None, project, invocation, run_rule)
+        let (plan, diff) = self.recompute(registry, project, invocation)?;
+        let plan = plan.clone();
+        Ok(self.execute_unverified(plan, diff, run_rule))
     }
 
-    /// Recomputes (or reuses) the plan and reuses per-rule outcomes only when `identity` is
-    /// present and matches both the canonical project root and each blocking rule's input digest.
+    /// Recomputes (or reuses) the plan and reuses per-rule outcomes only when `snapshot` is
+    /// present, matches both canonical roots and per-rule input digests, and `run_rule` produces a
+    /// verified [`RuleEvaluation`] from that immutable [`RuleSnapshot`].
     ///
-    /// When `identity` is `None`, plan resolution remains cached while all blocking rules execute.
+    /// When `snapshot` is `None` or `run_rule` returns an unverified [`CheckOutcome`], plan
+    /// resolution remains cached while outcome reuse is refused.
     ///
     /// # Errors
     /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
-    pub fn run_with_identity<F>(
+    pub fn run_with_snapshot<F, R>(
         &mut self,
         registry: &RuleRegistry,
-        identity: Option<&AnalysisIdentity>,
+        snapshot: Option<&AnalysisSnapshot>,
         project: &ProjectProfile,
         invocation: &InvocationOverrides,
         run_rule: F,
     ) -> Result<(ExecutionResult, PlanDiff), ResolutionError>
     where
-        F: FnMut(&EffectiveRule) -> CheckOutcome,
+        F: FnMut(&EffectiveRule, &RuleSnapshot<'_>) -> R,
+        R: Into<RuleEvaluation>,
     {
         let (plan, diff) = self.recompute(registry, project, invocation)?;
         let plan = plan.clone();
-        Ok(self.execute_cached(plan, diff, identity, run_rule))
+        Ok(self.execute_snapshot(plan, diff, snapshot, run_rule))
     }
 
-    /// Recomputes (or reuses) against a shared [`EffectiveConfig`] without root/input identity and
-    /// executes all blocking rules.
+    /// Recomputes (or reuses) against a shared [`EffectiveConfig`] without an
+    /// [`AnalysisSnapshot`] and executes all blocking rules without caching outcomes.
     ///
     /// # Errors
     /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
@@ -996,37 +1349,35 @@ impl PlanCache {
     where
         F: FnMut(&EffectiveRule) -> CheckOutcome,
     {
-        self.run_with_config_and_identity(
-            registry,
-            effective_config,
-            None,
-            project,
-            invocation,
-            run_rule,
-        )
+        let (plan, diff) =
+            self.recompute_with_config(registry, effective_config, project, invocation)?;
+        let plan = plan.clone();
+        Ok(self.execute_unverified(plan, diff, run_rule))
     }
 
     /// Recomputes (or reuses) against a shared [`EffectiveConfig`] and reuses per-rule outcomes
-    /// only when `identity` is present and matches both canonical root and input digests.
+    /// only when `snapshot` is present, matches canonical roots and input digests, and `run_rule`
+    /// evaluates the immutable [`RuleSnapshot`].
     ///
     /// # Errors
     /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
-    pub fn run_with_config_and_identity<F>(
+    pub fn run_with_config_and_snapshot<F, R>(
         &mut self,
         registry: &RuleRegistry,
         effective_config: &EffectiveConfig,
-        identity: Option<&AnalysisIdentity>,
+        snapshot: Option<&AnalysisSnapshot>,
         project: &ProjectProfile,
         invocation: &InvocationOverrides,
         run_rule: F,
     ) -> Result<(ExecutionResult, PlanDiff), ResolutionError>
     where
-        F: FnMut(&EffectiveRule) -> CheckOutcome,
+        F: FnMut(&EffectiveRule, &RuleSnapshot<'_>) -> R,
+        R: Into<RuleEvaluation>,
     {
         let (plan, diff) =
             self.recompute_with_config(registry, effective_config, project, invocation)?;
         let plan = plan.clone();
-        Ok(self.execute_cached(plan, diff, identity, run_rule))
+        Ok(self.execute_snapshot(plan, diff, snapshot, run_rule))
     }
 
     fn load_and_recompute_project(
@@ -1065,16 +1416,17 @@ impl PlanCache {
         Ok((loaded, config, plan, diff))
     }
 
-    /// Loads `ruvek.toml` via `sdk::init`, recomputes against `registry`, derives a verified
-    /// root and source-content identity for blocking built-in rules (performing zero source reads
-    /// when disabled), and executes affected or unverified blocking rules.
+    /// Loads `ruvek.toml` via `sdk::init`, recomputes against `registry`, captures an immutable
+    /// in-memory [`AnalysisSnapshot`] for blocking built-in Rust rules (performing zero source
+    /// reads when disabled), and executes affected or uncached blocking rules.
     ///
-    /// Custom rules without a built-in source digest re-execute unless explicit input identity is
-    /// supplied via [`Self::run_identified_project`].
+    /// Outcomes are cached for reuse only when `run_rule` evaluates the immutable
+    /// [`RuleSnapshot`]; callbacks returning an unverified [`CheckOutcome`] (for example from a
+    /// separate filesystem re-read) never store reusable outcomes.
     ///
     /// # Errors
     /// Returns [`ProjectCheckError`] (exit code 2) before executing any rule and clears cached state.
-    pub fn run_project<F>(
+    pub fn run_project<F, R>(
         &mut self,
         root: &Path,
         registry: &RuleRegistry,
@@ -1084,7 +1436,8 @@ impl PlanCache {
         run_rule: F,
     ) -> Result<(LoadedProject, EffectiveConfig, ExecutionResult, PlanDiff), ProjectCheckError>
     where
-        F: FnMut(&EffectiveRule) -> CheckOutcome,
+        F: FnMut(&EffectiveRule, &RuleSnapshot<'_>) -> R,
+        R: Into<RuleEvaluation>,
     {
         let (loaded, config, plan, diff) = self.load_and_recompute_project(
             root,
@@ -1093,20 +1446,21 @@ impl PlanCache {
             project_rules,
             invocation_rules,
         )?;
-        let derived_identity = derive_builtin_project_identity(root, &loaded, &plan);
+        let derived_snapshot = derive_builtin_project_snapshot(root, &loaded, &plan);
         let (execution, diff) =
-            self.execute_cached(plan, diff, derived_identity.as_ref(), run_rule);
+            self.execute_snapshot(plan, diff, derived_snapshot.as_ref(), run_rule);
         Ok((loaded, config, execution, diff))
     }
 
-    /// Loads `ruvek.toml` from `identity.canonical_root()`, recomputes against `registry`, and
-    /// executes only affected or uncached blocking rules using the caller-verified `identity`.
+    /// Loads `ruvek.toml` from `snapshot.canonical_root()`, recomputes against `registry`, and
+    /// executes only affected or uncached blocking rules against the caller-captured immutable
+    /// `snapshot`.
     ///
     /// # Errors
     /// Returns [`ProjectCheckError`] (exit code 2) before executing any rule and clears cached state.
-    pub fn run_identified_project<F>(
+    pub fn run_identified_project<F, R>(
         &mut self,
-        identity: &AnalysisIdentity,
+        snapshot: &AnalysisSnapshot,
         registry: &RuleRegistry,
         config_overrides: &ConfigInvocationOverrides,
         project_rules: &ProjectProfile,
@@ -1114,44 +1468,50 @@ impl PlanCache {
         run_rule: F,
     ) -> Result<(LoadedProject, EffectiveConfig, ExecutionResult, PlanDiff), ProjectCheckError>
     where
-        F: FnMut(&EffectiveRule) -> CheckOutcome,
+        F: FnMut(&EffectiveRule, &RuleSnapshot<'_>) -> R,
+        R: Into<RuleEvaluation>,
     {
         let (loaded, config, plan, diff) = self.load_and_recompute_project(
-            identity.canonical_root(),
+            snapshot.canonical_root(),
             registry,
             config_overrides,
             project_rules,
             invocation_rules,
         )?;
-        let verified_identity = (identity.canonical_roots().len() == 1
-            && Some(identity.canonical_root()) == loaded.path().parent())
-        .then_some(identity);
-        let (execution, diff) = self.execute_cached(plan, diff, verified_identity, run_rule);
+        let verified_snapshot = (snapshot.canonical_roots().len() == 1
+            && Some(snapshot.canonical_root()) == loaded.path().parent())
+        .then_some(snapshot);
+        let (execution, diff) = self.execute_snapshot(plan, diff, verified_snapshot, run_rule);
         Ok((loaded, config, execution, diff))
     }
 
-    /// Recomputes (or reuses) the plan across one or more source `roots`, deriving verified root
-    /// and `.rs` content digests through the shared multi-root discovery engine only when
-    /// [`TEST_CONDITIONAL_ASSERTION_ID`] is blocking.
+    /// Recomputes (or reuses) the plan across one or more source `roots`, validating root
+    /// arguments first (propagating exit code 2 and clearing cached state on empty or invalid root
+    /// lists even when rules are disabled) and capturing an immutable in-memory `.rs` snapshot
+    /// through the shared multi-root discovery engine only when [`TEST_CONDITIONAL_ASSERTION_ID`]
+    /// is blocking.
     ///
-    /// When rules are disabled, zero directory walks and zero file reads occur inside `roots`.
-    /// When any requested root fails discovery or is empty, identity is absent and blocking rules
-    /// re-execute so `Incomplete` takes precedence.
+    /// When rules are disabled and all requested roots are valid directories, zero directory walks
+    /// and zero file reads occur inside `roots`. When any valid root is empty of Rust sources or
+    /// encounters an internal discovery/read failure while blocking, the snapshot is absent so
+    /// blocking rules re-execute and `Incomplete` takes precedence.
     ///
     /// # Errors
-    /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
-    pub fn run_roots<I, P, F>(
+    /// Returns [`ProjectCheckError`] (exit code 2) before discovery or source reads when profile
+    /// resolution or root argument validation fails, clearing all cached state.
+    pub fn run_roots<I, P, F, R>(
         &mut self,
         roots: I,
         registry: &RuleRegistry,
         project: &ProjectProfile,
         invocation: &InvocationOverrides,
         run_rule: F,
-    ) -> Result<(ExecutionResult, PlanDiff), ResolutionError>
+    ) -> Result<(ExecutionResult, PlanDiff), ProjectCheckError>
     where
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
-        F: FnMut(&EffectiveRule) -> CheckOutcome,
+        F: FnMut(&EffectiveRule, &RuleSnapshot<'_>) -> R,
+        R: Into<RuleEvaluation>,
     {
         let (plan, diff) = self.recompute(registry, project, invocation)?;
         let plan = plan.clone();
@@ -1159,62 +1519,54 @@ impl PlanCache {
             .into_iter()
             .map(|root| root.as_ref().to_path_buf())
             .collect();
-        let derived_identity = derive_builtin_roots_identity(&requested_roots, &plan);
-        Ok(self.execute_cached(plan, diff, derived_identity.as_ref(), run_rule))
+        let canonical_roots = match validate_root_arguments(&requested_roots) {
+            Ok(canonical_roots) => canonical_roots,
+            Err(error) => {
+                self.invalidate_all();
+                return Err(error);
+            }
+        };
+        let derived_snapshot =
+            derive_builtin_roots_snapshot(canonical_roots, &requested_roots, &plan);
+        Ok(self.execute_snapshot(plan, diff, derived_snapshot.as_ref(), run_rule))
     }
 }
 
-fn derive_builtin_project_identity(
+fn derive_builtin_project_snapshot(
     root: &Path,
     loaded: &LoadedProject,
     plan: &EffectivePlan,
-) -> Option<AnalysisIdentity> {
+) -> Option<AnalysisSnapshot> {
     let canonical_root = loaded.path().parent()?.to_path_buf();
-    let mut rule_digests = BTreeMap::new();
     if plan
         .rule(TEST_CONDITIONAL_ASSERTION_ID)
         .is_some_and(EffectiveRule::is_blocking)
     {
-        let rust_identity = AnalysisIdentity::from_rust_sources(root)?;
-        if rust_identity.canonical_roots.as_slice() != std::slice::from_ref(&canonical_root) {
+        let snapshot = AnalysisSnapshot::from_rust_sources(root)?;
+        if snapshot.canonical_roots() != std::slice::from_ref(&canonical_root) {
             return None;
         }
-        if let Some(digest) = rust_identity.workspace_digest {
-            rule_digests.insert(TEST_CONDITIONAL_ASSERTION_ID, digest);
-        }
+        return Some(snapshot);
     }
-    Some(AnalysisIdentity {
-        canonical_roots: vec![canonical_root],
-        workspace_digest: None,
-        rule_digests,
-    })
+    Some(AnalysisSnapshot::empty_for_roots(vec![canonical_root]))
 }
 
-fn derive_builtin_roots_identity(
-    roots: &[PathBuf],
+fn derive_builtin_roots_snapshot(
+    canonical_roots: Vec<PathBuf>,
+    requested_roots: &[PathBuf],
     plan: &EffectivePlan,
-) -> Option<AnalysisIdentity> {
+) -> Option<AnalysisSnapshot> {
     if plan
         .rule(TEST_CONDITIONAL_ASSERTION_ID)
         .is_some_and(EffectiveRule::is_blocking)
     {
-        let rust_identity = AnalysisIdentity::from_rust_roots(roots)?;
-        let mut rule_digests = BTreeMap::new();
-        if let Some(digest) = rust_identity.workspace_digest {
-            rule_digests.insert(TEST_CONDITIONAL_ASSERTION_ID, digest);
+        let snapshot = AnalysisSnapshot::from_rust_roots(requested_roots)?;
+        if snapshot.canonical_roots() != canonical_roots.as_slice() {
+            return None;
         }
-        return Some(AnalysisIdentity {
-            canonical_roots: rust_identity.canonical_roots,
-            workspace_digest: None,
-            rule_digests,
-        });
+        return Some(snapshot);
     }
-    let canonical_roots = validate_disabled_root_arguments(roots).ok()?;
-    Some(AnalysisIdentity {
-        canonical_roots,
-        workspace_digest: None,
-        rule_digests: BTreeMap::new(),
-    })
+    Some(AnalysisSnapshot::empty_for_roots(canonical_roots))
 }
 
 fn normalize_relative_file_list<I, P>(relative_files: I) -> Option<Vec<PathBuf>>
@@ -1243,42 +1595,56 @@ where
     }
     files.sort();
     files.dedup();
+    if files.is_empty() {
+        return None;
+    }
     Some(files)
 }
 
-fn hash_discovered_files(
+fn capture_rust_snapshot(
     canonical_roots: &[PathBuf],
     domain: &[u8],
-    files: &[DiscoveredFile],
-) -> Option<[u8; 32]> {
+    files: Vec<DiscoveredFile>,
+) -> Option<RustSourceSnapshot> {
     let mut hasher = Sha256::new();
     hasher.update(b"ruvek:discovered-sources:v1\0");
     hasher.update_framed(domain);
     hash_canonical_roots(&mut hasher, canonical_roots);
     hasher.update_u64(files.len() as u64);
+    let mut captured = Vec::with_capacity(files.len());
     for file in files {
         if !fs::symlink_metadata(&file.disk_path).ok()?.is_file() {
             return None;
         }
         let bytes = fs::read(&file.disk_path).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
         hasher.update_framed(file.display_path.as_os_str().as_encoded_bytes());
         hasher.update_framed(file.disk_path.as_os_str().as_encoded_bytes());
-        hasher.update_framed(&bytes);
+        hasher.update_framed(text.as_bytes());
+        captured.push(CapturedRustFile {
+            disk_path: file.disk_path,
+            display_path: file.display_path,
+            source: Arc::from(text),
+        });
     }
-    Some(hasher.finalize())
+    Some(RustSourceSnapshot {
+        files: captured.into(),
+        digest: hasher.finalize(),
+    })
 }
 
-fn hash_relative_files(
+fn capture_relative_files(
     read_root: &Path,
     canonical_roots: &[PathBuf],
     domain: &[u8],
     files: &[PathBuf],
-) -> Option<[u8; 32]> {
+) -> Option<FilesInputSnapshot> {
     let mut hasher = Sha256::new();
     hasher.update(b"ruvek:analysis-identity:v1\0");
     hasher.update_framed(domain);
     hash_canonical_roots(&mut hasher, canonical_roots);
     hasher.update_u64(files.len() as u64);
+    let mut captured = BTreeMap::new();
     for rel_path in files {
         let mut cursor = read_root.to_path_buf();
         if let Some(parent) = rel_path.parent() {
@@ -1293,20 +1659,28 @@ fn hash_relative_files(
         if !fs::symlink_metadata(&full_path).ok()?.is_file() {
             return None;
         }
-        let bytes = fs::read(&full_path).ok()?;
+        let bytes: Arc<[u8]> = fs::read(&full_path).ok()?.into();
         hasher.update_framed(rel_path.as_os_str().as_encoded_bytes());
         hasher.update_framed(&bytes);
+        captured.insert(rel_path.clone(), bytes);
     }
-    Some(hasher.finalize())
+    Some(FilesInputSnapshot {
+        files: Arc::new(CapturedFiles { files: captured }),
+        digest: hasher.finalize(),
+    })
 }
 
-fn hash_roots_and_bytes(canonical_roots: &[PathBuf], domain: &[u8], payload: &[u8]) -> [u8; 32] {
+fn capture_bytes(canonical_roots: &[PathBuf], domain: &[u8], payload: &[u8]) -> BytesInputSnapshot {
+    let bytes: Arc<[u8]> = Arc::from(payload);
     let mut hasher = Sha256::new();
     hasher.update(b"ruvek:analysis-bytes:v1\0");
     hasher.update_framed(domain);
     hash_canonical_roots(&mut hasher, canonical_roots);
-    hasher.update_framed(payload);
-    hasher.finalize()
+    hasher.update_framed(&bytes);
+    BytesInputSnapshot {
+        bytes,
+        digest: hasher.finalize(),
+    }
 }
 
 fn hash_canonical_roots(hasher: &mut Sha256, canonical_roots: &[PathBuf]) {

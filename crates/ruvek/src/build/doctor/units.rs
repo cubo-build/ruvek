@@ -4,6 +4,7 @@
 pub(crate) const GIB: u64 = 1 << 30;
 
 /// Bytes in one kibibyte, the unit of `/proc/meminfo` and `df -k`.
+#[cfg(unix)]
 pub(crate) const KIB: u64 = 1 << 10;
 
 /// `bytes` as gibibytes with one decimal, rounded down: `12.5 GiB`.

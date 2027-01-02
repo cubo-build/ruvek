@@ -26,7 +26,7 @@ pub(super) struct Limits {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capture {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Files,
     Stdout,
 }
@@ -40,7 +40,7 @@ impl Limits {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn files(timeout: Duration, max_bytes: u64) -> Self {
         Self {
             timeout,
@@ -57,7 +57,7 @@ pub(super) enum Outcome {
     Exited {
         code: Option<i32>,
         stdout: Vec<u8>,
-        #[cfg_attr(not(test), allow(dead_code))]
+        #[cfg(all(test, unix))]
         stderr: Vec<u8>,
     },
     /// The program outlived its wall-clock deadline and was killed and reaped.
@@ -113,11 +113,16 @@ pub(super) fn run_in(parent: &Path, mut command: Command, limits: Limits) -> Out
         read_capped(&mut stdout, limits),
         read_capped(&mut stderr, limits),
     ) {
-        (Some(stdout), Some(stderr)) => Outcome::Exited {
-            code: status.code(),
-            stdout,
-            stderr,
-        },
+        (Some(stdout), Some(stderr)) => {
+            #[cfg(not(all(test, unix)))]
+            let _ = stderr;
+            Outcome::Exited {
+                code: status.code(),
+                stdout,
+                #[cfg(all(test, unix))]
+                stderr,
+            }
+        }
         _ => Outcome::Failed,
     }
 }
@@ -131,7 +136,7 @@ pub(super) fn wait_until(
     limits: Limits,
 ) -> Result<ExitStatus, WaitFailure> {
     let mut delay = match limits.capture {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         Capture::Files => Duration::from_millis(1),
         Capture::Stdout => Duration::from_micros(50),
     };

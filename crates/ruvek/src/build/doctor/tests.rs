@@ -5,7 +5,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use crate::build::cargo::{Mode, Plan, Request};
 
@@ -158,10 +157,28 @@ fn equivalent_worktrees_explain_intentionally_normalized_paths() {
 
     let report = compare(&left, &right);
     fixture.assert_redacted(&report);
-    assert_eq!(report.compatibility(), Compatibility::Compatible);
-    assert!(report.is_compatible());
     assert!(report.incompatible().is_empty());
-    assert!(report.unknown().is_empty());
+    #[cfg(unix)]
+    {
+        assert_eq!(report.compatibility(), Compatibility::Compatible);
+        assert!(report.is_compatible());
+        assert!(report.unknown().is_empty());
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(report.compatibility(), Compatibility::Unknown);
+        assert!(!report.is_compatible());
+        assert!(report.unknown().iter().any(|u| {
+            u.side() == Side::Left
+                && u.probe() == ProbeKind::Disk
+                && u.reason() == UnknownReason::ProbeFailed
+        }));
+        assert!(report.unknown().iter().any(|u| {
+            u.side() == Side::Right
+                && u.probe() == ProbeKind::Disk
+                && u.reason() == UnknownReason::ProbeFailed
+        }));
+    }
 
     let kinds: Vec<PathKind> = report.normalized_paths().iter().map(|p| p.kind()).collect();
     assert!(kinds.contains(&PathKind::WorkspaceRoot));
@@ -186,7 +203,15 @@ fn changing_flag_or_target_triple_identifies_miss_reason_and_redacts_values() {
     fixture.assert_redacted(&flag_report);
     assert_eq!(flag_report.compatibility(), Compatibility::Incompatible);
     assert!(!flag_report.is_compatible());
+    #[cfg(unix)]
     assert!(flag_report.unknown().is_empty());
+    #[cfg(not(unix))]
+    assert!(
+        flag_report
+            .unknown()
+            .iter()
+            .all(|u| u.probe() == ProbeKind::Disk && u.reason() == UnknownReason::ProbeFailed)
+    );
     assert!(
         flag_report
             .incompatible()
@@ -251,13 +276,26 @@ fn profile_target_root_and_disk_differences_are_reported() {
     let strict_disk = Options::new().with_min_free_bytes(u64::MAX);
     let right_same = fixture.plan(&fixture.linked_wt, Mode::Build, &["--offline"], &[]);
     let disk_report = compare_with(&left, &right_same, &strict_disk);
-    assert_eq!(disk_report.compatibility(), Compatibility::Incompatible);
-    assert!(
-        disk_report
-            .incompatible()
+    #[cfg(unix)]
+    {
+        assert_eq!(disk_report.compatibility(), Compatibility::Incompatible);
+        assert!(
+            disk_report
+                .incompatible()
+                .iter()
+                .any(|m| m.field() == Field::Disk)
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(disk_report.compatibility(), Compatibility::Unknown);
+        assert!(!disk_report.is_compatible());
+        let has_disk_unknown = disk_report
+            .unknown()
             .iter()
-            .any(|m| m.field() == Field::Disk)
-    );
+            .any(|u| u.probe() == ProbeKind::Disk && u.reason() == UnknownReason::ProbeFailed);
+        assert!(has_disk_unknown);
+    }
 }
 
 #[cfg(unix)]
@@ -302,6 +340,7 @@ fn configured_wrapper_is_compared_without_ever_executing_it() {
 #[test]
 fn hanging_probe_and_unreadable_dir_return_partial_evidence_and_control_recovers() {
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
 
     let fixture = WorktreeFixture::new();
 

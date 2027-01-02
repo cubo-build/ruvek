@@ -1,6 +1,5 @@
 //! Read-only disk availability probe for a resolved plan's target root.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -8,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::build::cargo::Plan;
 
 use super::redact::path_label;
+#[cfg(unix)]
 use super::units::KIB;
 use super::{Options, UnknownReason};
 
@@ -65,6 +65,7 @@ pub(super) fn locate_readable_anchor(
 
 /// Free bytes from POSIX `df -Pk` output (mount point is intentionally discarded
 /// to avoid exposing raw host mount paths).
+#[cfg(unix)]
 pub(super) fn parse_df_free_bytes(output: &str) -> Option<u64> {
     let line = output.lines().nth(1)?;
     let fields: Vec<&str> = line.split_whitespace().collect();
@@ -77,6 +78,7 @@ pub(super) fn probe_disk(
     plan: &Plan,
     options: &Options,
 ) -> Result<DiskInfo, (UnknownReason, String)> {
+    use std::ffi::OsStr;
     use std::process::Command;
 
     use super::inspect::find_program;
@@ -160,10 +162,13 @@ mod tests {
     use std::env;
     use std::fs;
 
-    use super::{locate_readable_anchor, parse_df_free_bytes};
+    use super::locate_readable_anchor;
+    #[cfg(unix)]
+    use super::parse_df_free_bytes;
     use crate::build::doctor::UnknownReason;
     use crate::build::doctor::private::PrivateDir;
 
+    #[cfg(unix)]
     #[test]
     fn parses_df_output_with_spaces_in_mount_point() {
         let output = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\

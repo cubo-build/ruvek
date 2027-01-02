@@ -41,6 +41,7 @@ pub(super) fn run(mut command: Command, limits: Limits) -> Outcome {
         Ok(status) => Outcome::Exited {
             code: status.code(),
             stdout,
+            #[cfg(all(test, unix))]
             stderr: Vec::new(),
         },
         Err(WaitFailure::TimedOut) => {

@@ -6,14 +6,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use super::clippy::{LintCatalog, load_lint_catalog};
 use super::json::Json;
 use super::runner::fake::FakeCommandRunner;
 use super::{
-    ClippyConfig, DiagnosticLevel, FormatConfig, RequiredRule, RuleLevel, RuleSelection,
-    TargetIdentity, TargetRequest, ToolId, ToolStatus, ToolsConfig, check_tools_with_runner,
-    normalize_path_with_roots, strip_windows_verbatim,
+    ClippyConfig, CommandRunner, DiagnosticLevel, FormatConfig, OsCommandRunner, RequiredRule,
+    RuleLevel, RuleSelection, TargetIdentity, TargetRequest, ToolId, ToolStatus, ToolsConfig,
+    check_tools_with_runner, normalize_path_with_roots, strip_windows_verbatim,
 };
-use crate::check::{CheckErrorKind, CheckOutcome};
+use crate::check::profiles::{Preset, RuleRegistry, TEST_CONDITIONAL_ASSERTION_ID};
+use crate::check::{CheckErrorKind, CheckOutcome, CheckReport, PolicySummary};
 
 const LIB_AND_EXAMPLE_METADATA: &str = r#"{
   "workspace_root": ".",
@@ -36,6 +38,47 @@ const LIB_EXTRA_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"
 const EXAMPLE_ARTIFACT: &str = r#"{"reason":"compiler-artifact","package_id":"demo 0.1.0","target":{"kind":["example"],"name":"feature_demo"},"features":["extra"]}"#;
 const BUILD_OK: &str = r#"{"reason":"build-finished","success":true}"#;
 const BUILD_FAIL: &str = r#"{"reason":"build-finished","success":false}"#;
+
+const FAKE_CLIPPY_HELP: &str = "\
+Available lint options:
+    -W <foo>           Warn about <foo>
+
+Lint checks provided by rustc:
+
+    name  default  meaning
+    ----  -------  -------
+    unknown-lints  warn  unknown lint
+
+Lint groups provided by rustc:
+
+    name  sub-lints
+    ----  ---------
+    warnings  all lints that are set to issue warnings
+
+Lint checks loaded by this crate:
+
+    name  default  meaning
+    ----  -------  -------
+    clippy::cargo-common-metadata  allow  missing cargo metadata
+    clippy::cognitive-complexity  allow  cognitive complexity
+    clippy::collapsible-if  warn  collapsible if
+    clippy::doc-markdown  allow  doc markdown
+    clippy::map-identity  warn  unnecessary map of identity
+    clippy::needless-return  warn  unneeded return
+    clippy::redundant-clone  allow  redundant clone
+
+Lint groups loaded by this crate:
+
+    name  sub-lints
+    ----  ---------
+    clippy::cargo  clippy::cargo-common-metadata
+    clippy::complexity  clippy::map-identity
+    clippy::default  clippy::collapsible-if, clippy::map-identity, clippy::needless-return
+    clippy::nursery  clippy::redundant-clone
+    clippy::pedantic  clippy::doc-markdown
+    clippy::restriction  clippy::cognitive-complexity
+    clippy::style  clippy::collapsible-if, clippy::needless-return
+";
 
 fn clippy_only_config() -> ToolsConfig {
     ToolsConfig {
@@ -882,7 +925,17 @@ fn cli_allow_or_cap_lints_cannot_neutralize_required_deny_rule() {
         ),
         (
             "clippy::cognitive_complexity",
+            vec!["-Aclippy::restriction".to_owned()],
+            "neutralized or weakened by CLI arguments",
+        ),
+        (
+            "clippy::redundant_clone",
             vec!["-Aclippy::nursery".to_owned()],
+            "neutralized or weakened by CLI arguments",
+        ),
+        (
+            "clippy::map_identity",
+            vec!["-Aclippy::complexity".to_owned()],
             "neutralized or weakened by CLI arguments",
         ),
         (
@@ -898,6 +951,7 @@ fn cli_allow_or_cap_lints_cannot_neutralize_required_deny_rule() {
     ] {
         let runner = FakeCommandRunner::new()
             .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
             .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
             .respond("cargo clippy --message-format=json", 0, &clean_stream);
         let config = ToolsConfig {
@@ -1615,7 +1669,31 @@ fn unknown_lints_fails_closed_and_non_pertinent_group_allow_respects_precedence(
             CheckOutcome::Passed,
             0u8,
         ),
+        (
+            "clippy::map_identity",
+            vec!["-Dclippy::map_identity", "-Aclippy::style"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        (
+            "clippy::map_identity",
+            vec!["-Aclippy::style", "-Dclippy::map_identity"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
+        (
+            "clippy::map_identity",
+            vec!["-Aclippy::complexity", "-Dclippy::map_identity"],
+            CheckOutcome::Passed,
+            0u8,
+        ),
         // Pertinent group allow AFTER `-D` genuinely weakens the rule -> Incomplete (2).
+        (
+            "clippy::map_identity",
+            vec!["-Dclippy::map_identity", "-Aclippy::complexity"],
+            CheckOutcome::Incomplete,
+            2u8,
+        ),
         (
             "clippy::needless_return",
             vec!["-Dclippy::needless_return", "-Aclippy::style"],
@@ -1631,6 +1709,7 @@ fn unknown_lints_fails_closed_and_non_pertinent_group_allow_respects_precedence(
     ] {
         let runner = FakeCommandRunner::new()
             .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
             .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
             .respond("cargo clippy --message-format=json", 0, &clean_stream);
         let config = ToolsConfig {
@@ -1669,6 +1748,7 @@ fn out_of_scope_dependency_warning_does_not_invalidate_requested_target_deny() {
     );
     let runner = FakeCommandRunner::new()
         .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
         .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
         .respond(
             "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
@@ -2048,6 +2128,7 @@ fn warnings_pseudo_group_resolves_on_final_warn_rules_without_freezing_earlier_p
     ] {
         let runner = FakeCommandRunner::new()
             .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
             .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
             .respond("cargo clippy --message-format=json", 0, &clean_stream);
         let mut active_rules = BTreeMap::new();
@@ -2571,5 +2652,424 @@ fn custom_build_present_in_first_invocation_and_missing_in_second_points_to_seco
     assert_eq!(
         interleaved_diag.target(),
         Some("demo:e_mid_build (custom-build)")
+    );
+}
+
+#[test]
+fn live_clippy_driver_help_catalog_matches_active_toolchain_with_zero_divergences() {
+    let live = load_lint_catalog(Path::new("."), &OsCommandRunner)
+        .expect("active toolchain clippy-driver -W help must load");
+
+    // Independently fetch raw `clippy-driver -W help` output from the active toolchain.
+    let raw_help = match OsCommandRunner.run(Path::new("."), "clippy-driver", &["-W", "help"]) {
+        Ok(out) if out.succeeded() => out.stdout,
+        _ => {
+            let sys = OsCommandRunner
+                .run(Path::new("."), "rustc", &["--print", "sysroot"])
+                .unwrap();
+            let bin = if cfg!(windows) {
+                "clippy-driver.exe"
+            } else {
+                "clippy-driver"
+            };
+            let driver = Path::new(sys.stdout.trim()).join("bin").join(bin);
+            OsCommandRunner
+                .run(Path::new("."), &driver.to_string_lossy(), &["-W", "help"])
+                .unwrap()
+                .stdout
+        }
+    };
+
+    let mut expected_clippy_lints = BTreeSet::new();
+    let mut expected_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut section = "";
+    for raw_line in raw_help.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') && trimmed.ends_with(':') {
+            section = trimmed;
+            continue;
+        }
+        if section.starts_with("Lint checks") {
+            if trimmed.starts_with("name ") || trimmed.starts_with("----") {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() >= 2 && matches!(parts[1], "allow" | "warn" | "deny" | "forbid") {
+                let norm = parts[0].to_ascii_lowercase().replace('-', "_");
+                if norm.starts_with("clippy::") {
+                    expected_clippy_lints.insert(norm);
+                }
+            }
+        } else if section.starts_with("Lint groups") {
+            if trimmed.starts_with("name ") || trimmed.starts_with("----") {
+                continue;
+            }
+            if let Some(idx) = trimmed.find(char::is_whitespace) {
+                let group = trimmed[..idx].to_ascii_lowercase().replace('-', "_");
+                if group == "warnings" {
+                    continue;
+                }
+                let members: BTreeSet<String> = trimmed[idx..]
+                    .split(',')
+                    .map(|item| item.trim().to_ascii_lowercase().replace('-', "_"))
+                    .filter(|item| !item.is_empty())
+                    .collect();
+                expected_groups.insert(group, members);
+            }
+        }
+    }
+
+    assert!(
+        !expected_clippy_lints.is_empty(),
+        "expected Clippy lints in help output"
+    );
+    let actual_clippy_lints: BTreeSet<String> = live
+        .lints()
+        .keys()
+        .filter(|name| name.starts_with("clippy::"))
+        .cloned()
+        .collect();
+    assert_eq!(actual_clippy_lints, expected_clippy_lints);
+
+    for (group, members) in &expected_groups {
+        assert_eq!(
+            live.groups().get(group),
+            Some(members),
+            "group divergence for `{group}`"
+        );
+    }
+    assert_eq!(
+        live.groups().get("clippy::all"),
+        live.groups().get("clippy::default")
+    );
+    assert_eq!(
+        live.group_contains("clippy::complexity", "clippy::map_identity"),
+        Some(true)
+    );
+    assert_eq!(
+        live.group_contains("clippy::style", "clippy::map_identity"),
+        Some(false)
+    );
+    assert_eq!(
+        live.group_contains("clippy::restriction", "clippy::cognitive_complexity"),
+        Some(true)
+    );
+    assert_eq!(
+        live.group_contains("clippy::nursery", "clippy::cognitive_complexity"),
+        Some(false)
+    );
+
+    // Ensure the compact `FAKE_CLIPPY_HELP` fixture used by fake-runner unit tests has zero
+    // membership divergences from the active toolchain across all of its sample lints and groups.
+    let fake = LintCatalog::parse_clippy_help(FAKE_CLIPPY_HELP).unwrap();
+    for lint in fake.lints().keys() {
+        assert!(
+            live.contains_lint(lint),
+            "fake help lint `{lint}` missing from active toolchain"
+        );
+    }
+    for group in fake.groups().keys() {
+        for lint in fake.lints().keys() {
+            assert_eq!(
+                fake.group_contains(group, lint),
+                live.group_contains(group, lint),
+                "fake vs live membership mismatch for ({group}, {lint})"
+            );
+        }
+    }
+}
+
+#[test]
+fn unprovable_required_rule_fails_explicitly_when_catalog_missing_or_rule_unknown() {
+    let clean_stream = format!("{LIB_ARTIFACT}\n{BUILD_OK}\n");
+
+    // 1. When `required_rules` is empty, `clippy-driver -W help` is never spawned.
+    let no_req_runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond("cargo clippy --message-format=json", 0, &clean_stream);
+    let no_req_res = check_tools_with_runner(Path::new("."), &clippy_only_config(), &no_req_runner);
+    assert_eq!(no_req_res.outcome(), CheckOutcome::Passed);
+    assert!(
+        !no_req_runner
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| call.contains("clippy-driver"))
+    );
+
+    let req_cfg = |rule_id: &str, extra_args: Vec<&str>, with_active: bool| ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection {
+            required_rules: vec![RequiredRule {
+                id: rule_id.to_owned(),
+                level: RuleLevel::Deny,
+            }],
+            active_rules: if with_active {
+                BTreeMap::from([(rule_id.to_owned(), RuleLevel::Deny)])
+            } else {
+                BTreeMap::new()
+            },
+            extra_args: extra_args.into_iter().map(str::to_owned).collect(),
+        },
+    };
+
+    // 2. Missing `clippy-driver -W help` (and missing sysroot fallback) fails explicitly with ToolCoverage.
+    let missing_catalog_runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond("cargo clippy --message-format=json", 0, &clean_stream);
+    let missing_cat = check_tools_with_runner(
+        Path::new("."),
+        &req_cfg(
+            "clippy::map_identity",
+            vec!["-Dclippy::map_identity"],
+            false,
+        ),
+        &missing_catalog_runner,
+    );
+    assert_eq!(missing_cat.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(missing_cat.exit_code(), 2);
+    assert!(missing_cat.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+            && item
+                .message()
+                .contains("could not be proven from active Clippy lint catalog")
+    }));
+
+    // 3. Malformed / non-Clippy `-W help` output fails explicitly with ToolCoverage.
+    let non_clippy_help_runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond(
+            "clippy-driver -W help",
+            0,
+            "Lint checks provided by rustc:\n  name default meaning\n  dead-code warn unused\n",
+        )
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond("cargo clippy --message-format=json", 0, &clean_stream);
+    let non_clippy_res = check_tools_with_runner(
+        Path::new("."),
+        &req_cfg(
+            "clippy::map_identity",
+            vec!["-Dclippy::map_identity"],
+            false,
+        ),
+        &non_clippy_help_runner,
+    );
+    assert_eq!(non_clippy_res.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(non_clippy_res.exit_code(), 2);
+
+    // 4. Sysroot fallback succeeds when `clippy-driver` is absent from PATH.
+    let sysroot_bin = Path::new("/fake/sysroot")
+        .join("bin")
+        .join(if cfg!(windows) {
+            "clippy-driver.exe"
+        } else {
+            "clippy-driver"
+        });
+    let sysroot_cmd = format!("{} -W help", sysroot_bin.to_string_lossy());
+    let sysroot_runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .missing("clippy-driver -W help")
+        .respond("rustc --print sysroot", 0, "/fake/sysroot\n")
+        .respond(&sysroot_cmd, 0, FAKE_CLIPPY_HELP)
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond("cargo clippy --message-format=json", 0, &clean_stream);
+    let sysroot_ok = check_tools_with_runner(
+        Path::new("."),
+        &req_cfg(
+            "clippy::map_identity",
+            vec!["-Dclippy::map_identity", "-Aclippy::style"],
+            false,
+        ),
+        &sysroot_runner,
+    );
+    assert_eq!(sysroot_ok.outcome(), CheckOutcome::Passed);
+    assert_eq!(sysroot_ok.exit_code(), 0);
+
+    // 5. Unregistered required rule or unrecognized CLI group/lint flag fails explicitly with ToolCoverage.
+    for (cfg, expected_msg) in [
+        (
+            req_cfg("clippy::not_a_real_lint", Vec::new(), true),
+            "is not registered in the active Clippy toolchain",
+        ),
+        (
+            req_cfg(
+                "clippy::not_a_real_lint",
+                vec!["-Dclippy::not_a_real_lint", "-Awarnings"],
+                false,
+            ),
+            "is not registered in the active Clippy toolchain",
+        ),
+        (
+            req_cfg(
+                "clippy::map_identity",
+                vec!["-Dclippy::map_identity", "-Aclippy::unknown_group_xyz"],
+                false,
+            ),
+            "unrecognized CLI lint or group argument",
+        ),
+    ] {
+        let runner = FakeCommandRunner::new()
+            .respond("cargo clippy --version", 0, "clippy 0.1.101")
+            .respond("clippy-driver -W help", 0, FAKE_CLIPPY_HELP)
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo clippy --message-format=json", 0, &clean_stream);
+        let res = check_tools_with_runner(Path::new("."), &cfg, &runner);
+        assert_eq!(res.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(res.exit_code(), 2);
+        assert!(res.report().diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+                && item.message().contains(expected_msg)
+        }));
+    }
+}
+
+#[test]
+fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_formats() {
+    // Built-in Issue #5 registry and presets remain untouched.
+    let registry = RuleRegistry::builtin();
+    let rule_ids: Vec<&str> = registry.rules().map(|desc| desc.id()).collect();
+    assert_eq!(rule_ids, vec![TEST_CONDITIONAL_ASSERTION_ID]);
+    assert_eq!(Preset::Framework.as_str(), "framework");
+
+    // 1. Plain `CheckReport::new()` carries neither `policy` nor `tools`.
+    let plain = CheckReport::new();
+    let mut plain_json = Vec::new();
+    plain.write_json(&mut plain_json).unwrap();
+    let plain_parsed = Json::parse(&String::from_utf8(plain_json).unwrap()).unwrap();
+    assert!(plain_parsed.get("policy").is_none());
+    assert!(plain_parsed.get("tools").is_none());
+
+    // 2. `CheckReport::disabled(policy)` carries `policy` and no `tools`.
+    let disabled_policy = PolicySummary::new(
+        Preset::Framework.as_str(),
+        false,
+        Vec::new(),
+        vec![TEST_CONDITIONAL_ASSERTION_ID],
+    );
+    let disabled_rep = CheckReport::disabled(disabled_policy);
+    let mut dis_json = Vec::new();
+    disabled_rep.write_json(&mut dis_json).unwrap();
+    let dis_parsed = Json::parse(&String::from_utf8(dis_json).unwrap()).unwrap();
+    assert!(dis_parsed.get("policy").is_some());
+    assert!(dis_parsed.get("tools").is_none());
+    let mut dis_out = Vec::new();
+    let mut dis_err = Vec::new();
+    disabled_rep
+        .write_summary(Path::new("."), &mut dis_out, &mut dis_err)
+        .unwrap();
+    assert!(dis_err.is_empty());
+    assert_eq!(
+        String::from_utf8(dis_out).unwrap(),
+        "passed [check] — all rules disabled (0 Rust source file(s) examined)\n"
+    );
+
+    // 3. `CheckReport::new_tools()` combined via `with_policy(...)` preserves BOTH `PolicySummary`
+    // and `tool_evidence` across JSON, text, and summary on both Passed and Violation runs.
+    let active_policy = PolicySummary::new(
+        "strict",
+        true,
+        vec![TEST_CONDITIONAL_ASSERTION_ID],
+        Vec::new(),
+    );
+
+    let clean_runner = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .respond("cargo fmt --all -- --check --color=never", 0, "");
+    let passed_coexist =
+        check_tools_with_runner(Path::new("."), &format_only_config(), &clean_runner)
+            .into_report()
+            .with_policy(active_policy.clone());
+    assert_eq!(passed_coexist.outcome(), CheckOutcome::Passed);
+
+    let mut pass_json_buf = Vec::new();
+    passed_coexist.write_json(&mut pass_json_buf).unwrap();
+    let pass_json = Json::parse(&String::from_utf8(pass_json_buf).unwrap()).unwrap();
+    assert_eq!(
+        pass_json.at(&["policy", "preset"]).and_then(Json::text),
+        Some("strict")
+    );
+    assert_eq!(pass_json.get("tools").unwrap().items().len(), 2);
+
+    let mut pass_text_buf = Vec::new();
+    passed_coexist.write_text(&mut pass_text_buf).unwrap();
+    let pass_text = String::from_utf8(pass_text_buf).unwrap();
+    assert!(
+        pass_text.contains(
+            "Policy: preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[]\n"
+        ),
+        "{pass_text}"
+    );
+    assert!(
+        pass_text.contains("Tools:\n  rustfmt: passed"),
+        "{pass_text}"
+    );
+
+    let mut pass_sum_out = Vec::new();
+    let mut pass_sum_err = Vec::new();
+    passed_coexist
+        .write_summary(Path::new("."), &mut pass_sum_out, &mut pass_sum_err)
+        .unwrap();
+    assert!(pass_sum_err.is_empty());
+    let pass_sum_out = String::from_utf8(pass_sum_out).unwrap();
+    assert!(
+        pass_sum_out.contains("passed [check-tools] — checked 1 required target(s)\n"),
+        "{pass_sum_out}"
+    );
+    assert!(
+        pass_sum_out.contains("  tool rustfmt: passed"),
+        "{pass_sum_out}"
+    );
+    assert!(
+        pass_sum_out.contains(
+            "  policy: preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[]\n"
+        ),
+        "{pass_sum_out}"
+    );
+
+    let diff_runner = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo fmt --all -- --check --color=never",
+            Some(1),
+            "Diff in /repo/src/lib.rs:1:\n-fn a(){}\n+fn a() {}\n",
+            "",
+        );
+    let violation_coexist =
+        check_tools_with_runner(Path::new("/repo"), &format_only_config(), &diff_runner)
+            .into_report()
+            .with_policy(active_policy);
+    assert_eq!(violation_coexist.outcome(), CheckOutcome::Violation);
+    let mut viol_sum_out = Vec::new();
+    let mut viol_sum_err = Vec::new();
+    violation_coexist
+        .write_summary(Path::new("/repo"), &mut viol_sum_out, &mut viol_sum_err)
+        .unwrap();
+    assert!(viol_sum_out.is_empty());
+    let viol_sum_err = String::from_utf8(viol_sum_err).unwrap();
+    assert!(
+        viol_sum_err.contains("violation [rustfmt::format] src/lib.rs:1:1"),
+        "{viol_sum_err}"
+    );
+    assert!(
+        viol_sum_err.contains("  tool rustfmt: violation"),
+        "{viol_sum_err}"
+    );
+    assert!(
+        viol_sum_err.contains(
+            "  policy: preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[]\n"
+        ),
+        "{viol_sum_err}"
     );
 }

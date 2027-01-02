@@ -8,8 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ruvek::check::tools::{
-    ClippyConfig, FormatConfig, RuleSelection, TargetRequest, ToolId, ToolStatus, ToolsConfig,
-    check_tools,
+    ClippyConfig, FormatConfig, RequiredRule, RuleLevel, RuleSelection, TargetRequest, ToolId,
+    ToolStatus, ToolsConfig, check_tools,
 };
 use ruvek::check::{CheckErrorKind, CheckOutcome, CheckReport};
 
@@ -300,6 +300,105 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
             && item.tool() == Some("clippy")
             && item.target() == Some("alpha:alpha (lib)")
     }));
+
+    // 5b. Real `clippy-driver` group classification on `x.map(|i| i)`: `clippy::map_identity`
+    // belongs to `clippy::complexity` (not `clippy::style`). Verify both groups and both orders.
+    ws.write(
+        "crates/alpha/src/lib.rs",
+        "pub fn id_map(x: Option<usize>) -> Option<usize> {\n    x.map(|i| i)\n}\n",
+    );
+    let map_identity_cfg = |extra_args: &[&str]| ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            packages: BTreeSet::from(["alpha".to_owned()]),
+            target_names: BTreeSet::from(["alpha".to_owned()]),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection {
+            required_rules: vec![RequiredRule {
+                id: "clippy::map_identity".to_owned(),
+                level: RuleLevel::Deny,
+            }],
+            active_rules: std::collections::BTreeMap::new(),
+            extra_args: extra_args.iter().copied().map(str::to_owned).collect(),
+        },
+    };
+
+    // `-Dclippy::map_identity` followed by `-Aclippy::complexity`: driver exits 0, Ruvek must fail closed (Incomplete, exit 2).
+    let neutralized_complexity = check_tools(
+        ws.path(),
+        &map_identity_cfg(&["-Dclippy::map_identity", "-Aclippy::complexity"]),
+    );
+    assert_eq!(
+        neutralized_complexity.outcome(),
+        CheckOutcome::Incomplete,
+        "diagnostics={}",
+        sanitized_diagnostics_preview(neutralized_complexity.report())
+    );
+    assert_eq!(neutralized_complexity.exit_code(), 2);
+    assert!(
+        neutralized_complexity
+            .report()
+            .diagnostics()
+            .iter()
+            .any(|item| {
+                item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+                    && item.rule() == "clippy::map_identity"
+            })
+    );
+
+    // Reverse order (`-Aclippy::complexity` then `-Dclippy::map_identity`), and both orders with `-Aclippy::style`:
+    // real driver denies `clippy::map_identity`, Ruvek reports Violation (exit 1).
+    for flags in [
+        ["-Aclippy::complexity", "-Dclippy::map_identity"],
+        ["-Dclippy::map_identity", "-Aclippy::style"],
+        ["-Aclippy::style", "-Dclippy::map_identity"],
+    ] {
+        let map_violation = check_tools(ws.path(), &map_identity_cfg(&flags));
+        assert_eq!(
+            map_violation.outcome(),
+            CheckOutcome::Violation,
+            "flags={flags:?} diagnostics={}",
+            sanitized_diagnostics_preview(map_violation.report())
+        );
+        assert_eq!(map_violation.exit_code(), 1, "flags={flags:?}");
+        assert!(map_violation.report().diagnostics().iter().any(|item| {
+            item.is_violation()
+                && item.rule() == "clippy::map_identity"
+                && item.target() == Some("alpha:alpha (lib)")
+        }));
+    }
+
+    // Clean source (`alpha` has no `map(|i| i)`): `-Dclippy::map_identity -Aclippy::style` must pass (0),
+    // while `-Dclippy::map_identity -Aclippy::complexity` must still fail closed (`Incomplete`, exit 2).
+    ws.write(
+        "crates/alpha/src/lib.rs",
+        "pub fn id_map(x: Option<usize>) -> Option<usize> {\n    x\n}\n",
+    );
+    let clean_style_allowed = check_tools(
+        ws.path(),
+        &map_identity_cfg(&["-Dclippy::map_identity", "-Aclippy::style"]),
+    );
+    assert_eq!(
+        clean_style_allowed.outcome(),
+        CheckOutcome::Passed,
+        "diagnostics={}",
+        sanitized_diagnostics_preview(clean_style_allowed.report())
+    );
+    assert_eq!(clean_style_allowed.exit_code(), 0);
+
+    let clean_complexity_allowed = check_tools(
+        ws.path(),
+        &map_identity_cfg(&["-Dclippy::map_identity", "-Aclippy::complexity"]),
+    );
+    assert_eq!(
+        clean_complexity_allowed.outcome(),
+        CheckOutcome::Incomplete,
+        "diagnostics={}",
+        sanitized_diagnostics_preview(clean_complexity_allowed.report())
+    );
+    assert_eq!(clean_complexity_allowed.exit_code(), 2);
 
     // 6. Restore the disposable lockfile-less workspace and repeat the clean control after failures.
     seed_lockfileless_workspace(&ws);

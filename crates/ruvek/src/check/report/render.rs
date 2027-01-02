@@ -6,7 +6,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::json_support::{Quoted, array};
-use super::{CheckDiagnostic, CheckOutcome, CheckReport, PolicySummary, RULE_ID, ToolEvidenceEntry};
+use super::{
+    CheckDiagnostic, CheckOutcome, CheckReport, PolicySummary, RULE_ID, ToolEvidenceEntry,
+};
 
 impl CheckReport {
     /// Write the versioned machine report as one JSON document.

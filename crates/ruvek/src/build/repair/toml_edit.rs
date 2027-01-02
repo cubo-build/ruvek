@@ -58,12 +58,15 @@ pub(super) struct InlineTableSpan {
     pub(super) close_brace: usize,
     pub(super) has_fields: bool,
     pub(super) has_trailing_comma: bool,
+    pub(super) is_multiline: bool,
+    pub(super) has_internal_comment: bool,
 }
 
 /// Inspects `text` for `build.target-dir`, rejecting `include` and ambiguous forms.
 pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
     let body_offset = if text.starts_with('\u{feff}') { 3 } else { 0 };
-    let tokens = lex(text, body_offset)?;
+    let lexed = lex(text, body_offset)?;
+    let tokens = &lexed.tokens;
 
     let mut current_section: Vec<String> = Vec::new();
     let mut build_section_count = 0usize;
@@ -73,7 +76,7 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
     let mut in_build_section = false;
     let mut target_dir: Option<TargetDirEntry> = None;
 
-    for stmt in split_statements(&tokens) {
+    for stmt in split_statements(tokens) {
         if stmt.is_empty() {
             continue;
         }
@@ -83,15 +86,21 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                 in_build_section = false;
             }
             current_section = header;
+            if current_section.first().map(String::as_str) == Some("build")
+                && build_inline_table.is_some()
+            {
+                return Err("both inline `build = { ... }` and `[build]` table exist".to_owned());
+            }
+            if current_section.len() >= 2
+                && current_section[0] == "build"
+                && current_section[1] == "target-dir"
+            {
+                return Err("`build.target-dir` must be a string, not a table".to_owned());
+            }
             if current_section.len() == 1 && current_section[0] == "build" {
                 build_section_count += 1;
                 if build_section_count > 1 {
                     return Err("duplicate [build] table".to_owned());
-                }
-                if build_inline_table.is_some() {
-                    return Err(
-                        "both inline `build = { ... }` and `[build]` table exist".to_owned()
-                    );
                 }
                 if root_build_dotted_end.is_some() {
                     return Err("both dotted `build.*` key and `[build]` table exist".to_owned());
@@ -136,6 +145,10 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
         let mut full_path = current_section.clone();
         full_path.extend(key_path);
 
+        if full_path.len() > 2 && full_path[0] == "build" && full_path[1] == "target-dir" {
+            return Err("`build.target-dir` must be a string, not a table".to_owned());
+        }
+
         if full_path.len() == 2 && full_path[0] == "build" && full_path[1] == "target-dir" {
             let (value, value_start, value_end) = expect_single_string(val_tokens)?;
             if target_dir.is_some() {
@@ -160,14 +173,25 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
             }
             let (open_tok, close_tok, inner) = expect_inline_table(val_tokens)?;
             let (fields, has_trailing_comma) = parse_inline_fields(inner)?;
+            let between = &text[open_tok.start + 1..close_tok.start];
+            let is_multiline = between.contains(['\n', '\r']);
+            let has_internal_comment = lexed
+                .comment_spans
+                .iter()
+                .any(|&(start, _)| start > open_tok.start && start < close_tok.start);
             build_inline_table = Some(InlineTableSpan {
                 open_brace: open_tok.start,
                 close_brace: close_tok.start,
                 has_fields: !fields.is_empty(),
                 has_trailing_comma,
+                is_multiline,
+                has_internal_comment,
             });
             for (idx, field) in fields.iter().enumerate() {
-                if field.key_path.len() == 1 && field.key_path[0] == "target-dir" {
+                if field.key_path.first().map(String::as_str) == Some("target-dir") {
+                    if field.key_path.len() > 1 {
+                        return Err("`build.target-dir` must be a string, not a table".to_owned());
+                    }
                     let (value, value_start, value_end) = expect_single_string(field.val_tokens)?;
                     if target_dir.is_some() {
                         return Err("duplicate `build.target-dir` declaration".to_owned());
@@ -195,6 +219,8 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                     });
                 }
             }
+        } else {
+            validate_value(val_tokens)?;
         }
     }
 
@@ -214,6 +240,13 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
 /// unrelated settings, BOM, and line endings.
 pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String, String> {
     let info = inspect_config(text)?;
+    if let Some(inline) = info.build_inline_table
+        && (inline.is_multiline || inline.has_internal_comment)
+    {
+        return Err(
+            "multiline or commented inline `build` table cannot be safely edited".to_owned(),
+        );
+    }
     let eol = detect_eol(text);
 
     match action {
@@ -221,15 +254,13 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
             let Some(entry) = info.target_dir else {
                 return Ok(text.to_owned());
             };
-            match entry.location {
+            let out = match entry.location {
                 EntryLocation::Statement {
                     line_start,
                     stmt_end,
                     line_end,
                     ..
-                } => Ok(remove_statement_preserving_comment(
-                    text, line_start, stmt_end, line_end,
-                )),
+                } => remove_statement_preserving_comment(text, line_start, stmt_end, line_end),
                 EntryLocation::InlineField {
                     table_line_start,
                     table_stmt_end,
@@ -244,27 +275,30 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
                     ..
                 } => {
                     if only_field {
-                        return Ok(remove_statement_preserving_comment(
+                        remove_statement_preserving_comment(
                             text,
                             table_line_start,
                             table_stmt_end,
                             table_line_end,
-                        ));
-                    }
-                    let mut out = String::with_capacity(text.len());
-                    if has_prev {
-                        out.push_str(&text[..prev_end]);
-                        out.push_str(&text[field_end..]);
-                    } else if has_next {
-                        out.push_str(&text[..field_start]);
-                        out.push_str(&text[next_start..]);
+                        )
                     } else {
-                        out.push_str(&text[..field_start]);
-                        out.push_str(&text[field_end..]);
+                        let mut out = String::with_capacity(text.len());
+                        if has_prev {
+                            out.push_str(&text[..prev_end]);
+                            out.push_str(&text[field_end..]);
+                        } else if has_next {
+                            out.push_str(&text[..field_start]);
+                            out.push_str(&text[next_start..]);
+                        } else {
+                            out.push_str(&text[..field_start]);
+                            out.push_str(&text[field_end..]);
+                        }
+                        out
                     }
-                    Ok(out)
                 }
-            }
+            };
+            inspect_config(&out)?;
+            Ok(out)
         }
         TargetDirRepair::Set(desired) => {
             let encoded = encode_toml_string(desired);
@@ -288,17 +322,11 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
                 out.push_str(&text[..val_start]);
                 out.push_str(&encoded);
                 out.push_str(&text[val_end..]);
+                inspect_config(&out)?;
                 return Ok(out);
             }
 
             if let Some(inline) = info.build_inline_table {
-                let between = &text[inline.open_brace + 1..inline.close_brace];
-                if between.contains('\n') || between.contains('#') {
-                    return Err(
-                        "multiline or commented inline `build` table cannot be safely edited"
-                            .to_owned(),
-                    );
-                }
                 let mut out = String::with_capacity(text.len() + encoded.len() + 20);
                 if inline.has_fields {
                     let before_close = text[..inline.close_brace].trim_end_matches([' ', '\t']);
@@ -335,6 +363,7 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
                 out.push_str(&encoded);
                 out.push_str(eol);
                 out.push_str(&text[insert_at..]);
+                inspect_config(&out)?;
                 return Ok(out);
             }
 
@@ -349,6 +378,7 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
                 out.push_str(&encoded);
                 out.push_str(eol);
                 out.push_str(&text[insert_at..]);
+                inspect_config(&out)?;
                 return Ok(out);
             }
 
@@ -365,6 +395,7 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
             out.push_str("target-dir = ");
             out.push_str(&encoded);
             out.push_str(eol);
+            inspect_config(&out)?;
             Ok(out)
         }
     }
@@ -532,6 +563,10 @@ fn expect_inline_table(
         && matches!(tokens.first().map(|t| &t.kind), Some(Kind::OpenBrace))
         && matches!(tokens.last().map(|t| &t.kind), Some(Kind::CloseBrace))
     {
+        let close_idx = matching_close_index(tokens)?;
+        if close_idx != tokens.len() - 1 {
+            return Err("unexpected extra tokens after inline `build` table".to_owned());
+        }
         Ok((
             &tokens[0],
             &tokens[tokens.len() - 1],
@@ -549,28 +584,47 @@ struct InlineField<'a> {
     end: usize,
 }
 
-fn parse_inline_fields(inner: &[SpanToken]) -> Result<(Vec<InlineField<'_>>, bool), String> {
-    let mut fields = Vec::new();
-    let mut depth = 0usize;
+fn split_comma_segments(inner: &[SpanToken]) -> Result<Vec<&[SpanToken]>, String> {
+    let mut stack = Vec::new();
     let mut seg_start = 0usize;
     let mut segments = Vec::new();
     for (idx, tok) in inner.iter().enumerate() {
         match tok.kind {
-            Kind::Open | Kind::OpenBrace => depth += 1,
-            Kind::Close | Kind::CloseBrace => depth = depth.saturating_sub(1),
-            Kind::Comma if depth == 0 => {
+            Kind::Open => stack.push('['),
+            Kind::OpenBrace => stack.push('{'),
+            Kind::Close => {
+                if stack.pop() != Some('[') {
+                    return Err("mismatched `]` in TOML value".to_owned());
+                }
+            }
+            Kind::CloseBrace => {
+                if stack.pop() != Some('{') {
+                    return Err("mismatched `}` in TOML value".to_owned());
+                }
+            }
+            Kind::Comma if stack.is_empty() => {
                 segments.push(&inner[seg_start..idx]);
                 seg_start = idx + 1;
             }
             _ => {}
         }
     }
+    if !stack.is_empty() {
+        return Err("unterminated array or inline table in TOML value".to_owned());
+    }
     if seg_start < inner.len() {
         segments.push(&inner[seg_start..]);
     } else if !segments.is_empty() {
-        // Inline table ended immediately with a trailing comma.
         segments.push(&[]);
     }
+    Ok(segments)
+}
+
+fn parse_inline_fields(inner: &[SpanToken]) -> Result<(Vec<InlineField<'_>>, bool), String> {
+    let segments = split_comma_segments(inner)?;
+    let mut fields = Vec::new();
+    let mut leaf_keys: Vec<Vec<String>> = Vec::new();
+    let mut table_prefixes: Vec<Vec<String>> = Vec::new();
     let last_seg_idx = segments.len().saturating_sub(1);
     let mut has_trailing_comma = false;
     for (idx, seg) in segments.iter().enumerate() {
@@ -605,6 +659,25 @@ fn parse_inline_fields(inner: &[SpanToken]) -> Result<(Vec<InlineField<'_>>, boo
         if val_tokens.is_empty() {
             return Err("missing value in inline table field".to_owned());
         }
+        validate_value(val_tokens)?;
+
+        for prefix_len in 1..key_path.len() {
+            let prefix = &key_path[..prefix_len];
+            if leaf_keys.iter().any(|leaf| leaf.as_slice() == prefix) {
+                return Err("conflicting dotted key in inline table".to_owned());
+            }
+        }
+        if leaf_keys.contains(&key_path) || table_prefixes.contains(&key_path) {
+            return Err("duplicate or conflicting key in inline table".to_owned());
+        }
+        for prefix_len in 1..key_path.len() {
+            let prefix = key_path[..prefix_len].to_vec();
+            if !table_prefixes.contains(&prefix) {
+                table_prefixes.push(prefix);
+            }
+        }
+        leaf_keys.push(key_path.clone());
+
         fields.push(InlineField {
             key_path,
             val_tokens,
@@ -615,8 +688,293 @@ fn parse_inline_fields(inner: &[SpanToken]) -> Result<(Vec<InlineField<'_>>, boo
     Ok((fields, has_trailing_comma))
 }
 
-fn lex(text: &str, start_offset: usize) -> Result<Vec<SpanToken>, String> {
-    let mut out = Vec::new();
+fn matching_close_index(tokens: &[SpanToken]) -> Result<usize, String> {
+    let mut stack = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            Kind::Open => stack.push('['),
+            Kind::OpenBrace => stack.push('{'),
+            Kind::Close => {
+                if stack.pop() != Some('[') {
+                    return Err("mismatched `]` in TOML value".to_owned());
+                }
+                if stack.is_empty() {
+                    return Ok(idx);
+                }
+            }
+            Kind::CloseBrace => {
+                if stack.pop() != Some('{') {
+                    return Err("mismatched `}` in TOML value".to_owned());
+                }
+                if stack.is_empty() {
+                    return Ok(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("unterminated array or inline table in TOML value".to_owned())
+}
+
+fn validate_value(tokens: &[SpanToken]) -> Result<(), String> {
+    let Some(first) = tokens.first() else {
+        return Err("missing TOML value".to_owned());
+    };
+    match &first.kind {
+        Kind::Str(_) => {
+            if tokens.len() == 1 {
+                Ok(())
+            } else {
+                Err("unexpected extra tokens after string value".to_owned())
+            }
+        }
+        Kind::Open => {
+            let close_idx = matching_close_index(tokens)?;
+            if close_idx != tokens.len() - 1 {
+                return Err("unexpected extra tokens after array value".to_owned());
+            }
+            validate_array_elements(&tokens[1..close_idx])
+        }
+        Kind::OpenBrace => {
+            let close_idx = matching_close_index(tokens)?;
+            if close_idx != tokens.len() - 1 {
+                return Err("unexpected extra tokens after inline table value".to_owned());
+            }
+            let _ = parse_inline_fields(&tokens[1..close_idx])?;
+            Ok(())
+        }
+        Kind::Bare(_) => validate_bare_scalar(tokens),
+        Kind::Newline | Kind::Close | Kind::CloseBrace | Kind::Equals | Kind::Comma | Kind::Dot => {
+            Err("invalid TOML value".to_owned())
+        }
+    }
+}
+
+fn validate_array_elements(inner: &[SpanToken]) -> Result<(), String> {
+    let segments = split_comma_segments(inner)?;
+    let last_seg_idx = segments.len().saturating_sub(1);
+    let mut elem_count = 0usize;
+    for (idx, seg) in segments.iter().enumerate() {
+        let Some(first_idx) = seg.iter().position(|t| !matches!(t.kind, Kind::Newline)) else {
+            if idx == last_seg_idx && elem_count > 0 {
+                continue;
+            }
+            if segments.len() == 1 {
+                continue;
+            }
+            return Err("unexpected empty element in TOML array".to_owned());
+        };
+        let last_idx = seg
+            .iter()
+            .rposition(|t| !matches!(t.kind, Kind::Newline))
+            .expect("non-empty");
+        validate_value(&seg[first_idx..=last_idx])?;
+        elem_count += 1;
+    }
+    Ok(())
+}
+
+fn validate_bare_scalar(tokens: &[SpanToken]) -> Result<(), String> {
+    match tokens {
+        [
+            SpanToken {
+                kind: Kind::Bare(s),
+                ..
+            },
+        ] => {
+            if s == "true"
+                || s == "false"
+                || is_toml_integer(s)
+                || is_toml_single_token_float(s)
+                || is_toml_single_token_datetime(s)
+            {
+                Ok(())
+            } else {
+                Err("invalid bare TOML scalar value".to_owned())
+            }
+        }
+        [
+            t0 @ SpanToken {
+                kind: Kind::Bare(lhs),
+                ..
+            },
+            t1 @ SpanToken {
+                kind: Kind::Dot, ..
+            },
+            t2 @ SpanToken {
+                kind: Kind::Bare(rhs),
+                ..
+            },
+        ] if t0.end == t1.start && t1.end == t2.start => {
+            if is_toml_dotted_float(lhs, rhs) || is_toml_fractional_datetime(lhs, rhs) {
+                Ok(())
+            } else {
+                Err("invalid dotted TOML scalar value".to_owned())
+            }
+        }
+        [
+            SpanToken {
+                kind: Kind::Bare(date),
+                ..
+            },
+            SpanToken {
+                kind: Kind::Bare(time),
+                ..
+            },
+        ] if is_ymd(date) && is_time_no_frac(time) => Ok(()),
+        [
+            SpanToken {
+                kind: Kind::Bare(date),
+                ..
+            },
+            t1 @ SpanToken {
+                kind: Kind::Bare(hms),
+                ..
+            },
+            t2 @ SpanToken {
+                kind: Kind::Dot, ..
+            },
+            t3 @ SpanToken {
+                kind: Kind::Bare(frac_tz),
+                ..
+            },
+        ] if t1.end == t2.start
+            && t2.end == t3.start
+            && is_ymd(date)
+            && is_hms(hms)
+            && is_frac_and_tz(frac_tz) =>
+        {
+            Ok(())
+        }
+        _ => Err("unexpected extra tokens or assignment in TOML value".to_owned()),
+    }
+}
+
+fn is_valid_digits(s: &str, pred: fn(char) -> bool) -> bool {
+    !s.is_empty()
+        && !s.starts_with('_')
+        && !s.ends_with('_')
+        && !s.contains("__")
+        && s.chars().all(|c| c == '_' || pred(c))
+}
+
+fn is_unsigned_decimal_int(s: &str) -> bool {
+    s == "0"
+        || (s.starts_with(|c: char| matches!(c, '1'..='9'))
+            && is_valid_digits(s, |c| c.is_ascii_digit()))
+}
+
+fn is_signed_decimal_int(s: &str) -> bool {
+    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
+    is_unsigned_decimal_int(rest)
+}
+
+fn is_toml_integer(s: &str) -> bool {
+    if let Some(hex) = s.strip_prefix("0x") {
+        is_valid_digits(hex, |c| c.is_ascii_hexdigit())
+    } else if let Some(oct) = s.strip_prefix("0o") {
+        is_valid_digits(oct, |c| matches!(c, '0'..='7'))
+    } else if let Some(bin) = s.strip_prefix("0b") {
+        is_valid_digits(bin, |c| matches!(c, '0' | '1'))
+    } else {
+        is_signed_decimal_int(s)
+    }
+}
+
+fn is_exponent_suffix(s: &str) -> bool {
+    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
+    is_valid_digits(rest, |c| c.is_ascii_digit())
+}
+
+fn is_toml_single_token_float(s: &str) -> bool {
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if unsigned == "inf" || unsigned == "nan" {
+        return true;
+    }
+    if let Some((mantissa, exp)) = unsigned.split_once(['e', 'E']) {
+        is_unsigned_decimal_int(mantissa) && is_exponent_suffix(exp)
+    } else {
+        false
+    }
+}
+
+fn is_toml_dotted_float(lhs: &str, rhs: &str) -> bool {
+    if !is_signed_decimal_int(lhs) {
+        return false;
+    }
+    if let Some((frac, exp)) = rhs.split_once(['e', 'E']) {
+        is_valid_digits(frac, |c| c.is_ascii_digit()) && is_exponent_suffix(exp)
+    } else {
+        is_valid_digits(rhs, |c| c.is_ascii_digit())
+    }
+}
+
+fn is_ymd(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_hm(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && b[..2].iter().all(u8::is_ascii_digit)
+        && b[3..5].iter().all(u8::is_ascii_digit)
+}
+
+fn is_hms(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 8 && is_hm(&s[..5]) && b[5] == b':' && b[6..8].iter().all(u8::is_ascii_digit)
+}
+
+fn is_tz_offset(s: &str) -> bool {
+    s.is_empty()
+        || s == "Z"
+        || s == "z"
+        || (s.len() == 6 && matches!(s.as_bytes()[0], b'+' | b'-') && is_hm(&s[1..]))
+}
+
+fn is_time_no_frac(s: &str) -> bool {
+    (s.len() >= 8 && is_hms(&s[..8]) && is_tz_offset(&s[8..]))
+        || (s.len() >= 5 && is_hm(&s[..5]) && is_tz_offset(&s[5..]))
+}
+
+fn is_frac_and_tz(s: &str) -> bool {
+    let digit_len = s.bytes().take_while(u8::is_ascii_digit).count();
+    digit_len > 0 && is_tz_offset(&s[digit_len..])
+}
+
+fn is_toml_single_token_datetime(s: &str) -> bool {
+    is_ymd(s)
+        || is_time_no_frac(s)
+        || (s.len() > 11
+            && is_ymd(&s[..10])
+            && matches!(s.as_bytes()[10], b'T' | b't')
+            && is_time_no_frac(&s[11..]))
+}
+
+fn is_toml_fractional_datetime(lhs: &str, rhs: &str) -> bool {
+    let valid_lhs = is_hms(lhs)
+        || (lhs.len() == 19
+            && is_ymd(&lhs[..10])
+            && matches!(lhs.as_bytes()[10], b'T' | b't')
+            && is_hms(&lhs[11..]));
+    valid_lhs && is_frac_and_tz(rhs)
+}
+
+struct Lexed {
+    tokens: Vec<SpanToken>,
+    comment_spans: Vec<(usize, usize)>,
+}
+
+fn lex(text: &str, start_offset: usize) -> Result<Lexed, String> {
+    let mut tokens = Vec::new();
+    let mut comment_spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = start_offset;
     while i < bytes.len() {
@@ -634,20 +992,22 @@ fn lex(text: &str, start_offset: usize) -> Result<Vec<SpanToken>, String> {
             _ => None,
         };
         if let Some(kind) = simple {
-            out.push(SpanToken {
+            tokens.push(SpanToken {
                 kind,
                 start: i,
                 end: i + ch_len,
             });
             i += ch_len;
         } else if ch == '#' {
+            let comment_start = i;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            comment_spans.push((comment_start, i));
         } else if ch == '"' || ch == '\'' {
             let start = i;
             let (val, end) = lex_string(text, i, ch)?;
-            out.push(SpanToken {
+            tokens.push(SpanToken {
                 kind: Kind::Str(val),
                 start,
                 end,
@@ -664,14 +1024,17 @@ fn lex(text: &str, start_offset: usize) -> Result<Vec<SpanToken>, String> {
                 }
                 i += c.len_utf8();
             }
-            out.push(SpanToken {
+            tokens.push(SpanToken {
                 kind: Kind::Bare(text[start..i].to_owned()),
                 start,
                 end: i,
             });
         }
     }
-    Ok(out)
+    Ok(Lexed {
+        tokens,
+        comment_spans,
+    })
 }
 
 fn lex_string(text: &str, mut i: usize, quote: char) -> Result<(String, usize), String> {

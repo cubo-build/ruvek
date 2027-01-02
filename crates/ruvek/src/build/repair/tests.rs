@@ -1036,3 +1036,208 @@ fn remove_preserves_bom_and_end_of_line_comment_for_dotted_and_isolated_inline_w
         assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
     }
 }
+
+#[test]
+fn inline_table_with_unseparated_sibling_assignment_is_refused_without_modifying_bytes_or_leaking()
+{
+    let malformed_cases: &[(&str, &[u8])] = &[
+        (
+            "extra-target-dir-assignment",
+            b"build = { jobs = 2 target-dir = \"old\" }\n[net]\noffline = true\n",
+        ),
+        (
+            "extra-sibling-after-secret-string",
+            b"build = { rustc-wrapper = \"fictional-p1-secret\" jobs = 2, target-dir = \"old\" }\n",
+        ),
+        (
+            "extra-assignment-after-array-sibling",
+            b"build = { rustflags = [\"-C\"] target-dir = \"old\" }\n",
+        ),
+        (
+            "extra-assignment-after-nested-inline-table",
+            b"build = { env = { A = \"1\" } target-dir = \"old\" }\n",
+        ),
+        (
+            "extra-assignment-without-target-dir",
+            b"build = { jobs = 2 incremental = true }\n",
+        ),
+        (
+            "extra-assignment-outside-closing-brace",
+            b"build = { jobs = 2 } target-dir = { sub = \"old\" }\n",
+        ),
+    ];
+
+    for (label, malformed) in malformed_cases {
+        for action in [
+            TargetDirRepair::Set("target/new".to_owned()),
+            TargetDirRepair::Remove,
+        ] {
+            let fx = SyntheticEnv::new(label);
+            let config_path = fx.write_local_config("config.toml", malformed);
+            let global_bytes = b"[net]\noffline = true\n";
+            let global_path = fx.write_global_config(global_bytes);
+            let original_perms = fs::metadata(&config_path).unwrap().permissions();
+
+            let err = fx.request(action).preview().unwrap_err();
+            assert!(
+                matches!(err, Error::AmbiguousLocalConfig { .. }),
+                "expected AmbiguousLocalConfig for {label}, got {err:?}"
+            );
+            for rendered in [format!("{err}"), format!("{err:?}")] {
+                assert!(!rendered.contains("fictional-p1-secret"));
+                assert!(!rendered.contains("\"old\""));
+            }
+            assert_eq!(fs::read(&config_path).unwrap(), *malformed);
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions(),
+                original_perms
+            );
+            assert_eq!(dir_entries(&fx.workspace.join(".cargo")), ["config.toml"]);
+            assert_eq!(fs::read(&global_path).unwrap(), global_bytes);
+        }
+    }
+
+    // Valid comma-separated sibling fields remain editable, redacted, idempotent, and reversible.
+    let fx = SyntheticEnv::new("valid-sibling-scalars-and-arrays");
+    let original = concat!(
+        "build = { jobs = 2, incremental = true, rustflags = [\"-C\", \"opt-level=2\"], rustc-wrapper = \"fictional-valid-wrapper#v1\" }\n",
+        "[net]\n",
+        "offline = true\n",
+    );
+    let config_path = fx.write_local_config("config.toml", original.as_bytes());
+
+    let plan = fx
+        .request(TargetDirRepair::Set("target/new".to_owned()))
+        .preview()
+        .unwrap();
+    let mut preview_buf = Vec::new();
+    plan.write_preview(&mut preview_buf).unwrap();
+    let preview_text = String::from_utf8(preview_buf).unwrap();
+    for rendered in [
+        plan.diff().to_string(),
+        format!("{:?}", plan.diff()),
+        format!("{plan:?}"),
+        preview_text,
+    ] {
+        assert!(!rendered.contains("fictional-valid-wrapper#v1"));
+        assert!(!rendered.contains("opt-level=2"));
+    }
+
+    plan.apply(Confirmation::Apply).unwrap();
+    let expected_after = concat!(
+        "build = { jobs = 2, incremental = true, rustflags = [\"-C\", \"opt-level=2\"], rustc-wrapper = \"fictional-valid-wrapper#v1\", target-dir = \"target/new\" }\n",
+        "[net]\n",
+        "offline = true\n",
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after.as_bytes());
+
+    let second = fx
+        .request(TargetDirRepair::Set("target/new".to_owned()))
+        .preview()
+        .unwrap();
+    assert!(second.is_empty());
+    assert_eq!(
+        second.apply(Confirmation::Apply).unwrap(),
+        ApplyOutcome::Unchanged
+    );
+
+    plan.restore_rollback(Confirmation::Apply).unwrap();
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+}
+
+#[test]
+fn multiline_or_internally_commented_inline_build_table_is_refused_before_remove_and_set_without_modifying_bytes()
+ {
+    let refused_cases: &[(&str, &[u8])] = &[
+        (
+            "internal-comment-multi-field",
+            b"build = {\n    jobs = 2, # fictional-internal-note\n    target-dir = \"old\"\n}\n",
+        ),
+        (
+            "internal-comment-only-field-leading",
+            b"build = {\n    # fictional-internal-note\n    target-dir = \"old\"\n}\n",
+        ),
+        (
+            "internal-comment-only-field-trailing",
+            b"build = { target-dir = \"old\" # fictional-internal-note\n}\n",
+        ),
+        (
+            "multiline-no-comment-multi-field",
+            b"build = {\n    jobs = 2,\n    target-dir = \"old\"\n}\n",
+        ),
+        (
+            "multiline-no-comment-only-field",
+            b"build = {\n    target-dir = \"old\"\n}\n",
+        ),
+        (
+            "multiline-commented-without-target-dir",
+            b"build = {\n    # fictional-internal-note\n    jobs = 2\n}\n",
+        ),
+    ];
+
+    for (label, original) in refused_cases {
+        for action in [
+            TargetDirRepair::Remove,
+            TargetDirRepair::Set("target/new".to_owned()),
+            TargetDirRepair::Set("old".to_owned()),
+        ] {
+            let fx = SyntheticEnv::new(label);
+            let config_path = fx.write_local_config("config.toml", original);
+            let global_bytes = b"[net]\noffline = true\n";
+            let global_path = fx.write_global_config(global_bytes);
+            let original_perms = fs::metadata(&config_path).unwrap().permissions();
+
+            let err = fx.request(action).preview().unwrap_err();
+            assert!(
+                matches!(err, Error::AmbiguousLocalConfig { .. }),
+                "expected AmbiguousLocalConfig for {label}, got {err:?}"
+            );
+            for rendered in [format!("{err}"), format!("{err:?}")] {
+                assert!(!rendered.contains("fictional-internal-note"));
+                assert!(!rendered.contains("\"old\""));
+            }
+            assert_eq!(fs::read(&config_path).unwrap(), *original);
+            assert_eq!(
+                fs::metadata(&config_path).unwrap().permissions(),
+                original_perms
+            );
+            assert_eq!(dir_entries(&fx.workspace.join(".cargo")), ["config.toml"]);
+            assert_eq!(fs::read(&global_path).unwrap(), global_bytes);
+        }
+    }
+
+    // Single-line inline table with `#` inside a quoted sibling string and an outer EOL comment
+    // still removes cleanly, redacts both, is idempotent, and rolls back byte-for-byte.
+    let fx = SyntheticEnv::new("single-line-hash-in-string-and-outer-comment");
+    let original = "build = { rustc-wrapper = \"fictional-wrapper#tag\", target-dir = \"old\" } # fictional-outer-note\n";
+    let config_path = fx.write_local_config("config.toml", original.as_bytes());
+
+    let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    let mut preview_buf = Vec::new();
+    plan.write_preview(&mut preview_buf).unwrap();
+    let preview_text = String::from_utf8(preview_buf).unwrap();
+    for rendered in [
+        plan.diff().to_string(),
+        format!("{:?}", plan.diff()),
+        format!("{plan:?}"),
+        preview_text,
+    ] {
+        assert!(!rendered.contains("fictional-wrapper#tag"));
+        assert!(!rendered.contains("fictional-outer-note"));
+    }
+
+    plan.apply(Confirmation::Apply).unwrap();
+    let expected_after =
+        "build = { rustc-wrapper = \"fictional-wrapper#tag\" } # fictional-outer-note\n";
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after.as_bytes());
+
+    let second = fx.request(TargetDirRepair::Remove).preview().unwrap();
+    assert!(second.is_empty());
+    assert_eq!(
+        second.apply(Confirmation::Apply).unwrap(),
+        ApplyOutcome::Unchanged
+    );
+
+    plan.restore_rollback(Confirmation::Apply).unwrap();
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+}

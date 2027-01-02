@@ -940,22 +940,67 @@ mod tests {
         process_alive, process_start_time,
     };
 
+    const SIG_DFL: usize = 0;
     const SIG_IGN: usize = 1;
     const SIG_ERR: usize = usize::MAX;
+    #[cfg(target_os = "linux")]
+    const SIG_UNBLOCK: c_int = 1;
+    #[cfg(not(target_os = "linux"))]
+    const SIG_UNBLOCK: c_int = 2;
+
+    #[repr(C)]
+    struct RawSigSet([u64; 16]);
 
     unsafe extern "C" {
         fn signal(sig: c_int, handler: usize) -> usize;
+        fn sigemptyset(set: *mut RawSigSet) -> c_int;
+        fn sigaddset(set: *mut RawSigSet, signum: c_int) -> c_int;
+        fn sigprocmask(how: c_int, set: *const RawSigSet, oldset: *mut RawSigSet) -> c_int;
     }
 
-    struct ChildKillGuard(Child);
+    struct ChildKillGuard {
+        child: Child,
+        reaped: bool,
+    }
+
+    impl ChildKillGuard {
+        fn new(child: Child) -> Self {
+            Self {
+                child,
+                reaped: false,
+            }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            let status = self.child.try_wait()?;
+            if status.is_some() {
+                self.reaped = true;
+            }
+            Ok(status)
+        }
+
+        fn wait_and_disarm(&mut self) -> io::Result<ExitStatus> {
+            let status = self.child.wait()?;
+            self.reaped = true;
+            Ok(status)
+        }
+    }
 
     impl Drop for ChildKillGuard {
         fn drop(&mut self) {
-            if let Ok(pid) = i32::try_from(self.0.id()) {
+            if self.reaped {
+                return;
+            }
+            if let Ok(pid) = i32::try_from(self.child.id()) {
                 let _ = kill_group(pid, Signal::Kill);
             }
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
         }
     }
 
@@ -980,21 +1025,29 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);
-        if ignore_term {
-            // SAFETY: `signal(SIGTERM, SIG_IGN)` is async-signal-safe per POSIX, runs
-            // after `fork` and before `execve`, and `SIG_IGN` is preserved across `execve`,
-            // guaranteeing `SIGTERM` is ignored before `Command::spawn` returns to the parent.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if signal(Signal::Term as c_int, SIG_IGN) == SIG_ERR {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+        // SAFETY: `signal`, `sigemptyset`, `sigaddset`, and `sigprocmask` are async-signal-safe
+        // per POSIX and run exclusively in the child after `fork` and before `execve`. Both
+        // `SIG_IGN`/`SIG_DFL` and the signal mask are preserved across `execve`, so the child
+        // starts with the exact requested `SIGTERM` disposition and unblocked mask regardless of
+        // inherited parent signal state before `Command::spawn` returns.
+        unsafe {
+            cmd.pre_exec(move || {
+                let handler = if ignore_term { SIG_IGN } else { SIG_DFL };
+                if signal(Signal::Term as c_int, handler) == SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut set = RawSigSet([0; 16]);
+                if sigemptyset(&raw mut set) != 0
+                    || sigaddset(&raw mut set, Signal::Term as c_int) != 0
+                    || sigprocmask(SIG_UNBLOCK, &raw const set, std::ptr::null_mut()) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
-        let child = ChildKillGuard(cmd.spawn().unwrap());
-        let pid = i32::try_from(child.0.id()).unwrap();
+        let child = ChildKillGuard::new(cmd.spawn().unwrap());
+        let pid = i32::try_from(child.id()).unwrap();
         let started = process_start_time(pid).expect("spawned child start time");
         (child, pid, started)
     }
@@ -1136,9 +1189,10 @@ mod tests {
             assert_eq!(report.descendants, DescendantState::AccountedFor);
             assert_eq!(report.proof, TerminationProof::Complete);
             assert_eq!(
-                term_resistant.0.wait().unwrap().signal(),
+                term_resistant.wait_and_disarm().unwrap().signal(),
                 Some(Signal::Kill as i32)
             );
+            assert!(term_resistant.reaped);
             drop(term_resistant);
         }
 
@@ -1268,7 +1322,7 @@ mod tests {
                 },
             );
             assert!(group_signals.borrow().is_empty());
-            assert!(standin.0.try_wait().unwrap().is_none());
+            assert!(standin.try_wait().unwrap().is_none());
             assert_eq!(report.descendants, DescendantState::Unknown);
             assert_eq!(
                 report.proof,
@@ -1428,9 +1482,10 @@ mod tests {
             assert_eq!(report.descendants, DescendantState::AccountedFor);
             assert_eq!(report.proof, TerminationProof::Complete);
             assert_eq!(
-                term_resistant.0.wait().unwrap().signal(),
+                term_resistant.wait_and_disarm().unwrap().signal(),
                 Some(Signal::Kill as i32)
             );
+            assert!(term_resistant.reaped);
             drop(term_resistant);
         }
 
@@ -1440,12 +1495,13 @@ mod tests {
                 spawn_term_ignoring_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
             kill_group(orphan_pid, Signal::Term).unwrap();
             assert!(process_alive(orphan_pid));
-            assert!(term_resistant.0.try_wait().unwrap().is_none());
+            assert!(term_resistant.try_wait().unwrap().is_none());
             kill_group(orphan_pid, Signal::Kill).unwrap();
             assert_eq!(
-                term_resistant.0.wait().unwrap().signal(),
+                term_resistant.wait_and_disarm().unwrap().signal(),
                 Some(Signal::Kill as i32)
             );
+            assert!(term_resistant.reaped);
             drop(term_resistant);
         }
 
@@ -1518,9 +1574,10 @@ mod tests {
             assert_eq!(report.descendants, DescendantState::AccountedFor);
             assert_eq!(report.proof, TerminationProof::Complete);
             assert_eq!(
-                term_responsive.0.wait().unwrap().signal(),
+                term_responsive.wait_and_disarm().unwrap().signal(),
                 Some(Signal::Term as i32)
             );
+            assert!(term_responsive.reaped);
             drop(term_responsive);
         }
     }
@@ -1656,7 +1713,7 @@ mod tests {
             "expected SIGKILL escalation on orphan sub-group: {:?}",
             group_signals.borrow()
         );
-        assert!(reused_child.0.try_wait().unwrap().is_none());
+        assert!(reused_child.try_wait().unwrap().is_none());
         assert_eq!(report.descendants, DescendantState::Unknown);
         assert_eq!(
             report.proof,

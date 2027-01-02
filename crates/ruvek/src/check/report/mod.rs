@@ -156,7 +156,12 @@ impl CheckDiagnostic {
 
     pub fn action(&self) -> &'static str {
         match self.error_kind {
-            None => "Verify an outcome on every successful path.",
+            None => match self.rule {
+                crate::check::comments::COMMENT_POLICY_ID => {
+                    "Remove the comment, move it to public documentation, or configure an explicit exception."
+                }
+                _ => "Verify an outcome on every successful path.",
+            },
             Some(CheckErrorKind::Discovery) => "Provide a readable directory and retry.",
             Some(CheckErrorKind::Read) => "Restore the readable UTF-8 Rust source and retry.",
             Some(CheckErrorKind::Parse) => "Fix the Rust syntax and retry.",
@@ -251,6 +256,7 @@ impl PolicySummary {
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
+    default_rule: &'static str,
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
     policy: Option<PolicySummary>,
@@ -258,11 +264,20 @@ pub struct CheckReport {
 
 impl CheckReport {
     pub(in crate::check) fn new() -> Self {
+        Self::for_rule(RULE_ID)
+    }
+
+    pub(in crate::check) fn for_rule(default_rule: &'static str) -> Self {
         Self {
+            default_rule,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: None,
         }
+    }
+
+    pub(in crate::check) fn default_rule(&self) -> &'static str {
+        self.default_rule
     }
 
     pub(in crate::check) fn with_policy(mut self, policy: PolicySummary) -> Self {
@@ -272,6 +287,7 @@ impl CheckReport {
 
     pub(in crate::check) fn disabled(policy: PolicySummary) -> Self {
         Self {
+            default_rule: RULE_ID,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: Some(policy),
@@ -280,6 +296,17 @@ impl CheckReport {
 
     pub(in crate::check) fn record(
         &mut self,
+        path: &Path,
+        source: Option<(&Snapshot<'_>, Range<usize>)>,
+        error_kind: Option<CheckErrorKind>,
+        message: impl Into<String>,
+    ) {
+        self.record_for_rule(self.default_rule, path, source, error_kind, message);
+    }
+
+    pub(in crate::check) fn record_for_rule(
+        &mut self,
+        rule: &'static str,
         path: &Path,
         source: Option<(&Snapshot<'_>, Range<usize>)>,
         error_kind: Option<CheckErrorKind>,
@@ -302,7 +329,7 @@ impl CheckReport {
                 start,
                 bytes,
             },
-            rule: RULE_ID,
+            rule,
             error_kind,
             message: message.into(),
             excerpt,

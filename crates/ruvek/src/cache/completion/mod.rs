@@ -1200,8 +1200,9 @@ impl std::error::Error for CommitError {
 }
 
 /// Verified completion evidence for a single target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TargetReceipt {
+    run_id: Option<u64>,
     target: TargetId,
     invocation: InvocationId,
     harness_kind: Option<HarnessKind>,
@@ -1221,7 +1222,28 @@ pub struct TargetReceipt {
     descendant_state: DescendantState,
 }
 
+impl PartialEq for TargetReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.invocation == other.invocation
+            && self.artifact == other.artifact
+            && self.require_artifact == other.require_artifact
+            && self.expected_tests == other.expected_tests
+            && self.batch_targets == other.batch_targets
+            && self.receipt == other.receipt
+            && self.completed_tests == other.completed_tests
+            && self.ignored_tests == other.ignored_tests
+            && self.failed_tests == other.failed_tests
+            && self.exit_code == other.exit_code
+            && self.proof == other.proof
+            && self.descendant_state == other.descendant_state
+    }
+}
+
+impl Eq for TargetReceipt {}
+
 pub(super) struct TargetReceiptInit {
+    pub(super) run_id: Option<u64>,
     pub(super) target: TargetId,
     pub(super) invocation: InvocationId,
     pub(super) harness_kind: Option<HarnessKind>,
@@ -1244,6 +1266,7 @@ pub(super) struct TargetReceiptInit {
 impl TargetReceipt {
     pub(super) fn from_parts(init: TargetReceiptInit) -> Self {
         Self {
+            run_id: init.run_id,
             target: init.target,
             invocation: init.invocation,
             harness_kind: init.harness_kind,
@@ -1262,6 +1285,13 @@ impl TargetReceipt {
             proof: init.proof,
             descendant_state: init.descendant_state,
         }
+    }
+
+    /// Execution `run_id` proven by [`CompletionTracker`] when this receipt was
+    /// finalized in-process, or `None` when decoded from persisted storage.
+    #[must_use]
+    pub const fn run_id(&self) -> Option<u64> {
+        self.run_id
     }
 
     /// Target covered by this receipt.
@@ -1872,6 +1902,7 @@ impl CompletionTracker {
             targets.insert(
                 target.clone(),
                 TargetReceipt::from_parts(TargetReceiptInit {
+                    run_id: Some(supervisor.run_id()),
                     target,
                     invocation: self.invocation.clone(),
                     harness_kind,

@@ -1024,6 +1024,7 @@ impl TargetBuilder {
             });
         }
         Ok(TargetReceipt::from_parts(TargetReceiptInit {
+            run_id: None,
             target: self.target,
             invocation: self.invocation,
             harness_kind,

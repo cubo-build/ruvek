@@ -138,7 +138,6 @@ impl FeatureConfig {
             if self.all_features {
                 effective.extend(declared.explicit().keys().cloned());
                 effective.extend(declared.implicit_features().iter().cloned());
-                effective.extend(self.enabled_features.iter().cloned());
             } else {
                 let mut queue: Vec<String> = Vec::new();
                 if !self.no_default_features && declared.explicit().contains_key("default") {
@@ -146,7 +145,9 @@ impl FeatureConfig {
                     queue.push("default".to_owned());
                 }
                 for feat in &self.enabled_features {
-                    if effective.insert(feat.clone()) {
+                    let is_declared = declared.explicit().contains_key(feat)
+                        || declared.implicit_features().contains(feat);
+                    if is_declared && effective.insert(feat.clone()) {
                         queue.push(feat.clone());
                     }
                 }

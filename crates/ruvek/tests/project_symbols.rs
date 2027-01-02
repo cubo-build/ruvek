@@ -1157,6 +1157,140 @@ pub fn dup(x: &str) -> usize {
 }
 
 #[test]
+fn lib_name_without_path_autobins_false_and_per_member_features_with_inverse_controls() {
+    // 1. `[lib] name = "api"` without `path` resolves `src/lib.rs` under logical crate name `api`.
+    //    `autobins = false` keeps `src/bin/old.rs` inactive/orphan while an inverse control
+    //    with `autobins = true` (default) discovers `src/bin/old.rs`.
+    let ws = TempWorkspace::new("lib-name-and-autobins");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "pkg-wrapper"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[lib]
+name = "api"
+"#,
+    );
+    ws.write(
+        "src/lib.rs",
+        r#"pub fn f() -> u32 {
+    1
+}
+"#,
+    );
+    ws.write(
+        "src/bin/old.rs",
+        r#"pub fn orphan_bin_fn() {}
+fn main() {}
+"#,
+    );
+
+    let snap_no_autobins = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap_no_autobins.coverage().is_complete());
+    let lib_res = snap_no_autobins.query(&SymbolQuery::by_qualified_name("api::f"));
+    assert_eq!(lib_res.status(), LookupStatus::Found);
+    assert_eq!(lib_res.matches()[0].symbol().qualified_name(), "api::f");
+    // `src/bin/old.rs` must NOT be activated when `autobins = false`.
+    assert_eq!(
+        snap_no_autobins
+            .query(&SymbolQuery::by_name("orphan_bin_fn"))
+            .status(),
+        LookupStatus::NotFound
+    );
+
+    // Inverse control: with default `autobins` (true), `src/bin/old.rs` IS discovered.
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "pkg-wrapper"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "api"
+"#,
+    );
+    let snap_with_autobins = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    let bin_res = snap_with_autobins.query(&SymbolQuery::by_name("orphan_bin_fn"));
+    assert_eq!(bin_res.status(), LookupStatus::Found);
+    assert_eq!(
+        bin_res.matches()[0].symbol().qualified_name(),
+        "old::orphan_bin_fn"
+    );
+
+    // 2. Per-member feature isolation: `with_feature("x")` activates `x` in member A (which
+    //    declares `x`), and does NOT activate `x` in member B (which does not declare `x`).
+    let ws_members = TempWorkspace::new("per-member-features");
+    ws_members.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/member-a", "crates/member-b"]
+resolver = "3"
+"#,
+    );
+    ws_members.write(
+        "crates/member-a/Cargo.toml",
+        r#"[package]
+name = "member-a"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+x = []
+"#,
+    );
+    ws_members.write(
+        "crates/member-a/src/lib.rs",
+        r#"#[cfg(feature = "x")]
+pub fn only_in_a() {}
+"#,
+    );
+    ws_members.write(
+        "crates/member-b/Cargo.toml",
+        r#"[package]
+name = "member-b"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    ws_members.write(
+        "crates/member-b/src/lib.rs",
+        r#"#[cfg(feature = "x")]
+pub fn leaked_in_b() {}
+"#,
+    );
+
+    let snap_x = SymbolSnapshot::build(
+        ws_members.path(),
+        &IndexOptions::new().with_feature_config(FeatureConfig::new().with_feature("x")),
+    );
+    assert_eq!(
+        snap_x
+            .query(&SymbolQuery::by_qualified_name("member_a::only_in_a"))
+            .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap_x
+            .query(&SymbolQuery::by_qualified_name("member_b::leaked_in_b"))
+            .status(),
+        LookupStatus::NotFound
+    );
+
+    // Inverse control: without `with_feature("x")`, `member_a::only_in_a` is also inactive.
+    let snap_no_x = SymbolSnapshot::build(ws_members.path(), &IndexOptions::new());
+    assert_eq!(
+        snap_no_x
+            .query(&SymbolQuery::by_qualified_name("member_a::only_in_a"))
+            .status(),
+        LookupStatus::NotFound
+    );
+}
+
+#[test]
 fn workspace_reuses_manifest_inventory_for_member_qualified_names_and_dependencies() {
     let ws = TempWorkspace::new("workspace-members");
     ws.write(

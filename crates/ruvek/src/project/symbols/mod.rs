@@ -652,52 +652,52 @@ fn discover_crate_roots(
                 pkg_dir.join("src")
             };
 
-            // Library root: explicit `[lib] path = "..."` overrides default `src/lib.rs`.
-            let lib_candidates: Vec<(PathBuf, String, bool)> =
-                if let Some((explicit_path, explicit_name)) = manifest_targets.lib {
+            // Library root: `[lib] name` and `[lib] path` are independent.
+            let lib_mod_name = manifest_targets
+                .lib_name
+                .as_deref()
+                .map(|n| n.replace('-', "_"))
+                .unwrap_or_else(|| crate_name.clone());
+            let (lib_candidate, lib_required) =
+                if let Some(explicit_path) = manifest_targets.lib_path {
                     let full = if pkg_dir.as_os_str().is_empty() {
                         PathBuf::from(explicit_path)
                     } else {
                         pkg_dir.join(explicit_path)
                     };
-                    let mod_name = explicit_name
-                        .map(|n| n.replace('-', "_"))
-                        .unwrap_or_else(|| crate_name.clone());
-                    vec![(full, mod_name, true)]
+                    (full, true)
                 } else {
-                    vec![(src_dir.join("lib.rs"), crate_name.clone(), false)]
+                    (src_dir.join("lib.rs"), false)
                 };
 
-            for (candidate, mod_name, required) in lib_candidates {
-                if let Some(norm) = normalize_rel_path(&candidate) {
-                    if parsed_map.contains_key(&norm) {
-                        if seen.insert(norm.clone()) {
-                            roots.push(CrateRoot {
-                                file_path: norm,
-                                crate_name: Some(crate_name.clone()),
-                                module_root: mod_name,
-                            });
-                        }
-                    } else if required && !unparsed_files.contains(&norm) {
-                        gaps.push(CoverageGap::new(
-                            norm,
-                            CoverageGapKind::Discovery,
-                            None,
-                            format!(
-                                "declared [lib] path for package '{crate_name}' was not found among discovered Rust sources"
-                            ),
-                        ));
+            if let Some(norm) = normalize_rel_path(&lib_candidate) {
+                if parsed_map.contains_key(&norm) {
+                    if seen.insert(norm.clone()) {
+                        roots.push(CrateRoot {
+                            file_path: norm,
+                            crate_name: Some(crate_name.clone()),
+                            module_root: lib_mod_name,
+                        });
                     }
-                } else if required {
+                } else if lib_required && !unparsed_files.contains(&norm) {
                     gaps.push(CoverageGap::new(
-                        candidate,
+                        norm,
                         CoverageGapKind::Discovery,
                         None,
                         format!(
-                            "declared [lib] path for package '{crate_name}' escapes workspace root"
+                            "declared [lib] path for package '{crate_name}' was not found among discovered Rust sources"
                         ),
                     ));
                 }
+            } else if lib_required {
+                gaps.push(CoverageGap::new(
+                    lib_candidate,
+                    CoverageGapKind::Discovery,
+                    None,
+                    format!(
+                        "declared [lib] path for package '{crate_name}' escapes workspace root"
+                    ),
+                ));
             }
 
             // Explicit `[[bin]]` targets declared in `Cargo.toml`.
@@ -732,40 +732,42 @@ fn discover_crate_roots(
                 }
             }
 
-            // Conventional `src/main.rs` and `src/bin/*`.
-            if let Some(norm) = normalize_rel_path(&src_dir.join("main.rs"))
-                && parsed_map.contains_key(&norm)
-                && seen.insert(norm.clone())
-            {
-                roots.push(CrateRoot {
-                    file_path: norm,
-                    crate_name: Some(crate_name.clone()),
-                    module_root: crate_name.clone(),
-                });
-            }
-            let bin_dir = src_dir.join("bin");
-            for path in parsed_map.keys() {
-                if let Ok(rel) = path.strip_prefix(&bin_dir) {
-                    let comps: Vec<&str> = rel
-                        .components()
-                        .filter_map(|c| match c {
-                            std::path::Component::Normal(p) => p.to_str(),
+            // Conventional `src/main.rs` and `src/bin/*` only when `autobins` is enabled.
+            if manifest_targets.autobins {
+                if let Some(norm) = normalize_rel_path(&src_dir.join("main.rs"))
+                    && parsed_map.contains_key(&norm)
+                    && seen.insert(norm.clone())
+                {
+                    roots.push(CrateRoot {
+                        file_path: norm,
+                        crate_name: Some(crate_name.clone()),
+                        module_root: crate_name.clone(),
+                    });
+                }
+                let bin_dir = src_dir.join("bin");
+                for path in parsed_map.keys() {
+                    if let Ok(rel) = path.strip_prefix(&bin_dir) {
+                        let comps: Vec<&str> = rel
+                            .components()
+                            .filter_map(|c| match c {
+                                std::path::Component::Normal(p) => p.to_str(),
+                                _ => None,
+                            })
+                            .collect();
+                        let bin_name = match comps.as_slice() {
+                            [file] if file.ends_with(".rs") => file.strip_suffix(".rs"),
+                            [dir, "main.rs"] => Some(*dir),
                             _ => None,
-                        })
-                        .collect();
-                    let bin_name = match comps.as_slice() {
-                        [file] if file.ends_with(".rs") => file.strip_suffix(".rs"),
-                        [dir, "main.rs"] => Some(*dir),
-                        _ => None,
-                    };
-                    if let Some(bin_name) = bin_name
-                        && seen.insert(path.clone())
-                    {
-                        roots.push(CrateRoot {
-                            file_path: path.clone(),
-                            crate_name: Some(crate_name.clone()),
-                            module_root: bin_name.replace('-', "_"),
-                        });
+                        };
+                        if let Some(bin_name) = bin_name
+                            && seen.insert(path.clone())
+                        {
+                            roots.push(CrateRoot {
+                                file_path: path.clone(),
+                                crate_name: Some(crate_name.clone()),
+                                module_root: bin_name.replace('-', "_"),
+                            });
+                        }
                     }
                 }
             }
@@ -793,10 +795,22 @@ fn discover_crate_roots(
     roots
 }
 
-#[derive(Default)]
 struct ManifestTargets {
-    lib: Option<(String, Option<String>)>,
+    lib_path: Option<String>,
+    lib_name: Option<String>,
     bins: Vec<(String, Option<String>)>,
+    autobins: bool,
+}
+
+impl Default for ManifestTargets {
+    fn default() -> Self {
+        Self {
+            lib_path: None,
+            lib_name: None,
+            bins: Vec::new(),
+            autobins: true,
+        }
+    }
 }
 
 fn parse_manifest_targets(manifest_path: &Path) -> ManifestTargets {
@@ -807,12 +821,11 @@ fn parse_manifest_targets(manifest_path: &Path) -> ManifestTargets {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {
         Other,
+        Package,
         Lib,
         Bin,
     }
     let mut section = Section::Other;
-    let mut lib_path: Option<String> = None;
-    let mut lib_name: Option<String> = None;
     let mut cur_bin_path: Option<String> = None;
     let mut cur_bin_name: Option<String> = None;
 
@@ -836,6 +849,7 @@ fn parse_manifest_targets(manifest_path: &Path) -> ManifestTargets {
                 flush_bin(&mut cur_bin_path, &mut cur_bin_name, &mut targets.bins);
             }
             section = match line {
+                "[package]" => Section::Package,
                 "[lib]" => Section::Lib,
                 "[[bin]]" => Section::Bin,
                 _ => Section::Other,
@@ -845,10 +859,16 @@ fn parse_manifest_targets(manifest_path: &Path) -> ManifestTargets {
         if let Some((key, val)) = line.split_once('=') {
             let key = key.trim();
             let val = val.trim();
-            if let Some(parsed) = parse_toml_string(val) {
+            if section == Section::Package && key == "autobins" {
+                if val == "false" {
+                    targets.autobins = false;
+                } else if val == "true" {
+                    targets.autobins = true;
+                }
+            } else if let Some(parsed) = parse_toml_string(val) {
                 match (section, key) {
-                    (Section::Lib, "path") => lib_path = Some(parsed),
-                    (Section::Lib, "name") => lib_name = Some(parsed),
+                    (Section::Lib, "path") => targets.lib_path = Some(parsed),
+                    (Section::Lib, "name") => targets.lib_name = Some(parsed),
                     (Section::Bin, "path") => cur_bin_path = Some(parsed),
                     (Section::Bin, "name") => cur_bin_name = Some(parsed),
                     _ => {}
@@ -858,9 +878,6 @@ fn parse_manifest_targets(manifest_path: &Path) -> ManifestTargets {
     }
     if section == Section::Bin {
         flush_bin(&mut cur_bin_path, &mut cur_bin_name, &mut targets.bins);
-    }
-    if let Some(p) = lib_path {
-        targets.lib = Some((p, lib_name));
     }
     targets
 }

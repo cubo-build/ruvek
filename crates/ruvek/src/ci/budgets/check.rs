@@ -83,13 +83,14 @@ impl BudgetChecker {
             BTreeMap::new();
         let mut unmatched_head_by_decl: BTreeMap<(PathBuf, String), Vec<&ResolvedDeadline>> =
             BTreeMap::new();
+        let mut swapped_key_prev: BTreeMap<(PathBuf, String), &ResolvedDeadline> = BTreeMap::new();
 
         for key in keys {
             match (
                 resolved_base.deadlines.get(&key),
                 resolved_head.deadlines.get(&key),
             ) {
-                (Some(prev), Some(next)) => {
+                (Some(prev), Some(next)) if prev.declaration == next.declaration => {
                     self.compare_pair(
                         prev.limit,
                         next,
@@ -99,6 +100,21 @@ impl BudgetChecker {
                         &mut changes,
                         &mut findings,
                     );
+                }
+                (Some(prev), Some(next)) => {
+                    // Same stage key, but the underlying declaration target changed
+                    // (for example `push.yml::verify` switched from `B.yml` to `A.yml`).
+                    // Reconcile both sides by declaration identity instead of consuming
+                    // them as a direct pair.
+                    swapped_key_prev.insert(key.clone(), prev);
+                    unmatched_base_by_decl
+                        .entry(prev.declaration.clone())
+                        .or_default()
+                        .push(prev);
+                    unmatched_head_by_decl
+                        .entry(next.declaration.clone())
+                        .or_default()
+                        .push(next);
                 }
                 (None, Some(next)) => {
                     unmatched_head_by_decl
@@ -119,22 +135,82 @@ impl BudgetChecker {
         let mut unmatched_decls = BTreeSet::new();
         unmatched_decls.extend(unmatched_base_by_decl.keys().cloned());
         unmatched_decls.extend(unmatched_head_by_decl.keys().cloned());
+        let mut consumed_swapped_base_decls: BTreeSet<(PathBuf, String)> = BTreeSet::new();
 
-        for decl in unmatched_decls {
-            match (
-                unmatched_base_by_decl.get(&decl),
-                unmatched_head_by_decl.get(&decl),
-            ) {
-                (Some(base_entries), Some(head_entries)) => {
-                    let base_limits: BTreeSet<Duration> =
-                        base_entries.iter().map(|entry| entry.limit).collect();
-                    let unambiguous = base_entries.len() == 1
-                        || (base_limits.len() == 1 && head_entries.len() == 1);
-                    if unambiguous {
-                        let prev_limit = base_entries[0].limit;
-                        for next in head_entries {
+        for decl in &unmatched_decls {
+            if unmatched_base_by_decl.contains_key(decl)
+                && unmatched_head_by_decl.contains_key(decl)
+            {
+                let base_entries = &unmatched_base_by_decl[decl];
+                let head_entries = &unmatched_head_by_decl[decl];
+                let base_limits: BTreeSet<Duration> =
+                    base_entries.iter().map(|entry| entry.limit).collect();
+                let unambiguous =
+                    base_entries.len() == 1 || (base_limits.len() == 1 && head_entries.len() == 1);
+                if unambiguous {
+                    let prev_limit = base_entries[0].limit;
+                    for next in head_entries {
+                        self.compare_pair(
+                            prev_limit,
+                            next,
+                            &head_revision,
+                            evidence,
+                            approvals,
+                            &mut changes,
+                            &mut findings,
+                        );
+                    }
+                } else {
+                    for next in head_entries {
+                        findings.push(BudgetFinding::incomplete(
+                            Some(next.stage.clone()),
+                            BudgetIncompleteKind::AmbiguousStageIdentity {
+                                workflow: decl.0.clone(),
+                                job: decl.1.clone(),
+                            },
+                            format!(
+                                "stage `{}` maps ambiguously to {} base declarations for `{}::{}`",
+                                next.stage,
+                                base_entries.len(),
+                                decl.0.display(),
+                                decl.1,
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        for decl in &unmatched_decls {
+            if !unmatched_base_by_decl.contains_key(decl)
+                && let Some(head_entries) = unmatched_head_by_decl.get(decl)
+            {
+                for next in head_entries {
+                    let stage_key = (
+                        next.stage.workflow_path().to_path_buf(),
+                        next.stage.job().to_owned(),
+                    );
+                    if let Some(prev) = swapped_key_prev.get(&stage_key) {
+                        if unmatched_head_by_decl.contains_key(&prev.declaration) {
+                            findings.push(BudgetFinding::incomplete(
+                                Some(next.stage.clone()),
+                                BudgetIncompleteKind::AmbiguousStageIdentity {
+                                    workflow: decl.0.clone(),
+                                    job: decl.1.clone(),
+                                },
+                                format!(
+                                    "stage `{}` switched target to new declaration `{}::{}` while previous target `{}::{}` remains present",
+                                    next.stage,
+                                    decl.0.display(),
+                                    decl.1,
+                                    prev.declaration.0.display(),
+                                    prev.declaration.1,
+                                ),
+                            ));
+                        } else {
+                            consumed_swapped_base_decls.insert(prev.declaration.clone());
                             self.compare_pair(
-                                prev_limit,
+                                prev.limit,
                                 next,
                                 &head_revision,
                                 evidence,
@@ -144,26 +220,6 @@ impl BudgetChecker {
                             );
                         }
                     } else {
-                        for next in head_entries {
-                            findings.push(BudgetFinding::incomplete(
-                                Some(next.stage.clone()),
-                                BudgetIncompleteKind::AmbiguousStageIdentity {
-                                    workflow: decl.0.clone(),
-                                    job: decl.1.clone(),
-                                },
-                                format!(
-                                    "stage `{}` maps ambiguously to {} base declarations for `{}::{}`",
-                                    next.stage,
-                                    base_entries.len(),
-                                    decl.0.display(),
-                                    decl.1,
-                                ),
-                            ));
-                        }
-                    }
-                }
-                (None, Some(head_entries)) => {
-                    for next in head_entries {
                         changes.push(BudgetChange::new(
                             next.stage.clone(),
                             None,
@@ -172,17 +228,22 @@ impl BudgetChecker {
                         ));
                     }
                 }
-                (Some(base_entries), None) => {
-                    for prev in base_entries {
-                        changes.push(BudgetChange::new(
-                            prev.stage.clone(),
-                            Some(prev.limit),
-                            None,
-                            BudgetChangeKind::Removed,
-                        ));
-                    }
+            }
+        }
+
+        for decl in &unmatched_decls {
+            if !unmatched_head_by_decl.contains_key(decl)
+                && !consumed_swapped_base_decls.contains(decl)
+                && let Some(base_entries) = unmatched_base_by_decl.get(decl)
+            {
+                for prev in base_entries {
+                    changes.push(BudgetChange::new(
+                        prev.stage.clone(),
+                        Some(prev.limit),
+                        None,
+                        BudgetChangeKind::Removed,
+                    ));
                 }
-                (None, None) => {}
             }
         }
 

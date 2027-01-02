@@ -913,3 +913,140 @@ jobs:
             })
     }));
 }
+
+#[test]
+fn persistent_stage_key_target_swap_reconciles_declarations_in_both_directions() {
+    let wf_a_10 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let wf_a_30 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+";
+    let wf_b_30 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+";
+    let push_calls_b = "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/b.yml
+";
+    let push_calls_a = "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/a.yml
+";
+
+    let base_calls_b = WorkflowSnapshot::from_files(
+        "rev-base-b",
+        &[
+            (Path::new(".github/workflows/a.yml"), wf_a_10),
+            (Path::new(".github/workflows/b.yml"), wf_b_30),
+            (Path::new(".github/workflows/push.yml"), push_calls_b),
+        ],
+    );
+    let head_calls_a_unchanged = WorkflowSnapshot::from_files(
+        "rev-head-a-ok",
+        &[
+            (Path::new(".github/workflows/a.yml"), wf_a_10),
+            (Path::new(".github/workflows/b.yml"), wf_b_30),
+            (Path::new(".github/workflows/push.yml"), push_calls_a),
+        ],
+    );
+    let head_calls_a_increased = WorkflowSnapshot::from_files(
+        "rev-head-a-inc",
+        &[
+            (Path::new(".github/workflows/a.yml"), wf_a_30),
+            (Path::new(".github/workflows/b.yml"), wf_b_30),
+            (Path::new(".github/workflows/push.yml"), push_calls_a),
+        ],
+    );
+    let head_calls_b_with_uncalled_a_increased = WorkflowSnapshot::from_files(
+        "rev-head-b-inc",
+        &[
+            (Path::new(".github/workflows/a.yml"), wf_a_30),
+            (Path::new(".github/workflows/b.yml"), wf_b_30),
+            (Path::new(".github/workflows/push.yml"), push_calls_b),
+        ],
+    );
+
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+
+    // Controls before failures: swapping target between B(30m) and A(10m) with unchanged limits passes.
+    let ctrl_b_to_a = checker.check(Some(&base_calls_b), &head_calls_a_unchanged, &[], &[]);
+    assert_eq!(
+        ctrl_b_to_a.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        ctrl_b_to_a.findings()
+    );
+    let ctrl_a_to_b = checker.check(Some(&head_calls_a_unchanged), &base_calls_b, &[], &[]);
+    assert_eq!(
+        ctrl_a_to_b.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        ctrl_a_to_b.findings()
+    );
+
+    // Direction 1: push.yml::verify swaps B.yml(30m) -> A.yml(10m -> 30m) while both remain present.
+    // Must NOT consume verify/suite as 30 -> 30; must report A.yml::suite 10m -> 30m Violation.
+    let swap_b_to_a = checker.check(Some(&base_calls_b), &head_calls_a_increased, &[], &[]);
+    assert_eq!(
+        swap_b_to_a.outcome(),
+        BudgetOutcome::Violation,
+        "{:?}",
+        swap_b_to_a.findings()
+    );
+    assert!(swap_b_to_a.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/push.yml"))
+            && f.stage().map(|s| s.job()) == Some("verify/suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Direction 2 (reverse): push.yml::verify swaps A.yml(10m) -> B.yml(30m) while now-uncalled
+    // A.yml::suite increases 10m -> 30m. Must report A.yml::suite 10m -> 30m Violation.
+    let swap_a_to_b = checker.check(
+        Some(&head_calls_a_unchanged),
+        &head_calls_b_with_uncalled_a_increased,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        swap_a_to_b.outcome(),
+        BudgetOutcome::Violation,
+        "{:?}",
+        swap_a_to_b.findings()
+    );
+    assert!(swap_a_to_b.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/a.yml"))
+            && f.stage().map(|s| s.job()) == Some("suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Post-failure control repeat in both directions.
+    assert_eq!(
+        checker.check(Some(&base_calls_b), &head_calls_a_unchanged, &[], &[]),
+        ctrl_b_to_a
+    );
+    assert_eq!(
+        checker.check(Some(&head_calls_a_unchanged), &base_calls_b, &[], &[]),
+        ctrl_a_to_b
+    );
+}

@@ -591,3 +591,79 @@ jobs:
         ctrl_rm
     );
 }
+
+#[test]
+fn persistent_verify_stage_target_swap_between_two_reusable_workflows() {
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+    let limits = checker.policy().limits();
+
+    let write_pair = |repo: &TempRepo, a_mins: u64, b_mins: u64, target: &str| {
+        repo.write(
+            ".github/workflows/a.yml",
+            &format!(
+                "on: workflow_call\njobs:\n  suite:\n    runs-on: ubuntu-latest\n    timeout-minutes: {a_mins}\n"
+            ),
+        );
+        repo.write(
+            ".github/workflows/b.yml",
+            &format!(
+                "on: workflow_call\njobs:\n  suite:\n    runs-on: ubuntu-latest\n    timeout-minutes: {b_mins}\n"
+            ),
+        );
+        repo.write(
+            ".github/workflows/push.yml",
+            &format!("on: push\njobs:\n  verify:\n    uses: ./.github/workflows/{target}\n"),
+        );
+    };
+
+    let base_b = TempRepo::new("p3-base-b");
+    write_pair(&base_b, 10, 30, "b.yml");
+    let ctrl_a = TempRepo::new("p3-ctrl-a");
+    write_pair(&ctrl_a, 10, 30, "a.yml");
+    let inc_a = TempRepo::new("p3-inc-a");
+    write_pair(&inc_a, 30, 30, "a.yml");
+    let inc_b = TempRepo::new("p3-inc-b");
+    write_pair(&inc_b, 30, 30, "b.yml");
+
+    let s_base_b = WorkflowSnapshot::from_repository("rev-base-b", base_b.path(), limits);
+    let s_ctrl_a = WorkflowSnapshot::from_repository("rev-ctrl-a", ctrl_a.path(), limits);
+    let s_inc_a = WorkflowSnapshot::from_repository("rev-inc-a", inc_a.path(), limits);
+    let s_inc_b = WorkflowSnapshot::from_repository("rev-inc-b", inc_b.path(), limits);
+
+    // Controls before failures.
+    let before_1 = checker.check(Some(&s_base_b), &s_ctrl_a, &[], &[]);
+    assert_eq!(before_1.outcome(), BudgetOutcome::Passed);
+    let before_2 = checker.check(Some(&s_ctrl_a), &s_base_b, &[], &[]);
+    assert_eq!(before_2.outcome(), BudgetOutcome::Passed);
+
+    // B(30m) -> A(10m -> 30m) must flag Violation on verify/suite (10m -> 30m).
+    let rev_1 = checker.check(Some(&s_base_b), &s_inc_a, &[], &[]);
+    assert_eq!(rev_1.outcome(), BudgetOutcome::Violation);
+    assert!(rev_1.findings().iter().any(|f| {
+        f.stage().map(|s| s.job()) == Some("verify/suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Reverse: A(10m) -> B(30m) while A(now uncalled) increases 10m -> 30m.
+    let rev_2 = checker.check(Some(&s_ctrl_a), &s_inc_b, &[], &[]);
+    assert_eq!(rev_2.outcome(), BudgetOutcome::Violation);
+    assert!(rev_2.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/a.yml"))
+            && f.stage().map(|s| s.job()) == Some("suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Post-failure control repeat.
+    assert_eq!(
+        checker.check(Some(&s_base_b), &s_ctrl_a, &[], &[]),
+        before_1
+    );
+    assert_eq!(
+        checker.check(Some(&s_ctrl_a), &s_base_b, &[], &[]),
+        before_2
+    );
+}

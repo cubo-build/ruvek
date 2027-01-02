@@ -19,3 +19,6 @@ name = "ruvek"
 [dependencies]
 proc-macro2 = { version = "1.0.113", optional = true, default-features = false, features = ["span-locations"] }
 syn = { version = "3.0.14", optional = true, default-features = false, features = ["full", "parsing", "visit"] }
+
+[lints]
+workspace = true

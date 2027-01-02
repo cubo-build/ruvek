@@ -1537,11 +1537,11 @@ mod tests {
 
         let missing =
             std::env::temp_dir().join("definitely-missing-ruvek-supervised-handle-binary");
-        let err =
-            match handle::SupervisedHandle::spawn(Command::new(&missing), ProcessPolicy::new()) {
-                Ok(_) => panic!("missing binary must fail SupervisedHandle::spawn"),
-                Err(err) => err,
-            };
+        let Err(err) =
+            handle::SupervisedHandle::spawn(Command::new(&missing), ProcessPolicy::new())
+        else {
+            panic!("missing binary must fail SupervisedHandle::spawn");
+        };
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
         let admission_err = run_supervised_with_on_spawn(

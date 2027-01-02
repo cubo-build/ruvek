@@ -1689,7 +1689,12 @@ impl CompletionTracker {
                     });
                 }
                 TargetPhase::SupervisorFinished => {
-                    if slot.supervisor.as_ref().and_then(|s| s.exit_code()) == Some(0) {
+                    if slot
+                        .supervisor
+                        .as_ref()
+                        .and_then(SupervisorTerminal::exit_code)
+                        == Some(0)
+                    {
                         reasons.push(RejectionReason::DeceptiveZeroExit {
                             target: target.clone(),
                             detail: "process exited with status 0 without an independent harness completion signal".to_owned(),

@@ -372,8 +372,7 @@ fn eval_meta(
     let ident = meta
         .path
         .get_ident()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "<path>".to_owned());
+        .map_or_else(|| "<path>".to_owned(), ToString::to_string);
 
     if meta.input.peek(syn::Token![=]) {
         let value = meta.value()?;

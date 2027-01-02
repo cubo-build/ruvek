@@ -666,7 +666,7 @@ fn reconcile_blobs(
         .commits()
         .commits()
         .iter()
-        .map(|commit| commit.revision())
+        .map(crate::ci::changes::CommitRecord::revision)
         .collect();
     let mut scanned_map: BTreeMap<RedactedPath, &ScannedBlob> = BTreeMap::new();
     let mut duplicated: BTreeSet<RedactedPath> = BTreeSet::new();
@@ -685,11 +685,10 @@ fn reconcile_blobs(
 
     for item in items {
         let is_regular = item.head_mode().is_some_and(GitObjectMode::is_regular_file);
-        if is_regular {
-            allowed_regular_paths.insert(item.path_hash().clone());
-        } else {
+        if !is_regular {
             continue;
         }
+        allowed_regular_paths.insert(item.path_hash().clone());
 
         let required_scan = item.requires_blob_scan();
         if required_scan {

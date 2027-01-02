@@ -225,16 +225,16 @@ jobs:
     let negative = checker.check(Some(&base_snapshot), &head_unproven, &[], &[]);
     assert_eq!(negative.outcome(), BudgetOutcome::Violation);
     assert!(negative.findings().iter().any(|f| {
-        f.stage().map(|s| s.job()) == Some("lint")
+        f.stage().map(ruvek::ci::budgets::BudgetStage::job) == Some("lint")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(18))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
     }));
     assert!(negative.findings().iter().any(|f| {
-        f.stage().map(|s| s.job()) == Some("verify/test")
+        f.stage().map(ruvek::ci::budgets::BudgetStage::job) == Some("verify/test")
             && f.previous_limit() == Some(mins(12))
             && f.proposed_limit() == Some(mins(25))
-            && f.stage().map(|s| s.source())
+            && f.stage().map(ruvek::ci::budgets::BudgetStage::source)
                 == Some(&DeadlineSource::ReusableWorkflow {
                     workflow: Path::new(".github/workflows/reusable.yml").to_path_buf(),
                     job: "test".to_owned(),
@@ -436,8 +436,10 @@ jobs:
     let increase_report = checker.check(Some(&base), &head_increase, &[], &[]);
     assert_eq!(increase_report.outcome(), BudgetOutcome::Violation);
     assert!(increase_report.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/reusable.yml"))
-            && f.stage().map(|s| s.job()) == Some("suite")
+        f.stage()
+            .map(ruvek::ci::budgets::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/reusable.yml"))
+            && f.stage().map(ruvek::ci::budgets::BudgetStage::job) == Some("suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -565,7 +567,7 @@ jobs:
     let inc_add = checker.check(Some(&s_uncalled_10), &s_called_30, &[], &[]);
     assert_eq!(inc_add.outcome(), BudgetOutcome::Violation);
     assert!(inc_add.findings().iter().any(|f| {
-        f.stage().map(|s| s.job()) == Some("verify/suite")
+        f.stage().map(ruvek::ci::budgets::BudgetStage::job) == Some("verify/suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -575,7 +577,7 @@ jobs:
     let inc_rm = checker.check(Some(&s_called_10), &s_uncalled_30, &[], &[]);
     assert_eq!(inc_rm.outcome(), BudgetOutcome::Violation);
     assert!(inc_rm.findings().iter().any(|f| {
-        f.stage().map(|s| s.job()) == Some("suite")
+        f.stage().map(ruvek::ci::budgets::BudgetStage::job) == Some("suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -640,7 +642,7 @@ fn persistent_verify_stage_target_swap_between_two_reusable_workflows() {
     let rev_1 = checker.check(Some(&s_base_b), &s_inc_a, &[], &[]);
     assert_eq!(rev_1.outcome(), BudgetOutcome::Violation);
     assert!(rev_1.findings().iter().any(|f| {
-        f.stage().map(|s| s.job()) == Some("verify/suite")
+        f.stage().map(ruvek::ci::budgets::BudgetStage::job) == Some("verify/suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -650,8 +652,10 @@ fn persistent_verify_stage_target_swap_between_two_reusable_workflows() {
     let rev_2 = checker.check(Some(&s_ctrl_a), &s_inc_b, &[], &[]);
     assert_eq!(rev_2.outcome(), BudgetOutcome::Violation);
     assert!(rev_2.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/a.yml"))
-            && f.stage().map(|s| s.job()) == Some("suite")
+        f.stage()
+            .map(ruvek::ci::budgets::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/a.yml"))
+            && f.stage().map(ruvek::ci::budgets::BudgetStage::job) == Some("suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
@@ -800,8 +804,10 @@ jobs:
         failed.findings()
     );
     assert!(failed.findings().iter().any(|f| {
-        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/push.yml"))
-            && f.stage().map(|s| s.job()) == Some("verify/suite")
+        f.stage()
+            .map(ruvek::ci::budgets::BudgetStage::workflow_path)
+            == Some(Path::new(".github/workflows/push.yml"))
+            && f.stage().map(ruvek::ci::budgets::BudgetStage::job) == Some("verify/suite")
             && f.previous_limit() == Some(mins(10))
             && f.proposed_limit() == Some(mins(30))
             && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)

@@ -793,11 +793,10 @@ fn discover_crate_roots(
             };
 
             if valid_lib_name && !manifest_targets.lib_invalid {
-                let lib_mod_name = manifest_targets
-                    .lib_name
-                    .as_deref()
-                    .map(|n| n.replace('-', "_"))
-                    .unwrap_or_else(|| member.default_crate_ident.clone());
+                let lib_mod_name = manifest_targets.lib_name.as_deref().map_or_else(
+                    || member.default_crate_ident.clone(),
+                    |n| n.replace('-', "_"),
+                );
 
                 let lib_target = if let Some(ref explicit_path) = manifest_targets.lib_path {
                     Some((join_member_path(&member.pkg_dir, explicit_path), true))

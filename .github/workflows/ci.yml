@@ -60,10 +60,7 @@ jobs:
       - name: Build documentation
         run: cargo +stable doc --workspace --all-features --no-deps --locked --offline
       - name: Run ruvek self-check
-        run: |
-          if [ -f ruvek.toml ]; then
-            cargo +stable run -p ruvek --all-features --locked --offline -- check
-          fi
+        run: cargo +stable run -p ruvek --all-features --locked --offline -- check . --format text
       - name: Verify isolated fixtures
         run: |
           shopt -s nullglob

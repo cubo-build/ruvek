@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use super::{
     BenchConfig, BenchError, BenchStatus, CURRENT_BENCH_SCHEMA_VERSION, Clock, IncompleteReason,
-    InterruptHandle, Phase, RoundOrder, ValidationOutcome, Variant, Workload, run_with_clock,
-    validate_line_outputs,
+    InterruptHandle, MAX_MEASURED_ROUNDS, MAX_WARMUP_ROUNDS, Phase, RoundOrder, ValidationOutcome,
+    Variant, Workload, run_with_clock, validate_line_outputs,
 };
 
 struct StepClock {
@@ -46,7 +46,9 @@ struct QueryWorkload<'a> {
     setups: Vec<Variant>,
     teardowns: Vec<Variant>,
     interrupt_on_call: Option<(usize, InterruptHandle)>,
+    interrupt_on_validate: Option<(usize, InterruptHandle)>,
     run_calls: usize,
+    validate_calls: Cell<usize>,
     fail_setup: Option<Variant>,
 }
 
@@ -62,7 +64,9 @@ impl<'a> QueryWorkload<'a> {
             setups: Vec::new(),
             teardowns: Vec::new(),
             interrupt_on_call: None,
+            interrupt_on_validate: None,
             run_calls: 0,
+            validate_calls: Cell::new(0),
             fail_setup: None,
         }
     }
@@ -87,6 +91,7 @@ impl Workload for QueryWorkload<'_> {
     fn run(
         &mut self,
         variant: Variant,
+        phase: Phase,
         _state: &mut Self::State,
     ) -> Result<Self::Output, BenchError> {
         self.run_calls += 1;
@@ -95,7 +100,7 @@ impl Workload for QueryWorkload<'_> {
             Variant::Candidate => self.candidate_cost_ns,
         };
         self.clock.advance(cost);
-        self.trace.push((Phase::Measure, variant));
+        self.trace.push((phase, variant));
         if let Some((target_call, handle)) = &self.interrupt_on_call
             && self.run_calls == *target_call
         {
@@ -108,6 +113,13 @@ impl Workload for QueryWorkload<'_> {
     }
 
     fn validate(&self, control: &Self::Output, candidate: &Self::Output) -> ValidationOutcome {
+        let count = self.validate_calls.get() + 1;
+        self.validate_calls.set(count);
+        if let Some((target, handle)) = &self.interrupt_on_validate
+            && count == *target
+        {
+            handle.interrupt();
+        }
         validate_line_outputs(control, candidate)
     }
 
@@ -119,9 +131,28 @@ impl Workload for QueryWorkload<'_> {
 }
 
 #[test]
-fn config_rejects_zero_measured_rounds() {
-    let err = BenchConfig::new(0).unwrap_err();
-    assert!(matches!(err, BenchError::InvalidConfig(_)));
+fn config_rejects_zero_and_oversized_rounds_without_panic() {
+    assert!(matches!(
+        BenchConfig::new(0),
+        Err(BenchError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        BenchConfig::new(usize::MAX),
+        Err(BenchError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        BenchConfig::new(MAX_MEASURED_ROUNDS + 1),
+        Err(BenchError::InvalidConfig(_))
+    ));
+    let valid = BenchConfig::new(2).unwrap();
+    assert!(matches!(
+        valid.clone().try_with_warmup_rounds(usize::MAX),
+        Err(BenchError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        valid.try_with_warmup_rounds(MAX_WARMUP_ROUNDS + 1),
+        Err(BenchError::InvalidConfig(_))
+    ));
 }
 
 #[test]
@@ -148,7 +179,7 @@ fn control_separates_warmup_interleaves_balanced_rounds_and_runs_teardown() {
         report
             .raw_samples()
             .iter()
-            .map(|s| s.order())
+            .map(super::RawSample::order)
             .collect::<Vec<_>>(),
         vec![
             RoundOrder::ControlFirst,
@@ -157,6 +188,22 @@ fn control_separates_warmup_interleaves_balanced_rounds_and_runs_teardown() {
             RoundOrder::CandidateFirst,
         ]
     );
+    // Warmup calls must receive Phase::Warmup, and measured calls must receive Phase::Measure.
+    let warmup_trace: Vec<_> = workload
+        .trace
+        .iter()
+        .filter(|(phase, _)| *phase == Phase::Warmup)
+        .copied()
+        .collect();
+    let measure_trace: Vec<_> = workload
+        .trace
+        .iter()
+        .filter(|(phase, _)| *phase == Phase::Measure)
+        .copied()
+        .collect();
+    assert_eq!(warmup_trace.len(), 4);
+    assert_eq!(measure_trace.len(), 8);
+
     assert!(report.teardown().all_succeeded());
     assert!(report.teardown().control_succeeded());
     assert!(report.teardown().candidate_succeeded());
@@ -239,6 +286,35 @@ fn interruption_mid_round_triggers_teardown_and_incomplete_status() {
     );
     assert!(report.teardown().control_succeeded());
     assert!(report.teardown().candidate_succeeded());
+    assert!(report.teardown().all_succeeded());
+}
+
+#[test]
+fn interrupt_during_final_equivalent_validate_prevents_valid_status_and_summary() {
+    let clock = StepClock::new(10);
+    let rows = vec!["row-1".to_owned(), "row-2".to_owned()];
+    let mut workload = QueryWorkload::new(&clock, rows.clone(), rows);
+    let interrupt = InterruptHandle::new();
+    // 2 measured rounds: interrupt fires inside the 2nd (final) validate() returning Equivalent.
+    workload.interrupt_on_validate = Some((2, interrupt.clone()));
+
+    let config = BenchConfig::new(2).unwrap().with_warmup_rounds(0);
+    let report = run_with_clock(&config, &mut workload, &interrupt, &clock);
+
+    assert_eq!(report.status(), BenchStatus::Incomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(
+        report.timing_summary().is_none(),
+        "interrupted final validate must never produce timing summary"
+    );
+    assert_eq!(report.raw_samples().len(), 1);
+    assert_eq!(
+        report.incomplete_reason(),
+        Some(&IncompleteReason::Interrupted {
+            phase: Phase::Measure,
+            completed_rounds: 1,
+        })
+    );
     assert!(report.teardown().all_succeeded());
 }
 

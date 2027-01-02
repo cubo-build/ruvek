@@ -15,6 +15,12 @@ use std::time::Duration;
 /// Schema version emitted in versioned JSON benchmark reports.
 pub const CURRENT_BENCH_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum number of measured rounds accepted by [`BenchConfig::new`].
+pub const MAX_MEASURED_ROUNDS: usize = 100_000;
+
+/// Maximum number of warmup rounds accepted by [`BenchConfig`].
+pub const MAX_WARMUP_ROUNDS: usize = 100_000;
+
 /// Which implementation is executing in a benchmark round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -141,15 +147,22 @@ pub struct BenchConfig {
 }
 
 impl BenchConfig {
-    /// Creates a benchmark configuration requiring at least one measured round.
+    /// Creates a benchmark configuration requiring at least one measured round and at most
+    /// [`MAX_MEASURED_ROUNDS`].
     ///
     /// # Errors
-    /// Returns [`BenchError::InvalidConfig`] when `measured_rounds` is zero.
+    /// Returns [`BenchError::InvalidConfig`] when `measured_rounds` is zero or exceeds
+    /// [`MAX_MEASURED_ROUNDS`].
     pub fn new(measured_rounds: usize) -> Result<Self, BenchError> {
         if measured_rounds == 0 {
             return Err(BenchError::InvalidConfig(
                 "measured_rounds must be at least 1".to_owned(),
             ));
+        }
+        if measured_rounds > MAX_MEASURED_ROUNDS {
+            return Err(BenchError::InvalidConfig(format!(
+                "measured_rounds ({measured_rounds}) exceeds maximum ({MAX_MEASURED_ROUNDS})"
+            )));
         }
         Ok(Self {
             warmup_rounds: 1,
@@ -159,11 +172,26 @@ impl BenchConfig {
         })
     }
 
-    /// Sets the number of unmeasured warmup rounds (may be `0`).
+    /// Sets the number of unmeasured warmup rounds (may be `0`, clamped to [`MAX_WARMUP_ROUNDS`]).
     #[must_use]
-    pub const fn with_warmup_rounds(mut self, warmup_rounds: usize) -> Self {
-        self.warmup_rounds = warmup_rounds;
+    pub fn with_warmup_rounds(mut self, warmup_rounds: usize) -> Self {
+        self.warmup_rounds = warmup_rounds.min(MAX_WARMUP_ROUNDS);
         self
+    }
+
+    /// Fallibly sets the number of unmeasured warmup rounds, rejecting values above
+    /// [`MAX_WARMUP_ROUNDS`].
+    ///
+    /// # Errors
+    /// Returns [`BenchError::InvalidConfig`] when `warmup_rounds` exceeds [`MAX_WARMUP_ROUNDS`].
+    pub fn try_with_warmup_rounds(mut self, warmup_rounds: usize) -> Result<Self, BenchError> {
+        if warmup_rounds > MAX_WARMUP_ROUNDS {
+            return Err(BenchError::InvalidConfig(format!(
+                "warmup_rounds ({warmup_rounds}) exceeds maximum ({MAX_WARMUP_ROUNDS})"
+            )));
+        }
+        self.warmup_rounds = warmup_rounds;
+        Ok(self)
     }
 
     /// Sets an optional consumer-defined workload name recorded in metadata.
@@ -694,7 +722,12 @@ impl BenchReport {
         teardown: TeardownReport,
         metadata: EnvironmentMetadata,
     ) -> Self {
-        let timing_summary = if status == BenchStatus::Valid {
+        let timing_summary = if status == BenchStatus::Valid
+            && raw_samples.len() == measured_rounds_requested
+            && invalid_reason.is_none()
+            && incomplete_reason.is_none()
+            && teardown.all_succeeded()
+        {
             TimingSummary::from_valid_samples(&raw_samples)
         } else {
             None

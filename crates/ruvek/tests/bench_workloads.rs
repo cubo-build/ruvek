@@ -118,6 +118,7 @@ impl Workload for QueryFixtureWorkload {
     fn run(
         &mut self,
         variant: Variant,
+        _phase: Phase,
         state: &mut Self::State,
     ) -> Result<Self::Output, BenchError> {
         self.calls += 1;
@@ -248,8 +249,14 @@ fn cli_and_sdk_parity_for_valid_invalid_and_post_failure_repeat() {
     );
     let control = fixture.write_script(
         "control",
-        "printf 'row-1\\nrow-2\\nrow-3\\n'",
-        "echo row-1\r\necho row-2\r\necho row-3",
+        &format!(
+            "echo \"run:$RUVEK_BENCH_PHASE:$RUVEK_BENCH_VARIANT\" >> \"{}\"\nprintf 'row-1\\nrow-2\\nrow-3\\n'",
+            log_file.display()
+        ),
+        &format!(
+            "echo run:%RUVEK_BENCH_PHASE%:%RUVEK_BENCH_VARIANT%>> \"{}\"\r\necho row-1\r\necho row-2\r\necho row-3",
+            log_file.display()
+        ),
     );
     let dropping_candidate = fixture.write_script(
         "candidate_drop",
@@ -395,6 +402,10 @@ fn cli_and_sdk_parity_for_valid_invalid_and_post_failure_repeat() {
     let lifecycle = fs::read_to_string(&log_file).unwrap();
     assert!(lifecycle.contains("setup:control"), "{lifecycle}");
     assert!(lifecycle.contains("setup:candidate"), "{lifecycle}");
+    assert!(lifecycle.contains("run:warmup:control"), "{lifecycle}");
+    assert!(lifecycle.contains("run:warmup:candidate"), "{lifecycle}");
+    assert!(lifecycle.contains("run:measure:control"), "{lifecycle}");
+    assert!(lifecycle.contains("run:measure:candidate"), "{lifecycle}");
     assert!(lifecycle.contains("teardown:control"), "{lifecycle}");
     assert!(lifecycle.contains("teardown:candidate"), "{lifecycle}");
 }
@@ -471,12 +482,13 @@ fn real_cli_sigint_interrupts_round_and_runs_teardown() {
     let slow_workload = fixture.write_script(
         "slow",
         &format!(
-            "touch \"{}\"\nsleep 1\nprintf 'row-1\\n'",
+            "touch \"{}\"\nsleep 30\nprintf 'row-1\\n'",
             ready_marker.display()
         ),
         "exit /b 0",
     );
 
+    let started = std::time::Instant::now();
     let child = Command::new(env!("CARGO_BIN_EXE_ruvek"))
         .args(["bench", "--control"])
         .arg(&slow_workload)
@@ -506,6 +518,11 @@ fn real_cli_sigint_interrupts_round_and_runs_teardown() {
     assert!(kill_status.success(), "kill -INT failed");
 
     let output = child.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "SIGINT should kill and reap the 30s blocked child promptly, took {:?}",
+        started.elapsed()
+    );
     assert_eq!(
         output.status.code(),
         Some(2),
@@ -554,4 +571,186 @@ fn cli_contract_inventory_and_help_include_bench() {
         .output()
         .unwrap();
     assert_eq!(bench_help.status.code(), Some(0));
+}
+
+#[test]
+fn blocked_command_child_is_cancelled_reaped_within_deadline_and_control_repeats_cleanly() {
+    use std::thread;
+    use std::time::Instant;
+
+    let fixture = TempFixture::new("blocked-cancel");
+    let ready_marker = fixture.path().join("blocked-started");
+    let teardown_log = fixture.path().join("teardown.log");
+
+    let setup = fixture.write_script("setup", "true", "exit /b 0");
+    let teardown = fixture.write_script(
+        "teardown",
+        &format!(
+            "echo \"teardown:$RUVEK_BENCH_VARIANT\" >> \"{}\"",
+            teardown_log.display()
+        ),
+        &format!(
+            "echo teardown:%RUVEK_BENCH_VARIANT%>> \"{}\"",
+            teardown_log.display()
+        ),
+    );
+    let blocked = fixture.write_script(
+        "blocked",
+        &format!(
+            "touch \"{}\"\nsleep 30\nprintf 'row-1\\n'",
+            ready_marker.display()
+        ),
+        &format!(
+            "type nul > \"{}\"\r\nping -n 31 127.0.0.1 >nul\r\necho row-1",
+            ready_marker.display()
+        ),
+    );
+    let fast_control = fixture.write_script("fast", "printf 'row-1\\n'", "echo row-1");
+
+    let interrupt = InterruptHandle::new();
+    let trigger = interrupt.clone();
+    let marker_for_thread = ready_marker.clone();
+    let watcher = thread::spawn(move || {
+        for _ in 0..300 {
+            if marker_for_thread.exists() {
+                trigger.interrupt();
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+
+    let config = BenchConfig::new(2).unwrap().with_warmup_rounds(0);
+    let mut blocked_workload =
+        CommandWorkload::new(CommandSpec::new(&blocked), CommandSpec::new(&blocked))
+            .with_setup(CommandSpec::new(&setup))
+            .with_teardown(CommandSpec::new(&teardown))
+            .with_interrupt(interrupt.clone());
+
+    let started = Instant::now();
+    let report = run(&config, &mut blocked_workload, &interrupt);
+    let elapsed = started.elapsed();
+
+    assert!(watcher.join().unwrap(), "blocked child never started");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "blocked 30s child should be killed and reaped promptly, took {elapsed:?}"
+    );
+    assert_eq!(report.status(), BenchStatus::Incomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.timing_summary().is_none());
+    assert_eq!(
+        report.incomplete_reason(),
+        Some(&IncompleteReason::Interrupted {
+            phase: Phase::Measure,
+            completed_rounds: 0,
+        })
+    );
+    assert!(report.teardown().all_succeeded());
+
+    let td = fs::read_to_string(&teardown_log).unwrap();
+    assert!(td.contains("teardown:control"), "{td}");
+    assert!(td.contains("teardown:candidate"), "{td}");
+
+    // Post-failure control repeat verifies no leaked state after child cancellation.
+    let mut repeat_workload = CommandWorkload::new(
+        CommandSpec::new(&fast_control),
+        CommandSpec::new(&fast_control),
+    );
+    let repeat_report = run(&config, &mut repeat_workload, &InterruptHandle::new());
+    assert_eq!(repeat_report.status(), BenchStatus::Valid);
+    assert_eq!(repeat_report.exit_code(), 0);
+    assert!(repeat_report.timing_summary().is_some());
+}
+
+#[test]
+fn cli_parser_rejects_oversized_rounds_and_warmup_without_panic() {
+    let huge = usize::MAX.to_string();
+    assert!(
+        parse_bench_args([
+            OsString::from("--control"),
+            OsString::from("a"),
+            OsString::from("--candidate"),
+            OsString::from("b"),
+            OsString::from("--rounds"),
+            OsString::from(&huge),
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_bench_args([
+            OsString::from("--control"),
+            OsString::from("a"),
+            OsString::from("--candidate"),
+            OsString::from("b"),
+            OsString::from("--warmup"),
+            OsString::from(&huge),
+        ])
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_parsed_with_signals_preserves_caller_sigint_handler_for_help_and_run() {
+    use std::ffi::c_int;
+
+    const SIGINT: c_int = 2;
+
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+    }
+
+    extern "C" fn sentinel_handler(_sig: c_int) {}
+
+    struct RestoreGuard(usize);
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = signal(SIGINT, self.0);
+            }
+        }
+    }
+
+    let sentinel_addr = sentinel_handler as *const () as usize;
+    let original = unsafe { signal(SIGINT, sentinel_addr) };
+    let _restore = RestoreGuard(original);
+
+    // 1. Help must not touch SIGINT disposition.
+    let help_cmd = parse_bench_args([OsString::from("--help")]).unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = cli::run_parsed_with_signals(help_cmd, &mut stdout, &mut stderr);
+    assert_eq!(code, 0);
+    let after_help = unsafe { signal(SIGINT, sentinel_addr) };
+    assert_eq!(
+        after_help, sentinel_addr,
+        "Help invocation must not replace caller SIGINT handler"
+    );
+
+    // 2. Run must restore caller SIGINT disposition on return.
+    let fixture = TempFixture::new("sigint-restore");
+    let ok = fixture.write_script("ok", "printf 'row-1\\n'", "echo row-1");
+    let run_cmd = parse_bench_args([
+        OsString::from("--control"),
+        ok.as_os_str().to_os_string(),
+        OsString::from("--candidate"),
+        ok.as_os_str().to_os_string(),
+        OsString::from("--warmup"),
+        OsString::from("0"),
+        OsString::from("--rounds"),
+        OsString::from("1"),
+        OsString::from("--json"),
+    ])
+    .unwrap();
+    stdout.clear();
+    stderr.clear();
+    let code = cli::run_parsed_with_signals(run_cmd, &mut stdout, &mut stderr);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let after_run = unsafe { signal(SIGINT, sentinel_addr) };
+    assert_eq!(
+        after_run, sentinel_addr,
+        "Run invocation must restore caller SIGINT handler before returning"
+    );
 }

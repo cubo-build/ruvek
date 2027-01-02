@@ -21,7 +21,8 @@ mod tests;
 pub use command::{CommandSpec, CommandWorkload, validate_line_outputs};
 pub use model::{
     BenchConfig, BenchError, BenchReport, BenchStatus, CURRENT_BENCH_SCHEMA_VERSION,
-    EnvironmentMetadata, IncompleteReason, InterruptHandle, Phase, RawSample, RoundOrder,
-    TeardownReport, TimingSummary, ValidationMismatch, ValidationOutcome, Variant,
+    EnvironmentMetadata, IncompleteReason, InterruptHandle, MAX_MEASURED_ROUNDS, MAX_WARMUP_ROUNDS,
+    Phase, RawSample, RoundOrder, TeardownReport, TimingSummary, ValidationMismatch,
+    ValidationOutcome, Variant,
 };
 pub use runner::{Clock, MonotonicClock, Workload, run, run_with_clock};

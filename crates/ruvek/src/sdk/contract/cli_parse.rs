@@ -739,11 +739,18 @@ where
                 let text = raw.to_str().ok_or_else(|| {
                     BenchParseError::Usage("`--warmup` must be a valid integer".to_owned())
                 })?;
-                warmup = Some(text.parse::<usize>().map_err(|_| {
+                let parsed = text.parse::<usize>().map_err(|_| {
                     BenchParseError::Usage(format!(
                         "`--warmup` expects a non-negative integer, got `{text}`"
                     ))
-                })?);
+                })?;
+                if parsed > crate::bench::bench::MAX_WARMUP_ROUNDS {
+                    return Err(BenchParseError::Usage(format!(
+                        "`--warmup` ({parsed}) exceeds maximum ({})",
+                        crate::bench::bench::MAX_WARMUP_ROUNDS
+                    )));
+                }
+                warmup = Some(parsed);
             }
             Some(BENCH_FLAG_ROUNDS) if rounds.is_none() => {
                 let raw = args.next().ok_or_else(|| {
@@ -761,6 +768,12 @@ where
                     return Err(BenchParseError::Usage(
                         "`--rounds` must be at least 1".to_owned(),
                     ));
+                }
+                if parsed > crate::bench::bench::MAX_MEASURED_ROUNDS {
+                    return Err(BenchParseError::Usage(format!(
+                        "`--rounds` ({parsed}) exceeds maximum ({})",
+                        crate::bench::bench::MAX_MEASURED_ROUNDS
+                    )));
                 }
                 rounds = Some(parsed);
             }

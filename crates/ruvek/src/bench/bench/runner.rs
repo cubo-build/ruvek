@@ -58,13 +58,15 @@ pub trait Workload {
     /// Returns [`BenchError`] when preparation fails.
     fn setup(&mut self, variant: Variant) -> Result<Self::State, BenchError>;
 
-    /// Executes one workload invocation for the given variant.
+    /// Executes one workload invocation for the given variant and lifecycle phase
+    /// ([`Phase::Warmup`] or [`Phase::Measure`]).
     ///
     /// # Errors
     /// Returns [`BenchError`] when the invocation fails.
     fn run(
         &mut self,
         variant: Variant,
+        phase: Phase,
         state: &mut Self::State,
     ) -> Result<Self::Output, BenchError>;
 
@@ -101,7 +103,7 @@ pub fn run_with_clock<W: Workload, C: Clock>(
 ) -> BenchReport {
     let metadata = EnvironmentMetadata::capture(config);
     let mut teardown = TeardownReport::default();
-    let mut raw_samples = Vec::with_capacity(config.measured_rounds());
+    let mut raw_samples = Vec::with_capacity(config.measured_rounds().min(1024));
     let mut warmup_completed = 0usize;
 
     if interrupt.is_interrupted() {
@@ -228,6 +230,26 @@ pub fn run_with_clock<W: Workload, C: Clock>(
                         ValidationOutcome::Equivalent => None,
                         ValidationOutcome::Invalid(mismatch) => Some(mismatch.clone()),
                     };
+                    if let Some(mismatch) = mismatch {
+                        raw_samples.push(RawSample::new(
+                            round,
+                            order,
+                            control_dur,
+                            candidate_dur,
+                            validation,
+                        ));
+                        status = BenchStatus::InvalidComparison;
+                        invalid_reason = Some(mismatch);
+                        break;
+                    }
+                    if interrupt.is_interrupted() {
+                        status = BenchStatus::Incomplete;
+                        incomplete_reason = Some(IncompleteReason::Interrupted {
+                            phase: Phase::Measure,
+                            completed_rounds: raw_samples.len(),
+                        });
+                        break;
+                    }
                     raw_samples.push(RawSample::new(
                         round,
                         order,
@@ -235,11 +257,6 @@ pub fn run_with_clock<W: Workload, C: Clock>(
                         candidate_dur,
                         validation,
                     ));
-                    if let Some(mismatch) = mismatch {
-                        status = BenchStatus::InvalidComparison;
-                        invalid_reason = Some(mismatch);
-                        break;
-                    }
                 }
                 Err(reason) => {
                     status = BenchStatus::Incomplete;
@@ -397,7 +414,7 @@ fn timed_run<W: Workload, C: Clock>(
     clock: &C,
 ) -> Result<(W::Output, Duration), IncompleteReason> {
     let start = clock.now();
-    let output = workload.run(variant, state).map_err(|error| {
+    let output = workload.run(variant, phase, state).map_err(|error| {
         if interrupt.is_interrupted() {
             IncompleteReason::Interrupted {
                 phase,

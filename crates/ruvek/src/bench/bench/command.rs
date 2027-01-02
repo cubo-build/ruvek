@@ -5,11 +5,19 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use super::model::{BenchError, Phase, ValidationMismatch, ValidationOutcome, Variant};
+use super::model::{
+    BenchError, InterruptHandle, Phase, ValidationMismatch, ValidationOutcome, Variant,
+};
 use super::runner::Workload;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const REAP_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Executable program and literal arguments for a setup, workload, or teardown step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +68,8 @@ pub struct CommandWorkload {
     setup: Option<CommandSpec>,
     teardown: Option<CommandSpec>,
     working_dir: Option<PathBuf>,
+    interrupt: Option<InterruptHandle>,
+    command_timeout: Option<Duration>,
 }
 
 impl CommandWorkload {
@@ -72,6 +82,8 @@ impl CommandWorkload {
             setup: None,
             teardown: None,
             working_dir: None,
+            interrupt: None,
+            command_timeout: None,
         }
     }
 
@@ -96,6 +108,22 @@ impl CommandWorkload {
         self
     }
 
+    /// Attaches a cooperative interruption handle so blocked child processes are terminated
+    /// and reaped promptly when interruption is requested.
+    #[must_use]
+    pub fn with_interrupt(mut self, interrupt: InterruptHandle) -> Self {
+        self.interrupt = Some(interrupt);
+        self
+    }
+
+    /// Configures a per-invocation deadline after which a blocked child process is killed
+    /// and reaped.
+    #[must_use]
+    pub const fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = Some(timeout);
+        self
+    }
+
     fn execute(
         &self,
         spec: &CommandSpec,
@@ -106,43 +134,174 @@ impl CommandWorkload {
         command
             .args(&spec.args)
             .env("RUVEK_BENCH_VARIANT", variant.as_str())
-            .env("RUVEK_BENCH_PHASE", phase.as_str());
+            .env("RUVEK_BENCH_PHASE", phase.as_str())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(dir) = &self.working_dir {
             command.current_dir(dir);
         }
-        let output = command.output().map_err(|error| {
-            let msg = format!("failed to spawn `{}`: {error}", spec.program.display());
-            match phase {
-                Phase::Setup => BenchError::Setup(msg),
-                Phase::Teardown => BenchError::Teardown(msg),
-                Phase::Warmup | Phase::Measure => BenchError::Execution(msg),
-            }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(|error| {
+            phase_error(
+                phase,
+                format!("failed to spawn `{}`: {error}", spec.program.display()),
+            )
         })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_thread = thread::spawn(move || read_pipe(stdout_pipe));
+        let stderr_thread = thread::spawn(move || read_pipe(stderr_pipe));
+
+        let started = Instant::now();
+        let cancel_on_interrupt = !matches!(phase, Phase::Teardown);
+
+        let status: ExitStatus = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_and_reap(&mut child);
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(phase_error(
+                        phase,
+                        format!(
+                            "failed while waiting for `{}`: {error}",
+                            spec.program.display()
+                        ),
+                    ));
+                }
+            }
+
+            if cancel_on_interrupt
+                && self
+                    .interrupt
+                    .as_ref()
+                    .is_some_and(InterruptHandle::is_interrupted)
+            {
+                let reaped = terminate_and_reap(&mut child);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(phase_error(
+                    phase,
+                    if reaped {
+                        format!(
+                            "`{}` cancelled on interruption and reaped",
+                            spec.program.display()
+                        )
+                    } else {
+                        format!(
+                            "`{}` cancelled on interruption (reap timed out)",
+                            spec.program.display()
+                        )
+                    },
+                ));
+            }
+
+            if let Some(limit) = self.command_timeout
+                && started.elapsed() >= limit
+            {
+                let reaped = terminate_and_reap(&mut child);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(phase_error(
+                    phase,
+                    if reaped {
+                        format!(
+                            "`{}` timed out after {} ms and was reaped",
+                            spec.program.display(),
+                            limit.as_millis()
+                        )
+                    } else {
+                        format!(
+                            "`{}` timed out after {} ms (reap timed out)",
+                            spec.program.display(),
+                            limit.as_millis()
+                        )
+                    },
+                ));
+            }
+
+            thread::sleep(POLL_INTERVAL);
+        };
+
+        let stdout_bytes = stdout_thread.join().unwrap_or_default();
+        let stderr_bytes = stderr_thread.join().unwrap_or_default();
+
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let detail = stderr.trim();
             let msg = if detail.is_empty() {
-                format!("`{}` exited with {}", spec.program.display(), output.status)
+                format!("`{}` exited with {status}", spec.program.display())
             } else {
                 format!(
-                    "`{}` exited with {}: {detail}",
-                    spec.program.display(),
-                    output.status
+                    "`{}` exited with {status}: {detail}",
+                    spec.program.display()
                 )
             };
-            return Err(match phase {
-                Phase::Setup => BenchError::Setup(msg),
-                Phase::Teardown => BenchError::Teardown(msg),
-                Phase::Warmup | Phase::Measure => BenchError::Execution(msg),
-            });
+            return Err(phase_error(phase, msg));
         }
-        let stdout = String::from_utf8(output.stdout).map_err(|error| {
+
+        let stdout = String::from_utf8(stdout_bytes).map_err(|error| {
             BenchError::Execution(format!(
                 "`{}` emitted non-UTF-8 stdout: {error}",
                 spec.program.display()
             ))
         })?;
         Ok(stdout.lines().map(ToOwned::to_owned).collect())
+    }
+}
+
+fn phase_error(phase: Phase, message: String) -> BenchError {
+    match phase {
+        Phase::Setup => BenchError::Setup(message),
+        Phase::Teardown => BenchError::Teardown(message),
+        Phase::Warmup | Phase::Measure => BenchError::Execution(message),
+    }
+}
+
+fn read_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut reader) = pipe {
+        let _ = reader.read_to_end(&mut buf);
+    }
+    buf
+}
+
+fn terminate_and_reap(child: &mut Child) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::c_int;
+
+        const SIGKILL: c_int = 9;
+
+        unsafe extern "C" {
+            fn kill(pid: c_int, sig: c_int) -> c_int;
+        }
+
+        if let Ok(pid) = c_int::try_from(child.id())
+            && pid > 0
+        {
+            // SAFETY: `child` was spawned with `process_group(0)`, so `-pid` targets only
+            // this child's dedicated process group (the child and its descendants).
+            unsafe {
+                let _ = kill(-pid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let deadline = Instant::now() + REAP_GRACE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            Ok(None) | Err(_) => return false,
+        }
     }
 }
 
@@ -160,13 +319,14 @@ impl Workload for CommandWorkload {
     fn run(
         &mut self,
         variant: Variant,
+        phase: Phase,
         _state: &mut Self::State,
     ) -> Result<Self::Output, BenchError> {
         let spec = match variant {
             Variant::Control => &self.control,
             Variant::Candidate => &self.candidate,
         };
-        self.execute(spec, variant, Phase::Measure)
+        self.execute(spec, variant, phase)
     }
 
     fn validate(&self, control: &Self::Output, candidate: &Self::Output) -> ValidationOutcome {

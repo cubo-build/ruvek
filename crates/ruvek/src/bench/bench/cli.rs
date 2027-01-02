@@ -50,8 +50,10 @@ pub fn run_parsed(
         ParsedBenchCommand::Run(args) => args,
     };
 
-    let mut config = match BenchConfig::new(args.rounds()) {
-        Ok(config) => config.with_warmup_rounds(args.warmup()),
+    let mut config = match BenchConfig::new(args.rounds())
+        .and_then(|cfg| cfg.try_with_warmup_rounds(args.warmup()))
+    {
+        Ok(config) => config,
         Err(error) => {
             let _ = writeln!(stderr, "{error}");
             return 2;
@@ -64,7 +66,8 @@ pub fn run_parsed(
     let mut workload = CommandWorkload::new(
         CommandSpec::new(args.control()),
         CommandSpec::new(args.candidate()),
-    );
+    )
+    .with_interrupt(interrupt.clone());
     if let Some(setup) = args.setup() {
         workload = workload.with_setup(CommandSpec::new(setup));
     }
@@ -87,11 +90,19 @@ pub fn run_parsed(
 
 /// Executes a parsed `ruvek bench` command with OS interrupt handling enabled (on Unix, `SIGINT`
 /// triggers graceful interruption and teardown).
+///
+/// The caller's previous `SIGINT` disposition is preserved and restored before returning, and
+/// `Help` invocations do not touch process signal state.
 pub fn run_parsed_with_signals(
     command: ParsedBenchCommand,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    if matches!(command, ParsedBenchCommand::Help) {
+        let interrupt = InterruptHandle::new();
+        return run_parsed(command, &interrupt, stdout, stderr);
+    }
+
     #[cfg(unix)]
     {
         use std::ffi::c_int;
@@ -104,17 +115,44 @@ pub fn run_parsed_with_signals(
         }
 
         const SIGINT: c_int = 2;
+        const SIG_ERR: usize = usize::MAX;
 
         unsafe extern "C" {
             fn signal(sig: c_int, handler: usize) -> usize;
         }
 
-        SIGINT_RECEIVED.store(false, Ordering::SeqCst);
-        // SAFETY: `handle_sigint` performs only a single lock-free `AtomicBool::store`,
-        // which is async-signal-safe, and registers for standard POSIX `SIGINT`.
-        unsafe {
-            let _ = signal(SIGINT, handle_sigint as *const () as usize);
+        struct SigintGuard {
+            previous_handler: usize,
+            previous_flag: bool,
         }
+
+        impl SigintGuard {
+            fn install() -> Self {
+                let previous_flag = SIGINT_RECEIVED.swap(false, Ordering::SeqCst);
+                // SAFETY: `handle_sigint` performs only a single lock-free `AtomicBool::store`,
+                // which is async-signal-safe, and registers for standard POSIX `SIGINT`.
+                let previous_handler =
+                    unsafe { signal(SIGINT, handle_sigint as *const () as usize) };
+                Self {
+                    previous_handler,
+                    previous_flag,
+                }
+            }
+        }
+
+        impl Drop for SigintGuard {
+            fn drop(&mut self) {
+                if self.previous_handler != SIG_ERR {
+                    // SAFETY: Restores the exact disposition previously returned by `signal`.
+                    unsafe {
+                        let _ = signal(SIGINT, self.previous_handler);
+                    }
+                }
+                SIGINT_RECEIVED.store(self.previous_flag, Ordering::SeqCst);
+            }
+        }
+
+        let _guard = SigintGuard::install();
         let interrupt = InterruptHandle::with_static_flag(&SIGINT_RECEIVED);
         run_parsed(command, &interrupt, stdout, stderr)
     }

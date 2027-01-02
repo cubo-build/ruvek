@@ -782,7 +782,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {
                     fs::write(&other_tmp_a, concurrent_a).unwrap();
                     fs::rename(&other_tmp_a, &abs_path).unwrap();
@@ -810,7 +810,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {
                     fs::write(&other_tmp_b, concurrent_b).unwrap();
@@ -840,7 +840,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {
                     fs::write(&other_tmp_b2, concurrent_b).unwrap();
@@ -894,7 +894,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {
                     fs::write(&other_tmp_b3, concurrent_b).unwrap();
@@ -946,7 +946,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {
                     fs::write(&other_tmp_b4, concurrent_b).unwrap();
@@ -997,7 +997,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {
                     fs::write(&other_tmp_b5, concurrent_b).unwrap();
@@ -1053,7 +1053,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {},
             },
@@ -1111,7 +1111,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {
                     fs::write(&other_tmp_b6, concurrent_b).unwrap();
@@ -1174,7 +1174,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {},
             },
@@ -1218,7 +1218,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {
                     for entry in count_suggest_temps() {
@@ -1271,7 +1271,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {},
             },
@@ -1304,7 +1304,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |tmp_path| {
+                before_temp_bind: |tmp_path: &Path| {
                     fs::write(&other_tmp_prebind, foreign_swapped_prebind).unwrap();
                     fs::rename(&other_tmp_prebind, tmp_path).unwrap();
                 },
@@ -1352,7 +1352,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |tmp_path| {
+                before_temp_bind: |tmp_path: &Path| {
                     let mut f = fs::OpenOptions::new()
                         .write(true)
                         .truncate(true)
@@ -1410,7 +1410,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {},
             },
@@ -1456,7 +1456,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {},
             },
@@ -1515,7 +1515,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
                 allow_guard_unlink: false,
             },
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {},
             },
@@ -1550,7 +1550,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             proposed.as_bytes(),
             sim_owned,
             apply::PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
                 before_commit: || {},
             },
@@ -1604,7 +1604,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
                 proposed.as_bytes(),
                 apply::ExclusivityMode::KernelLease,
                 apply::PrepareSwapHooks {
-                    before_temp_bind: |_| {},
+                    before_temp_bind: |_: &Path| {},
                     after_temp_sync: || {
                         *held_post_probe_writer.borrow_mut() =
                             Some(fs::OpenOptions::new().write(true).open(&abs_path).unwrap());
@@ -1661,7 +1661,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
                 proposed.as_bytes(),
                 apply::ExclusivityMode::KernelLease,
                 apply::PrepareSwapHooks {
-                    before_temp_bind: |_| {},
+                    before_temp_bind: |_: &Path| {},
                     after_temp_sync: || {},
                     before_commit: || {},
                 },

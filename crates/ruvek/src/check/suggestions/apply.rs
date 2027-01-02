@@ -473,18 +473,21 @@ fn open_regular_no_follow(target_abs: &Path, rel_path: &Path) -> Result<File, Su
 }
 
 fn read_and_verify_digest(
-    file: &mut File,
+    file: &File,
     rel_path: &Path,
     expected_sha256: &[u8; 32],
     proposed_sha256: &[u8; 32],
 ) -> Result<(), SuggestionError> {
-    file.seek(SeekFrom::Start(0))
+    let mut reader = file;
+    reader
+        .seek(SeekFrom::Start(0))
         .map_err(|error| SuggestionError::Io {
             path: Some(rel_path.to_path_buf()),
             message: format!("could not seek target file for verification: {error}"),
         })?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    reader
+        .read_to_end(&mut bytes)
         .map_err(|error| SuggestionError::Io {
             path: Some(rel_path.to_path_buf()),
             message: format!("could not read target file for verification: {error}"),
@@ -753,7 +756,7 @@ fn lock_and_verify_initial_target(
 
     // Open and acquire a non-blocking exclusive lock on the live target file;
     // refuse immediately if another cooperative writer holds the lock.
-    let mut locked_target = open_regular_no_follow(target.target_abs, target.rel_path)?;
+    let locked_target = open_regular_no_follow(target.target_abs, target.rel_path)?;
     if let Err(error) = locked_target.try_lock() {
         return Err(SuggestionError::Io {
             path: Some(target.rel_path.to_path_buf()),
@@ -770,7 +773,7 @@ fn lock_and_verify_initial_target(
     let initial_fp = fingerprint_from_metadata(&initial_meta, target.rel_path)?;
     let permissions = initial_meta.permissions();
     read_and_verify_digest(
-        &mut locked_target,
+        &locked_target,
         target.rel_path,
         target.expected_sha256,
         target.proposed_sha256,
@@ -825,7 +828,7 @@ where
             new_bytes,
             ExclusivityMode::KernelLease,
             PrepareSwapHooks {
-                before_temp_bind: |_| {},
+                before_temp_bind: |_: &Path| {},
                 after_temp_sync,
                 before_commit,
             },
@@ -946,7 +949,7 @@ where
             message: "target file has no parent directory".to_owned(),
         })?;
 
-    let (mut locked_target, initial_fp, permissions) = lock_and_verify_initial_target(target)?;
+    let (locked_target, initial_fp, permissions) = lock_and_verify_initial_target(target)?;
 
     // Refuse before creating any sibling `.tmp` file if the platform/filesystem cannot prove
     // kernel-level exclusive open-descriptor ownership or if another open descriptor already exists.
@@ -1129,7 +1132,7 @@ where
         ));
     }
     if let Err(error) = read_and_verify_digest(
-        &mut locked_target,
+        &locked_target,
         target.rel_path,
         target.expected_sha256,
         target.proposed_sha256,
@@ -1256,7 +1259,7 @@ impl PreparedSwap {
                 // ownership (`F_SETLEASE` `F_WRLCK`) AND re-verifying `(initial_fp, expected_sha256)`
                 // under that active lease so an open-descriptor writer can never lose edits.
                 match remove_open_file_if_proven_exclusively_owned(
-                    &mut self.locked_target,
+                    &self.locked_target,
                     &self.tmp_path,
                     self.initial_fp,
                     target,
@@ -1425,7 +1428,7 @@ fn remove_path_if_proven_exclusively_owned(
     {
         use std::os::unix::fs::MetadataExt;
 
-        let Ok(mut file) = open_regular_no_follow(path, path) else {
+        let Ok(file) = open_regular_no_follow(path, path) else {
             return false;
         };
         let _lease = match exclusivity {
@@ -1465,7 +1468,8 @@ fn remove_path_if_proven_exclusively_owned(
             return false;
         }
         let mut bytes = Vec::new();
-        if file.read_to_end(&mut bytes).is_err() || sha256::digest(&bytes) != *expected_sha256 {
+        let mut reader = &file;
+        if reader.read_to_end(&mut bytes).is_err() || sha256::digest(&bytes) != *expected_sha256 {
             return false;
         }
         fs::remove_file(path).is_ok()
@@ -1474,7 +1478,7 @@ fn remove_path_if_proven_exclusively_owned(
 
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn remove_open_file_if_proven_exclusively_owned(
-    file: &mut File,
+    file: &File,
     path: &Path,
     initial_fp: FileFingerprint,
     target: &SwapTarget<'_>,
@@ -1624,7 +1628,7 @@ fn verify_displaced_matches(
     expected_sha256: &[u8; 32],
     proposed_sha256: &[u8; 32],
 ) -> Result<(), SuggestionError> {
-    let mut displaced_file = open_regular_no_follow(displaced_path, rel_path)?;
+    let displaced_file = open_regular_no_follow(displaced_path, rel_path)?;
     let displaced_meta = displaced_file
         .metadata()
         .map_err(|error| SuggestionError::Io {
@@ -1632,12 +1636,7 @@ fn verify_displaced_matches(
             message: format!("could not inspect displaced file after atomic exchange: {error}"),
         })?;
     let displaced_fp = fingerprint_from_metadata(&displaced_meta, rel_path)?;
-    read_and_verify_digest(
-        &mut displaced_file,
-        rel_path,
-        expected_sha256,
-        proposed_sha256,
-    )?;
+    read_and_verify_digest(&displaced_file, rel_path, expected_sha256, proposed_sha256)?;
     if displaced_fp != initial_fp {
         return Err(SuggestionError::SourceChanged {
             path: rel_path.to_path_buf(),

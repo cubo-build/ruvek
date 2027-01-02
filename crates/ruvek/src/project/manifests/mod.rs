@@ -24,13 +24,20 @@ use self::discovery::{discover_workspace_members, read_regular_file, validate_wo
 use self::resolve::{extract_member_record, extract_workspace_context};
 use self::sha256::Sha256;
 
-/// Overall coverage outcome of reconciling workspace manifests.
+/// Overall coverage outcome of reconciling the root manifest and declared
+/// workspace members at a single snapshot.
+///
+/// Coverage is scoped strictly to the workspace root `Cargo.toml` and declared
+/// `workspace.members` (minus `workspace.exclude`); implicit path-dependency
+/// members omitted from `workspace.members` are outside this contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ManifestOutcome {
-    /// Every required manifest was read, parsed, and reconciled cleanly.
+    /// The root manifest and every declared required member manifest were read,
+    /// parsed, and reconciled cleanly.
     Complete,
-    /// At least one required manifest was missing, unreadable, malformed, or invalid.
+    /// The root manifest or at least one declared required member manifest was
+    /// missing, unreadable, malformed, or invalid.
     Incomplete,
 }
 
@@ -160,6 +167,27 @@ impl LockState {
     #[must_use]
     pub fn is_present(&self) -> bool {
         matches!(self, Self::Present { .. })
+    }
+}
+
+/// Revision-bound receipt of the workspace `Cargo.lock` state at one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockReceipt {
+    state: LockState,
+    revision: SourceRevision,
+}
+
+impl LockReceipt {
+    /// Observed `Cargo.lock` state captured in this receipt.
+    #[must_use]
+    pub fn state(&self) -> &LockState {
+        &self.state
+    }
+
+    /// Source revision to which this lock receipt is bound.
+    #[must_use]
+    pub fn revision(&self) -> &SourceRevision {
+        &self.revision
     }
 }
 
@@ -613,6 +641,15 @@ impl ManifestInventory {
         &self.lock_state
     }
 
+    /// Produces a revision-bound [`LockReceipt`] for reuse validation across snapshots.
+    #[must_use]
+    pub fn lock_receipt(&self) -> LockReceipt {
+        LockReceipt {
+            state: self.lock_state.clone(),
+            revision: self.revision.clone(),
+        }
+    }
+
     /// Workspace-level settings when the root manifest declares `[workspace]`.
     #[must_use]
     pub fn workspace(&self) -> Option<&WorkspaceMetadata> {
@@ -699,12 +736,18 @@ impl ManifestInventory {
         }
     }
 
-    /// Verifies that a previously observed [`LockState`] still matches this snapshot.
-    pub fn validate_lock_state(&self, previous: &LockState) -> Result<(), ReuseError> {
+    /// Verifies that a previously captured revision-bound [`LockReceipt`] is still valid in this snapshot.
+    pub fn validate_lock_receipt(&self, receipt: &LockReceipt) -> Result<(), ReuseError> {
         if !self.is_complete() {
             return Err(ReuseError::IncompleteInventory);
         }
-        if &self.lock_state != previous {
+        if self.revision != receipt.revision {
+            return Err(ReuseError::RevisionMismatch {
+                expected: receipt.revision.clone(),
+                actual: self.revision.clone(),
+            });
+        }
+        if self.lock_state != receipt.state {
             return Err(ReuseError::LockStateChanged);
         }
         Ok(())

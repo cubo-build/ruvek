@@ -16,7 +16,8 @@ use std::path::{Component, Path, PathBuf};
 use super::path_glob;
 use super::{ManifestIssue, ManifestIssueKind};
 
-const SKIPPED_DIRS: &[&str] = &[".git", "target"];
+const GIT_DIR: &str = ".git";
+const TARGET_DIR: &str = "target";
 
 #[derive(Debug)]
 pub(super) struct DiscoveredMember {
@@ -102,11 +103,22 @@ pub(super) fn discover_workspace_members(
         );
     }
 
-    let has_glob = member_patterns.iter().any(|pattern| is_glob(pattern));
+    let normalized_globs: Vec<String> = member_patterns
+        .iter()
+        .map(|pattern| normalize_pattern(pattern))
+        .filter(|pattern| !pattern.is_empty() && is_glob(pattern))
+        .collect();
     let mut walked_dirs: Option<Vec<String>> = None;
-    if has_glob {
+    if !normalized_globs.is_empty() {
+        let skip_root_target = !glob_patterns_may_match_root_target(&normalized_globs);
         let mut dirs = Vec::new();
-        walk_directories(canonical_root, Path::new(""), &mut dirs, &mut result.issues);
+        walk_directories(
+            canonical_root,
+            Path::new(""),
+            skip_root_target,
+            &mut dirs,
+            &mut result.issues,
+        );
         dirs.sort();
         dirs.dedup();
         walked_dirs = Some(dirs);
@@ -328,6 +340,7 @@ pub(super) fn discover_workspace_members(
 fn walk_directories(
     canonical_root: &Path,
     relative: &Path,
+    skip_root_target: bool,
     out: &mut Vec<String>,
     issues: &mut Vec<ManifestIssue>,
 ) {
@@ -375,7 +388,7 @@ fn walk_directories(
 
     for entry in child_names {
         let name = entry.file_name();
-        if is_skipped_dir(&name) {
+        if should_skip_dir(relative, &name, skip_root_target) {
             continue;
         }
         let child_rel = if relative.as_os_str().is_empty() {
@@ -400,7 +413,7 @@ fn walk_directories(
         if let Some(rel_str) = path_to_slash(&child_rel) {
             out.push(rel_str);
         }
-        walk_directories(canonical_root, &child_rel, out, issues);
+        walk_directories(canonical_root, &child_rel, skip_root_target, out, issues);
     }
 }
 
@@ -470,8 +483,18 @@ fn is_excluded(dir: &str, excludes: &[String]) -> bool {
     })
 }
 
-fn is_skipped_dir(name: &OsStr) -> bool {
-    SKIPPED_DIRS.iter().any(|entry| name == OsStr::new(entry))
+fn should_skip_dir(parent_relative: &Path, name: &OsStr, skip_root_target: bool) -> bool {
+    if name == OsStr::new(GIT_DIR) {
+        return true;
+    }
+    skip_root_target && parent_relative.as_os_str().is_empty() && name == OsStr::new(TARGET_DIR)
+}
+
+fn glob_patterns_may_match_root_target(patterns: &[String]) -> bool {
+    patterns.iter().any(|pattern| {
+        let first = pattern.split('/').next().unwrap_or("");
+        first == "**" || path_glob::glob(first, TARGET_DIR)
+    })
 }
 
 fn path_to_slash(path: &Path) -> Option<String> {

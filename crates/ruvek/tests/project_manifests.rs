@@ -504,14 +504,14 @@ v1 = []
 
     let old_alpha = rev1.member_by_name("alpha").unwrap();
     let old_identity = old_alpha.identity();
-    let old_lock = rev1.lock_state().clone();
+    let old_lock_receipt = rev1.lock_receipt();
     let old_projection = rev1
         .feature_projection(Path::new("crates/alpha/Cargo.toml"))
         .unwrap();
 
     // Reuse succeeds on the exact same snapshot.
     assert!(rev1.validate_identity(&old_identity).is_ok());
-    assert!(rev1.validate_lock_state(&old_lock).is_ok());
+    assert!(rev1.validate_lock_receipt(&old_lock_receipt).is_ok());
     assert!(rev1.validate_feature_projection(&old_projection).is_ok());
 
     // Mutate snapshot: rename package, alter features, add a new glob member, update Cargo.lock.
@@ -549,15 +549,15 @@ edition = "2024"
     assert!(rev2.member_by_name("alpha-renamed").is_some());
     assert!(rev2.member_by_name("gamma").is_some());
 
-    // Old identity, lock state, and feature projection MUST NOT be reusable.
+    // Old identity, lock receipt, and feature projection MUST NOT be reusable.
     assert!(matches!(
         rev2.validate_identity(&old_identity),
         Err(ReuseError::RevisionMismatch { .. })
     ));
-    assert_eq!(
-        rev2.validate_lock_state(&old_lock),
-        Err(ReuseError::LockStateChanged)
-    );
+    assert!(matches!(
+        rev2.validate_lock_receipt(&old_lock_receipt),
+        Err(ReuseError::RevisionMismatch { .. })
+    ));
     assert!(matches!(
         rev2.validate_feature_projection(&old_projection),
         Err(ReuseError::RevisionMismatch { .. })
@@ -583,13 +583,227 @@ edition = "2024"
         Err(ReuseError::IncompleteInventory)
     );
     assert_eq!(
-        broken.validate_lock_state(&LockState::Absent),
+        broken.validate_lock_receipt(&old_lock_receipt),
         Err(ReuseError::IncompleteInventory)
     );
     assert_eq!(
         broken.validate_feature_projection(&old_projection),
         Err(ReuseError::IncompleteInventory)
     );
+}
+
+#[test]
+fn regression_lock_receipt_rejects_reuse_without_lock_change_when_absent_or_identical() {
+    // Case 1: Cargo.lock absent in both snapshots.
+    let ws_absent = TempWorkspace::new("lock-receipt-absent");
+    ws_absent.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+    ws_absent.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+
+    let before = reconcile(ws_absent.path());
+    assert_eq!(before.outcome(), ManifestOutcome::Complete);
+    assert_eq!(before.lock_state(), &LockState::Absent);
+    let receipt = before.lock_receipt();
+    assert!(before.validate_lock_receipt(&receipt).is_ok());
+
+    ws_absent.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha-v2"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    ws_absent.write(
+        "crates/beta/Cargo.toml",
+        r#"[package]
+name = "beta"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+
+    let after = reconcile(ws_absent.path());
+    assert_eq!(after.outcome(), ManifestOutcome::Complete);
+    assert_eq!(after.lock_state(), &LockState::Absent);
+    assert!(matches!(
+        after.validate_lock_receipt(&receipt),
+        Err(ReuseError::RevisionMismatch { .. })
+    ));
+
+    // Case 2: Cargo.lock present and byte-identical in both snapshots.
+    let ws_same = TempWorkspace::new("lock-receipt-identical");
+    ws_same.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+    ws_same.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    ws_same.write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+    );
+
+    let before_same = reconcile(ws_same.path());
+    assert_eq!(before_same.outcome(), ManifestOutcome::Complete);
+    let receipt_same = before_same.lock_receipt();
+    assert!(before_same.validate_lock_receipt(&receipt_same).is_ok());
+
+    ws_same.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha-renamed"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    ws_same.write(
+        "crates/gamma/Cargo.toml",
+        r#"[package]
+name = "gamma"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+
+    let after_same = reconcile(ws_same.path());
+    assert_eq!(after_same.outcome(), ManifestOutcome::Complete);
+    assert_eq!(before_same.lock_state(), after_same.lock_state());
+    assert!(matches!(
+        after_same.validate_lock_receipt(&receipt_same),
+        Err(ReuseError::RevisionMismatch { .. })
+    ));
+}
+
+#[test]
+fn regression_glob_does_not_skip_nested_target_directory() {
+    // Subcase A: crates/target without Cargo.toml must fail closed as Incomplete.
+    let ws_missing = TempWorkspace::new("glob-nested-target-missing");
+    ws_missing.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+    ws_missing.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    let before = reconcile(ws_missing.path());
+    assert_eq!(before.outcome(), ManifestOutcome::Complete);
+
+    ws_missing.write("crates/target/README.md", "not a manifest\n");
+    let after_missing = reconcile(ws_missing.path());
+    assert_eq!(after_missing.outcome(), ManifestOutcome::Incomplete);
+    assert_ne!(before.revision(), after_missing.revision());
+    assert_eq!(
+        after_missing.missing_members(),
+        &[PathBuf::from("crates/target/Cargo.toml")]
+    );
+    assert!(after_missing.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::MissingMember
+            && issue.path() == Path::new("crates/target/Cargo.toml")
+    }));
+
+    // Subcase B: crates/target with Cargo.toml must be discovered as a member and change revision.
+    ws_missing.write(
+        "crates/target/Cargo.toml",
+        r#"[package]
+name = "target-crate"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    let after_present = reconcile(ws_missing.path());
+    assert_eq!(after_present.outcome(), ManifestOutcome::Complete);
+    assert_ne!(before.revision(), after_present.revision());
+    assert!(after_present.member_by_name("target-crate").is_some());
+}
+
+#[test]
+fn regression_truncated_scalar_in_valid_package_returns_incomplete_with_path() {
+    for bad_scalar in ["1e", "1e+", "1.", "0x", "1_", "1__2", "2026-", "123abc"] {
+        let ws = TempWorkspace::new("truncated-scalar");
+        ws.write(
+            "Cargo.toml",
+            r#"[workspace]
+members = ["crates/trunc"]
+"#,
+        );
+        ws.write(
+            "crates/trunc/Cargo.toml",
+            &format!(
+                "package.name = \"ok\"\npackage.version = \"0.1.0\"\npackage.edition = \"2024\"\npackage.metadata.n = {bad_scalar}\n"
+            ),
+        );
+
+        let inventory = reconcile(ws.path());
+        assert_eq!(
+            inventory.outcome(),
+            ManifestOutcome::Incomplete,
+            "expected truncated/malformed scalar '{bad_scalar}' to fail closed"
+        );
+        assert!(
+            inventory.issues().iter().any(|issue| {
+                issue.kind() == ManifestIssueKind::Parse
+                    && issue.path() == Path::new("crates/trunc/Cargo.toml")
+            }),
+            "expected Parse issue with relative path for scalar '{bad_scalar}'"
+        );
+    }
+
+    // Positive control: valid TOML scalars in metadata still parse cleanly.
+    let valid_ws = TempWorkspace::new("valid-scalars");
+    valid_ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/good"]
+"#,
+    );
+    valid_ws.write(
+        "crates/good/Cargo.toml",
+        r#"[package]
+name = "good"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata]
+dec = 42
+hex = 0xff_00
+oct = 0o755
+bin = 0b1010_0101
+flt = 3.14e-2
+neg = -0.5
+date = 2026-01-01
+dt = 2026-01-01T12:30:45Z
+"#,
+    );
+    let valid = reconcile(valid_ws.path());
+    assert_eq!(valid.outcome(), ManifestOutcome::Complete);
+    assert!(valid.member_by_name("good").is_some());
 }
 
 // --- Minimal JSON extractor for the independent `cargo metadata` oracle ---

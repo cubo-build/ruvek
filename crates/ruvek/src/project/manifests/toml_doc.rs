@@ -742,9 +742,184 @@ fn insert_dotted(
 }
 
 fn is_valid_scalar(token: &str) -> bool {
-    let first = token.as_bytes()[0];
+    if !token.is_ascii() {
+        return false;
+    }
     if matches!(token, "inf" | "+inf" | "-inf" | "nan" | "+nan" | "-nan") {
         return true;
     }
-    first.is_ascii_digit() || matches!(first, b'+' | b'-')
+    is_valid_integer(token) || is_valid_float(token) || is_valid_datetime_or_time(token)
+}
+
+fn is_valid_integer(token: &str) -> bool {
+    if let Some(rest) = token.strip_prefix("0x") {
+        return is_valid_digits(rest, |b| b.is_ascii_hexdigit());
+    }
+    if let Some(rest) = token.strip_prefix("0o") {
+        return is_valid_digits(rest, |b| matches!(b, b'0'..=b'7'));
+    }
+    if let Some(rest) = token.strip_prefix("0b") {
+        return is_valid_digits(rest, |b| matches!(b, b'0' | b'1'));
+    }
+    is_valid_decimal_int(token)
+}
+
+fn is_valid_decimal_int(token: &str) -> bool {
+    let body = token
+        .strip_prefix('+')
+        .or_else(|| token.strip_prefix('-'))
+        .unwrap_or(token);
+    if body == "0" {
+        return true;
+    }
+    let bytes = body.as_bytes();
+    if bytes.is_empty() || !matches!(bytes[0], b'1'..=b'9') {
+        return false;
+    }
+    is_valid_digits(body, |b| b.is_ascii_digit())
+}
+
+fn is_valid_float(token: &str) -> bool {
+    let body = token
+        .strip_prefix('+')
+        .or_else(|| token.strip_prefix('-'))
+        .unwrap_or(token);
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(index) => (&body[..index], Some(&body[index + 1..])),
+        None => (body, None),
+    };
+    let (int_part, frac_part) = match mantissa.find('.') {
+        Some(index) => (&mantissa[..index], Some(&mantissa[index + 1..])),
+        None => (mantissa, None),
+    };
+    if frac_part.is_none() && exponent.is_none() {
+        return false;
+    }
+    if !is_valid_decimal_int(int_part) {
+        return false;
+    }
+    if let Some(frac) = frac_part
+        && !is_valid_digits(frac, |b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    if let Some(exp) = exponent {
+        let exp_digits = exp
+            .strip_prefix('+')
+            .or_else(|| exp.strip_prefix('-'))
+            .unwrap_or(exp);
+        if !is_valid_digits(exp_digits, |b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_digits(s: &str, is_digit: impl Fn(u8) -> bool) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !is_digit(bytes[0]) || !is_digit(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    let mut prev_underscore = false;
+    for &b in bytes {
+        if b == b'_' {
+            if prev_underscore {
+                return false;
+            }
+            prev_underscore = true;
+        } else if is_digit(b) {
+            prev_underscore = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_datetime_or_time(token: &str) -> bool {
+    if is_valid_local_date(token) || is_valid_local_time(token) {
+        return true;
+    }
+    let Some(sep) = token.find(['T', 't']) else {
+        return false;
+    };
+    let date = &token[..sep];
+    let rest = &token[sep + 1..];
+    if !is_valid_local_date(date) {
+        return false;
+    }
+    if let Some(time) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+        return is_valid_local_time(time);
+    }
+    if let Some(offset_pos) = rest.rfind(['+', '-']) {
+        let time = &rest[..offset_pos];
+        let offset = &rest[offset_pos + 1..];
+        return is_valid_local_time(time) && is_valid_time_offset(offset);
+    }
+    is_valid_local_time(rest)
+}
+
+fn is_valid_local_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if parse_u8_or_u16(&s[0..4]).is_none() {
+        return false;
+    }
+    let Some(month) = parse_u8_or_u16(&s[5..7]) else {
+        return false;
+    };
+    let Some(day) = parse_u8_or_u16(&s[8..10]) else {
+        return false;
+    };
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn is_valid_local_time(s: &str) -> bool {
+    let (hms, frac) = match s.find('.') {
+        Some(index) => (&s[..index], Some(&s[index + 1..])),
+        None => (s, None),
+    };
+    let b = hms.as_bytes();
+    if b.len() != 8 || b[2] != b':' || b[5] != b':' {
+        return false;
+    }
+    let Some(hour) = parse_u8_or_u16(&hms[0..2]) else {
+        return false;
+    };
+    let Some(minute) = parse_u8_or_u16(&hms[3..5]) else {
+        return false;
+    };
+    let Some(second) = parse_u8_or_u16(&hms[6..8]) else {
+        return false;
+    };
+    if hour > 23 || minute > 59 || second > 60 {
+        return false;
+    }
+    if let Some(frac) = frac {
+        return !frac.is_empty() && frac.bytes().all(|byte| byte.is_ascii_digit());
+    }
+    true
+}
+
+fn is_valid_time_offset(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 5 || b[2] != b':' {
+        return false;
+    }
+    let Some(hour) = parse_u8_or_u16(&s[0..2]) else {
+        return false;
+    };
+    let Some(minute) = parse_u8_or_u16(&s[3..5]) else {
+        return false;
+    };
+    hour <= 23 && minute <= 59
+}
+
+fn parse_u8_or_u16(s: &str) -> Option<u16> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u16>().ok()
 }

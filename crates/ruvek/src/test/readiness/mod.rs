@@ -206,6 +206,17 @@ impl SupervisedFixture {
     /// Returns an [`io::Error`] if polling the supervised child status fails; the child tree
     /// is still reaped before returning the error.
     pub fn wait_ready(&mut self, channel: &ReadinessChannel) -> io::Result<ReadinessOutcome> {
+        self.wait_ready_with(channel, SupervisedHandle::try_wait)
+    }
+
+    pub(crate) fn wait_ready_with<F>(
+        &mut self,
+        channel: &ReadinessChannel,
+        mut try_wait: F,
+    ) -> io::Result<ReadinessOutcome>
+    where
+        F: FnMut(&mut SupervisedHandle) -> io::Result<Option<std::process::ExitStatus>>,
+    {
         let _waiter = channel.enter_wait();
         let started = Instant::now();
         let mut cursor = 0_u64;
@@ -268,7 +279,7 @@ impl SupervisedFixture {
                 });
             }
 
-            if let Some(status) = self.poll_child_exit()? {
+            if let Some(status) = self.poll_child_exit(&mut try_wait)? {
                 let _ = channel.poll_now(self.generation, &mut cursor, &mut stale_events_ignored);
                 let elapsed = started.elapsed();
                 if self.cancel.is_cancelled() {
@@ -365,10 +376,11 @@ impl SupervisedFixture {
                         event,
                         published_at,
                         stale_events_ignored,
+                        &mut try_wait,
                     );
                 }
                 PollEvent::Closed => {
-                    return Ok(self.finalize_closed(started, stale_events_ignored));
+                    return self.finalize_closed(started, stale_events_ignored, &mut try_wait);
                 }
                 PollEvent::Pending => {}
             }
@@ -414,10 +426,11 @@ impl SupervisedFixture {
                         event,
                         published_at,
                         stale_events_ignored,
+                        &mut try_wait,
                     );
                 }
                 PollEvent::Closed => {
-                    return Ok(self.finalize_closed(started, stale_events_ignored));
+                    return self.finalize_closed(started, stale_events_ignored, &mut try_wait);
                 }
                 PollEvent::Pending => {}
             }
@@ -442,40 +455,48 @@ impl SupervisedFixture {
         }
     }
 
-    fn finalize_closed(
+    fn finalize_closed<F>(
         &mut self,
         started: Instant,
         stale_events_ignored: usize,
-    ) -> ReadinessOutcome {
+        try_wait: &mut F,
+    ) -> io::Result<ReadinessOutcome>
+    where
+        F: FnMut(&mut SupervisedHandle) -> io::Result<Option<std::process::ExitStatus>>,
+    {
         let elapsed = started.elapsed();
-        let exited = self.poll_child_exit().ok().flatten();
+        let exited = self.poll_child_exit(try_wait)?;
         let reason = if self.cancel.is_cancelled() {
             ReadinessReason::Cancelled
         } else {
             ReadinessReason::ChannelClosed
         };
         let cleanup = self.reap_with(reason, TerminationReason::Cancelled, exited);
-        ReadinessOutcome {
+        Ok(ReadinessOutcome {
             generation: self.generation,
             elapsed,
             reason,
             event: None,
             stale_events_ignored,
             cleanup: Some(cleanup),
-        }
+        })
     }
 
-    fn finalize_ready(
+    fn finalize_ready<F>(
         &mut self,
         started: Instant,
         deadline_at: Instant,
         event: ReadinessEvent,
         published_at: Instant,
         stale_events_ignored: usize,
-    ) -> io::Result<ReadinessOutcome> {
+        try_wait: &mut F,
+    ) -> io::Result<ReadinessOutcome>
+    where
+        F: FnMut(&mut SupervisedHandle) -> io::Result<Option<std::process::ExitStatus>>,
+    {
         if self.cancel.is_cancelled() {
             let elapsed = started.elapsed();
-            let exited = self.poll_child_exit().ok().flatten();
+            let exited = self.poll_child_exit(try_wait)?;
             let cleanup = self.reap_with(
                 ReadinessReason::Cancelled,
                 TerminationReason::Cancelled,
@@ -490,7 +511,7 @@ impl SupervisedFixture {
                 cleanup: Some(cleanup),
             });
         }
-        if let Some(status) = self.poll_child_exit()? {
+        if let Some(status) = self.poll_child_exit(try_wait)? {
             let elapsed = started.elapsed();
             if self.handle_limit_exceeded() {
                 let reason = ReadinessReason::ProcessPolicyViolated {
@@ -580,11 +601,17 @@ impl SupervisedFixture {
             .and_then(|handle| handle.next_deadline(now))
     }
 
-    fn poll_child_exit(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+    fn poll_child_exit<F>(
+        &mut self,
+        try_wait: &mut F,
+    ) -> io::Result<Option<std::process::ExitStatus>>
+    where
+        F: FnMut(&mut SupervisedHandle) -> io::Result<Option<std::process::ExitStatus>>,
+    {
         let Some(handle) = self.handle.as_mut() else {
             return Ok(None);
         };
-        match handle.try_wait() {
+        match try_wait(handle) {
             Ok(status) => Ok(status),
             Err(error) => {
                 let _ = self.reap_with(

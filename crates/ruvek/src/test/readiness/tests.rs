@@ -203,3 +203,186 @@ fn remaining_policy_slice_avoids_zero_wait_slice_on_duration_max() {
         Some(Duration::ZERO)
     );
 }
+
+const UNIT_HOLD_ADDR_ENV: &str = "RUVEK_TEST_READINESS_UNIT_HOLD_ADDR";
+
+#[test]
+fn unit_fixture_entrypoint() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let Ok(address) = std::env::var(UNIT_HOLD_ADDR_ENV) else {
+        return;
+    };
+    let code = match TcpStream::connect(&address) {
+        Ok(mut stream) => {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            if stream.write_all(b"u").is_err() {
+                3
+            } else {
+                let mut buf = [0_u8; 1];
+                let _ = stream.read_exact(&mut buf);
+                0
+            }
+        }
+        Err(_) => 2,
+    };
+    std::process::exit(code);
+}
+
+fn spawn_unit_hold_fixture() -> (SupervisedFixture, std::net::TcpStream) {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let exe = std::env::current_exe().expect("unit test binary path");
+    let mut command = std::process::Command::new(exe);
+    command
+        .args([
+            "--exact",
+            "test::readiness::tests::unit_fixture_entrypoint",
+            "--nocapture",
+        ])
+        .env(UNIT_HOLD_ADDR_ENV, &address);
+
+    let process_policy = ProcessPolicy::new()
+        .with_grace_period(Duration::from_millis(120))
+        .with_reap_grace(Duration::from_secs(2));
+    let policy = ReadinessPolicy::new(Duration::from_secs(5)).with_process_policy(process_policy);
+    let fixture = SupervisedFixture::spawn(command, policy, CancellationToken::new()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                break stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "unit fixture did not connect");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept failed: {error}"),
+        }
+    };
+    let mut tag = [0_u8; 1];
+    stream.read_exact(&mut tag).unwrap();
+    assert_eq!(&tag, b"u");
+    (fixture, stream)
+}
+
+fn assert_unit_stream_disconnected(mut stream: std::net::TcpStream) {
+    use std::io::Read;
+
+    match stream.read(&mut [0_u8; 1]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected unit fixture socket to disconnect, got {other:?}"),
+    }
+}
+
+fn assert_unit_control_passes() {
+    let (mut fixture, stream) = spawn_unit_hold_fixture();
+    let channel = ReadinessChannel::new();
+    channel.publish(ReadinessEvent::new(fixture.generation()).with_detail("unit-control"));
+
+    let outcome = fixture.wait_ready(&channel).unwrap();
+    assert!(outcome.is_ready());
+    assert_eq!(outcome.reason(), ReadinessReason::Ready);
+    assert_eq!(channel.active_waiters(), 0);
+
+    let shutdown = fixture.shutdown();
+    assert_eq!(shutdown.descendant_state(), DescendantState::AccountedFor);
+    assert_eq!(shutdown.proof(), TerminationProof::Complete);
+    assert_unit_stream_disconnected(stream);
+}
+
+#[test]
+fn finalize_closed_propagates_try_wait_error_after_reap_and_stays_consistent() {
+    use std::io;
+
+    assert_unit_control_passes();
+
+    // 1. Pre-closed channel (`poll_now` -> `PollEvent::Closed` -> `finalize_closed`):
+    //    first `try_wait` succeeds (loop entry), second `try_wait` (inside `finalize_closed`) fails.
+    {
+        let (mut fixture, stream) = spawn_unit_hold_fixture();
+        let channel = ReadinessChannel::new();
+        channel.close();
+
+        let mut calls = 0_usize;
+        let err = fixture
+            .wait_ready_with(&channel, |handle| {
+                calls += 1;
+                if calls == 1 {
+                    handle.try_wait()
+                } else {
+                    Err(io::Error::other(
+                        "injected try_wait failure on poll_now close",
+                    ))
+                }
+            })
+            .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(err.to_string().contains("injected try_wait failure"));
+        assert_eq!(channel.active_waiters(), 0);
+        assert_unit_stream_disconnected(stream);
+
+        // Repeated wait_ready preserves the recorded Cancelled reason and clean reap proof.
+        let repeat = fixture.wait_ready(&channel).unwrap();
+        assert!(!repeat.is_ready());
+        assert_eq!(repeat.reason(), ReadinessReason::Cancelled);
+        let cleanup = repeat.cleanup().expect("cleanup outcome preserved");
+        assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(cleanup.proof(), TerminationProof::Complete);
+    }
+
+    // 2. Channel closed while blocked (`wait_for_update` -> `PollEvent::Closed` -> `finalize_closed`):
+    //    fail `try_wait` inside `finalize_closed` once the channel is closed.
+    {
+        let (mut fixture, stream) = spawn_unit_hold_fixture();
+        let channel = ReadinessChannel::new();
+        let closer_channel = channel.clone();
+        let closer = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while closer_channel.active_waiters() == 0 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+            closer_channel.close();
+        });
+
+        let check_channel = channel.clone();
+        let err = fixture
+            .wait_ready_with(&channel, |handle| {
+                if check_channel.is_closed() {
+                    Err(io::Error::other(
+                        "injected try_wait failure on wait_for_update close",
+                    ))
+                } else {
+                    handle.try_wait()
+                }
+            })
+            .unwrap_err();
+        closer.join().unwrap();
+        assert!(err.to_string().contains("injected try_wait failure"));
+        assert_eq!(channel.active_waiters(), 0);
+        assert_unit_stream_disconnected(stream);
+
+        let repeat = fixture.wait_ready(&channel).unwrap();
+        assert!(!repeat.is_ready());
+        assert_eq!(repeat.reason(), ReadinessReason::Cancelled);
+        let cleanup = repeat.cleanup().expect("cleanup outcome preserved");
+        assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(cleanup.proof(), TerminationProof::Complete);
+    }
+
+    assert_unit_control_passes();
+}

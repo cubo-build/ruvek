@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 use super::stream::{StreamDrainer, StreamMonitor};
 use super::{
     ArmedSupervisor, DescendantState, PlatformSupervisor, ProcessEvent, ProcessOutcome,
-    ProcessPolicy, ProcessStateMachine, StreamCapture, TerminationProof, TerminationReason,
-    breakaway_excuses_undrained_streams, finalize_proof,
+    ProcessPolicy, ProcessStateMachine, SpawnError, StreamCapture, TerminationProof,
+    TerminationReason, breakaway_excuses_undrained_streams, finalize_proof,
 };
 
 pub(crate) struct SupervisedHandle {
@@ -37,10 +37,8 @@ impl SupervisedHandle {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut guard = ArmedSupervisor::new(
-            PlatformSupervisor::spawn(command, policy)?,
-            policy.reap_grace(),
-        );
+        let supervisor = PlatformSupervisor::spawn(command, policy).map_err(SpawnError::into_io)?;
+        let mut guard = ArmedSupervisor::new(supervisor, policy.reap_grace());
         let pid = Some(guard.supervisor_mut().child_mut().id());
         let _ = state.apply(ProcessEvent::Start);
 

@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "ruvek-project-lookup-fixture"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[[bin]]
+name = "lookup_worker"
+path = "src/bin/lookup_worker.rs"
+
+[dependencies]
+ruvek = { path = "../../crates/ruvek", default-features = false, features = ["check"] }

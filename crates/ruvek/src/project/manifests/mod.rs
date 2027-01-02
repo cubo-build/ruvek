@@ -12,7 +12,7 @@ mod discovery;
 mod path_glob;
 mod resolve;
 mod sha256;
-mod toml_doc;
+pub(super) mod toml_doc;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

@@ -12,7 +12,8 @@ mod conditional_assertion;
 pub mod layers;
 pub mod profiles;
 mod report;
-mod sources;
+pub(crate) mod sources;
+pub mod suggestions;
 pub mod tools;
 
 use report::Snapshot;

@@ -5,32 +5,34 @@
 //!
 //! Layout under `state_dir`:
 //! - `admission.lock` — exclusive turnstile lock serializing scan, admit, queue, and release
+//! - `budget.meta` — single shared budget enforced across all callers sharing `state_dir`
+//! - `next_id` — monotonic non-truncating `u64` sequence counter updated under `admission.lock`
 //! - `holders/<id>.lock` — exclusive OS file lock held by the live reservation owner
-//! - `holders/<id>.meta` — immutable reservation metadata readable while `.lock` is held
+//! - `holders/<id>.meta` — reservation metadata readable while `.lock` is held
 //! - `queue/<key>.lock` — exclusive OS file lock held by a live waiting client
-//! - `queue/<key>.meta` — immutable waiter metadata readable while `.lock` is held
+//! - `queue/<key>.meta` — waiter metadata readable while `.lock` is held
 
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::Budget;
 use super::error::Error;
 use super::ownership::{self, OwnerStatus};
 
 const MAX_META_BYTES: u64 = 4096;
 const META_VERSION: u32 = 1;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HolderRecord {
     pub(crate) id: u64,
     pub(crate) pid: u32,
+    pub(crate) pgid: u32,
+    pub(crate) tree_isolated: bool,
     pub(crate) cpu_units: u32,
     pub(crate) memory_bytes: u64,
+    pub(crate) reap_incomplete: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,16 +52,24 @@ pub(crate) struct ScanResult {
 }
 
 impl ScanResult {
-    pub(crate) fn reserved_cpu(&self) -> u32 {
+    pub(crate) fn checked_reserved_cpu(&self) -> Option<u32> {
         self.active_holders
             .iter()
-            .fold(0_u32, |acc, record| acc.saturating_add(record.cpu_units))
+            .try_fold(0_u32, |acc, record| acc.checked_add(record.cpu_units))
+    }
+
+    pub(crate) fn checked_reserved_memory(&self) -> Option<u64> {
+        self.active_holders
+            .iter()
+            .try_fold(0_u64, |acc, record| acc.checked_add(record.memory_bytes))
+    }
+
+    pub(crate) fn reserved_cpu(&self) -> u32 {
+        self.checked_reserved_cpu().unwrap_or(u32::MAX)
     }
 
     pub(crate) fn reserved_memory(&self) -> u64 {
-        self.active_holders
-            .iter()
-            .fold(0_u64, |acc, record| acc.saturating_add(record.memory_bytes))
+        self.checked_reserved_memory().unwrap_or(u64::MAX)
     }
 }
 
@@ -68,27 +78,37 @@ pub(crate) struct Store {
     #[cfg(test)]
     root: PathBuf,
     turnstile: PathBuf,
+    budget_file: PathBuf,
+    sequence_file: PathBuf,
     holders_dir: PathBuf,
     queue_dir: PathBuf,
 }
 
 impl Store {
-    pub(crate) fn open(root: PathBuf) -> Result<Self, Error> {
+    pub(crate) fn open(root: PathBuf, budget: Budget) -> Result<Self, Error> {
         reject_parent_traversal(&root)?;
         ensure_private_dir(&root)?;
         let holders_dir = root.join("holders");
         let queue_dir = root.join("queue");
         let turnstile = root.join("admission.lock");
+        let budget_file = root.join("budget.meta");
+        let sequence_file = root.join("next_id");
         ensure_private_dir(&holders_dir)?;
         ensure_private_dir(&queue_dir)?;
         let _ = open_private_rw(&turnstile)?;
-        Ok(Self {
+
+        let store = Self {
             #[cfg(test)]
             root,
             turnstile,
+            budget_file,
+            sequence_file,
             holders_dir,
             queue_dir,
-        })
+        };
+        let lock = store.lock_turnstile()?;
+        store.ensure_single_budget(&lock, budget)?;
+        Ok(store)
     }
 
     /// Acquire the exclusive turnstile lock serializing all state transitions.
@@ -100,7 +120,8 @@ impl Store {
     }
 
     /// Scan all holders and waiters under the turnstile lock, reclaiming only
-    /// entries whose exclusive lock is free AND whose owner process is confirmed dead.
+    /// entries whose exclusive lock file exists and is unlocked, whose reap was
+    /// not marked incomplete, and whose owner process and tracked tree are dead.
     pub(crate) fn scan_and_reclaim(&self, _turnstile: &File) -> Result<ScanResult, Error> {
         let mut result = ScanResult::default();
         self.scan_holders(&mut result)?;
@@ -108,34 +129,64 @@ impl Store {
         Ok(result)
     }
 
-    /// Create and lock a new holder entry under the turnstile lock.
+    /// Create and non-blockingly lock a new holder entry under the turnstile lock.
     pub(crate) fn create_holder(
         &self,
-        _turnstile: &File,
+        turnstile: &File,
         cpu_units: u32,
         memory_bytes: u64,
     ) -> Result<(HolderRecord, File), Error> {
-        let id = next_unique_id();
+        let id = self.allocate_id(turnstile)?;
+        let pid = process::id();
+        let pgid = ownership::current_pgid();
+        let tree_isolated = pgid > 1 && pgid == pid;
         let record = HolderRecord {
             id,
-            pid: process::id(),
+            pid,
+            pgid,
+            tree_isolated,
             cpu_units,
             memory_bytes,
+            reap_incomplete: false,
         };
         let lock_path = self.holder_lock_path(id);
         let meta_path = self.holder_meta_path(id);
 
-        let lock_file = open_private_rw(&lock_path)?;
-        lock_file
-            .lock()
-            .map_err(|source| Error::io("lock holder reservation", source))?;
+        let lock_file = create_private_new(&lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                drop(lock_file);
+                let _ = fs::remove_file(&lock_path);
+                return Err(Error::CorruptState {
+                    path: lock_path,
+                    reason: "freshly allocated holder lock was already contended".to_owned(),
+                });
+            }
+            Err(TryLockError::Error(source)) => {
+                drop(lock_file);
+                let _ = fs::remove_file(&lock_path);
+                return Err(Error::io("lock holder reservation", source));
+            }
+        }
 
-        if let Err(error) = write_holder_meta(&meta_path, &record) {
+        if let Err(error) = write_holder_meta(&meta_path, &record, true) {
             drop(lock_file);
             let _ = fs::remove_file(&lock_path);
             return Err(error);
         }
         Ok((record, lock_file))
+    }
+
+    /// Mark an active holder entry as having an incomplete reap so its capacity
+    /// stays reserved (fail-closed) even after the caller returns or drops.
+    pub(crate) fn mark_holder_incomplete(&self, id: u64) -> Result<(), Error> {
+        let _turnstile = self.lock_turnstile()?;
+        let meta_path = self.holder_meta_path(id);
+        let mut record = read_holder_meta(&meta_path)?;
+        record.reap_incomplete = true;
+        write_holder_meta(&meta_path, &record, false)?;
+        Ok(())
     }
 
     /// Release a holder entry under the turnstile lock.
@@ -149,27 +200,42 @@ impl Store {
         Ok(())
     }
 
-    /// Create and lock a FIFO waiter entry under the turnstile lock.
+    /// Create and non-blockingly lock a FIFO waiter entry under the turnstile lock.
     pub(crate) fn create_waiter(
         &self,
-        _turnstile: &File,
+        turnstile: &File,
         cpu_units: u32,
         memory_bytes: u64,
     ) -> Result<(WaiterRecord, File), Error> {
-        let key = next_waiter_key();
+        let seq = self.allocate_id(turnstile)?;
+        let pid = process::id();
+        let key = format!("{seq:020}-{pid:010}");
         let record = WaiterRecord {
             key: key.clone(),
-            pid: process::id(),
+            pid,
             cpu_units,
             memory_bytes,
         };
         let lock_path = self.waiter_lock_path(&key);
         let meta_path = self.waiter_meta_path(&key);
 
-        let lock_file = open_private_rw(&lock_path)?;
-        lock_file
-            .lock()
-            .map_err(|source| Error::io("lock queue waiter", source))?;
+        let lock_file = create_private_new(&lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                drop(lock_file);
+                let _ = fs::remove_file(&lock_path);
+                return Err(Error::CorruptState {
+                    path: lock_path,
+                    reason: "freshly allocated waiter lock was already contended".to_owned(),
+                });
+            }
+            Err(TryLockError::Error(source)) => {
+                drop(lock_file);
+                let _ = fs::remove_file(&lock_path);
+                return Err(Error::io("lock queue waiter", source));
+            }
+        }
 
         if let Err(error) = write_waiter_meta(&meta_path, &record) {
             drop(lock_file);
@@ -192,6 +258,74 @@ impl Store {
         drop(lock_file);
         remove_if_exists(&lock_path)?;
         Ok(())
+    }
+
+    fn ensure_single_budget(&self, _turnstile: &File, budget: Budget) -> Result<(), Error> {
+        match fs::symlink_metadata(&self.budget_file) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(Error::UnsafePath {
+                        path: self.budget_file.clone(),
+                        reason: "budget metadata path is not a regular file",
+                    });
+                }
+                let persisted = read_budget_meta(&self.budget_file)?;
+                if persisted.0 != budget.max_cpu_units()
+                    || persisted.1 != budget.max_memory_bytes()
+                    || persisted.2 != budget.max_queue()
+                {
+                    return Err(Error::BudgetMismatch {
+                        expected_cpu: persisted.0,
+                        expected_memory: persisted.1,
+                        expected_queue: persisted.2,
+                        actual_cpu: budget.max_cpu_units(),
+                        actual_memory: budget.max_memory_bytes(),
+                        actual_queue: budget.max_queue(),
+                    });
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                write_budget_meta(&self.budget_file, budget)
+            }
+            Err(source) => Err(Error::io("inspect budget metadata", source)),
+        }
+    }
+
+    fn allocate_id(&self, _turnstile: &File) -> Result<u64, Error> {
+        let current = match fs::symlink_metadata(&self.sequence_file) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(Error::UnsafePath {
+                        path: self.sequence_file.clone(),
+                        reason: "sequence counter path is not a regular file",
+                    });
+                }
+                let text = read_bounded_utf8(&self.sequence_file)?;
+                text.trim()
+                    .parse::<u64>()
+                    .map_err(|_| Error::CorruptState {
+                        path: self.sequence_file.clone(),
+                        reason: "invalid sequence counter".to_owned(),
+                    })?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(source) => return Err(Error::io("inspect sequence counter", source)),
+        };
+
+        let next = current.checked_add(1).ok_or_else(|| Error::CorruptState {
+            path: self.sequence_file.clone(),
+            reason: "sequence counter exhausted".to_owned(),
+        })?;
+
+        let mut file = open_private_rw(&self.sequence_file)?;
+        file.set_len(0)
+            .map_err(|source| Error::io("truncate sequence counter", source))?;
+        file.write_all(format!("{next}\n").as_bytes())
+            .map_err(|source| Error::io("write sequence counter", source))?;
+        file.sync_data()
+            .map_err(|source| Error::io("sync sequence counter", source))?;
+        Ok(next)
     }
 
     fn scan_holders(&self, result: &mut ScanResult) -> Result<(), Error> {
@@ -226,20 +360,31 @@ impl Store {
         for (stem, meta_path) in meta_files {
             let lock_path = self.holders_dir.join(format!("{stem}.lock"));
             let record = read_holder_meta(&meta_path)?;
-            if !lock_path.exists() {
-                match ownership::check_owner(record.pid) {
-                    OwnerStatus::Dead => {
-                        remove_if_exists(&meta_path)?;
-                        result.reclaimed_holders.push(record);
-                    }
-                    OwnerStatus::Alive | OwnerStatus::Uncertain => {
-                        result.unresolved_holders += 1;
-                        result.active_holders.push(record);
-                    }
+
+            // Never reclaim based on a missing lock file; fail closed.
+            match fs::symlink_metadata(&lock_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Error::UnsafePath {
+                        path: lock_path,
+                        reason: "holder lock path is a symlink",
+                    });
                 }
-                continue;
+                Ok(meta) if !meta.is_file() => {
+                    return Err(Error::UnsafePath {
+                        path: lock_path,
+                        reason: "holder lock path is not a regular file",
+                    });
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    result.unresolved_holders += 1;
+                    result.active_holders.push(record);
+                    continue;
+                }
+                Err(source) => return Err(Error::io("inspect holder lock", source)),
             }
-            let lock_file = open_private_rw(&lock_path)?;
+
+            let lock_file = open_existing_rw(&lock_path)?;
             match lock_file.try_lock() {
                 Err(TryLockError::WouldBlock) => {
                     result.active_holders.push(record);
@@ -247,19 +392,32 @@ impl Store {
                 Err(TryLockError::Error(source)) => {
                     return Err(Error::io("probe holder lock", source));
                 }
-                Ok(()) => match ownership::check_owner(record.pid) {
-                    OwnerStatus::Dead => {
-                        remove_if_exists(&meta_path)?;
-                        drop(lock_file);
-                        remove_if_exists(&lock_path)?;
-                        result.reclaimed_holders.push(record);
-                    }
-                    OwnerStatus::Alive | OwnerStatus::Uncertain => {
+                Ok(()) => {
+                    // Never reclaim a reservation whose supervised reap was incomplete.
+                    if record.reap_incomplete {
                         drop(lock_file);
                         result.unresolved_holders += 1;
                         result.active_holders.push(record);
+                        continue;
                     }
-                },
+                    match ownership::check_owner_and_tree(
+                        record.pid,
+                        record.pgid,
+                        record.tree_isolated,
+                    ) {
+                        OwnerStatus::Dead => {
+                            remove_if_exists(&meta_path)?;
+                            drop(lock_file);
+                            remove_if_exists(&lock_path)?;
+                            result.reclaimed_holders.push(record);
+                        }
+                        OwnerStatus::Alive | OwnerStatus::Uncertain => {
+                            drop(lock_file);
+                            result.unresolved_holders += 1;
+                            result.active_holders.push(record);
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -297,15 +455,30 @@ impl Store {
         for (stem, meta_path) in meta_files {
             let lock_path = self.queue_dir.join(format!("{stem}.lock"));
             let record = read_waiter_meta(&meta_path, &stem)?;
-            if !lock_path.exists() {
-                if ownership::check_owner(record.pid) == OwnerStatus::Dead {
-                    remove_if_exists(&meta_path)?;
-                } else {
-                    result.live_waiters.push(record);
+
+            // Never prune a waiter based on a missing lock file; fail closed.
+            match fs::symlink_metadata(&lock_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Error::UnsafePath {
+                        path: lock_path,
+                        reason: "waiter lock path is a symlink",
+                    });
                 }
-                continue;
+                Ok(meta) if !meta.is_file() => {
+                    return Err(Error::UnsafePath {
+                        path: lock_path,
+                        reason: "waiter lock path is not a regular file",
+                    });
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    result.live_waiters.push(record);
+                    continue;
+                }
+                Err(source) => return Err(Error::io("inspect waiter lock", source)),
             }
-            let lock_file = open_private_rw(&lock_path)?;
+
+            let lock_file = open_existing_rw(&lock_path)?;
             match lock_file.try_lock() {
                 Err(TryLockError::WouldBlock) => {
                     result.live_waiters.push(record);
@@ -350,23 +523,6 @@ impl Store {
     }
 }
 
-fn next_unique_id() -> u64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u64, |d| d.as_secs());
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let pid_part = u64::from(process::id()) & 0xFFFF;
-    (secs << 32) | (pid_part << 16) | (seq & 0xFFFF)
-}
-
-fn next_waiter_key() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!("{nanos:026}-{:010}-{seq:08}", process::id())
-}
-
 fn reject_parent_traversal(path: &Path) -> Result<(), Error> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(Error::UnsafePath {
@@ -401,7 +557,6 @@ fn ensure_private_dir(path: &Path) -> Result<(), Error> {
             builder
                 .create(path)
                 .map_err(|source| Error::io("create admission state directory", source))?;
-            // Re-check after creation in case of a concurrent symlink race.
             let meta = fs::symlink_metadata(path)
                 .map_err(|source| Error::io("verify admission state directory", source))?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -443,11 +598,103 @@ fn open_private_rw(path: &Path) -> Result<File, Error> {
         .map_err(|source| Error::io("open admission state file", source))
 }
 
-fn write_holder_meta(path: &Path, record: &HolderRecord) -> Result<(), Error> {
-    let mut file = open_private_rw(path)?;
+fn open_existing_rw(path: &Path) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    options
+        .open(path)
+        .map_err(|source| Error::io("open existing lock file", source))
+}
+
+fn create_private_new(path: &Path) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    restrict_file(&mut options);
+    options
+        .open(path)
+        .map_err(|source| Error::io("create exclusive admission state file", source))
+}
+
+fn write_budget_meta(path: &Path, budget: Budget) -> Result<(), Error> {
+    let mut file = create_private_new(path)?;
     let content = format!(
-        "version={META_VERSION}\nid={}\npid={}\ncpu={}\nmemory={}\n",
-        record.id, record.pid, record.cpu_units, record.memory_bytes
+        "version={META_VERSION}\nmax_cpu={}\nmax_memory={}\nmax_queue={}\n",
+        budget.max_cpu_units(),
+        budget.max_memory_bytes(),
+        budget.max_queue()
+    );
+    file.write_all(content.as_bytes())
+        .map_err(|source| Error::io("write budget metadata", source))?;
+    file.sync_data()
+        .map_err(|source| Error::io("sync budget metadata", source))?;
+    Ok(())
+}
+
+fn read_budget_meta(path: &Path) -> Result<(u32, u64, usize), Error> {
+    let text = read_bounded_utf8(path)?;
+    let mut version = None;
+    let mut max_cpu = None;
+    let mut max_memory = None;
+    let mut max_queue = None;
+
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(Error::CorruptState {
+                path: path.to_path_buf(),
+                reason: "malformed budget key=value line".to_owned(),
+            });
+        };
+        match key {
+            "version" => version = parse_field(path, key, value)?,
+            "max_cpu" => max_cpu = parse_field(path, key, value)?,
+            "max_memory" => max_memory = parse_field(path, key, value)?,
+            "max_queue" => max_queue = parse_field(path, key, value)?,
+            _ => {
+                return Err(Error::CorruptState {
+                    path: path.to_path_buf(),
+                    reason: format!("unknown budget field `{key}`"),
+                });
+            }
+        }
+    }
+
+    if version != Some(META_VERSION) {
+        return Err(Error::CorruptState {
+            path: path.to_path_buf(),
+            reason: "unsupported or missing budget metadata version".to_owned(),
+        });
+    }
+    let (Some(max_cpu), Some(max_memory), Some(max_queue)) = (max_cpu, max_memory, max_queue)
+    else {
+        return Err(Error::CorruptState {
+            path: path.to_path_buf(),
+            reason: "missing required budget metadata fields".to_owned(),
+        });
+    };
+    if max_cpu == 0 || max_memory == 0 {
+        return Err(Error::CorruptState {
+            path: path.to_path_buf(),
+            reason: "budget metadata has zero resource limit".to_owned(),
+        });
+    }
+    Ok((max_cpu, max_memory, max_queue))
+}
+
+fn write_holder_meta(path: &Path, record: &HolderRecord, create_new: bool) -> Result<(), Error> {
+    let mut file = if create_new {
+        create_private_new(path)?
+    } else {
+        open_private_rw(path)?
+    };
+    let content = format!(
+        "version={META_VERSION}\nid={}\npid={}\npgid={}\ntree_isolated={}\ncpu={}\nmemory={}\nreap_incomplete={}\n",
+        record.id,
+        record.pid,
+        record.pgid,
+        u8::from(record.tree_isolated),
+        record.cpu_units,
+        record.memory_bytes,
+        u8::from(record.reap_incomplete),
     );
     file.set_len(0)
         .map_err(|source| Error::io("truncate holder metadata", source))?;
@@ -463,8 +710,11 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
     let mut version = None;
     let mut id = None;
     let mut pid = None;
+    let mut pgid = None;
+    let mut tree_isolated = None;
     let mut cpu_units = None;
     let mut memory_bytes = None;
+    let mut reap_incomplete = None;
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -477,8 +727,11 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
             "version" => version = parse_field(path, key, value)?,
             "id" => id = parse_field(path, key, value)?,
             "pid" => pid = parse_field(path, key, value)?,
+            "pgid" => pgid = parse_field(path, key, value)?,
+            "tree_isolated" => tree_isolated = Some(parse_bool_flag(path, key, value)?),
             "cpu" => cpu_units = parse_field(path, key, value)?,
             "memory" => memory_bytes = parse_field(path, key, value)?,
+            "reap_incomplete" => reap_incomplete = Some(parse_bool_flag(path, key, value)?),
             _ => {
                 return Err(Error::CorruptState {
                     path: path.to_path_buf(),
@@ -494,8 +747,23 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
             reason: "unsupported or missing metadata version".to_owned(),
         });
     }
-    let (Some(id), Some(pid), Some(cpu_units), Some(memory_bytes)) =
-        (id, pid, cpu_units, memory_bytes)
+    let (
+        Some(id),
+        Some(pid),
+        Some(pgid),
+        Some(tree_isolated),
+        Some(cpu_units),
+        Some(memory_bytes),
+        Some(reap_incomplete),
+    ) = (
+        id,
+        pid,
+        pgid,
+        tree_isolated,
+        cpu_units,
+        memory_bytes,
+        reap_incomplete,
+    )
     else {
         return Err(Error::CorruptState {
             path: path.to_path_buf(),
@@ -511,19 +779,20 @@ fn read_holder_meta(path: &Path) -> Result<HolderRecord, Error> {
     Ok(HolderRecord {
         id,
         pid,
+        pgid,
+        tree_isolated,
         cpu_units,
         memory_bytes,
+        reap_incomplete,
     })
 }
 
 fn write_waiter_meta(path: &Path, record: &WaiterRecord) -> Result<(), Error> {
-    let mut file = open_private_rw(path)?;
+    let mut file = create_private_new(path)?;
     let content = format!(
         "version={META_VERSION}\npid={}\ncpu={}\nmemory={}\n",
         record.pid, record.cpu_units, record.memory_bytes
     );
-    file.set_len(0)
-        .map_err(|source| Error::io("truncate waiter metadata", source))?;
     file.write_all(content.as_bytes())
         .map_err(|source| Error::io("write waiter metadata", source))?;
     file.sync_data()
@@ -609,6 +878,17 @@ fn parse_field<T: std::str::FromStr>(
             path: path.to_path_buf(),
             reason: format!("invalid value for `{field}`"),
         })
+}
+
+fn parse_bool_flag(path: &Path, field: &str, value: &str) -> Result<bool, Error> {
+    match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(Error::CorruptState {
+            path: path.to_path_buf(),
+            reason: format!("invalid boolean flag for `{field}`"),
+        }),
+    }
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), Error> {

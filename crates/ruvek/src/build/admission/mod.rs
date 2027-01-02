@@ -9,7 +9,11 @@
 //! each admitted reservation covers one supervised build or compiler command
 //! (for example, a `cargo +stable check`/`build`/`test` invocation or synthetic
 //! build child) from before process spawn until [`crate::build::process::run_supervised`]
-//! has reaped the child and its contained descendant tree.
+//! has proved complete termination and reaped the contained descendant tree.
+//!
+//! If supervision reports surviving descendants or incomplete termination proof,
+//! the reservation is **not** released: it is retained fail-closed on disk so
+//! excess work is never admitted over an un-reaped tree.
 //!
 //! Because Cargo itself may spawn multiple internal `rustc` workers, callers
 //! invoking Cargo through [`AdmissionGate::run_supervised`] should align Cargo's
@@ -19,15 +23,17 @@
 //!
 //! # Ownership and Crash Recovery
 //!
-//! Every live reservation holds an exclusive OS file lock (`File::lock`) on its
-//! holder entry in the local state directory alongside immutable metadata
-//! recording the owner PID and reserved CPU/memory. Under the turnstile lock
-//! (`admission.lock`), stale holder entries are reclaimed **only** after both:
-//! 1. the exclusive OS holder lock is acquired without blocking, and
-//! 2. the recorded owner PID is verified dead by the OS.
+//! Every live reservation holds an exclusive OS file lock (`File::try_lock`) on
+//! its holder entry in the local state directory alongside metadata recording
+//! the owner PID, process group, and reserved CPU/memory. Under the turnstile
+//! lock (`admission.lock`), stale holder entries are reclaimed **only** when:
+//! 1. the holder lock file exists and its exclusive OS lock is acquired without blocking,
+//! 2. the reservation was not marked reap-incomplete, and
+//! 3. both the recorded owner PID and any tracked descendant/process-group tree
+//!    are verified dead by the OS.
 //!
-//! If either check cannot prove ownership is resolved, the gate fails closed
-//! and continues counting the reservation against the active budget.
+//! Missing lock files, live children after holder exit, or uncertain ownership
+//! all fail closed and continue counting against the active budget.
 
 mod error;
 mod ownership;
@@ -42,7 +48,9 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::build::process::{CancellationToken, ProcessOutcome, ProcessPolicy};
+use crate::build::process::{
+    CancellationToken, DescendantState, ProcessOutcome, ProcessPolicy, TerminationProof,
+};
 
 pub use error::Error;
 use store::Store;
@@ -247,7 +255,7 @@ impl PoolSnapshot {
         self.queued_waiters
     }
 
-    /// Number of unlocked holder files whose owner could not be proved dead.
+    /// Number of holder entries whose ownership or tree reap could not be proved complete.
     #[must_use]
     pub const fn unresolved_holders(self) -> usize {
         self.unresolved_holders
@@ -306,7 +314,7 @@ impl ReclamationReport {
         self.reclaimed_memory
     }
 
-    /// Number of unlocked holder entries left in place because ownership was not resolved.
+    /// Number of holder entries left in place because ownership or reap was not resolved.
     #[must_use]
     pub const fn unresolved_holders(self) -> usize {
         self.unresolved_holders
@@ -358,6 +366,14 @@ impl Reservation {
         }
         Ok(())
     }
+
+    fn retain_incomplete(mut self) -> Result<(), Error> {
+        self.store.mark_holder_incomplete(self.id)?;
+        // Drop the file handle without removing `.meta` or `.lock` so the
+        // fail-closed `reap_incomplete=1` entry stays reserved on disk.
+        let _ = self.lock_file.take();
+        Ok(())
+    }
 }
 
 impl Drop for Reservation {
@@ -376,6 +392,7 @@ pub struct AdmittedRun {
     wait: WaitReport,
     outcome: ProcessOutcome,
     granularity: AdmissionGranularity,
+    reservation_released: bool,
 }
 
 impl AdmittedRun {
@@ -408,6 +425,13 @@ impl AdmittedRun {
     pub const fn granularity(&self) -> AdmissionGranularity {
         self.granularity
     }
+
+    /// Returns `true` only when the reservation was released after complete
+    /// termination and descendant reap proof; `false` when retained fail-closed.
+    #[must_use]
+    pub const fn reservation_released(&self) -> bool {
+        self.reservation_released
+    }
 }
 
 /// Local lock-backed build admission gate coordinating CPU, memory, and queue bounds.
@@ -422,9 +446,10 @@ impl AdmissionGate {
     ///
     /// # Errors
     /// Returns [`Error::UnsafePath`] if `state_dir` contains symlinks or parent
-    /// traversal, or [`Error::Io`] if directory/lock initialization fails.
+    /// traversal, [`Error::BudgetMismatch`] if `state_dir` is already bound to a
+    /// different budget, or [`Error::Io`] if directory/lock initialization fails.
     pub fn open(state_dir: impl Into<PathBuf>, budget: Budget) -> Result<Self, Error> {
-        let store = Store::open(state_dir.into())?;
+        let store = Store::open(state_dir.into(), budget)?;
         Ok(Self { store, budget })
     }
 
@@ -540,6 +565,13 @@ impl AdmissionGate {
 
         {
             let turnstile = self.store.lock_turnstile()?;
+            // Revalidate cancellation after acquiring the turnstile lock.
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled {
+                    waited: started.elapsed(),
+                });
+            }
+
             let scan = self.store.scan_and_reclaim(&turnstile)?;
             total_reclaimed = scan.reclaimed_holders.len();
 
@@ -595,14 +627,15 @@ impl AdmissionGate {
             thread::sleep(self.budget.poll_interval);
             polls = polls.saturating_add(1);
 
+            let turnstile = self.store.lock_turnstile()?;
+            // Revalidate cancellation under the turnstile lock before admitting.
             if cancel.is_cancelled() {
-                waiter_guard.remove()?;
+                waiter_guard.remove_locked(&turnstile)?;
                 return Err(Error::Cancelled {
                     waited: started.elapsed(),
                 });
             }
 
-            let turnstile = self.store.lock_turnstile()?;
             let scan = self.store.scan_and_reclaim(&turnstile)?;
             total_reclaimed = total_reclaimed.saturating_add(scan.reclaimed_holders.len());
 
@@ -637,7 +670,11 @@ impl AdmissionGate {
     }
 
     /// Admit `request`, execute `command` under [`crate::build::process::run_supervised`],
-    /// and release the reservation only after the child and its descendants are reaped.
+    /// and release the reservation only when termination and descendant reap are proved complete.
+    ///
+    /// If supervision reports surviving descendants or incomplete termination proof,
+    /// the reservation is retained fail-closed on disk and [`AdmittedRun::reservation_released`]
+    /// returns `false`.
     ///
     /// # Errors
     /// Returns an admission error if the request cannot be admitted or is cancelled
@@ -657,8 +694,14 @@ impl AdmissionGate {
         let outcome = crate::build::process::run_supervised(command, policy, cancel)
             .map_err(|source| Error::io("supervise admitted build command", source))?;
 
-        // Release only after `run_supervised` has completed child exit and descendant reap.
-        reservation.release()?;
+        let reap_complete = outcome.proof() == TerminationProof::Complete
+            && outcome.descendant_state() == DescendantState::AccountedFor;
+
+        if reap_complete {
+            reservation.release()?;
+        } else {
+            reservation.retain_incomplete()?;
+        }
 
         Ok(AdmittedRun {
             reservation_id,
@@ -666,6 +709,7 @@ impl AdmissionGate {
             wait,
             outcome,
             granularity,
+            reservation_released: reap_complete,
         })
     }
 
@@ -684,8 +728,18 @@ impl AdmissionGate {
     }
 
     fn fits(&self, scan: &store::ScanResult, request: AdmissionRequest) -> bool {
-        let next_cpu = scan.reserved_cpu().saturating_add(request.cpu_units);
-        let next_memory = scan.reserved_memory().saturating_add(request.memory_bytes);
+        let Some(next_cpu) = scan
+            .checked_reserved_cpu()
+            .and_then(|used| used.checked_add(request.cpu_units))
+        else {
+            return false;
+        };
+        let Some(next_memory) = scan
+            .checked_reserved_memory()
+            .and_then(|used| used.checked_add(request.memory_bytes))
+        else {
+            return false;
+        };
         next_cpu <= self.budget.max_cpu_units && next_memory <= self.budget.max_memory_bytes
     }
 }

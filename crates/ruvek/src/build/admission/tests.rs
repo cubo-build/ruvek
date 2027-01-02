@@ -89,6 +89,43 @@ fn rejects_parent_traversal_and_symlinked_state_dir() {
 }
 
 #[test]
+fn enforces_single_shared_budget_per_state_dir() {
+    let tmp = TempState::new("single-budget");
+    let state_dir = tmp.path().join("state");
+    let budget_a = Budget::new(2, 64 * MIB, 1).unwrap();
+    let budget_b = Budget::new(4, 64 * MIB, 1).unwrap();
+
+    let _gate_a = AdmissionGate::open(&state_dir, budget_a).unwrap();
+    let _gate_a_again = AdmissionGate::open(&state_dir, budget_a).unwrap();
+    assert!(matches!(
+        AdmissionGate::open(&state_dir, budget_b),
+        Err(Error::BudgetMismatch {
+            expected_cpu: 2,
+            actual_cpu: 4,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn checked_addition_blocks_overflow_at_max_budget() {
+    let tmp = TempState::new("max-budget");
+    let budget = Budget::new(u32::MAX, u64::MAX, 0).unwrap();
+    let gate = AdmissionGate::open(tmp.path().join("state"), budget).unwrap();
+
+    let full = AdmissionRequest::new(u32::MAX, u64::MAX).unwrap();
+    let holder = gate.try_acquire(full).unwrap().expect("full max fits");
+
+    let one_more = AdmissionRequest::new(1, 1).unwrap();
+    assert!(
+        gate.try_acquire(one_more).unwrap().is_none(),
+        "overflowing u32::MAX / u64::MAX must never admit"
+    );
+
+    holder.release().unwrap();
+}
+
+#[test]
 fn request_above_cpu_or_memory_capacity_fails_explicitly() {
     let tmp = TempState::new("over-capacity");
     let budget = Budget::new(2, 64 * MIB, 2).unwrap();
@@ -135,7 +172,7 @@ fn unlocked_holder_with_live_owner_pid_is_not_reclaimed() {
     fs::write(
         &meta,
         format!(
-            "version=1\nid=1\npid={}\ncpu=2\nmemory={}\n",
+            "version=1\nid=1\npid={}\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nreap_incomplete=0\n",
             process::id(),
             64 * MIB
         ),
@@ -157,6 +194,34 @@ fn unlocked_holder_with_live_owner_pid_is_not_reclaimed() {
     assert_eq!(snap.reserved_cpu(), 2);
     assert_eq!(snap.reserved_memory(), 64 * MIB);
     assert_eq!(snap.unresolved_holders(), 1);
+}
+
+#[test]
+fn missing_lock_file_never_reclaims_holder() {
+    let tmp = TempState::new("missing-lock");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(2, 64 * MIB, 0).unwrap();
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    let meta = gate.store.root().join("holders/00000000000000000002.meta");
+    fs::write(
+        &meta,
+        format!(
+            "version=1\nid=2\npid=999999\npgid=0\ntree_isolated=0\ncpu=2\nmemory={}\nreap_incomplete=0\n",
+            64 * MIB
+        ),
+    )
+    .unwrap();
+
+    let report = gate.reclaim_stale().unwrap();
+    assert_eq!(report.reclaimed_holders(), 0);
+    assert_eq!(report.unresolved_holders(), 1);
+    assert!(meta.exists(), "missing lock file must fail closed");
+    assert!(
+        gate.try_acquire(AdmissionRequest::new(1, 16 * MIB).unwrap())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

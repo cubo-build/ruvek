@@ -14,6 +14,15 @@ use std::time::Duration;
 pub enum Error {
     /// Configured budget parameters are invalid (for example, zero CPU or memory).
     InvalidBudget { reason: &'static str },
+    /// State directory is already bound to a different shared admission budget.
+    BudgetMismatch {
+        expected_cpu: u32,
+        expected_memory: u64,
+        expected_queue: usize,
+        actual_cpu: u32,
+        actual_memory: u64,
+        actual_queue: usize,
+    },
     /// Admission request parameters are invalid (for example, zero CPU or memory).
     InvalidRequest { reason: &'static str },
     /// Request exceeds the gate's total configured CPU or memory capacity.
@@ -48,6 +57,17 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidBudget { reason } => write!(f, "invalid admission budget: {reason}"),
+            Self::BudgetMismatch {
+                expected_cpu,
+                expected_memory,
+                expected_queue,
+                actual_cpu,
+                actual_memory,
+                actual_queue,
+            } => write!(
+                f,
+                "admission budget mismatch: state directory enforces ({expected_cpu} cpu, {expected_memory} bytes, queue {expected_queue}), caller requested ({actual_cpu} cpu, {actual_memory} bytes, queue {actual_queue})"
+            ),
             Self::InvalidRequest { reason } => write!(f, "invalid admission request: {reason}"),
             Self::ExceedsCapacity {
                 requested_cpu,

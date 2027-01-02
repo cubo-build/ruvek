@@ -8,7 +8,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,12 +20,14 @@ use ruvek::build::admission::{
     AdmissionGate, AdmissionGranularity, AdmissionRequest, Budget, Error,
 };
 use ruvek::build::process::{
-    CancellationToken, DescendantState, ProcessPolicy, TerminationProof, TerminationReason,
+    CancellationToken, ContainmentMode, DescendantState, ProcessPolicy, TerminationProof,
+    TerminationReason,
 };
 
 const MIB: u64 = 1024 * 1024;
 const FIXTURE_MODE_ENV: &str = "RUVEK_BUILD_ADMISSION_FIXTURE_MODE";
 const FIXTURE_ADDR_ENV: &str = "RUVEK_BUILD_ADMISSION_FIXTURE_ADDR";
+const FIXTURE_CHILD_ADDR_ENV: &str = "RUVEK_BUILD_ADMISSION_FIXTURE_CHILD_ADDR";
 const FIXTURE_STATE_ENV: &str = "RUVEK_BUILD_ADMISSION_FIXTURE_STATE";
 const FIXTURE_CPU_ENV: &str = "RUVEK_BUILD_ADMISSION_FIXTURE_CPU";
 const FIXTURE_MEM_ENV: &str = "RUVEK_BUILD_ADMISSION_FIXTURE_MEM";
@@ -67,6 +69,7 @@ fn fixture_command(mode: &str) -> Command {
         .args(["--exact", "admission_fixture_entrypoint", "--nocapture"])
         .env(FIXTURE_MODE_ENV, mode)
         .env_remove(FIXTURE_ADDR_ENV)
+        .env_remove(FIXTURE_CHILD_ADDR_ENV)
         .env_remove(FIXTURE_STATE_ENV)
         .env_remove(FIXTURE_CPU_ENV)
         .env_remove(FIXTURE_MEM_ENV)
@@ -119,6 +122,9 @@ fn run_fixture(mode: &str) -> i32 {
             let Ok(state_dir) = env::var(FIXTURE_STATE_ENV) else {
                 return 2;
             };
+            let Ok(address) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
             let cpu: u32 = env::var(FIXTURE_CPU_ENV)
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -142,12 +148,75 @@ fn run_fixture(mode: &str) -> i32 {
                 return 6;
             };
 
-            let _ = io::stdout().write_all(b"HELD\n");
-            let _ = io::stdout().flush();
+            let Ok(mut stream) = TcpStream::connect(&address) else {
+                return 7;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            if stream.write_all(b"H").is_err() {
+                return 8;
+            }
 
-            // Block until stdin closes or the parent crashes us with kill().
+            // Block until the parent crashes us with kill() or closes the socket.
             let mut buf = [0_u8; 1];
-            let _ = io::stdin().read(&mut buf);
+            let _ = stream.read(&mut buf);
+            0
+        }
+        "hold-with-live-child" => {
+            let Ok(state_dir) = env::var(FIXTURE_STATE_ENV) else {
+                return 2;
+            };
+            let Ok(holder_addr) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let Ok(child_addr) = env::var(FIXTURE_CHILD_ADDR_ENV) else {
+                return 2;
+            };
+            let cpu: u32 = env::var(FIXTURE_CPU_ENV)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            let mem: u64 = env::var(FIXTURE_MEM_ENV)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64 * MIB);
+
+            let Ok(budget) = Budget::new(cpu, mem, 1) else {
+                return 3;
+            };
+            let Ok(gate) = AdmissionGate::open(state_dir, budget) else {
+                return 4;
+            };
+            let Ok(req) = AdmissionRequest::new(cpu, mem) else {
+                return 5;
+            };
+            let cancel = CancellationToken::new();
+            let Ok(_reservation) = gate.acquire(req, &cancel) else {
+                return 6;
+            };
+
+            // Spawn a child in our same process group that stays alive after we crash.
+            let mut child_cmd = fixture_command("rendezvous");
+            child_cmd
+                .env(FIXTURE_ADDR_ENV, child_addr)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if child_cmd.spawn().is_err() {
+                return 7;
+            }
+
+            let Ok(mut stream) = TcpStream::connect(&holder_addr) else {
+                return 8;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            if stream.write_all(b"H").is_err() {
+                return 9;
+            }
+
+            let mut buf = [0_u8; 1];
+            let _ = stream.read(&mut buf);
             0
         }
         _ => 1,
@@ -250,6 +319,8 @@ fn assert_two_fitting_requests_control(gate: &AdmissionGate) {
         .expect("join worker B")
         .expect("worker B admitted and ran");
 
+    assert!(run_a.reservation_released());
+    assert!(run_b.reservation_released());
     assert!(run_a.outcome().is_success());
     assert!(run_b.outcome().is_success());
     assert_eq!(run_a.outcome().reason(), TerminationReason::Exited);
@@ -351,6 +422,7 @@ fn negative_over_capacity_and_saturated_queue_reject_excess_work() {
     // Release Holder A and verify Waiter B is admitted with wait telemetry.
     holder_a.release().unwrap();
     let run_b = waiter_b.join().unwrap().unwrap();
+    assert!(run_b.reservation_released());
     assert!(run_b.outcome().is_success());
     assert!(run_b.wait_report().was_queued());
     assert!(run_b.wait_report().polls() >= 1);
@@ -370,31 +442,30 @@ fn regression_cancel_waiter_and_crash_holder_reclaim_after_ownership_resolved() 
         .with_poll_interval(Duration::from_millis(10));
     let gate = AdmissionGate::open(&state_dir, budget).unwrap();
 
-    // Part A: Spawn an external holder child process that claims the full budget.
+    // Part A: Spawn an external holder child process with a bounded TCP readiness signal.
+    let holder_listener = TcpListener::bind("127.0.0.1:0").expect("bind holder listener");
+    let holder_addr = holder_listener
+        .local_addr()
+        .expect("holder addr")
+        .to_string();
+
     let mut holder_child: Child = fixture_command("hold-until-killed")
         .env(FIXTURE_STATE_ENV, &state_dir)
+        .env(FIXTURE_ADDR_ENV, &holder_addr)
         .env(FIXTURE_CPU_ENV, "2")
         .env(FIXTURE_MEM_ENV, (64 * MIB).to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn external holder child");
 
-    let mut reader = BufReader::new(holder_child.stdout.take().expect("holder stdout"));
-    let mut held = false;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).expect("read holder readiness");
-        if n == 0 {
-            break;
-        }
-        if line.trim() == "HELD" {
-            held = true;
-            break;
-        }
-    }
-    assert!(held, "external holder child did not report HELD");
+    let mut holder_stream = accept_with_timeout(&holder_listener, Duration::from_secs(10));
+    let mut held_sig = [0_u8; 1];
+    holder_stream
+        .read_exact(&mut held_sig)
+        .expect("read bounded HELD signal");
+    assert_eq!(held_sig, *b"H");
 
     // While holder child is alive, reclamation must refuse to steal its reservation.
     let live_reclaim = gate.reclaim_stale().unwrap();
@@ -444,6 +515,7 @@ fn regression_cancel_waiter_and_crash_holder_reclaim_after_ownership_resolved() 
     // Part C: Crash the live holder abruptly and reap it so ownership is resolved.
     holder_child.kill().expect("crash holder child");
     let _ = holder_child.wait().expect("reap crashed holder child");
+    drop(holder_stream);
 
     // Next admission must verify ownership is dead, reclaim the crashed holder, and admit.
     let recovery_cancel = CancellationToken::new();
@@ -453,6 +525,145 @@ fn regression_cancel_waiter_and_crash_holder_reclaim_after_ownership_resolved() 
     recovered.release().unwrap();
 
     // Part D: Repeat the two-fitting-requests control on the same gate to prove no leaked state.
+    assert_two_fitting_requests_control(&gate);
+}
+
+#[test]
+fn regression_incomplete_proof_retains_reservation_without_releasing() {
+    let tmp = TempDir::new("incomplete-proof");
+    let budget = Budget::new(2, 64 * MIB, 0)
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(10));
+    let gate = AdmissionGate::open(tmp.path().join("state"), budget).unwrap();
+
+    let marker = tmp.path().join("uncontained-ran.txt");
+    let mut cmd = fixture_command("touch-marker");
+    cmd.env(FIXTURE_MARKER_ENV, &marker);
+
+    // Uncontained mode guarantees TerminationProof::Incomplete from build::process.
+    let policy = ProcessPolicy::new()
+        .with_containment(ContainmentMode::Uncontained)
+        .with_total_deadline(Duration::from_secs(10));
+    let cancel = CancellationToken::new();
+    let full_req = AdmissionRequest::new(2, 64 * MIB).unwrap();
+
+    let run = gate
+        .run_supervised(full_req, cmd, &policy, &cancel)
+        .unwrap();
+    assert!(marker.exists());
+    assert_ne!(run.outcome().proof(), TerminationProof::Complete);
+    assert!(
+        !run.reservation_released(),
+        "reservation must not be released when termination proof is incomplete"
+    );
+    drop(run);
+
+    // Even after dropping AdmittedRun, the gate fails closed and keeps capacity reserved.
+    let reclaim = gate.reclaim_stale().unwrap();
+    assert_eq!(reclaim.reclaimed_holders(), 0);
+    assert_eq!(reclaim.unresolved_holders(), 1);
+
+    let snap = gate.snapshot().unwrap();
+    assert_eq!(snap.active_holders(), 1);
+    assert_eq!(snap.reserved_cpu(), 2);
+    assert_eq!(snap.reserved_memory(), 64 * MIB);
+    assert!(
+        gate.try_acquire(AdmissionRequest::new(1, 16 * MIB).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_unix_live_child_blocks_reclamation_after_holder_exit() {
+    use std::os::unix::process::CommandExt as _;
+
+    let tmp = TempDir::new("unix-live-child");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(2, 64 * MIB, 1)
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(10));
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    let holder_listener = TcpListener::bind("127.0.0.1:0").expect("bind holder listener");
+    let holder_addr = holder_listener
+        .local_addr()
+        .expect("holder addr")
+        .to_string();
+    let child_listener = TcpListener::bind("127.0.0.1:0").expect("bind child listener");
+    let child_addr = child_listener.local_addr().expect("child addr").to_string();
+
+    let mut cmd = fixture_command("hold-with-live-child");
+    cmd.env(FIXTURE_STATE_ENV, &state_dir)
+        .env(FIXTURE_ADDR_ENV, &holder_addr)
+        .env(FIXTURE_CHILD_ADDR_ENV, &child_addr)
+        .env(FIXTURE_CPU_ENV, "2")
+        .env(FIXTURE_MEM_ENV, (64 * MIB).to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // Isolate the holder into its own process group so its child stays tracked after holder exit.
+    unsafe extern "C" {
+        fn setpgid(pid: std::ffi::c_int, pgid: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and places the spawned holder in its own PGID.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut holder_child = cmd.spawn().expect("spawn isolated holder");
+
+    let mut holder_stream = accept_with_timeout(&holder_listener, Duration::from_secs(10));
+    let mut held_sig = [0_u8; 1];
+    holder_stream
+        .read_exact(&mut held_sig)
+        .expect("holder HELD signal");
+    assert_eq!(held_sig, *b"H");
+
+    let mut child_stream = accept_with_timeout(&child_listener, Duration::from_secs(10));
+    let mut child_sig = [0_u8; 1];
+    child_stream
+        .read_exact(&mut child_sig)
+        .expect("grandchild ready signal");
+    assert_eq!(child_sig, *b"R");
+
+    // Crash the holder while its Unix child is still alive in the same process group.
+    holder_child.kill().expect("crash holder");
+    let _ = holder_child.wait().expect("reap holder");
+    drop(holder_stream);
+
+    // Reclamation MUST NOT succeed while the Unix child is still alive.
+    let blocked_reclaim = gate.reclaim_stale().unwrap();
+    assert_eq!(blocked_reclaim.reclaimed_holders(), 0);
+    assert_eq!(blocked_reclaim.unresolved_holders(), 1);
+    assert!(
+        gate.try_acquire(AdmissionRequest::new(1, 32 * MIB).unwrap())
+            .unwrap()
+            .is_none(),
+        "capacity must remain reserved while Unix child is still alive"
+    );
+
+    // Release the surviving child and wait for the tree to clear.
+    child_stream.write_all(b"G").expect("release Unix child");
+    drop(child_stream);
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            gate.reclaim_stale()
+                .map(|r| r.reclaimed_holders() == 1 || r.unresolved_holders() == 0)
+                .unwrap_or(false)
+        }),
+        "reservation should reclaim once the surviving Unix child exits"
+    );
+
+    // Repeat the two-fitting-requests control on the same gate to prove clean recovery.
     assert_two_fitting_requests_control(&gate);
 }
 
@@ -492,6 +703,7 @@ fn real_stable_cargo_compiler_child_runs_under_admission_and_releases() {
     let cancel = CancellationToken::new();
 
     let run = gate.run_supervised(req, cmd, &policy, &cancel).unwrap();
+    assert!(run.reservation_released());
     assert!(
         run.outcome().is_success(),
         "stable cargo check failed: stderr={}",

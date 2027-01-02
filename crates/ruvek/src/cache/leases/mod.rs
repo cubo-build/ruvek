@@ -8,19 +8,27 @@
 //! owned, expired entries tracked in a private metadata store under the managed
 //! root:
 //!
-//! - **Private lease metadata**: records owner, monotonic generation, expiry
-//!   timestamp, and byte size under `<root>/.ruvek-leases/`.
+//! - **Private lease metadata**: records owner, store-wide monotonic
+//!   generation (never reused), expiry timestamp, byte size, and on-disk object
+//!   identity under `<root>/.ruvek-leases/`.
+//! - **Exclusive active coverage**: refuses to overwrite an active lease or to
+//!   acquire an overlapping ancestor, descendant, or alias while an active
+//!   lease exists.
 //! - **Dry-run preview**: [`LeaseStore::preview`] and [`LeaseStore::preview_at`]
 //!   enumerate reclaimable entries up to a declared [`ReclaimBudget`] without
-//!   mutating the filesystem.
+//!   mutating the filesystem, binding the plan to the store's persistent root
+//!   and object identities.
 //! - **Under-lock revalidation**: before removing any candidate, reclamation
-//!   re-acquires the exclusive store lock and verifies the record still exists,
-//!   matches the enumerated generation, remains expired, and stays strictly
-//!   contained within the managed root without symlinks.
-//! - **Crash-safe removal & accounting**: removals atomically rename the live
-//!   entry into private trash before purging it, recover leftover trash on the
-//!   next sweep, leave unrecognized directories untouched, and report
-//!   unreclaimed bytes on `ENOSPC`, interruption, or revalidation skips.
+//!   re-acquires the exclusive store lock and verifies store identity, record
+//!   presence, matching generation, expired state, absence of active
+//!   descendants/ancestors/aliases, matching object identity, and symlink-free
+//!   containment.
+//! - **Provenance-verified crash-safe removal**: removals write a private
+//!   trash provenance receipt before atomically renaming the live entry into
+//!   trash, recover only provenance-verified trash transactionally under lock
+//!   within the per-item budget (including `0`), leave unrecognized directories
+//!   untouched, and halt conservatively on uncertainty while reporting
+//!   unreclaimed bytes.
 
 mod error;
 mod fs_safe;
@@ -39,7 +47,9 @@ pub use reclaim::{
 };
 pub use store::{EntryPath, LeaseRecord, OwnerId};
 
-use fs_safe::{resolve_contained_path, validate_existing_dir};
+use fs_safe::{
+    inspect_object_identity, paths_overlap_or_alias, resolve_contained_path, validate_existing_dir,
+};
 use reclaim::{NoopHooks, build_plan, execute_plan};
 use store::PrivateStoreLayout;
 
@@ -117,7 +127,13 @@ impl LeaseStore {
         &self.layout.root.path
     }
 
-    /// Acquires (or replaces an expired/released) lease at `SystemTime::now()`.
+    /// Persistent unique identifier of this store.
+    #[must_use]
+    pub fn store_id(&self) -> &str {
+        &self.layout.store_id
+    }
+
+    /// Acquires a lease at `SystemTime::now()`.
     ///
     /// # Errors
     /// See [`Self::acquire_at`].
@@ -125,13 +141,18 @@ impl LeaseStore {
         self.acquire_at(request, SystemTime::now())
     }
 
-    /// Acquires a lease at an explicit timestamp `now`, incrementing the
-    /// entry's monotonic generation counter.
+    /// Acquires a lease at an explicit timestamp `now`, allocating a strictly
+    /// increasing generation number that is never reused.
+    ///
+    /// Refuses to overwrite an existing active lease or to overlap any active
+    /// ancestor, descendant, or filesystem alias.
     ///
     /// # Errors
-    /// Returns [`LeaseError::PathEscape`] if the entry path escapes the root or
-    /// traverses a symlink, [`LeaseError::InvalidInput`] on timestamp overflow,
-    /// [`LeaseError::NoSpace`] on disk exhaustion, or [`LeaseError::Io`] on
+    /// Returns [`LeaseError::ActiveLease`] if an active lease already covers
+    /// the entry, an ancestor, a descendant, or an alias;
+    /// [`LeaseError::PathEscape`] if the entry escapes the root or traverses a
+    /// symlink; [`LeaseError::InvalidInput`] on timestamp overflow;
+    /// [`LeaseError::NoSpace`] on disk exhaustion; or [`LeaseError::Io`] on
     /// filesystem failures.
     pub fn acquire_at(
         &self,
@@ -139,21 +160,38 @@ impl LeaseStore {
         now: SystemTime,
     ) -> Result<LeaseRecord, LeaseError> {
         let _guard = self.layout.lock_exclusive()?;
-        let _contained = resolve_contained_path(&self.layout.root, request.entry.as_path(), true)?;
+        self.layout.verify_store_state()?;
+        let contained = resolve_contained_path(&self.layout.root, request.entry.as_path(), true)?;
         let expires_at = now.checked_add(request.ttl).ok_or_else(|| {
             LeaseError::invalid_input("ttl", "lease expiry timestamp overflowed SystemTime")
         })?;
-        let next_generation = match self.layout.read_record(&request.entry)? {
-            Some(existing) => existing.generation().saturating_add(1),
-            None => 1,
-        };
+
+        for existing in self.layout.list_records()? {
+            if existing.is_active_at(now)
+                && paths_overlap_or_alias(
+                    &self.layout.root.path,
+                    existing.entry().as_path(),
+                    request.entry.as_path(),
+                )?
+            {
+                return Err(LeaseError::ActiveLease {
+                    entry: existing.entry().as_path().to_path_buf(),
+                    owner: existing.owner().as_str().to_owned(),
+                    expires_at: existing.expires_at(),
+                });
+            }
+        }
+
+        let generation = self.layout.allocate_generation()?;
+        let object_identity = inspect_object_identity(&contained)?;
         let record = LeaseRecord {
             entry: request.entry.clone(),
             owner: request.owner.clone(),
-            generation: next_generation,
+            generation,
             expires_at,
             size_bytes: request.size_bytes,
             active: true,
+            object_identity,
         };
         self.layout.write_record(&record)?;
         Ok(record)
@@ -163,8 +201,9 @@ impl LeaseStore {
     /// advancing its generation and expiry timestamp.
     ///
     /// # Errors
-    /// Returns [`LeaseError::UnknownEntry`], [`LeaseError::OwnerMismatch`], or
-    /// [`LeaseError::GenerationMismatch`] if the stored lease does not match.
+    /// Returns [`LeaseError::UnknownEntry`], [`LeaseError::OwnerMismatch`],
+    /// [`LeaseError::GenerationMismatch`], or [`LeaseError::ActiveLease`] if
+    /// the stored lease does not match or overlaps another active lease.
     pub fn renew_at(
         &self,
         entry: &EntryPath,
@@ -175,8 +214,10 @@ impl LeaseStore {
         now: SystemTime,
     ) -> Result<LeaseRecord, LeaseError> {
         let _guard = self.layout.lock_exclusive()?;
-        let _contained = resolve_contained_path(&self.layout.root, entry.as_path(), true)?;
-        let Some(existing) = self.layout.read_record(entry)? else {
+        self.layout.verify_store_state()?;
+        let contained = resolve_contained_path(&self.layout.root, entry.as_path(), true)?;
+        let all_records = self.layout.list_records()?;
+        let Some(existing) = all_records.iter().find(|rec| rec.entry() == entry) else {
             return Err(LeaseError::UnknownEntry {
                 entry: entry.as_path().to_path_buf(),
             });
@@ -195,16 +236,36 @@ impl LeaseStore {
                 actual: existing.generation(),
             });
         }
+        for other in &all_records {
+            if other.entry() != entry
+                && other.is_active_at(now)
+                && paths_overlap_or_alias(
+                    &self.layout.root.path,
+                    other.entry().as_path(),
+                    entry.as_path(),
+                )?
+            {
+                return Err(LeaseError::ActiveLease {
+                    entry: other.entry().as_path().to_path_buf(),
+                    owner: other.owner().as_str().to_owned(),
+                    expires_at: other.expires_at(),
+                });
+            }
+        }
+
         let expires_at = now.checked_add(ttl).ok_or_else(|| {
             LeaseError::invalid_input("ttl", "lease expiry timestamp overflowed SystemTime")
         })?;
+        let generation = self.layout.allocate_generation()?;
+        let object_identity = inspect_object_identity(&contained)?;
         let record = LeaseRecord {
             entry: entry.clone(),
             owner: owner.clone(),
-            generation: existing.generation().saturating_add(1),
+            generation,
             expires_at,
             size_bytes,
             active: true,
+            object_identity,
         };
         self.layout.write_record(&record)?;
         Ok(record)
@@ -223,6 +284,7 @@ impl LeaseStore {
         expected_generation: u64,
     ) -> Result<LeaseRecord, LeaseError> {
         let _guard = self.layout.lock_exclusive()?;
+        self.layout.verify_store_state()?;
         let Some(existing) = self.layout.read_record(entry)? else {
             return Err(LeaseError::UnknownEntry {
                 entry: entry.as_path().to_path_buf(),
@@ -242,13 +304,15 @@ impl LeaseStore {
                 actual: existing.generation(),
             });
         }
+        let generation = self.layout.allocate_generation()?;
         let record = LeaseRecord {
             entry: existing.entry,
             owner: existing.owner,
-            generation: existing.generation.saturating_add(1),
+            generation,
             expires_at: existing.expires_at,
             size_bytes: existing.size_bytes,
             active: false,
+            object_identity: existing.object_identity,
         };
         self.layout.write_record(&record)?;
         Ok(record)
@@ -327,11 +391,14 @@ impl LeaseStore {
         execute_plan(&self.layout, &plan, now, budget, cancel, &mut hooks)
     }
 
-    /// Executes a previously enumerated [`ReclaimPlan`], revalidating every
-    /// candidate under lock before removal.
+    /// Executes a previously enumerated [`ReclaimPlan`], verifying that the
+    /// plan belongs to this store's persistent root identity and revalidating
+    /// every candidate under lock before removal.
     ///
     /// # Errors
-    /// Returns [`LeaseError`] if the store itself cannot be validated or locked.
+    /// Returns [`LeaseError::PlanMismatch`] if `plan` was created for a
+    /// different store, or another [`LeaseError`] if the store cannot be
+    /// validated or locked.
     pub fn reclaim_plan_at(
         &self,
         plan: &ReclaimPlan,
@@ -486,6 +553,20 @@ mod tests {
         assert_eq!(first.generation(), 1);
         assert!(first.is_active_at(t0 + Duration::from_secs(10)));
         assert!(first.is_expired_at(t0 + Duration::from_secs(30)));
+
+        // Overwriting an active lease must fail closed.
+        assert!(matches!(
+            store.acquire_at(
+                &LeaseRequest::new(
+                    entry.clone(),
+                    OwnerId::new("checkout-b").unwrap(),
+                    Duration::from_secs(30),
+                    256,
+                ),
+                t0 + Duration::from_secs(5),
+            ),
+            Err(LeaseError::ActiveLease { .. })
+        ));
 
         let renewed = store
             .renew_at(

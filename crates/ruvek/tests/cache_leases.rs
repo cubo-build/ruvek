@@ -122,13 +122,17 @@ fn assert_control_expired_reclaimed_while_active_protected(
     let report = store
         .reclaim_at(now, ReclaimBudget::bytes(1_000), None)
         .unwrap();
-    assert_eq!(report.reclaimed_entries(), &[expired_entry.clone()]);
+    assert_eq!(
+        report.reclaimed_entries(),
+        std::slice::from_ref(&expired_entry)
+    );
     assert_eq!(report.reclaimed_bytes(), 1_200);
     assert_eq!(report.unreclaimed_bytes(), 0);
     assert_eq!(report.protected_active_count(), 1);
     assert_eq!(report.protected_active_bytes(), 800);
     assert!(report.budget_met());
     assert!(!report.interrupted());
+    assert!(!report.stopped_on_uncertainty());
     assert!(!report.disk_exhausted());
     assert!(!expired_dir.exists(), "expired entry must be removed");
     assert!(
@@ -197,6 +201,215 @@ fn budget_cap_stops_reclamation_once_declared_budget_is_met() {
         e3_dir.join("artifact.bin").is_file(),
         "third entry must be spared once declared budget is met"
     );
+}
+
+#[test]
+fn negative_active_lease_exclusivity_ancestors_descendants_and_post_preview_child() {
+    let sandbox = SyntheticSandbox::new("exclusivity");
+    let store = LeaseStore::open(sandbox.path()).unwrap();
+    let now = base_time();
+
+    let parent_dir = write_payload(sandbox.path(), "ws/parent", 1_000);
+    let child_dir = write_payload(sandbox.path(), "ws/parent/child", 500);
+    let parent_entry = EntryPath::new("ws/parent").unwrap();
+    let child_entry = EntryPath::new("ws/parent/child").unwrap();
+
+    // 1) Active lease cannot be overwritten, nor overlapped by child or ancestor.
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                parent_entry.clone(),
+                OwnerId::new("owner-parent").unwrap(),
+                Duration::from_secs(120),
+                1_000,
+            ),
+            now,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        store.acquire_at(
+            &LeaseRequest::new(
+                parent_entry.clone(),
+                OwnerId::new("other-owner").unwrap(),
+                Duration::from_secs(60),
+                1_000,
+            ),
+            now + Duration::from_secs(5),
+        ),
+        Err(LeaseError::ActiveLease { .. })
+    ));
+    assert!(matches!(
+        store.acquire_at(
+            &LeaseRequest::new(
+                child_entry.clone(),
+                OwnerId::new("owner-child").unwrap(),
+                Duration::from_secs(60),
+                500,
+            ),
+            now + Duration::from_secs(5),
+        ),
+        Err(LeaseError::ActiveLease { .. })
+    ));
+    assert!(matches!(
+        store.acquire_at(
+            &LeaseRequest::new(
+                EntryPath::new("ws").unwrap(),
+                OwnerId::new("owner-root").unwrap(),
+                Duration::from_secs(60),
+                1_500,
+            ),
+            now + Duration::from_secs(5),
+        ),
+        Err(LeaseError::ActiveLease { .. })
+    ));
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert!(matches!(
+        store.acquire_at(
+            &LeaseRequest::new(
+                EntryPath::new("WS/PARENT").unwrap(),
+                OwnerId::new("owner-alias").unwrap(),
+                Duration::from_secs(60),
+                1_000,
+            ),
+            now + Duration::from_secs(5),
+        ),
+        Err(LeaseError::ActiveLease { .. })
+    ));
+
+    // 2) Once parent expires, preview selects parent. If a child is leased
+    // AFTER preview and BEFORE deletion, under-lock revalidation must refuse
+    // to collect the parent and preserve both parent and active child.
+    let later = now + Duration::from_secs(300);
+    let plan = store.preview_at(later, ReclaimBudget::unbounded()).unwrap();
+    assert_eq!(plan.candidates().len(), 1);
+    assert_eq!(plan.candidates()[0].entry(), &parent_entry);
+
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                child_entry.clone(),
+                OwnerId::new("owner-child-late").unwrap(),
+                Duration::from_secs(300),
+                500,
+            ),
+            later,
+        )
+        .unwrap();
+
+    let report = store
+        .reclaim_plan_at(&plan, later, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(report.reclaimed_entries().is_empty());
+    assert_eq!(report.reclaimed_bytes(), 0);
+    assert_eq!(report.skipped().len(), 1);
+    assert_eq!(report.skipped()[0].reason(), SkipReason::ActiveLease);
+    assert!(parent_dir.join("artifact.bin").is_file());
+    assert!(child_dir.join("artifact.bin").is_file());
+
+    // Repeat control on a separate entry to confirm store remains healthy.
+    assert_control_expired_reclaimed_while_active_protected(
+        &store,
+        sandbox.path(),
+        "excl-ok",
+        later,
+    );
+}
+
+#[test]
+fn negative_plan_binding_generation_monotonicity_and_object_identity() {
+    let sandbox_a = SyntheticSandbox::new("plan-a");
+    let sandbox_b = SyntheticSandbox::new("plan-b");
+    let store_a = LeaseStore::open(sandbox_a.path()).unwrap();
+    let store_b = LeaseStore::open(sandbox_b.path()).unwrap();
+    let now = base_time();
+
+    let entry = EntryPath::new("wt-reused").unwrap();
+    let dir_a = write_payload(sandbox_a.path(), "wt-reused", 1_000);
+    let _dir_b = write_payload(sandbox_b.path(), "wt-reused", 1_000);
+
+    let first = store_a
+        .acquire_at(
+            &LeaseRequest::new(
+                entry.clone(),
+                OwnerId::new("owner-1").unwrap(),
+                Duration::from_secs(10),
+                1_000,
+            ),
+            now - Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(first.generation(), 1);
+
+    let plan_a = store_a
+        .preview_at(now, ReclaimBudget::bytes(1_000))
+        .unwrap();
+    assert_eq!(plan_a.store_id(), store_a.store_id());
+
+    // 1) Plan from store_a must be rejected by store_b.
+    assert!(matches!(
+        store_b.reclaim_plan_at(&plan_a, now, ReclaimBudget::bytes(1_000), None),
+        Err(LeaseError::PlanMismatch { .. })
+    ));
+
+    // 2) Reclaim wt-reused in store_a, then recreate and re-acquire it:
+    // generation must strictly increase (never reuse generation 1), so the
+    // stale plan_a cannot delete the new entry.
+    let reclaimed = store_a
+        .reclaim_plan_at(&plan_a, now, ReclaimBudget::bytes(1_000), None)
+        .unwrap();
+    assert_eq!(reclaimed.reclaimed_entries(), std::slice::from_ref(&entry));
+    assert!(!dir_a.exists());
+
+    let recreated_dir = write_payload(sandbox_a.path(), "wt-reused", 1_000);
+    let second = store_a
+        .acquire_at(
+            &LeaseRequest::new(
+                entry.clone(),
+                OwnerId::new("owner-2").unwrap(),
+                Duration::from_secs(0),
+                1_000,
+            ),
+            now,
+        )
+        .unwrap();
+    assert!(
+        second.generation() > first.generation(),
+        "generation must never be reused after reclamation"
+    );
+
+    let stale_replay = store_a
+        .reclaim_plan_at(&plan_a, now, ReclaimBudget::bytes(1_000), None)
+        .unwrap();
+    assert!(stale_replay.reclaimed_entries().is_empty());
+    assert_eq!(stale_replay.reclaimed_bytes(), 0);
+    assert_eq!(stale_replay.skipped().len(), 1);
+    assert_eq!(
+        stale_replay.skipped()[0].reason(),
+        SkipReason::GenerationChanged
+    );
+    assert!(recreated_dir.join("artifact.bin").is_file());
+
+    // 3) Replacing the directory on disk (different inode on Unix) after
+    // enumeration must be rejected under lock without deleting the new dir.
+    #[cfg(unix)]
+    {
+        let plan_before_replace = store_a
+            .preview_at(now, ReclaimBudget::bytes(1_000))
+            .unwrap();
+        assert_eq!(plan_before_replace.candidates().len(), 1);
+        fs::remove_dir_all(&recreated_dir).unwrap();
+        let replacement = write_payload(sandbox_a.path(), "wt-reused", 1_000);
+        let id_report = store_a
+            .reclaim_plan_at(&plan_before_replace, now, ReclaimBudget::bytes(1_000), None)
+            .unwrap();
+        assert!(id_report.reclaimed_entries().is_empty());
+        assert_eq!(id_report.reclaimed_bytes(), 0);
+        assert_eq!(id_report.skipped().len(), 1);
+        assert_eq!(id_report.skipped()[0].reason(), SkipReason::IdentityChanged);
+        assert!(replacement.join("artifact.bin").is_file());
+    }
 }
 
 #[test]
@@ -275,8 +488,6 @@ fn negative_new_lease_between_enumeration_and_deletion_prevents_collection() {
     impl ReclaimHooks for AcquireBeforeRevalidate<'_> {
         fn before_revalidate(&mut self, candidate: &ReclaimCandidate) {
             if candidate.entry() == &self.target {
-                // Re-acquire an already-expired lease with a bumped generation
-                // to prove generation revalidation also blocks stale plans.
                 self.store
                     .acquire_at(
                         &LeaseRequest::new(
@@ -309,6 +520,259 @@ fn negative_new_lease_between_enumeration_and_deletion_prevents_collection() {
         SkipReason::GenerationChanged
     );
     assert!(hook_dir.join("artifact.bin").is_file());
+}
+
+#[test]
+fn regression_untrusted_trash_and_zero_or_per_item_budget_recovery() {
+    let sandbox = SyntheticSandbox::new("trash-provenance");
+    let store = LeaseStore::open(sandbox.path()).unwrap();
+    let now = base_time();
+
+    // Create two expired entries and interrupt after stashing each so two
+    // provenance-verified trash items exist.
+    let e1_dir = write_payload(sandbox.path(), "wt-t1", 600);
+    let e2_dir = write_payload(sandbox.path(), "wt-t2", 600);
+    for (name, age) in [("wt-t1", 120), ("wt-t2", 60)] {
+        store
+            .acquire_at(
+                &LeaseRequest::new(
+                    EntryPath::new(name).unwrap(),
+                    OwnerId::new(format!("owner-{name}")).unwrap(),
+                    Duration::from_secs(5),
+                    600,
+                ),
+                now - Duration::from_secs(age),
+            )
+            .unwrap();
+    }
+
+    struct CancelOnStash(CancellationToken);
+    impl ReclaimHooks for CancelOnStash {
+        fn before_stash(&mut self, _entry: &EntryPath) -> io::Result<()> {
+            self.0.cancel();
+            Ok(())
+        }
+    }
+
+    let c1 = CancellationToken::new();
+    let r1 = store
+        .reclaim_with_hooks_at(
+            now,
+            ReclaimBudget::unbounded(),
+            Some(&c1),
+            &mut CancelOnStash(c1.clone()),
+        )
+        .unwrap();
+    assert!(r1.interrupted());
+    assert!(!e1_dir.exists());
+    assert!(e2_dir.exists());
+
+    // 1) Zero budget must NOT purge leftover trash or any candidate.
+    let zero_report = store
+        .reclaim_at(now, ReclaimBudget::bytes(0), None)
+        .unwrap();
+    assert_eq!(zero_report.reclaimed_bytes(), 0);
+    assert_eq!(zero_report.reclaimed_trash_entries(), 0);
+    assert!(zero_report.reclaimed_entries().is_empty());
+    assert!(zero_report.budget_met());
+    assert!(e2_dir.join("artifact.bin").is_file());
+
+    // 2) Drop a forged `trash-forged` directory without an `.origin` receipt.
+    // Sweep must NEVER delete it and must stop conservatively without deleting e2.
+    let forged = sandbox.path().join(".ruvek-leases/trash/trash-forged");
+    fs::create_dir_all(&forged).unwrap();
+    fs::write(forged.join("secret.bin"), vec![b'z'; 333]).unwrap();
+
+    let untrusted_report = store
+        .reclaim_at(now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(untrusted_report.stopped_on_uncertainty());
+    assert_eq!(untrusted_report.reclaimed_bytes(), 0);
+    assert_eq!(untrusted_report.reclaimed_trash_entries(), 0);
+    assert!(untrusted_report.reclaimed_entries().is_empty());
+    assert!(
+        untrusted_report
+            .failures()
+            .iter()
+            .any(|f| f.kind() == FailureKind::UntrustedTrash)
+    );
+    assert!(
+        forged.join("secret.bin").is_file(),
+        "untrusted trash-* directory must never be deleted"
+    );
+    assert!(
+        e2_dir.join("artifact.bin").is_file(),
+        "sweep must stop conservatively on untrusted trash"
+    );
+
+    // Clean up the synthetic forged dir and verify per-item budget recovery:
+    // budget 500 B purges the 600 B verified trash item and stops before e2.
+    fs::remove_dir_all(&forged).unwrap();
+    let budgeted_recovery = store
+        .reclaim_at(now, ReclaimBudget::bytes(500), None)
+        .unwrap();
+    assert!(!budgeted_recovery.stopped_on_uncertainty());
+    assert_eq!(budgeted_recovery.reclaimed_trash_entries(), 1);
+    assert_eq!(budgeted_recovery.reclaimed_bytes(), 600);
+    assert!(budgeted_recovery.budget_met());
+    assert!(budgeted_recovery.reclaimed_entries().is_empty());
+    assert!(
+        e2_dir.join("artifact.bin").is_file(),
+        "second entry must be spared once trash recovery satisfies budget"
+    );
+
+    // Clean up e2 and run post-failure control.
+    let finish = store
+        .reclaim_at(now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert_eq!(finish.reclaimed_bytes(), 600);
+    assert_control_expired_reclaimed_while_active_protected(
+        &store,
+        sandbox.path(),
+        "trash-ok",
+        now + Duration::from_secs(10),
+    );
+}
+
+#[test]
+fn regression_missing_entry_post_rename_failure_and_partial_purge_stop_conservatively() {
+    let sandbox = SyntheticSandbox::new("conservative");
+    let store = LeaseStore::open(sandbox.path()).unwrap();
+    let now = base_time();
+
+    // 1) Missing entry on disk must never inflate reclaimed_bytes.
+    let missing_entry = EntryPath::new("wt-missing").unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                missing_entry.clone(),
+                OwnerId::new("owner-missing").unwrap(),
+                Duration::from_secs(5),
+                4_096,
+            ),
+            now - Duration::from_secs(60),
+        )
+        .unwrap();
+    let missing_report = store
+        .reclaim_at(now, ReclaimBudget::bytes(4_096), None)
+        .unwrap();
+    assert_eq!(missing_report.reclaimed_bytes(), 0);
+    assert!(missing_report.reclaimed_entries().is_empty());
+    assert!(!missing_report.budget_met());
+    assert_eq!(missing_report.skipped().len(), 1);
+    assert_eq!(
+        missing_report.skipped()[0].reason(),
+        SkipReason::MissingOnDisk
+    );
+
+    // 2) Post-rename failure (error right after rename into trash before
+    // removing the live record) must account stranded_bytes conservatively and
+    // halt without touching the second expired entry.
+    let first_dir = write_payload(sandbox.path(), "wt-post-rename", 1_000);
+    let second_dir = write_payload(sandbox.path(), "wt-spared-after-err", 700);
+    for (name, age, size) in [
+        ("wt-post-rename", 120, 1_000),
+        ("wt-spared-after-err", 60, 700),
+    ] {
+        store
+            .acquire_at(
+                &LeaseRequest::new(
+                    EntryPath::new(name).unwrap(),
+                    OwnerId::new(format!("owner-{name}")).unwrap(),
+                    Duration::from_secs(5),
+                    size,
+                ),
+                now - Duration::from_secs(age),
+            )
+            .unwrap();
+    }
+
+    struct FailAfterRename;
+    impl ReclaimHooks for FailAfterRename {
+        fn before_remove_record(&mut self, _entry: &EntryPath) -> io::Result<()> {
+            Err(io::Error::other("simulated failure after rename"))
+        }
+    }
+
+    let post_rename_report = store
+        .reclaim_with_hooks_at(now, ReclaimBudget::unbounded(), None, &mut FailAfterRename)
+        .unwrap();
+    assert!(post_rename_report.stopped_on_uncertainty());
+    assert_eq!(post_rename_report.reclaimed_bytes(), 0);
+    assert_eq!(post_rename_report.stranded_bytes(), 1_000);
+    assert_eq!(post_rename_report.unreclaimed_bytes(), 1_700);
+    assert!(!first_dir.exists());
+    assert!(
+        second_dir.join("artifact.bin").is_file(),
+        "second entry must not be touched after post-rename uncertainty"
+    );
+
+    // Next sweep recovers the stranded trash, cleans up its stale record, and
+    // reclaims the second entry cleanly.
+    let recovered = store
+        .reclaim_at(now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(!recovered.stopped_on_uncertainty());
+    assert_eq!(recovered.reclaimed_trash_entries(), 1);
+    assert_eq!(recovered.reclaimed_bytes(), 1_700);
+    assert!(!second_dir.exists());
+
+    // 3) Purge failure (simulating partial/failed purge) must credit 0
+    // reclaimed bytes, stop conservatively without removing subsequent entries,
+    // and recover cleanly on retry.
+    let p1_dir = write_payload(sandbox.path(), "wt-purge-fail", 900);
+    let p2_dir = write_payload(sandbox.path(), "wt-purge-after", 500);
+    for (name, age, size) in [("wt-purge-fail", 120, 900), ("wt-purge-after", 60, 500)] {
+        store
+            .acquire_at(
+                &LeaseRequest::new(
+                    EntryPath::new(name).unwrap(),
+                    OwnerId::new(format!("owner-{name}")).unwrap(),
+                    Duration::from_secs(5),
+                    size,
+                ),
+                now - Duration::from_secs(age),
+            )
+            .unwrap();
+    }
+
+    struct FailOnPurge;
+    impl ReclaimHooks for FailOnPurge {
+        fn before_purge(&mut self, _entry: &EntryPath) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "simulated ENOSPC during purge",
+            ))
+        }
+    }
+
+    let purge_fail_report = store
+        .reclaim_with_hooks_at(now, ReclaimBudget::unbounded(), None, &mut FailOnPurge)
+        .unwrap();
+    assert!(purge_fail_report.stopped_on_uncertainty());
+    assert!(purge_fail_report.disk_exhausted());
+    assert_eq!(purge_fail_report.reclaimed_bytes(), 0);
+    assert_eq!(purge_fail_report.stranded_bytes(), 900);
+    assert!(!p1_dir.exists());
+    assert!(
+        p2_dir.join("artifact.bin").is_file(),
+        "subsequent entry must remain untouched after purge failure"
+    );
+
+    let retry = store
+        .reclaim_at(now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(!retry.stopped_on_uncertainty());
+    assert_eq!(retry.reclaimed_trash_entries(), 1);
+    assert_eq!(retry.reclaimed_bytes(), 1_400);
+    assert!(!p2_dir.exists());
+
+    assert_control_expired_reclaimed_while_active_protected(
+        &store,
+        sandbox.path(),
+        "conservative-ok",
+        now + Duration::from_secs(10),
+    );
 }
 
 #[test]
@@ -392,8 +856,6 @@ fn regression_enospc_interrupted_cleanup_unrecognized_dir_and_post_failure_contr
     }
     impl ReclaimHooks for InterruptAfterFirstStash {
         fn before_stash(&mut self, _entry: &EntryPath) -> io::Result<()> {
-            // Cancel right as the first entry is stashed so purge is skipped
-            // and the remaining candidate is interrupted.
             self.cancel.cancel();
             Ok(())
         }
@@ -435,7 +897,10 @@ fn regression_enospc_interrupted_cleanup_unrecognized_dir_and_post_failure_contr
         .unwrap();
     assert!(!recovery_report.interrupted());
     assert_eq!(recovery_report.reclaimed_trash_entries(), 1);
-    assert_eq!(recovery_report.reclaimed_entries(), &[second_entry]);
+    assert_eq!(
+        recovery_report.reclaimed_entries(),
+        std::slice::from_ref(&second_entry)
+    );
     assert_eq!(recovery_report.reclaimed_bytes(), 1_024 + 768);
     assert_eq!(recovery_report.stranded_bytes(), 0);
     assert_eq!(recovery_report.unrecognized_bytes(), 2_048);
@@ -446,8 +911,6 @@ fn regression_enospc_interrupted_cleanup_unrecognized_dir_and_post_failure_contr
         "unrecognized directory must survive recovery sweep"
     );
 
-    // Remove the synthetic unrecognized dir so the post-failure control runs
-    // on a clean state and detects any leaked store locks or leftover trash.
     fs::remove_dir_all(&unknown_dir).unwrap();
 
     // 4) Repeat control after failure regressions to prove zero leaked state.
@@ -531,7 +994,6 @@ fn path_escape_via_symlink_swap_is_rejected_under_lock_without_deleting_outside_
         "external symlink target must never be deleted"
     );
 
-    // Verify invalid entry path API directly rejects traversal.
     assert!(matches!(
         EntryPath::new("../outside-secret"),
         Err(LeaseError::PathEscape { .. })

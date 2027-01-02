@@ -1,12 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Private lease metadata persistence and exclusive store locking.
-//!
-//! Lease records live under `<root>/.ruvek-leases/entries/` and are written
-//! atomically via sibling temp files (`create_new` + `sync_all` + `rename`).
-//! Each record carries a version header and a terminal `END` marker so
-//! truncated or malformed files fail closed.
+//! Private lease metadata persistence, store identity, monotonic generations,
+//! trash provenance receipts, and exclusive store locking.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -17,18 +13,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::error::{LeaseError, is_no_space};
 use super::fs_safe::{
-    ValidatedDir, create_new_file_nofollow, ensure_real_subdir, open_or_create_lock_nofollow,
-    verify_dir_identity,
+    ObjectIdentity, ValidatedDir, create_new_file_nofollow, ensure_real_subdir,
+    open_or_create_lock_nofollow, verify_dir_identity,
 };
 
 pub(crate) const PRIVATE_STORE_DIR: &str = ".ruvek-leases";
 pub(crate) const ENTRIES_SUBDIR: &str = "entries";
 pub(crate) const TRASH_SUBDIR: &str = "trash";
 const STORE_LOCK_NAME: &str = "store.lock";
+const STORE_STATE_NAME: &str = "store.state";
+const STORE_STATE_HEADER: &str = "ruvek-lease-store-v1";
 const FORMAT_HEADER: &str = "ruvek-cache-lease-v1";
+const TRASH_ORIGIN_HEADER: &str = "ruvek-lease-trash-v1";
 const FORMAT_END: &str = "END";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static STORE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Validated non-empty identifier for the worktree or checkout owning a lease.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -181,6 +181,7 @@ pub struct LeaseRecord {
     pub(crate) expires_at: SystemTime,
     pub(crate) size_bytes: u64,
     pub(crate) active: bool,
+    pub(crate) object_identity: Option<ObjectIdentity>,
 }
 
 impl LeaseRecord {
@@ -196,7 +197,7 @@ impl LeaseRecord {
         &self.owner
     }
 
-    /// Monotonically increasing generation counter for this entry.
+    /// Monotonically increasing generation counter, never reused across the store.
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -227,6 +228,25 @@ impl LeaseRecord {
     }
 }
 
+/// Persistent provenance receipt written alongside a stashed trash directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrashOrigin {
+    pub(crate) store_id: String,
+    pub(crate) trash_name: String,
+    pub(crate) entry: EntryPath,
+    pub(crate) owner: OwnerId,
+    pub(crate) generation: u64,
+    pub(crate) size_bytes: u64,
+    pub(crate) object_identity: Option<ObjectIdentity>,
+}
+
+/// Persistent store state (root identity + monotonic generation counter).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoreState {
+    pub(crate) store_id: String,
+    pub(crate) next_generation: u64,
+}
+
 /// Exclusive OS lock guard over the private lease store.
 ///
 /// Explicitly unlocks on [`Drop`] so forked child processes cannot inherit a
@@ -248,6 +268,7 @@ pub(crate) struct PrivateStoreLayout {
     pub(crate) meta_dir: ValidatedDir,
     pub(crate) entries_dir: ValidatedDir,
     pub(crate) trash_dir: ValidatedDir,
+    pub(crate) store_id: String,
 }
 
 impl PrivateStoreLayout {
@@ -255,12 +276,19 @@ impl PrivateStoreLayout {
         let meta_dir = ensure_real_subdir(&root, PRIVATE_STORE_DIR)?;
         let entries_dir = ensure_real_subdir(&meta_dir, ENTRIES_SUBDIR)?;
         let trash_dir = ensure_real_subdir(&meta_dir, TRASH_SUBDIR)?;
-        Ok(Self {
+
+        let mut layout = Self {
             root,
             meta_dir,
             entries_dir,
             trash_dir,
-        })
+            store_id: String::new(),
+        };
+
+        let _guard = layout.lock_exclusive()?;
+        let state = layout.load_or_init_state()?;
+        layout.store_id = state.store_id;
+        Ok(layout)
     }
 
     pub(crate) fn verify(&self) -> Result<(), LeaseError> {
@@ -271,6 +299,22 @@ impl PrivateStoreLayout {
         Ok(())
     }
 
+    /// Verifies directory identities and confirms `store.state` still matches
+    /// this layout's persistent `store_id`. Must be called under `store.lock`.
+    pub(crate) fn verify_store_state(&self) -> Result<StoreState, LeaseError> {
+        self.verify()?;
+        let state = self.read_state()?;
+        if state.store_id != self.store_id {
+            return Err(LeaseError::PlanMismatch {
+                detail: format!(
+                    "store identity changed on disk (expected '{}', found '{}')",
+                    self.store_id, state.store_id
+                ),
+            });
+        }
+        Ok(state)
+    }
+
     /// Acquires the exclusive store lock, waiting if another thread or process
     /// holds it briefly.
     pub(crate) fn lock_exclusive(&self) -> Result<StoreLockGuard, LeaseError> {
@@ -279,6 +323,80 @@ impl PrivateStoreLayout {
         file.lock()
             .map_err(|error| LeaseError::io("lock private lease store", error))?;
         Ok(StoreLockGuard { file })
+    }
+
+    /// Allocates the next strictly increasing generation number for this store.
+    /// Must be called while holding `store.lock`.
+    pub(crate) fn allocate_generation(&self) -> Result<u64, LeaseError> {
+        let mut state = self.verify_store_state()?;
+        let allocated = state.next_generation;
+        state.next_generation =
+            state
+                .next_generation
+                .checked_add(1)
+                .ok_or_else(|| LeaseError::InvalidInput {
+                    field: "generation",
+                    detail: "store generation counter overflowed u64".to_owned(),
+                })?;
+        self.write_state(&state)?;
+        Ok(allocated)
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.meta_dir.path.join(STORE_STATE_NAME)
+    }
+
+    fn load_or_init_state(&self) -> Result<StoreState, LeaseError> {
+        let path = self.state_path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(LeaseError::path_escape(
+                        &path,
+                        "store state is not a regular file",
+                    ));
+                }
+                self.read_state()
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let state = StoreState {
+                    store_id: generate_store_id(&self.root),
+                    next_generation: 1,
+                };
+                self.write_state(&state)?;
+                Ok(state)
+            }
+            Err(error) => Err(LeaseError::io("inspect store state", error)),
+        }
+    }
+
+    fn read_state(&self) -> Result<StoreState, LeaseError> {
+        let path = self.state_path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| LeaseError::io("inspect store state", error))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(LeaseError::path_escape(
+                &path,
+                "store state is not a regular file",
+            ));
+        }
+        let raw =
+            fs::read_to_string(&path).map_err(|error| LeaseError::io("read store state", error))?;
+        decode_store_state(&path, &raw)
+    }
+
+    fn write_state(&self, state: &StoreState) -> Result<(), LeaseError> {
+        let final_path = self.state_path();
+        let encoded = format!(
+            "{STORE_STATE_HEADER}\nstore_id={}\nnext_generation={}\n{FORMAT_END}\n",
+            state.store_id, state.next_generation
+        );
+        atomic_write_file(
+            &self.meta_dir.path,
+            &final_path,
+            &encoded,
+            "write store state",
+        )
     }
 
     pub(crate) fn record_path(&self, entry: &EntryPath) -> PathBuf {
@@ -350,32 +468,12 @@ impl PrivateStoreLayout {
         self.verify()?;
         let final_path = self.record_path(&record.entry);
         let encoded = encode_record(record);
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_path = self
-            .entries_dir
-            .path
-            .join(format!(".tmp-{}-{seq}.lease", std::process::id()));
-
-        let write_result = (|| -> io::Result<()> {
-            let mut file = create_new_file_nofollow(&temp_path)?;
-            file.write_all(encoded.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp_path, &final_path)?;
-            Ok(())
-        })();
-
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&temp_path);
-            if is_no_space(&error) {
-                return Err(LeaseError::NoSpace {
-                    path: final_path,
-                    detail: error.to_string(),
-                });
-            }
-            return Err(LeaseError::io("write lease record", error));
-        }
-        Ok(())
+        atomic_write_file(
+            &self.entries_dir.path,
+            &final_path,
+            &encoded,
+            "write lease record",
+        )
     }
 
     pub(crate) fn remove_record(&self, entry: &EntryPath) -> Result<(), LeaseError> {
@@ -387,18 +485,198 @@ impl PrivateStoreLayout {
             Err(error) => Err(LeaseError::io("remove lease record", error)),
         }
     }
+
+    pub(crate) fn trash_origin_path(&self, trash_name: &str) -> PathBuf {
+        self.trash_dir.path.join(format!("{trash_name}.origin"))
+    }
+
+    pub(crate) fn write_trash_origin(&self, origin: &TrashOrigin) -> Result<PathBuf, LeaseError> {
+        self.verify()?;
+        let final_path = self.trash_origin_path(&origin.trash_name);
+        let encoded = encode_trash_origin(origin);
+        atomic_write_file(
+            &self.trash_dir.path,
+            &final_path,
+            &encoded,
+            "write trash origin receipt",
+        )?;
+        Ok(final_path)
+    }
+
+    pub(crate) fn read_trash_origin(&self, path: &Path) -> Result<TrashOrigin, LeaseError> {
+        self.verify()?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|error| LeaseError::io("inspect trash origin receipt", error))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(LeaseError::path_escape(
+                path,
+                "trash origin receipt is not a regular file",
+            ));
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|error| LeaseError::io("read trash origin receipt", error))?;
+        decode_trash_origin(path, &raw)
+    }
+
+    pub(crate) fn remove_trash_origin(&self, trash_name: &str) -> Result<(), LeaseError> {
+        self.verify()?;
+        let path = self.trash_origin_path(trash_name);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(LeaseError::io("remove trash origin receipt", error)),
+        }
+    }
+}
+
+fn atomic_write_file(
+    parent_dir: &Path,
+    final_path: &Path,
+    contents: &str,
+    operation: &'static str,
+) -> Result<(), LeaseError> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = create_new_file_nofollow(&temp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, final_path)?;
+        Ok(())
+    })();
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        if is_no_space(&error) {
+            return Err(LeaseError::NoSpace {
+                path: final_path.to_path_buf(),
+                detail: error.to_string(),
+            });
+        }
+        return Err(LeaseError::io(operation, error));
+    }
+    Ok(())
+}
+
+fn generate_store_id(root: &ValidatedDir) -> String {
+    let (secs, nanos) = system_time_to_epoch(SystemTime::now());
+    let seq = STORE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    #[cfg(unix)]
+    let extra = format!("{:x}-{:x}", root.id.dev, root.id.ino);
+    #[cfg(not(unix))]
+    let extra = format!("{:x}", root.path.as_os_str().len());
+    format!("s-{secs:x}-{nanos:x}-{pid:x}-{seq:x}-{extra}")
+}
+
+fn decode_store_state(path: &Path, raw: &str) -> Result<StoreState, LeaseError> {
+    let mut lines = raw.lines();
+    let Some(header) = lines.next() else {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "empty store state".to_owned(),
+        });
+    };
+    if header != STORE_STATE_HEADER {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: format!("unsupported store state header '{header}'"),
+        });
+    }
+    let mut store_id: Option<String> = None;
+    let mut next_generation: Option<u64> = None;
+    let mut saw_end = false;
+    for line in lines {
+        if line == FORMAT_END {
+            saw_end = true;
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(LeaseError::CorruptRecord {
+                path: path.to_path_buf(),
+                detail: format!("malformed store state line '{line}'"),
+            });
+        };
+        match key {
+            "store_id" => {
+                if value.trim().is_empty() || value.chars().any(char::is_control) {
+                    return Err(LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: "invalid store_id".to_owned(),
+                    });
+                }
+                store_id = Some(value.to_owned());
+            }
+            "next_generation" => {
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|err| LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: format!("invalid next_generation: {err}"),
+                    })?;
+                if parsed == 0 {
+                    return Err(LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: "next_generation must be positive".to_owned(),
+                    });
+                }
+                next_generation = Some(parsed);
+            }
+            other => {
+                return Err(LeaseError::CorruptRecord {
+                    path: path.to_path_buf(),
+                    detail: format!("unknown store state field '{other}'"),
+                });
+            }
+        }
+    }
+    if !saw_end {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "missing terminal END marker in store state".to_owned(),
+        });
+    }
+    match (store_id, next_generation) {
+        (Some(store_id), Some(next_generation)) => Ok(StoreState {
+            store_id,
+            next_generation,
+        }),
+        _ => Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "missing required store state fields".to_owned(),
+        }),
+    }
+}
+
+fn encode_object_identity(out: &mut String, id: Option<ObjectIdentity>) {
+    if let Some(id) = id {
+        #[cfg(unix)]
+        {
+            out.push_str(&format!("obj_dev={}\nobj_ino={}\n", id.dev, id.ino));
+        }
+        out.push_str(&format!(
+            "obj_is_dir={}\n",
+            if id.is_dir { "1" } else { "0" }
+        ));
+    }
 }
 
 fn encode_record(record: &LeaseRecord) -> String {
     let (secs, nanos) = system_time_to_epoch(record.expires_at);
-    format!(
-        "{FORMAT_HEADER}\nentry={}\nowner={}\ngeneration={}\nexpires_secs={secs}\nexpires_nanos={nanos}\nsize_bytes={}\nactive={}\n{FORMAT_END}\n",
+    let mut out = format!(
+        "{FORMAT_HEADER}\nentry={}\nowner={}\ngeneration={}\nexpires_secs={secs}\nexpires_nanos={nanos}\nsize_bytes={}\nactive={}\n",
         record.entry.canonical_key(),
         record.owner.as_str(),
         record.generation,
         record.size_bytes,
         if record.active { "1" } else { "0" },
-    )
+    );
+    encode_object_identity(&mut out, record.object_identity);
+    out.push_str(FORMAT_END);
+    out.push('\n');
+    out
 }
 
 fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
@@ -423,6 +701,9 @@ fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
     let mut expires_nanos: Option<u32> = None;
     let mut size_bytes: Option<u64> = None;
     let mut active: Option<bool> = None;
+    let mut obj_dev: Option<u64> = None;
+    let mut obj_ino: Option<u64> = None;
+    let mut obj_is_dir: Option<bool> = None;
     let mut saw_end = false;
 
     for line in lines {
@@ -502,16 +783,30 @@ fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
                     );
             }
             "active" => {
-                active = Some(match value {
-                    "1" => true,
-                    "0" => false,
-                    _ => {
-                        return Err(LeaseError::CorruptRecord {
+                active = Some(parse_bool_flag(path, "active", value)?);
+            }
+            "obj_dev" => {
+                obj_dev = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|err| LeaseError::CorruptRecord {
                             path: path.to_path_buf(),
-                            detail: format!("invalid active flag '{value}'"),
-                        });
-                    }
-                });
+                            detail: format!("invalid obj_dev: {err}"),
+                        })?,
+                );
+            }
+            "obj_ino" => {
+                obj_ino = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|err| LeaseError::CorruptRecord {
+                            path: path.to_path_buf(),
+                            detail: format!("invalid obj_ino: {err}"),
+                        })?,
+                );
+            }
+            "obj_is_dir" => {
+                obj_is_dir = Some(parse_bool_flag(path, "obj_is_dir", value)?);
             }
             other => {
                 return Err(LeaseError::CorruptRecord {
@@ -560,6 +855,8 @@ fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
             detail: "expiry timestamp overflow".to_owned(),
         })?;
 
+    let object_identity = assemble_object_identity(path, obj_dev, obj_ino, obj_is_dir)?;
+
     Ok(LeaseRecord {
         entry,
         owner,
@@ -567,7 +864,207 @@ fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
         expires_at,
         size_bytes,
         active,
+        object_identity,
     })
+}
+
+fn encode_trash_origin(origin: &TrashOrigin) -> String {
+    let mut out = format!(
+        "{TRASH_ORIGIN_HEADER}\nstore_id={}\ntrash_name={}\nentry={}\nowner={}\ngeneration={}\nsize_bytes={}\n",
+        origin.store_id,
+        origin.trash_name,
+        origin.entry.canonical_key(),
+        origin.owner.as_str(),
+        origin.generation,
+        origin.size_bytes,
+    );
+    encode_object_identity(&mut out, origin.object_identity);
+    out.push_str(FORMAT_END);
+    out.push('\n');
+    out
+}
+
+fn decode_trash_origin(path: &Path, raw: &str) -> Result<TrashOrigin, LeaseError> {
+    let mut lines = raw.lines();
+    let Some(header) = lines.next() else {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "empty trash origin receipt".to_owned(),
+        });
+    };
+    if header != TRASH_ORIGIN_HEADER {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: format!("unsupported trash origin header '{header}'"),
+        });
+    }
+
+    let mut store_id: Option<String> = None;
+    let mut trash_name: Option<String> = None;
+    let mut entry: Option<EntryPath> = None;
+    let mut owner: Option<OwnerId> = None;
+    let mut generation: Option<u64> = None;
+    let mut size_bytes: Option<u64> = None;
+    let mut obj_dev: Option<u64> = None;
+    let mut obj_ino: Option<u64> = None;
+    let mut obj_is_dir: Option<bool> = None;
+    let mut saw_end = false;
+
+    for line in lines {
+        if line == FORMAT_END {
+            saw_end = true;
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(LeaseError::CorruptRecord {
+                path: path.to_path_buf(),
+                detail: format!("malformed trash origin line '{line}'"),
+            });
+        };
+        match key {
+            "store_id" => store_id = Some(value.to_owned()),
+            "trash_name" => trash_name = Some(value.to_owned()),
+            "entry" => {
+                entry = Some(
+                    EntryPath::new(value).map_err(|err| LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: format!("invalid entry path: {err}"),
+                    })?,
+                );
+            }
+            "owner" => {
+                owner = Some(
+                    OwnerId::new(value).map_err(|err| LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: format!("invalid owner: {err}"),
+                    })?,
+                );
+            }
+            "generation" => {
+                generation =
+                    Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|err| LeaseError::CorruptRecord {
+                                path: path.to_path_buf(),
+                                detail: format!("invalid generation: {err}"),
+                            })?,
+                    );
+            }
+            "size_bytes" => {
+                size_bytes =
+                    Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|err| LeaseError::CorruptRecord {
+                                path: path.to_path_buf(),
+                                detail: format!("invalid size_bytes: {err}"),
+                            })?,
+                    );
+            }
+            "obj_dev" => {
+                obj_dev = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|err| LeaseError::CorruptRecord {
+                            path: path.to_path_buf(),
+                            detail: format!("invalid obj_dev: {err}"),
+                        })?,
+                );
+            }
+            "obj_ino" => {
+                obj_ino = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|err| LeaseError::CorruptRecord {
+                            path: path.to_path_buf(),
+                            detail: format!("invalid obj_ino: {err}"),
+                        })?,
+                );
+            }
+            "obj_is_dir" => {
+                obj_is_dir = Some(parse_bool_flag(path, "obj_is_dir", value)?);
+            }
+            other => {
+                return Err(LeaseError::CorruptRecord {
+                    path: path.to_path_buf(),
+                    detail: format!("unknown trash origin field '{other}'"),
+                });
+            }
+        }
+    }
+
+    if !saw_end {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "missing terminal END marker in trash origin receipt".to_owned(),
+        });
+    }
+
+    let (
+        Some(store_id),
+        Some(trash_name),
+        Some(entry),
+        Some(owner),
+        Some(generation),
+        Some(size_bytes),
+    ) = (store_id, trash_name, entry, owner, generation, size_bytes)
+    else {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "missing required trash origin fields".to_owned(),
+        });
+    };
+
+    let object_identity = assemble_object_identity(path, obj_dev, obj_ino, obj_is_dir)?;
+
+    Ok(TrashOrigin {
+        store_id,
+        trash_name,
+        entry,
+        owner,
+        generation,
+        size_bytes,
+        object_identity,
+    })
+}
+
+fn parse_bool_flag(path: &Path, field: &str, value: &str) -> Result<bool, LeaseError> {
+    match value {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: format!("invalid {field} flag '{value}'"),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn assemble_object_identity(
+    path: &Path,
+    obj_dev: Option<u64>,
+    obj_ino: Option<u64>,
+    obj_is_dir: Option<bool>,
+) -> Result<Option<ObjectIdentity>, LeaseError> {
+    match (obj_dev, obj_ino, obj_is_dir) {
+        (None, None, None) => Ok(None),
+        (Some(dev), Some(ino), Some(is_dir)) => Ok(Some(ObjectIdentity { dev, ino, is_dir })),
+        _ => Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "incomplete object identity fields".to_owned(),
+        }),
+    }
+}
+
+#[cfg(not(unix))]
+fn assemble_object_identity(
+    _path: &Path,
+    _obj_dev: Option<u64>,
+    _obj_ino: Option<u64>,
+    obj_is_dir: Option<bool>,
+) -> Result<Option<ObjectIdentity>, LeaseError> {
+    Ok(obj_is_dir.map(|is_dir| ObjectIdentity { is_dir }))
 }
 
 fn system_time_to_epoch(time: SystemTime) -> (u64, u32) {

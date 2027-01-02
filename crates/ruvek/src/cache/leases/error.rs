@@ -6,6 +6,7 @@
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 /// Error returned by [`crate::cache::leases::LeaseStore`] operations.
 #[derive(Debug)]
@@ -20,13 +21,21 @@ pub enum LeaseError {
     PathEscape { path: PathBuf, reason: String },
     /// Caller-supplied input violated a lease invariant.
     InvalidInput { field: &'static str, detail: String },
-    /// A persisted lease record was truncated, malformed, or tampered with.
+    /// A persisted lease or store state record was truncated or malformed.
     CorruptRecord { path: PathBuf, detail: String },
     /// The private lease store lock is currently held by another process.
     StoreLocked { path: PathBuf },
+    /// An active lease already covers this entry, an ancestor, a descendant, or an alias.
+    ActiveLease {
+        entry: PathBuf,
+        owner: String,
+        expires_at: SystemTime,
+    },
+    /// A reclamation plan did not match this store's persistent root identity.
+    PlanMismatch { detail: String },
     /// The requested entry is not registered in the private lease store.
     UnknownEntry { entry: PathBuf },
-    /// The caller's owner or generation did not match the stored lease record.
+    /// The caller's generation did not match the stored lease record.
     GenerationMismatch {
         entry: PathBuf,
         expected: u64,
@@ -80,6 +89,19 @@ impl fmt::Display for LeaseError {
             Self::StoreLocked { path } => {
                 write!(f, "lease store lock at '{}' is busy", path.display())
             }
+            Self::ActiveLease { entry, owner, .. } => {
+                write!(
+                    f,
+                    "entry '{}' is already covered by an active lease owned by '{owner}'",
+                    entry.display()
+                )
+            }
+            Self::PlanMismatch { detail } => {
+                write!(
+                    f,
+                    "reclamation plan does not match store identity: {detail}"
+                )
+            }
             Self::UnknownEntry { entry } => {
                 write!(f, "unregistered lease entry '{}'", entry.display())
             }
@@ -120,6 +142,8 @@ impl std::error::Error for LeaseError {
             | Self::InvalidInput { .. }
             | Self::CorruptRecord { .. }
             | Self::StoreLocked { .. }
+            | Self::ActiveLease { .. }
+            | Self::PlanMismatch { .. }
             | Self::UnknownEntry { .. }
             | Self::GenerationMismatch { .. }
             | Self::OwnerMismatch { .. }

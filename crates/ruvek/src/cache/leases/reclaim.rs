@@ -3,7 +3,7 @@
 
 //! Dry-run preview, budget-bounded reclamation, and crash-safe eviction.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,13 @@ use std::time::SystemTime;
 use crate::build::process::CancellationToken;
 
 use super::error::{LeaseError, is_no_space};
-use super::fs_safe::{measure_tree_bytes, resolve_contained_path};
-use super::store::{EntryPath, LeaseRecord, OwnerId, PRIVATE_STORE_DIR, PrivateStoreLayout};
+use super::fs_safe::{
+    DirIdentity, ObjectIdentity, inspect_object_identity, measure_tree_bytes,
+    paths_overlap_or_alias, resolve_contained_path,
+};
+use super::store::{
+    EntryPath, LeaseRecord, OwnerId, PRIVATE_STORE_DIR, PrivateStoreLayout, TrashOrigin,
+};
 
 static TRASH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -68,6 +73,7 @@ pub struct ReclaimCandidate {
     generation: u64,
     expires_at: SystemTime,
     size_bytes: u64,
+    object_identity: Option<ObjectIdentity>,
 }
 
 impl ReclaimCandidate {
@@ -95,7 +101,7 @@ impl ReclaimCandidate {
         self.expires_at
     }
 
-    /// Estimated reclaimable size in bytes.
+    /// Measured reclaimable size on disk in bytes (0 if absent on disk).
     #[must_use]
     pub const fn size_bytes(&self) -> u64 {
         self.size_bytes
@@ -126,9 +132,11 @@ impl UnrecognizedEntry {
     }
 }
 
-/// Dry-run reclamation preview produced without modifying the filesystem.
+/// Dry-run reclamation preview bound to the store's persistent root identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimPlan {
+    store_id: String,
+    root_dir_id: DirIdentity,
     candidates: Vec<ReclaimCandidate>,
     leftover_trash_bytes: u64,
     protected_active_count: usize,
@@ -140,13 +148,19 @@ pub struct ReclaimPlan {
 }
 
 impl ReclaimPlan {
+    /// Persistent identifier of the store that produced this plan.
+    #[must_use]
+    pub fn store_id(&self) -> &str {
+        &self.store_id
+    }
+
     /// Ordered dry-run list of expired owned entries selected up to the budget.
     #[must_use]
     pub fn candidates(&self) -> &[ReclaimCandidate] {
         &self.candidates
     }
 
-    /// Bytes sitting in leftover trash from an earlier interrupted sweep.
+    /// Bytes sitting in provenance-verified leftover trash from an earlier sweep.
     #[must_use]
     pub const fn leftover_trash_bytes(&self) -> u64 {
         self.leftover_trash_bytes
@@ -176,7 +190,7 @@ impl ReclaimPlan {
         self.unrecognized_bytes
     }
 
-    /// Total bytes planned for reclamation (leftover trash + selected candidates).
+    /// Total bytes planned for reclamation (up to the declared budget).
     #[must_use]
     pub const fn planned_bytes(&self) -> u64 {
         self.planned_bytes
@@ -199,18 +213,25 @@ impl ReclaimPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SkipReason {
-    /// A lease was active when revalidated under lock.
+    /// A lease covering this entry, an ancestor, a descendant, or an alias was
+    /// active when revalidated under lock.
     ActiveLease,
     /// The lease generation changed between enumeration and lock revalidation.
     GenerationChanged,
+    /// The on-disk object identity changed between enumeration and revalidation.
+    IdentityChanged,
     /// The lease record disappeared before lock revalidation.
     RecordMissing,
+    /// The entry vanished from disk before removal; 0 bytes were reclaimed.
+    MissingOnDisk,
     /// The entry path failed containment or symlink checks under lock.
     PathEscape,
     /// The declared reclamation budget was already satisfied.
     BudgetMet,
     /// Cleanup was interrupted before this candidate could be reclaimed.
     Interrupted,
+    /// Sweep stopped conservatively after an uncertain or incomplete failure.
+    StoppedOnUncertainty,
 }
 
 /// Record of a candidate skipped during reclamation.
@@ -251,6 +272,8 @@ pub enum FailureKind {
     Interrupted,
     /// Entry escaped containment or traversed a symlink.
     PathEscape,
+    /// An entry inside private trash lacked valid store provenance.
+    UntrustedTrash,
     /// Other filesystem I/O failure.
     Io,
 }
@@ -308,22 +331,25 @@ pub struct ReclaimReport {
     protected_active_bytes: u64,
     budget: ReclaimBudget,
     interrupted: bool,
+    stopped_on_uncertainty: bool,
 }
 
 impl ReclaimReport {
-    /// Entries whose live directories were successfully reclaimed.
+    /// Entries whose live directories were completely reclaimed.
     #[must_use]
     pub fn reclaimed_entries(&self) -> &[EntryPath] {
         &self.reclaimed_entries
     }
 
-    /// Total bytes actually freed from disk (including recovered leftover trash).
+    /// Total bytes verified as freed from disk (0 for missing or partially
+    /// purged entries).
     #[must_use]
     pub const fn reclaimed_bytes(&self) -> u64 {
         self.reclaimed_bytes
     }
 
-    /// Number of leftover trash directories purged during this sweep.
+    /// Number of provenance-verified leftover trash directories completely
+    /// purged during this sweep.
     #[must_use]
     pub const fn reclaimed_trash_entries(&self) -> usize {
         self.reclaimed_trash_entries
@@ -347,8 +373,7 @@ impl ReclaimReport {
         self.stranded_bytes
     }
 
-    /// Bytes from entries that failed before or during removal (excluding
-    /// double-counting stranded bytes).
+    /// Bytes from entries that failed before moving to trash.
     #[must_use]
     pub const fn failed_bytes(&self) -> u64 {
         self.failed_bytes
@@ -402,10 +427,17 @@ impl ReclaimReport {
         self.budget.shortfall(self.reclaimed_bytes)
     }
 
-    /// Whether cleanup stopped early due to interruption/cancellation.
+    /// Whether cleanup stopped early due to cancellation.
     #[must_use]
     pub const fn interrupted(&self) -> bool {
         self.interrupted
+    }
+
+    /// Whether cleanup halted conservatively after an uncertain state
+    /// (untrusted trash, post-rename failure, or partial purge).
+    #[must_use]
+    pub const fn stopped_on_uncertainty(&self) -> bool {
+        self.stopped_on_uncertainty
     }
 
     /// Whether any operation failed with disk exhaustion (`ENOSPC`).
@@ -421,8 +453,8 @@ impl ReclaimReport {
 ///
 /// Default implementations are no-ops. Callers and tests can use these hooks
 /// to inject deterministic faults (such as simulated `ENOSPC` without filling
-/// the disk, mid-sweep cancellation, or concurrent lease acquisitions between
-/// enumeration and lock revalidation).
+/// the disk, post-rename failures, mid-sweep cancellation, or concurrent lease
+/// acquisitions between enumeration and lock revalidation).
 pub trait ReclaimHooks {
     /// Invoked after enumeration and before acquiring the store lock to
     /// revalidate `candidate`.
@@ -434,14 +466,20 @@ pub trait ReclaimHooks {
         Ok(())
     }
 
-    /// Invoked outside the store lock immediately before purging `entry` from
-    /// private trash. Returning an error leaves the entry stranded in trash.
+    /// Invoked under the store lock after `entry` has been renamed into private
+    /// trash and immediately before removing its live lease record.
+    fn before_remove_record(&mut self, _entry: &EntryPath) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Invoked immediately before purging `entry` from private trash.
+    /// Returning an error leaves the entry stranded in trash.
     fn before_purge(&mut self, _entry: &EntryPath) -> io::Result<()> {
         Ok(())
     }
 
-    /// Invoked immediately before purging a leftover trash directory from an
-    /// earlier interrupted sweep.
+    /// Invoked immediately before purging a provenance-verified leftover trash
+    /// directory from an earlier interrupted sweep.
     fn before_purge_leftover_trash(&mut self, _trash_name: &str) -> io::Result<()> {
         Ok(())
     }
@@ -452,18 +490,58 @@ pub(crate) struct NoopHooks;
 
 impl ReclaimHooks for NoopHooks {}
 
+struct VerifiedTrashItem {
+    trash_name: String,
+    trash_path: PathBuf,
+    origin: TrashOrigin,
+    measured_bytes: u64,
+}
+
+struct TrashScan {
+    verified: Vec<VerifiedTrashItem>,
+    untrusted: Vec<(PathBuf, u64, String)>,
+}
+
+struct StashedEntry {
+    trash_name: String,
+    trash_path: PathBuf,
+    actual_bytes: u64,
+}
+
 pub(crate) fn build_plan(
     layout: &PrivateStoreLayout,
     now: SystemTime,
     budget: ReclaimBudget,
 ) -> Result<ReclaimPlan, LeaseError> {
     let _guard = layout.lock_exclusive()?;
+    layout.verify_store_state()?;
     let records = layout.list_records()?;
-    let leftover_trash_bytes = measure_leftover_trash(layout)?;
-    let unrecognized_entries = scan_unrecognized_entries(&layout.root.path, &records)?;
+    let trash_scan = scan_trash_under_lock(layout)?;
+    let leftover_trash_bytes = trash_scan
+        .verified
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.measured_bytes));
+
+    let mut unrecognized_entries = scan_unrecognized_entries(&layout.root.path, &records)?;
+    for (path, bytes, _) in &trash_scan.untrusted {
+        let rel = path
+            .strip_prefix(&layout.root.path)
+            .unwrap_or(path)
+            .to_path_buf();
+        unrecognized_entries.push(UnrecognizedEntry {
+            relative_path: rel,
+            size_bytes: *bytes,
+        });
+    }
+    unrecognized_entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     let unrecognized_bytes = unrecognized_entries
         .iter()
         .fold(0u64, |acc, item| acc.saturating_add(item.size_bytes));
+
+    let active_records: Vec<&LeaseRecord> = records
+        .iter()
+        .filter(|record| record.is_active_at(now))
+        .collect();
 
     let mut protected_active_count = 0usize;
     let mut protected_active_bytes = 0u64;
@@ -473,16 +551,30 @@ pub(crate) fn build_plan(
         if record.is_active_at(now) {
             protected_active_count += 1;
             protected_active_bytes = protected_active_bytes.saturating_add(record.size_bytes());
-        } else {
-            let effective_bytes = effective_entry_bytes(&layout.root.path, record)?;
-            eligible.push(ReclaimCandidate {
-                entry: record.entry().clone(),
-                owner: record.owner().clone(),
-                generation: record.generation(),
-                expires_at: record.expires_at(),
-                size_bytes: effective_bytes,
-            });
+            continue;
         }
+        // Protect expired parents/ancestors/aliases whenever any overlapping
+        // active lease exists.
+        if has_overlapping_active_record(&layout.root.path, record.entry(), &active_records)? {
+            continue;
+        }
+
+        let live_path = resolve_contained_path(&layout.root, record.entry().as_path(), true)?;
+        let object_identity = inspect_object_identity(&live_path)?;
+        let disk_bytes = if object_identity.is_some() {
+            measure_tree_bytes(&live_path)
+                .map_err(|error| LeaseError::io("measure leased entry", error))?
+        } else {
+            0
+        };
+        eligible.push(ReclaimCandidate {
+            entry: record.entry().clone(),
+            owner: record.owner().clone(),
+            generation: record.generation(),
+            expires_at: record.expires_at(),
+            size_bytes: disk_bytes,
+            object_identity,
+        });
     }
 
     eligible.sort_by(|a, b| {
@@ -492,16 +584,26 @@ pub(crate) fn build_plan(
     });
 
     let mut selected = Vec::new();
-    let mut planned_bytes = leftover_trash_bytes;
-    for candidate in eligible {
-        if budget.is_met(planned_bytes) {
-            break;
+    let mut planned_bytes = 0u64;
+    if !budget.is_met(0) {
+        for item in &trash_scan.verified {
+            if budget.is_met(planned_bytes) {
+                break;
+            }
+            planned_bytes = planned_bytes.saturating_add(item.measured_bytes);
         }
-        planned_bytes = planned_bytes.saturating_add(candidate.size_bytes);
-        selected.push(candidate);
+        for candidate in eligible {
+            if budget.is_met(planned_bytes) {
+                break;
+            }
+            planned_bytes = planned_bytes.saturating_add(candidate.size_bytes);
+            selected.push(candidate);
+        }
     }
 
     Ok(ReclaimPlan {
+        store_id: layout.store_id.clone(),
+        root_dir_id: layout.root.id,
         candidates: selected,
         leftover_trash_bytes,
         protected_active_count,
@@ -521,7 +623,18 @@ pub(crate) fn execute_plan(
     cancel: Option<&CancellationToken>,
     hooks: &mut impl ReclaimHooks,
 ) -> Result<ReclaimReport, LeaseError> {
-    layout.verify()?;
+    {
+        let _guard = layout.lock_exclusive()?;
+        layout.verify_store_state()?;
+        if plan.store_id != layout.store_id || plan.root_dir_id != layout.root.id {
+            return Err(LeaseError::PlanMismatch {
+                detail: format!(
+                    "plan store '{}' does not match target store '{}'",
+                    plan.store_id, layout.store_id
+                ),
+            });
+        }
+    }
 
     let mut report = ReclaimReport {
         reclaimed_entries: Vec::new(),
@@ -539,12 +652,23 @@ pub(crate) fn execute_plan(
         protected_active_bytes: plan.protected_active_bytes,
         budget,
         interrupted: false,
+        stopped_on_uncertainty: false,
     };
 
-    // Phase 1: recover leftover trash from any prior interrupted sweep.
-    recover_leftover_trash(layout, cancel, hooks, &mut report)?;
+    // Phase 1: transactional, provenance-verified trash recovery under lock
+    // respecting per-item budget (including budget == 0).
+    recover_leftover_trash(layout, budget, cancel, hooks, &mut report)?;
+    if report.stopped_on_uncertainty {
+        record_stopped_remaining(&plan.candidates, &mut report);
+        return Ok(report);
+    }
+    if report.interrupted {
+        record_interrupted_remaining(&plan.candidates, &mut report);
+        return Ok(report);
+    }
 
-    // Phase 2: revalidate each candidate under lock, stash atomically, purge.
+    // Phase 2: revalidate each candidate under lock, stash atomically with
+    // provenance receipt, and purge conservatively.
     for (idx, candidate) in plan.candidates.iter().enumerate() {
         if is_cancelled(cancel) {
             report.interrupted = true;
@@ -573,15 +697,23 @@ pub(crate) fn execute_plan(
             revalidate_and_stash(layout, candidate, now, hooks, &mut report)?
         };
 
-        let Some((trash_path, effective_bytes)) = stashed else {
+        if report.stopped_on_uncertainty {
+            if idx + 1 < plan.candidates.len() {
+                record_stopped_remaining(&plan.candidates[idx + 1..], &mut report);
+            }
+            break;
+        }
+
+        let Some(stashed) = stashed else {
             continue;
         };
 
         // Check interruption after atomic rename into trash: entry is safely
-        // out of live paths and remains whole in trash for the next sweep.
+        // out of live paths and remains whole in trash with its `.origin`
+        // receipt for transactional recovery on the next sweep.
         if is_cancelled(cancel) {
             report.interrupted = true;
-            report.stranded_bytes = report.stranded_bytes.saturating_add(effective_bytes);
+            report.stranded_bytes = report.stranded_bytes.saturating_add(stashed.actual_bytes);
             if idx + 1 < plan.candidates.len() {
                 record_interrupted_remaining(&plan.candidates[idx + 1..], &mut report);
             }
@@ -589,23 +721,54 @@ pub(crate) fn execute_plan(
         }
 
         if let Err(error) = hooks.before_purge(&candidate.entry) {
-            report.stranded_bytes = report.stranded_bytes.saturating_add(effective_bytes);
+            let remaining =
+                measure_remaining_conservatively(&stashed.trash_path, stashed.actual_bytes);
+            report.stranded_bytes = report.stranded_bytes.saturating_add(remaining);
             report
                 .failures
-                .push(classify_io_failure(&trash_path, effective_bytes, &error));
-            continue;
+                .push(classify_io_failure(&stashed.trash_path, remaining, &error));
+            report.stopped_on_uncertainty = true;
+            if idx + 1 < plan.candidates.len() {
+                record_stopped_remaining(&plan.candidates[idx + 1..], &mut report);
+            }
+            break;
         }
 
-        match purge_trash_dir(layout, &trash_path) {
+        match purge_trash_dir(layout, &stashed.trash_path) {
             Ok(()) => {
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(effective_bytes);
+                let _guard = layout.lock_exclusive()?;
+                if let Err(err) = layout.remove_trash_origin(&stashed.trash_name) {
+                    report.failures.push(ReclaimFailure {
+                        path: layout.trash_origin_path(&stashed.trash_name),
+                        size_bytes: 0,
+                        kind: FailureKind::Io,
+                        detail: err.to_string(),
+                    });
+                    report.stopped_on_uncertainty = true;
+                    if idx + 1 < plan.candidates.len() {
+                        record_stopped_remaining(&plan.candidates[idx + 1..], &mut report);
+                    }
+                    break;
+                }
+                report.reclaimed_bytes =
+                    report.reclaimed_bytes.saturating_add(stashed.actual_bytes);
                 report.reclaimed_entries.push(candidate.entry.clone());
             }
             Err(error) => {
-                report.stranded_bytes = report.stranded_bytes.saturating_add(effective_bytes);
+                // Partial or failed purge: credit 0 bytes as reclaimed,
+                // conservatively account remaining (or full) bytes as stranded,
+                // keep the `.origin` receipt, and stop without removing more.
+                let remaining =
+                    measure_remaining_conservatively(&stashed.trash_path, stashed.actual_bytes);
+                report.stranded_bytes = report.stranded_bytes.saturating_add(remaining);
                 report
                     .failures
-                    .push(classify_io_failure(&trash_path, effective_bytes, &error));
+                    .push(classify_io_failure(&stashed.trash_path, remaining, &error));
+                report.stopped_on_uncertainty = true;
+                if idx + 1 < plan.candidates.len() {
+                    record_stopped_remaining(&plan.candidates[idx + 1..], &mut report);
+                }
+                break;
             }
         }
     }
@@ -619,8 +782,13 @@ fn revalidate_and_stash(
     now: SystemTime,
     hooks: &mut impl ReclaimHooks,
     report: &mut ReclaimReport,
-) -> Result<Option<(PathBuf, u64)>, LeaseError> {
-    let Some(current) = layout.read_record(&candidate.entry)? else {
+) -> Result<Option<StashedEntry>, LeaseError> {
+    layout.verify_store_state()?;
+    let all_records = layout.list_records()?;
+    let Some(current) = all_records
+        .iter()
+        .find(|record| record.entry() == &candidate.entry)
+    else {
         report.revalidation_skipped_bytes = report
             .revalidation_skipped_bytes
             .saturating_add(candidate.size_bytes);
@@ -656,6 +824,24 @@ fn revalidate_and_stash(
         return Ok(None);
     }
 
+    // Revalidate under lock that NO active child, ancestor, or alias was
+    // acquired after enumeration.
+    let other_active: Vec<&LeaseRecord> = all_records
+        .iter()
+        .filter(|other| other.entry() != &candidate.entry && other.is_active_at(now))
+        .collect();
+    if has_overlapping_active_record(&layout.root.path, &candidate.entry, &other_active)? {
+        report.revalidation_skipped_bytes = report
+            .revalidation_skipped_bytes
+            .saturating_add(candidate.size_bytes);
+        report.skipped.push(SkippedEntry {
+            entry: candidate.entry.clone(),
+            size_bytes: candidate.size_bytes,
+            reason: SkipReason::ActiveLease,
+        });
+        return Ok(None);
+    }
+
     let live_path = match resolve_contained_path(&layout.root, candidate.entry.as_path(), true) {
         Ok(path) => path,
         Err(LeaseError::PathEscape { path, reason }) => {
@@ -678,90 +864,320 @@ fn revalidate_and_stash(
         Err(other) => return Err(other),
     };
 
-    let effective_bytes = effective_entry_bytes(&layout.root.path, &current)?;
+    let live_id = match inspect_object_identity(&live_path) {
+        Ok(id) => id,
+        Err(LeaseError::PathEscape { path, reason }) => {
+            report.revalidation_skipped_bytes = report
+                .revalidation_skipped_bytes
+                .saturating_add(candidate.size_bytes);
+            report.skipped.push(SkippedEntry {
+                entry: candidate.entry.clone(),
+                size_bytes: candidate.size_bytes,
+                reason: SkipReason::PathEscape,
+            });
+            report.failures.push(ReclaimFailure {
+                path,
+                size_bytes: candidate.size_bytes,
+                kind: FailureKind::PathEscape,
+                detail: reason,
+            });
+            return Ok(None);
+        }
+        Err(other) => return Err(other),
+    };
 
-    if let Err(error) = hooks.before_stash(&candidate.entry) {
-        report.failed_bytes = report.failed_bytes.saturating_add(effective_bytes);
-        report
-            .failures
-            .push(classify_io_failure(&live_path, effective_bytes, &error));
+    // Conservative handling of missing live entries: never invent reclaimed bytes.
+    let Some(live_id) = live_id else {
+        if candidate.object_identity.is_some() || candidate.size_bytes > 0 {
+            report.revalidation_skipped_bytes = report
+                .revalidation_skipped_bytes
+                .saturating_add(candidate.size_bytes);
+            report.skipped.push(SkippedEntry {
+                entry: candidate.entry.clone(),
+                size_bytes: candidate.size_bytes,
+                reason: SkipReason::MissingOnDisk,
+            });
+        } else {
+            layout.remove_record(&candidate.entry)?;
+            report.skipped.push(SkippedEntry {
+                entry: candidate.entry.clone(),
+                size_bytes: 0,
+                reason: SkipReason::MissingOnDisk,
+            });
+        }
+        return Ok(None);
+    };
+
+    // Verify persistent object identity matches both the plan and stored record.
+    if let Some(expected_id) = candidate.object_identity
+        && expected_id != live_id
+    {
+        report.revalidation_skipped_bytes = report
+            .revalidation_skipped_bytes
+            .saturating_add(candidate.size_bytes);
+        report.skipped.push(SkippedEntry {
+            entry: candidate.entry.clone(),
+            size_bytes: candidate.size_bytes,
+            reason: SkipReason::IdentityChanged,
+        });
+        return Ok(None);
+    }
+    if let Some(recorded_id) = current.object_identity
+        && recorded_id != live_id
+    {
+        report.revalidation_skipped_bytes = report
+            .revalidation_skipped_bytes
+            .saturating_add(candidate.size_bytes);
+        report.skipped.push(SkippedEntry {
+            entry: candidate.entry.clone(),
+            size_bytes: candidate.size_bytes,
+            reason: SkipReason::IdentityChanged,
+        });
         return Ok(None);
     }
 
-    let trash_dir = match create_trash_dir(layout) {
-        Ok(dir) => dir,
+    let actual_bytes = match measure_tree_bytes(&live_path) {
+        Ok(bytes) => bytes,
         Err(error) => {
-            report.failed_bytes = report.failed_bytes.saturating_add(effective_bytes);
-            report
-                .failures
-                .push(classify_io_failure(&live_path, effective_bytes, &error));
+            report.failed_bytes = report.failed_bytes.saturating_add(candidate.size_bytes);
+            report.failures.push(classify_io_failure(
+                &live_path,
+                candidate.size_bytes,
+                &error,
+            ));
+            report.stopped_on_uncertainty = true;
             return Ok(None);
         }
     };
 
-    if fs::symlink_metadata(&live_path).is_ok() {
-        let dest = trash_dir.join("payload");
-        if let Err(error) = fs::rename(&live_path, &dest) {
-            let _ = fs::remove_dir(&trash_dir);
-            report.failed_bytes = report.failed_bytes.saturating_add(effective_bytes);
-            report
-                .failures
-                .push(classify_io_failure(&live_path, effective_bytes, &error));
-            return Ok(None);
-        }
+    if let Err(error) = hooks.before_stash(&candidate.entry) {
+        report.failed_bytes = report.failed_bytes.saturating_add(actual_bytes);
+        report
+            .failures
+            .push(classify_io_failure(&live_path, actual_bytes, &error));
+        return Ok(None);
     }
 
-    layout.remove_record(&candidate.entry)?;
-    Ok(Some((trash_dir, effective_bytes)))
+    let (trash_name, trash_path) = match create_trash_dir(layout) {
+        Ok(pair) => pair,
+        Err(error) => {
+            report.failed_bytes = report.failed_bytes.saturating_add(actual_bytes);
+            report
+                .failures
+                .push(classify_io_failure(&live_path, actual_bytes, &error));
+            return Ok(None);
+        }
+    };
+
+    let origin = TrashOrigin {
+        store_id: layout.store_id.clone(),
+        trash_name: trash_name.clone(),
+        entry: candidate.entry.clone(),
+        owner: current.owner().clone(),
+        generation: current.generation(),
+        size_bytes: actual_bytes,
+        object_identity: Some(live_id),
+    };
+    if let Err(err) = layout.write_trash_origin(&origin) {
+        let _ = fs::remove_dir(&trash_path);
+        report.failed_bytes = report.failed_bytes.saturating_add(actual_bytes);
+        report
+            .failures
+            .push(classify_lease_failure(&live_path, actual_bytes, &err));
+        return Ok(None);
+    }
+
+    let dest = trash_path.join("payload");
+    if let Err(error) = fs::rename(&live_path, &dest) {
+        let _ = layout.remove_trash_origin(&trash_name);
+        let _ = fs::remove_dir(&trash_path);
+        report.failed_bytes = report.failed_bytes.saturating_add(actual_bytes);
+        report
+            .failures
+            .push(classify_io_failure(&live_path, actual_bytes, &error));
+        return Ok(None);
+    }
+
+    // Post-rename failure handling: the live entry is now in trash with its
+    // `.origin` receipt. If removing the live record fails, do NOT lose track
+    // of the bytes and stop conservatively without removing any more entries.
+    if let Err(error) = hooks.before_remove_record(&candidate.entry) {
+        report.stranded_bytes = report.stranded_bytes.saturating_add(actual_bytes);
+        report
+            .failures
+            .push(classify_io_failure(&trash_path, actual_bytes, &error));
+        report.stopped_on_uncertainty = true;
+        return Ok(None);
+    }
+
+    if let Err(err) = layout.remove_record(&candidate.entry) {
+        report.stranded_bytes = report.stranded_bytes.saturating_add(actual_bytes);
+        report
+            .failures
+            .push(classify_lease_failure(&trash_path, actual_bytes, &err));
+        report.stopped_on_uncertainty = true;
+        return Ok(None);
+    }
+
+    Ok(Some(StashedEntry {
+        trash_name,
+        trash_path,
+        actual_bytes,
+    }))
 }
 
 fn recover_leftover_trash(
     layout: &PrivateStoreLayout,
+    budget: ReclaimBudget,
     cancel: Option<&CancellationToken>,
     hooks: &mut impl ReclaimHooks,
     report: &mut ReclaimReport,
 ) -> Result<(), LeaseError> {
-    let entries = list_trash_dirs(layout)?;
-    for (name, path, bytes) in entries {
+    let scan = {
+        let _guard = layout.lock_exclusive()?;
+        layout.verify_store_state()?;
+        scan_trash_under_lock(layout)?
+    };
+
+    // Never trust or delete any entry in private trash lacking valid store
+    // provenance. Report it and halt conservatively.
+    if !scan.untrusted.is_empty() {
+        for (path, bytes, detail) in scan.untrusted {
+            report.failures.push(ReclaimFailure {
+                path,
+                size_bytes: bytes,
+                kind: FailureKind::UntrustedTrash,
+                detail,
+            });
+        }
+        report.stopped_on_uncertainty = true;
+        return Ok(());
+    }
+
+    for item in scan.verified {
+        // Respect per-item budget, including ReclaimBudget::bytes(0).
+        if budget.is_met(report.reclaimed_bytes) {
+            break;
+        }
         if is_cancelled(cancel) {
             report.interrupted = true;
-            report.stranded_bytes = report.stranded_bytes.saturating_add(bytes);
+            report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
             continue;
         }
-        if let Err(error) = hooks.before_purge_leftover_trash(&name) {
-            report.stranded_bytes = report.stranded_bytes.saturating_add(bytes);
-            report
-                .failures
-                .push(classify_io_failure(&path, bytes, &error));
-            continue;
+
+        // Transactional recovery under exclusive store lock.
+        let _guard = layout.lock_exclusive()?;
+        layout.verify_store_state()?;
+
+        // Re-verify provenance receipt and payload identity under lock.
+        let origin_path = layout.trash_origin_path(&item.trash_name);
+        let current_origin = match layout.read_trash_origin(&origin_path) {
+            Ok(origin) if origin == item.origin && origin.store_id == layout.store_id => origin,
+            Ok(_) => {
+                report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
+                report.failures.push(ReclaimFailure {
+                    path: item.trash_path,
+                    size_bytes: item.measured_bytes,
+                    kind: FailureKind::UntrustedTrash,
+                    detail: "trash origin provenance mismatch under lock".to_owned(),
+                });
+                report.stopped_on_uncertainty = true;
+                break;
+            }
+            Err(err) => {
+                report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
+                report.failures.push(ReclaimFailure {
+                    path: origin_path,
+                    size_bytes: item.measured_bytes,
+                    kind: FailureKind::UntrustedTrash,
+                    detail: err.to_string(),
+                });
+                report.stopped_on_uncertainty = true;
+                break;
+            }
+        };
+
+        let payload_path = item.trash_path.join("payload");
+        if let Some(expected_id) = current_origin.object_identity {
+            match inspect_object_identity(&payload_path) {
+                Ok(Some(actual_id)) if actual_id == expected_id => {}
+                Ok(_) => {
+                    report.stranded_bytes =
+                        report.stranded_bytes.saturating_add(item.measured_bytes);
+                    report.failures.push(ReclaimFailure {
+                        path: payload_path,
+                        size_bytes: item.measured_bytes,
+                        kind: FailureKind::UntrustedTrash,
+                        detail: "trash payload identity does not match origin receipt".to_owned(),
+                    });
+                    report.stopped_on_uncertainty = true;
+                    break;
+                }
+                Err(err) => {
+                    report.stranded_bytes =
+                        report.stranded_bytes.saturating_add(item.measured_bytes);
+                    report.failures.push(classify_lease_failure(
+                        &payload_path,
+                        item.measured_bytes,
+                        &err,
+                    ));
+                    report.stopped_on_uncertainty = true;
+                    break;
+                }
+            }
         }
-        match purge_trash_dir(layout, &path) {
+
+        if let Err(error) = hooks.before_purge_leftover_trash(&item.trash_name) {
+            report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
+            report.failures.push(classify_io_failure(
+                &item.trash_path,
+                item.measured_bytes,
+                &error,
+            ));
+            report.stopped_on_uncertainty = true;
+            break;
+        }
+
+        match purge_trash_dir(layout, &item.trash_path) {
             Ok(()) => {
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                // Also remove any stale live record matching the same generation
+                // (e.g., recovering from a post-rename failure).
+                if let Ok(Some(live)) = layout.read_record(&current_origin.entry)
+                    && live.generation() == current_origin.generation
+                {
+                    let _ = layout.remove_record(&current_origin.entry);
+                }
+                if let Err(err) = layout.remove_trash_origin(&item.trash_name) {
+                    report
+                        .failures
+                        .push(classify_lease_failure(&origin_path, 0, &err));
+                    report.stopped_on_uncertainty = true;
+                    break;
+                }
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(item.measured_bytes);
                 report.reclaimed_trash_entries += 1;
             }
             Err(error) => {
-                report.stranded_bytes = report.stranded_bytes.saturating_add(bytes);
+                let remaining =
+                    measure_remaining_conservatively(&item.trash_path, item.measured_bytes);
+                report.stranded_bytes = report.stranded_bytes.saturating_add(remaining);
                 report
                     .failures
-                    .push(classify_io_failure(&path, bytes, &error));
+                    .push(classify_io_failure(&item.trash_path, remaining, &error));
+                report.stopped_on_uncertainty = true;
+                break;
             }
         }
     }
     Ok(())
 }
 
-fn measure_leftover_trash(layout: &PrivateStoreLayout) -> Result<u64, LeaseError> {
-    let mut total = 0u64;
-    for (_, _, bytes) in list_trash_dirs(layout)? {
-        total = total.saturating_add(bytes);
-    }
-    Ok(total)
-}
-
-fn list_trash_dirs(layout: &PrivateStoreLayout) -> Result<Vec<(String, PathBuf, u64)>, LeaseError> {
+fn scan_trash_under_lock(layout: &PrivateStoreLayout) -> Result<TrashScan, LeaseError> {
     layout.verify()?;
-    let mut items = Vec::new();
+    let mut origins: BTreeMap<String, (PathBuf, TrashOrigin)> = BTreeMap::new();
+    let mut dir_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut untrusted: Vec<(PathBuf, u64, String)> = Vec::new();
+
     let read_dir = fs::read_dir(&layout.trash_dir.path)
         .map_err(|error| LeaseError::io("read private trash directory", error))?;
     for entry in read_dir {
@@ -770,29 +1186,94 @@ fn list_trash_dirs(layout: &PrivateStoreLayout) -> Result<Vec<(String, PathBuf, 
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with("trash-") {
+        if name.starts_with(".tmp-") {
             continue;
         }
         let meta = fs::symlink_metadata(&path)
             .map_err(|error| LeaseError::io("inspect trash entry", error))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        if meta.file_type().is_symlink() {
+            untrusted.push((path, 0, "symlink inside private trash directory".to_owned()));
             continue;
         }
-        let bytes = measure_tree_bytes(&path)
-            .map_err(|error| LeaseError::io("measure leftover trash", error))?;
-        items.push((name.to_owned(), path, bytes));
+        if let Some(stem) = name.strip_suffix(".origin") {
+            match layout.read_trash_origin(&path) {
+                Ok(origin) if origin.store_id == layout.store_id && origin.trash_name == stem => {
+                    origins.insert(stem.to_owned(), (path, origin));
+                }
+                Ok(_) => {
+                    untrusted.push((
+                        path,
+                        meta.len(),
+                        "trash origin receipt does not match store identity".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    untrusted.push((path, meta.len(), err.to_string()));
+                }
+            }
+        } else {
+            dir_entries.push((name.to_owned(), path));
+        }
     }
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(items)
+
+    dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut verified = Vec::new();
+    for (name, path) in dir_entries {
+        let bytes = measure_tree_bytes(&path)
+            .map_err(|error| LeaseError::io("measure trash entry", error))?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| LeaseError::io("inspect trash entry", error))?;
+        if !meta.file_type().is_dir() {
+            untrusted.push((
+                path,
+                bytes,
+                "unexpected non-directory inside private trash".to_owned(),
+            ));
+            continue;
+        }
+        let Some((_, origin)) = origins.remove(&name) else {
+            untrusted.push((
+                path,
+                bytes,
+                "trash directory has no valid provenance origin receipt".to_owned(),
+            ));
+            continue;
+        };
+        verified.push(VerifiedTrashItem {
+            trash_name: name,
+            trash_path: path,
+            origin,
+            measured_bytes: bytes,
+        });
+    }
+
+    Ok(TrashScan {
+        verified,
+        untrusted,
+    })
 }
 
-fn create_trash_dir(layout: &PrivateStoreLayout) -> io::Result<PathBuf> {
+fn has_overlapping_active_record(
+    root: &Path,
+    entry: &EntryPath,
+    active_records: &[&LeaseRecord],
+) -> Result<bool, LeaseError> {
+    for active in active_records {
+        if paths_overlap_or_alias(root, active.entry().as_path(), entry.as_path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn create_trash_dir(layout: &PrivateStoreLayout) -> io::Result<(String, PathBuf)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = layout.trash_dir.path.join(format!("trash-{pid}-{seq}"));
+        let name = format!("trash-{pid}-{seq}");
+        let path = layout.trash_dir.path.join(&name);
         match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => return Ok((name, path)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
@@ -821,6 +1302,13 @@ fn purge_trash_dir(layout: &PrivateStoreLayout, trash_path: &Path) -> io::Result
         ));
     }
     fs::remove_dir_all(trash_path)
+}
+
+fn measure_remaining_conservatively(trash_path: &Path, fallback_bytes: u64) -> u64 {
+    match measure_tree_bytes(trash_path) {
+        Ok(remaining) if remaining > 0 => remaining,
+        _ => fallback_bytes,
+    }
 }
 
 fn scan_unrecognized_entries(
@@ -890,17 +1378,6 @@ fn scan_unrecognized_entries(
     Ok(unrecognized)
 }
 
-fn effective_entry_bytes(root: &Path, record: &LeaseRecord) -> Result<u64, LeaseError> {
-    let abs = root.join(record.entry().as_path());
-    let measured =
-        measure_tree_bytes(&abs).map_err(|error| LeaseError::io("measure leased entry", error))?;
-    Ok(if measured > 0 {
-        measured
-    } else {
-        record.size_bytes()
-    })
-}
-
 fn record_interrupted_remaining(remaining: &[ReclaimCandidate], report: &mut ReclaimReport) {
     for candidate in remaining {
         report.interrupted_bytes = report
@@ -914,6 +1391,19 @@ fn record_interrupted_remaining(remaining: &[ReclaimCandidate], report: &mut Rec
     }
 }
 
+fn record_stopped_remaining(remaining: &[ReclaimCandidate], report: &mut ReclaimReport) {
+    for candidate in remaining {
+        report.interrupted_bytes = report
+            .interrupted_bytes
+            .saturating_add(candidate.size_bytes);
+        report.skipped.push(SkippedEntry {
+            entry: candidate.entry.clone(),
+            size_bytes: candidate.size_bytes,
+            reason: SkipReason::StoppedOnUncertainty,
+        });
+    }
+}
+
 fn classify_io_failure(path: &Path, size_bytes: u64, error: &io::Error) -> ReclaimFailure {
     let kind = if is_no_space(error) {
         FailureKind::NoSpace
@@ -921,6 +1411,20 @@ fn classify_io_failure(path: &Path, size_bytes: u64, error: &io::Error) -> Recla
         FailureKind::Interrupted
     } else {
         FailureKind::Io
+    };
+    ReclaimFailure {
+        path: path.to_path_buf(),
+        size_bytes,
+        kind,
+        detail: error.to_string(),
+    }
+}
+
+fn classify_lease_failure(path: &Path, size_bytes: u64, error: &LeaseError) -> ReclaimFailure {
+    let kind = match error {
+        LeaseError::NoSpace { .. } => FailureKind::NoSpace,
+        LeaseError::PathEscape { .. } => FailureKind::PathEscape,
+        _ => FailureKind::Io,
     };
     ReclaimFailure {
         path: path.to_path_buf(),

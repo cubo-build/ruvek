@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Defensive path containment, symlink rejection, and directory identity pinning.
+//! Defensive path containment, symlink rejection, and directory/object identity pinning.
 //!
 //! Every managed root and entry path is validated component-by-component without
-//! following symlinks. On Unix, directory `(dev, ino)` identities are pinned and
-//! re-verified before each lock acquisition or mutation; on Windows, containment
-//! relies on repeated component-wise symlink inspection and `share_mode` locking.
+//! following symlinks. On Unix, directory and object `(dev, ino)` identities are
+//! pinned and re-verified before each lock acquisition or mutation; on Windows,
+//! containment relies on repeated component-wise symlink inspection, case-folded
+//! alias detection, and `share_mode` locking.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -104,13 +105,28 @@ mod platform_flags {
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirIdentity {
-    dev: u64,
-    ino: u64,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
 }
 
 #[cfg(not(unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirIdentity;
+
+/// Platform-specific persistent identity for a managed filesystem object.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectIdentity {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) is_dir: bool,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectIdentity {
+    pub(crate) is_dir: bool,
+}
 
 /// A validated real directory pinned to its platform identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +316,99 @@ pub(crate) fn resolve_contained_path(
     Ok(current)
 }
 
+/// Inspects the persistent identity of a path without following symlinks.
+/// Returns `Ok(None)` when the path does not exist.
+pub(crate) fn inspect_object_identity(path: &Path) -> Result<Option<ObjectIdentity>, LeaseError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(LeaseError::path_escape(path, "object path is a symlink"));
+            }
+            Ok(Some(object_identity_from_meta(&meta)))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(LeaseError::io("inspect object identity", error)),
+    }
+}
+
+/// Returns `true` when relative paths `a` and `b` are equal, have an
+/// ancestor/descendant relationship, or alias the same filesystem object under
+/// `root` (including case-insensitive aliases on macOS/Windows and same
+/// `(dev, ino)` identities on Unix).
+pub(crate) fn paths_overlap_or_alias(root: &Path, a: &Path, b: &Path) -> Result<bool, LeaseError> {
+    if a == b || a.starts_with(b) || b.starts_with(a) {
+        return Ok(true);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let a_fold = fold_relative_path(a);
+        let b_fold = fold_relative_path(b);
+        if a_fold == b_fold || a_fold.starts_with(&b_fold) || b_fold.starts_with(&a_fold) {
+            return Ok(true);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let a_ids = collect_prefix_identities(root, a)?;
+        let b_ids = collect_prefix_identities(root, b)?;
+        if let Some(a_leaf) = a_ids.last()
+            && b_ids.contains(a_leaf)
+        {
+            return Ok(true);
+        }
+        if let Some(b_leaf) = b_ids.last()
+            && a_ids.contains(b_leaf)
+        {
+            return Ok(true);
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = root;
+
+    Ok(false)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn fold_relative_path(path: &Path) -> PathBuf {
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            folded.push(part.to_string_lossy().to_lowercase());
+        }
+    }
+    folded
+}
+
+#[cfg(unix)]
+fn collect_prefix_identities(root: &Path, rel: &Path) -> Result<Vec<(u64, u64)>, LeaseError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut ids = Vec::new();
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        if let Component::Normal(part) = component {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(LeaseError::path_escape(
+                            &current,
+                            "path component is a symlink",
+                        ));
+                    }
+                    ids.push((meta.dev(), meta.ino()));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(LeaseError::io("inspect prefix identity", error)),
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// Opens or atomically creates a single-link regular lockfile inside `dir`
 /// without following symlinks.
 pub(crate) fn open_or_create_lock_nofollow(
@@ -453,4 +562,21 @@ fn identity_from_meta(meta: &fs::Metadata) -> DirIdentity {
 #[cfg(not(unix))]
 fn identity_from_meta(_meta: &fs::Metadata) -> DirIdentity {
     DirIdentity
+}
+
+#[cfg(unix)]
+fn object_identity_from_meta(meta: &fs::Metadata) -> ObjectIdentity {
+    use std::os::unix::fs::MetadataExt;
+    ObjectIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        is_dir: meta.file_type().is_dir(),
+    }
+}
+
+#[cfg(not(unix))]
+fn object_identity_from_meta(meta: &fs::Metadata) -> ObjectIdentity {
+    ObjectIdentity {
+        is_dir: meta.file_type().is_dir(),
+    }
 }

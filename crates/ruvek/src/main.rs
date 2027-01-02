@@ -1,3 +1,6 @@
+#[cfg(feature = "build")]
+mod cargo_cli;
+
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
@@ -5,7 +8,10 @@ use std::process::ExitCode;
 
 use ruvek::check::{CheckOutcome, check};
 
+#[cfg(not(feature = "build"))]
 const USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|json | --json]";
+#[cfg(feature = "build")]
+const USAGE: &str = "Usage: ruvek check [DIRECTORY] [--format text|json | --json]\n       ruvek cargo [--] <check|test|build> [CARGO_ARGS...]";
 const CHECK_HELP: &str = "\
 Scan Rust source files in DIRECTORY (default: current directory).
 Check for assertion bypasses in supported if and if let shapes in native #[test] functions.
@@ -29,6 +35,8 @@ enum Format {
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     match args.next().as_deref() {
+        #[cfg(feature = "build")]
+        Some(command) if command == OsStr::new("cargo") => cargo_cli::run(args),
         Some(command) if command == OsStr::new("check") => {
             if args.peek().is_some_and(|arg| arg == "--help") {
                 args.next();

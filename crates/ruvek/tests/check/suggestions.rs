@@ -7,9 +7,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use ruvek::check::suggestions::ScopedCargoRunner;
 use ruvek::check::suggestions::{
-    ScopedCargoRunner, Selection, SuggestionError, SuggestionOrigin, ValidationPolicy,
-    apply_selected, apply_selected_with_runner, capture, parse_suggestions, preview,
+    Selection, SourceSnapshot, SuggestionError, SuggestionOrigin, ValidationPolicy, apply_selected,
+    apply_selected_with_runner, capture, parse_suggestions, preview,
 };
 use ruvek::check::tools::{CommandRunner, ToolOutput};
 
@@ -20,6 +22,7 @@ pub fn compute() -> i32 {
 }
 ";
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const EXPECTED_FIXED_SOURCE: &str = "\
 pub fn compute() -> i32 {
     let counter = 41;
@@ -105,6 +108,7 @@ impl CommandRunner for InterruptingRunner {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn assert_clean_cargo_check(
     root: &Path,
     target_dir: &Path,
@@ -198,41 +202,51 @@ fn control_captures_real_unused_mut_previews_validates_and_removes_diagnostic() 
         "preview must not modify source on disk"
     );
 
-    let outcome = apply_selected(
+    let result = apply_selected(
         &fixture.root,
         &catalog,
         &Selection::exact(candidate.id().clone()),
         &policy,
-    )
-    .unwrap();
-    assert_eq!(outcome.path(), Path::new("src/lib.rs"));
-    assert_eq!(fixture.read_lib(), EXPECTED_FIXED_SOURCE);
-    assert_eq!(
-        outcome.applied_sha256_hex(),
-        diff_preview.proposed_sha256_hex()
     );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let outcome = result.unwrap();
+        assert_eq!(outcome.path(), Path::new("src/lib.rs"));
+        assert_eq!(fixture.read_lib(), EXPECTED_FIXED_SOURCE);
+        assert_eq!(
+            outcome.applied_sha256_hex(),
+            diff_preview.proposed_sha256_hex()
+        );
 
-    // Second real cargo check must exit 0, compile the target, and emit no unused_mut diagnostic.
-    assert_clean_cargo_check(
-        &fixture.root,
-        &fixture.target_dir,
-        &policy,
-        "unused_mut_fixture",
-        "unused_mut",
-    );
-    let second_catalog = capture(&fixture.root, &policy).unwrap();
-    assert!(
-        second_catalog.candidates().is_empty(),
-        "second check should have no unused_mut suggestion: {:?}",
-        second_catalog.candidates()
-    );
-    assert!(second_catalog.rejected().is_empty());
+        // Second real cargo check must exit 0, compile the target, and emit no unused_mut diagnostic.
+        assert_clean_cargo_check(
+            &fixture.root,
+            &fixture.target_dir,
+            &policy,
+            "unused_mut_fixture",
+            "unused_mut",
+        );
+        let second_catalog = capture(&fixture.root, &policy).unwrap();
+        assert!(
+            second_catalog.candidates().is_empty(),
+            "second check should have no unused_mut suggestion: {:?}",
+            second_catalog.candidates()
+        );
+        assert!(second_catalog.rejected().is_empty());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
+        assert_eq!(fixture.read_lib(), UNUSED_MUT_SOURCE);
+    }
 }
 
 #[test]
 fn negative_cases_refuse_edits_preserve_source_and_post_failure_control_passes() {
     let fixture = DisposableFixture::new(UNUSED_MUT_SOURCE);
     let policy = fixture.policy();
+
+    let snapshot = SourceSnapshot::capture(&fixture.root).unwrap();
 
     // 1. Overlapping ranges refuse edit and preserve source.
     let mut_start = UNUSED_MUT_SOURCE.find("mut ").unwrap();
@@ -243,7 +257,7 @@ fn negative_cases_refuse_edits_preserve_source_and_post_failure_control_passes()
         mut_start + 2,
         mut_start + 6
     );
-    let overlap_catalog = parse_suggestions(&fixture.root, &overlap_json).unwrap();
+    let overlap_catalog = parse_suggestions(&fixture.root, &snapshot, &overlap_json).unwrap();
     assert!(overlap_catalog.candidates().is_empty());
     assert!(matches!(
         overlap_catalog.rejected()[0].reason(),
@@ -259,7 +273,7 @@ fn negative_cases_refuse_edits_preserve_source_and_post_failure_control_passes()
         mut_start,
         mut_start + 4
     );
-    let ambiguous_catalog = parse_suggestions(&fixture.root, &ambiguous_json).unwrap();
+    let ambiguous_catalog = parse_suggestions(&fixture.root, &snapshot, &ambiguous_json).unwrap();
     assert!(ambiguous_catalog.candidates().is_empty());
     assert!(matches!(
         ambiguous_catalog.rejected()[0].reason(),
@@ -282,23 +296,34 @@ fn negative_cases_refuse_edits_preserve_source_and_post_failure_control_passes()
     let control_catalog = capture(&fixture.root, &policy).unwrap();
     assert_eq!(control_catalog.candidates().len(), 1);
     let control_id = control_catalog.candidates()[0].id().clone();
-    apply_selected(
+    let control_result = apply_selected(
         &fixture.root,
         &control_catalog,
         &Selection::exact(control_id),
         &policy,
-    )
-    .unwrap();
-    assert_eq!(fixture.read_lib(), EXPECTED_FIXED_SOURCE);
-    assert_clean_cargo_check(
-        &fixture.root,
-        &fixture.target_dir,
-        &policy,
-        "unused_mut_fixture",
-        "unused_mut",
     );
-    let post_check = capture(&fixture.root, &policy).unwrap();
-    assert!(post_check.candidates().is_empty());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        control_result.unwrap();
+        assert_eq!(fixture.read_lib(), EXPECTED_FIXED_SOURCE);
+        assert_clean_cargo_check(
+            &fixture.root,
+            &fixture.target_dir,
+            &policy,
+            "unused_mut_fixture",
+            "unused_mut",
+        );
+        let post_check = capture(&fixture.root, &policy).unwrap();
+        assert!(post_check.candidates().is_empty());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        assert!(matches!(
+            control_result.unwrap_err(),
+            SuggestionError::Io { .. }
+        ));
+        assert_eq!(fixture.read_lib(), UNUSED_MUT_SOURCE);
+    }
 }
 
 #[test]
@@ -337,28 +362,39 @@ fn regression_interrupt_validation_and_retry_after_apply_preserves_exact_bytes()
         "disposable staging directory must be removed after interruption"
     );
 
-    // 2. Apply cleanly with real Cargo validation.
-    let outcome = apply_selected(
+    // 2. Apply cleanly with real Cargo validation (or refuse on platforms without atomic exchange).
+    let apply_result = apply_selected(
         &fixture.root,
         &catalog,
         &Selection::exact(id.clone()),
         &policy,
-    )
-    .unwrap();
-    let bytes_after_first_apply = fs::read(fixture.root.join("src/lib.rs")).unwrap();
-    assert_eq!(
-        String::from_utf8(bytes_after_first_apply.clone()).unwrap(),
-        EXPECTED_FIXED_SOURCE
     );
-    assert_eq!(outcome.path(), Path::new("src/lib.rs"));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let outcome = apply_result.unwrap();
+        let bytes_after_first_apply = fs::read(fixture.root.join("src/lib.rs")).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes_after_first_apply.clone()).unwrap(),
+            EXPECTED_FIXED_SOURCE
+        );
+        assert_eq!(outcome.path(), Path::new("src/lib.rs"));
 
-    // 3. Retry applying the same selection after the edit is already on disk.
-    let retry_err =
-        apply_selected(&fixture.root, &catalog, &Selection::exact(id), &policy).unwrap_err();
-    assert!(matches!(retry_err, SuggestionError::AlreadyApplied { .. }));
-    let bytes_after_retry = fs::read(fixture.root.join("src/lib.rs")).unwrap();
-    assert_eq!(
-        bytes_after_retry, bytes_after_first_apply,
-        "retry after apply must preserve exact bytes with no duplicate replacement"
-    );
+        // 3. Retry applying the same selection after the edit is already on disk.
+        let retry_err =
+            apply_selected(&fixture.root, &catalog, &Selection::exact(id), &policy).unwrap_err();
+        assert!(matches!(retry_err, SuggestionError::AlreadyApplied { .. }));
+        let bytes_after_retry = fs::read(fixture.root.join("src/lib.rs")).unwrap();
+        assert_eq!(
+            bytes_after_retry, bytes_after_first_apply,
+            "retry after apply must preserve exact bytes with no duplicate replacement"
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        assert!(matches!(
+            apply_result.unwrap_err(),
+            SuggestionError::Io { .. }
+        ));
+        assert_eq!(fixture.read_lib(), UNUSED_MUT_SOURCE);
+    }
 }

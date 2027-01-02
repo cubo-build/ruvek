@@ -300,14 +300,27 @@ fn push_diff_line(buf: &mut String, marker: char, line: &str) {
     }
 }
 
+/// Guard for our owned sibling temporary file.
+///
+/// Only unlinks `path` on [`Drop`] when `owned_fp` matches the current file at `path`
+/// (or before any exchange has occurred), so foreign concurrent content is never deleted.
 struct TempFileGuard {
     path: PathBuf,
+    owned_fp: Option<FileFingerprint>,
     armed: bool,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+        Self {
+            path,
+            owned_fp: None,
+            armed: true,
+        }
+    }
+
+    fn bind_owned(&mut self, fp: FileFingerprint) {
+        self.owned_fp = Some(fp);
     }
 
     fn disarm(&mut self) {
@@ -317,9 +330,20 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
+        if !self.armed {
+            return;
         }
+        if let Some(expected_fp) = self.owned_fp {
+            let matches_owned = fs::symlink_metadata(&self.path).ok().is_some_and(|meta| {
+                !meta.file_type().is_symlink()
+                    && meta.file_type().is_file()
+                    && fingerprint_from_metadata(&meta, &self.path).ok() == Some(expected_fp)
+            });
+            if !matches_owned {
+                return;
+            }
+        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -496,7 +520,8 @@ fn atomic_exchange_paths(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Atomically replace `target_abs` with `new_bytes` only if the authorized file remains
 /// locked, regular, and byte-identical to `expected_sha256` through commit, preserving
-/// concurrent edits and atomic renames (failing closed on any doubt).
+/// concurrent edits and atomic renames (failing closed on platforms without verified
+/// atomic exchange support).
 pub(super) fn atomic_replace_if_unchanged(
     target_abs: &Path,
     rel_path: &Path,
@@ -512,9 +537,11 @@ pub(super) fn atomic_replace_if_unchanged(
         new_bytes,
         || {},
         || {},
+        || {},
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn atomic_replace_if_unchanged_with_hooks(
     target_abs: &Path,
     rel_path: &Path,
@@ -523,6 +550,7 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
     new_bytes: &[u8],
     after_temp_sync_hook: impl FnOnce(),
     before_commit_hook: impl FnOnce(),
+    before_rollback_hook: impl FnOnce(),
 ) -> Result<(), SuggestionError> {
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
@@ -587,12 +615,17 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
             path: Some(tmp_path.clone()),
             message: format!("could not write temporary swap file: {error}"),
         })?;
+    let proposed_meta = tmp_file.metadata().map_err(|error| SuggestionError::Io {
+        path: Some(tmp_path.clone()),
+        message: format!("could not inspect temporary swap file: {error}"),
+    })?;
+    let proposed_fp = fingerprint_from_metadata(&proposed_meta, &tmp_path)?;
+    guard.bind_owned(proposed_fp);
     drop(tmp_file);
 
     after_temp_sync_hook();
 
-    // Re-verify the live path's metadata AND locked handle bytes (using the same handle
-    // so Windows mandatory byte-range locks never trigger ERROR_LOCK_VIOLATION).
+    // Re-verify the live path's metadata AND locked handle bytes without opening a second handle.
     let live_lstat = fs::symlink_metadata(target_abs).map_err(|error| SuggestionError::Io {
         path: Some(rel_path.to_path_buf()),
         message: format!("could not re-inspect target before commit: {error}"),
@@ -632,8 +665,7 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
         })?;
 
         // Verify the displaced inode at `tmp_path` still matches `initial_fp` and
-        // `expected_sha256`. If a concurrent rename or write landed before commit,
-        // swap it right back to preserve the concurrent edit.
+        // `expected_sha256`.
         let displaced_ok = verify_displaced_matches(
             &tmp_path,
             rel_path,
@@ -649,9 +681,25 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
                 Ok(())
             }
             Err(conflict_err) => {
-                // Restore the concurrently edited/renamed file back to `target_abs`.
+                // `tmp_path` holds a concurrent edit (`concurrent_1`), NEVER delete it blindly.
+                before_rollback_hook();
+
+                // Check whether `target_abs` still holds our `proposed_fp`. If a second
+                // concurrent edit (`concurrent_2`) already replaced `target_abs`, keep
+                // `concurrent_2` live at `target_abs` and preserve `concurrent_1` at `tmp_path`.
+                let target_still_ours = path_matches_fingerprint_and_digest(
+                    target_abs,
+                    rel_path,
+                    proposed_fp,
+                    proposed_sha256,
+                );
+                if !target_still_ours {
+                    guard.disarm();
+                    return Err(conflict_err);
+                }
+
+                // Attempt to swap `concurrent_1` back onto `target_abs`.
                 if let Err(rollback_err) = atomic_exchange_paths(&tmp_path, target_abs) {
-                    // Keep `tmp_path` on disk so the concurrent edit is never destroyed.
                     guard.disarm();
                     return Err(SuggestionError::Io {
                         path: Some(rel_path.to_path_buf()),
@@ -661,48 +709,58 @@ pub(super) fn atomic_replace_if_unchanged_with_hooks(
                         ),
                     });
                 }
-                // `tmp_path` now holds our discarded `new_bytes`; guard will remove it.
+
+                // Verify what landed in `tmp_path` after the rollback exchange:
+                // - If it is our own `proposed_fp`, `TempFileGuard` safely removes it on drop.
+                // - If a second concurrent edit (`concurrent_2`) raced into `target_abs` right
+                //   before rollback, `tmp_path` now holds `concurrent_2`; swap it back to
+                //   `target_abs` and disarm `guard` so neither concurrent edit is deleted.
+                if !path_matches_fingerprint_and_digest(
+                    &tmp_path,
+                    rel_path,
+                    proposed_fp,
+                    proposed_sha256,
+                ) {
+                    let _ = atomic_exchange_paths(&tmp_path, target_abs);
+                    guard.disarm();
+                }
                 Err(conflict_err)
             }
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        // On Windows, drop our lock handle immediately before `fs::rename`.
-        // Re-check metadata one more time right after unlock; refuse on any change.
-        drop(locked_target);
-        let post_unlock_lstat =
-            fs::symlink_metadata(target_abs).map_err(|error| SuggestionError::Io {
-                path: Some(rel_path.to_path_buf()),
-                message: format!("could not re-inspect target before rename: {error}"),
-            })?;
-        if post_unlock_lstat.file_type().is_symlink()
-            || !post_unlock_lstat.file_type().is_file()
-            || fingerprint_from_metadata(&post_unlock_lstat, rel_path)? != initial_fp
-        {
-            return Err(SuggestionError::SourceChanged {
-                path: rel_path.to_path_buf(),
-                expected_sha256: sha256::to_hex(expected_sha256),
-                actual_sha256: "changed-before-rename".to_owned(),
-            });
-        }
-        fs::rename(&tmp_path, target_abs).map_err(|error| SuggestionError::Io {
-            path: Some(rel_path.to_path_buf()),
-            message: format!("atomic rename failed: {error}"),
-        })?;
-        guard.disarm();
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
+        let _ = before_rollback_hook;
         Err(SuggestionError::Io {
             path: Some(rel_path.to_path_buf()),
-            message: "refusing swap on platform without verified atomic exchange support"
+            message: "refusing atomic swap on platform without verified atomic exchange support"
                 .to_owned(),
         })
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn path_matches_fingerprint_and_digest(
+    path: &Path,
+    rel_path: &Path,
+    expected_fp: FileFingerprint,
+    expected_sha256: &[u8; 32],
+) -> bool {
+    let Ok(mut file) = open_regular_no_follow(path, rel_path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if fingerprint_from_metadata(&meta, rel_path).ok() != Some(expected_fp) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    sha256::digest(&bytes) == *expected_sha256
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

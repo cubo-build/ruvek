@@ -15,14 +15,12 @@ use super::apply::{
 };
 use super::sha256;
 use super::{
-    ByteReplacement, RejectedSuggestion, SourceIdentity, SuggestionCandidate, SuggestionCatalog,
-    SuggestionError, SuggestionId, SuggestionOrigin, SuggestionTarget,
+    ByteReplacement, CompilationProfile, RejectedSuggestion, SourceIdentity, SourceSnapshot,
+    SuggestionCandidate, SuggestionCatalog, SuggestionError, SuggestionId, SuggestionOrigin,
+    SuggestionTarget,
 };
 use crate::check::tools::json::{Json, json_lines};
 use crate::check::tools::{ToolOutput, normalize_path_with_roots};
-
-/// Pre-Cargo snapshot of authorized `.rs` source files under a workspace root.
-pub(super) type SourceSnapshot = BTreeMap<PathBuf, (String, [u8; 32])>;
 
 #[derive(Debug)]
 struct RawSuggestionGroup {
@@ -54,25 +52,45 @@ struct TargetKey {
 #[derive(Clone, Debug, Default)]
 struct ObservedArtifact {
     features: Option<BTreeSet<String>>,
-    test_profiles: BTreeSet<bool>,
+    profiles: BTreeSet<CompilationProfile>,
 }
 
 /// Snapshot all authorized regular `.rs` files under `root` BEFORE invoking Cargo so
-/// diagnostic byte ranges are bound to the exact pre-Cargo source bytes.
+/// diagnostic byte ranges and source identity are bound to the exact pre-Cargo bytes.
 pub(super) fn snapshot_authorized_sources(root: &Path) -> Result<SourceSnapshot, SuggestionError> {
     let canonical_root = fs::canonicalize(root).map_err(|error| SuggestionError::Io {
         path: Some(root.to_path_buf()),
         message: format!("could not resolve workspace root for snapshot: {error}"),
     })?;
-    let mut snapshot = BTreeMap::new();
-    collect_rust_sources(&canonical_root, &canonical_root, &mut snapshot)?;
-    Ok(snapshot)
+    let mut files = BTreeMap::new();
+    collect_rust_sources(&canonical_root, &canonical_root, &mut files)?;
+    Ok(SourceSnapshot { files })
+}
+
+/// Snapshot a single authorized regular `.rs` file under `root`.
+pub(super) fn snapshot_authorized_file(
+    root: &Path,
+    rel_path: &Path,
+) -> Result<SourceSnapshot, SuggestionError> {
+    let (normalized, abs_path) = authorize_source_path(root, &rel_path.to_string_lossy())?;
+    let raw_bytes = fs::read(&abs_path).map_err(|error| SuggestionError::Io {
+        path: Some(normalized.clone()),
+        message: format!("could not read authorized source file for snapshot: {error}"),
+    })?;
+    let text = String::from_utf8(raw_bytes).map_err(|_| SuggestionError::Io {
+        path: Some(normalized.clone()),
+        message: "authorized source file is not valid UTF-8".to_owned(),
+    })?;
+    let digest = sha256::digest(text.as_bytes());
+    let mut files = BTreeMap::new();
+    files.insert(normalized, (text, digest));
+    Ok(SourceSnapshot { files })
 }
 
 fn collect_rust_sources(
     root: &Path,
     dir: &Path,
-    snapshot: &mut SourceSnapshot,
+    snapshot: &mut BTreeMap<PathBuf, (String, [u8; 32])>,
 ) -> Result<(), SuggestionError> {
     let entries = fs::read_dir(dir).map_err(|error| SuggestionError::Io {
         path: Some(dir.to_path_buf()),
@@ -119,14 +137,14 @@ fn collect_rust_sources(
 
 /// Parse a Cargo `--message-format=json` stream into a [`SuggestionCatalog`].
 ///
-/// When `pre_cargo_snapshot` is provided (from `capture`), byte ranges and `SourceIdentity`
-/// are bound strictly to the pre-Cargo snapshot, any file mutated during Cargo execution
-/// is refused with [`SuggestionError::SourceChanged`], and `captured_origin` binds the
-/// originating tool (rather than inferring `cargo check` from non-`clippy::` rule names).
+/// Byte ranges and `SourceIdentity` are ALWAYS bound to `pre_cargo_snapshot`, and any
+/// file whose live bytes differ from `pre_cargo_snapshot` (even outside the span and with
+/// identical byte length) is refused with [`SuggestionError::SourceChanged`].
 pub(super) fn parse_suggestion_stream(
     root: &Path,
     json_stream: &str,
-    pre_cargo_snapshot: Option<&SourceSnapshot>,
+    pre_cargo_snapshot: &SourceSnapshot,
+    require_build_finished: bool,
     captured_origin: Option<SuggestionOrigin>,
     capture_cargo_args: &[String],
 ) -> Result<SuggestionCatalog, SuggestionError> {
@@ -135,20 +153,20 @@ pub(super) fn parse_suggestion_stream(
         records.push(record_result.map_err(SuggestionError::MalformedDiagnostic)?);
     }
 
-    // Pass 1: collect compiler-artifact metadata (features + profile.test) per target.
+    // Pass 1: collect compiler-artifact metadata (features + compilation profile) per target.
     let mut artifacts: BTreeMap<TargetKey, ObservedArtifact> = BTreeMap::new();
     let mut saw_build_finished = false;
     for record in &records {
         match record.get("reason").and_then(Json::text) {
             Some("build-finished") => saw_build_finished = true,
             Some("compiler-artifact") => {
-                if let Some((key, feats, is_test)) = extract_artifact_info(record) {
+                if let Some((key, feats, profile)) = extract_artifact_info(record) {
                     let entry = artifacts.entry(key).or_default();
                     if let Some(feats) = feats {
                         entry.features = Some(feats);
                     }
-                    if let Some(is_test) = is_test {
-                        entry.test_profiles.insert(is_test);
+                    if let Some(profile) = profile {
+                        entry.profiles.insert(profile);
                     }
                 }
             }
@@ -156,7 +174,7 @@ pub(super) fn parse_suggestion_stream(
         }
     }
 
-    if pre_cargo_snapshot.is_some() && !saw_build_finished {
+    if require_build_finished && !saw_build_finished {
         return Err(SuggestionError::ValidationInterrupted {
             reason: "capture command exited before emitting Cargo `build-finished`".to_owned(),
         });
@@ -165,7 +183,6 @@ pub(super) fn parse_suggestion_stream(
     // Pass 2: parse compiler-message suggestions bound to pre-Cargo snapshot and target context.
     let mut candidates_by_id: BTreeMap<SuggestionId, SuggestionCandidate> = BTreeMap::new();
     let mut rejected = Vec::new();
-    let mut file_cache: BTreeMap<PathBuf, (String, [u8; 32])> = BTreeMap::new();
 
     for record in &records {
         if record.get("reason").and_then(Json::text) != Some("compiler-message") {
@@ -229,7 +246,6 @@ pub(super) fn parse_suggestion_stream(
             pre_cargo_snapshot,
             captured_origin,
             capture_cargo_args,
-            &mut file_cache,
         ) {
             Ok(candidate) => {
                 candidates_by_id
@@ -300,9 +316,34 @@ fn extract_target_key(record: &Json) -> Option<TargetKey> {
     })
 }
 
+fn extract_profile(record: &Json) -> Option<CompilationProfile> {
+    let profile = record.get("profile")?;
+    let test = match profile.get("test") {
+        Some(Json::Bool(flag)) => *flag,
+        _ => return None,
+    };
+    let debug_assertions = match profile.get("debug_assertions") {
+        Some(Json::Bool(flag)) => Some(*flag),
+        _ => None,
+    };
+    let opt_level = profile
+        .get("opt_level")
+        .and_then(Json::text)
+        .map(str::to_owned);
+    Some(CompilationProfile {
+        test,
+        debug_assertions,
+        opt_level,
+    })
+}
+
 fn extract_artifact_info(
     record: &Json,
-) -> Option<(TargetKey, Option<BTreeSet<String>>, Option<bool>)> {
+) -> Option<(
+    TargetKey,
+    Option<BTreeSet<String>>,
+    Option<CompilationProfile>,
+)> {
     let key = extract_target_key(record)?;
     let features = record.get("features").map(|val| {
         val.items()
@@ -311,11 +352,8 @@ fn extract_artifact_info(
             .map(str::to_owned)
             .collect::<BTreeSet<_>>()
     });
-    let is_test = record.at(&["profile", "test"]).and_then(|val| match val {
-        Json::Bool(flag) => Some(*flag),
-        _ => None,
-    });
-    Some((key, features, is_test))
+    let profile = extract_profile(record);
+    Some((key, features, profile))
 }
 
 fn extract_target(
@@ -329,8 +367,8 @@ fn extract_target(
         name: key.name,
         kinds: key.kinds,
         features: observed.and_then(|item| item.features.clone()),
-        test_profiles: observed
-            .map(|item| item.test_profiles.clone())
+        profiles: observed
+            .map(|item| item.profiles.clone())
             .unwrap_or_default(),
     })
 }
@@ -492,10 +530,9 @@ fn build_candidate(
     diagnostic_message: &str,
     target: Option<SuggestionTarget>,
     group: RawSuggestionGroup,
-    pre_cargo_snapshot: Option<&SourceSnapshot>,
+    pre_cargo_snapshot: &SourceSnapshot,
     captured_origin: Option<SuggestionOrigin>,
     capture_cargo_args: &[String],
-    file_cache: &mut BTreeMap<PathBuf, (String, [u8; 32])>,
 ) -> Result<SuggestionCandidate, SuggestionError> {
     for span in &group.spans {
         if span.applicability != "MachineApplicable" {
@@ -523,43 +560,31 @@ fn build_candidate(
     }
 
     let (rel_path, abs_path) = authorized_paths.into_iter().next().expect("checked len 1");
-    let (source_text, source_hash) = if let Some(snapshot) = pre_cargo_snapshot {
-        let Some((snap_text, snap_hash)) = snapshot.get(&rel_path) else {
-            return Err(SuggestionError::SourceChanged {
-                path: rel_path,
-                expected_sha256: "absent-before-cargo".to_owned(),
-                actual_sha256: "created-during-cargo".to_owned(),
-            });
-        };
-        // Verify the live file did not change while Cargo was running.
-        let live_bytes = fs::read(&abs_path).map_err(|error| SuggestionError::Io {
-            path: Some(rel_path.clone()),
-            message: format!("could not re-read authorized source after Cargo: {error}"),
-        })?;
-        let live_hash = sha256::digest(&live_bytes);
-        if live_hash != *snap_hash {
-            return Err(SuggestionError::SourceChanged {
-                path: rel_path,
-                expected_sha256: sha256::to_hex(snap_hash),
-                actual_sha256: sha256::to_hex(&live_hash),
-            });
-        }
-        (snap_text.clone(), *snap_hash)
-    } else if let Some(cached) = file_cache.get(&abs_path) {
-        cached.clone()
-    } else {
-        let raw_bytes = fs::read(&abs_path).map_err(|error| SuggestionError::Io {
-            path: Some(rel_path.clone()),
-            message: format!("could not read authorized source file: {error}"),
-        })?;
-        let digest = sha256::digest(&raw_bytes);
-        let text = String::from_utf8(raw_bytes).map_err(|_| SuggestionError::Io {
-            path: Some(rel_path.clone()),
-            message: "authorized source file is not valid UTF-8".to_owned(),
-        })?;
-        file_cache.insert(abs_path.clone(), (text.clone(), digest));
-        (text, digest)
+    let Some((snap_text, snap_hash)) = pre_cargo_snapshot.files.get(&rel_path) else {
+        return Err(SuggestionError::SourceChanged {
+            path: rel_path,
+            expected_sha256: "absent-in-original-snapshot".to_owned(),
+            actual_sha256: "untracked-live-source".to_owned(),
+        });
     };
+
+    // Always verify live disk bytes match the pre-Cargo original snapshot, catching edits
+    // anywhere in the file (even outside the span with identical byte length).
+    let live_bytes = fs::read(&abs_path).map_err(|error| SuggestionError::Io {
+        path: Some(rel_path.clone()),
+        message: format!("could not re-read authorized source: {error}"),
+    })?;
+    let live_hash = sha256::digest(&live_bytes);
+    if live_hash != *snap_hash {
+        return Err(SuggestionError::SourceChanged {
+            path: rel_path,
+            expected_sha256: sha256::to_hex(snap_hash),
+            actual_sha256: sha256::to_hex(&live_hash),
+        });
+    }
+
+    let source_text = snap_text.as_str();
+    let source_hash = *snap_hash;
 
     let raw_replacements: Vec<ByteReplacement> = group
         .spans
@@ -571,13 +596,13 @@ fn build_candidate(
         })
         .collect();
 
-    let replacements = validate_and_sort_replacements(&source_text, raw_replacements, &rel_path)?;
+    let replacements = validate_and_sort_replacements(source_text, raw_replacements, &rel_path)?;
 
     // Cross-check byte_start/byte_end line+column geometry AND span.text against the bound
     // source snapshot so stale JSON after an earlier-line edit is always rejected.
-    verify_span_geometry_matches_snapshot(&source_text, &group.spans, &rel_path, &source_hash)?;
+    verify_span_geometry_matches_snapshot(source_text, &group.spans, &rel_path, &source_hash)?;
 
-    let proposed_bytes = apply_replacements(&source_text, &replacements, &rel_path)?;
+    let proposed_bytes = apply_replacements(source_text, &replacements, &rel_path)?;
     let proposed_sha256 = sha256::digest(&proposed_bytes);
     let origin = if rule.starts_with("clippy::") {
         SuggestionOrigin::Clippy
@@ -687,8 +712,9 @@ fn compute_suggestion_id(
 }
 
 /// Verify that a staged validation command completed cleanly without compiler errors,
-/// compiled the originating target (including package, features, and `cfg(test)` profile)
-/// when known, and removed the originating diagnostic in the edited region.
+/// compiled the originating target (including package, features, `cfg(test)`, `dev`/`release`
+/// `opt_level`, and `cfg(debug_assertions)`) when known, and removed the originating diagnostic
+/// in the edited region.
 pub(super) fn verify_validation_output(
     stage_root: &Path,
     candidate: &SuggestionCandidate,
@@ -705,7 +731,7 @@ pub(super) fn verify_validation_output(
     let canonical_stage = fs::canonicalize(stage_root).unwrap_or_else(|_| stage_root.to_path_buf());
     let mut finished = None;
     let mut matched_target_base = candidate.target.is_none();
-    let mut matched_test_profiles: BTreeSet<bool> = BTreeSet::new();
+    let mut matched_profiles: BTreeSet<CompilationProfile> = BTreeSet::new();
 
     for record_result in json_lines(output.stdout.lines()) {
         let record = record_result.map_err(|reason| SuggestionError::ValidationInterrupted {
@@ -719,7 +745,7 @@ pub(super) fn verify_validation_output(
                 });
             }
             Some("compiler-artifact") => {
-                if let (Some(expected), Some((actual_key, actual_feats, actual_is_test))) =
+                if let (Some(expected), Some((actual_key, actual_feats, actual_profile))) =
                     (&candidate.target, extract_artifact_info(&record))
                 {
                     let pkg_matches = match (&expected.package_key, &actual_key.package_key) {
@@ -737,8 +763,8 @@ pub(super) fn verify_validation_output(
                     };
                     if target_matches && features_match {
                         matched_target_base = true;
-                        if let Some(is_test) = actual_is_test {
-                            matched_test_profiles.insert(is_test);
+                        if let Some(profile) = actual_profile {
+                            matched_profiles.insert(profile);
                         }
                     }
                 }
@@ -818,11 +844,14 @@ pub(super) fn verify_validation_output(
         }),
         Some(true) => {
             if let Some(expected) = &candidate.target {
-                let profiles_ok = expected.test_profiles.is_subset(&matched_test_profiles);
+                let profiles_ok = expected
+                    .profiles
+                    .iter()
+                    .all(|req| matched_profiles.iter().any(|act| req.matches(act)));
                 if !matched_target_base || !profiles_ok {
                     return Err(SuggestionError::ValidationFailed {
                         reason: format!(
-                            "staged validation did not compile originating target `{}` ({}) with matching features and cfg(test) profile",
+                            "staged validation did not compile originating target `{}` ({}) with matching features, cfg(test), and compilation profile (dev/release/debug_assertions)",
                             expected.name,
                             expected.kinds.join("+")
                         ),

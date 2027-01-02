@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    Selection, SuggestionError, SuggestionId, SuggestionOrigin, ValidationPolicy, apply,
-    apply_selected_with_runner, capture_with_runner, parse_suggestions, preview, sha256,
+    Selection, SourceSnapshot, SuggestionError, SuggestionId, SuggestionOrigin, ValidationPolicy,
+    apply, apply_selected_with_runner, capture_with_runner, parse_suggestions, preview, sha256,
 };
 use crate::check::tools::{CommandRunner, ToolOutput};
 
@@ -45,6 +45,10 @@ impl TempCrate {
 
     fn path(&self) -> &Path {
         &self.root
+    }
+
+    fn snapshot(&self) -> SourceSnapshot {
+        SourceSnapshot::capture(self.path()).unwrap()
     }
 
     fn read_lib(&self) -> String {
@@ -128,6 +132,7 @@ fn diagnostic_for_source(
 fn parses_and_deduplicates_multi_span_machine_applicable_suggestion() {
     let source = "pub fn answer() -> u32 {\n    return 1;\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let ret_start = source.find("return 1").unwrap();
     let ret_end = ret_start + "return 1".len();
     let semi_end = ret_end + 1;
@@ -138,7 +143,7 @@ fn parses_and_deduplicates_multi_span_machine_applicable_suggestion() {
     // Emit twice (simulating lib + test targets).
     let stream = format!("{line}\n{line}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
 
-    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
     assert!(catalog.rejected().is_empty());
     assert_eq!(catalog.candidates().len(), 1);
     let candidate = &catalog.candidates()[0];
@@ -157,13 +162,14 @@ fn parses_and_deduplicates_multi_span_machine_applicable_suggestion() {
 fn rejects_non_machine_applicable_suggestions() {
     let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let start = source.find("mut ").unwrap();
     let end = start + "mut ".len();
 
     for applicability in ["MaybeIncorrect", "HasPlaceholders", "Unspecified"] {
         let stream =
             single_span_diagnostic("unused_mut", "src/lib.rs", start, end, "", applicability);
-        let catalog = parse_suggestions(project.path(), &stream).unwrap();
+        let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
         assert!(catalog.candidates().is_empty(), "{applicability}");
         assert_eq!(catalog.rejected().len(), 1);
         assert!(matches!(
@@ -178,6 +184,7 @@ fn rejects_non_machine_applicable_suggestions() {
 fn rejects_ambiguous_alternatives_and_preserves_source() {
     let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let start = source.find("mut ").unwrap();
     let end = start + "mut ".len();
 
@@ -185,7 +192,7 @@ fn rejects_ambiguous_alternatives_and_preserves_source() {
         r#"{{"reason":"compiler-message","message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[],"children":[{{"level":"help","message":"option A","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":2,"line_end":2,"column_start":9,"column_end":13,"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}},{{"level":"help","message":"option B","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":2,"line_end":2,"column_start":9,"column_end":13,"is_primary":true,"suggested_replacement":"/* keep */ ","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#
     );
 
-    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
     assert!(catalog.candidates().is_empty());
     assert_eq!(catalog.rejected().len(), 1);
     assert!(matches!(
@@ -199,6 +206,7 @@ fn rejects_ambiguous_alternatives_and_preserves_source() {
 fn rejects_overlapping_and_invalid_byte_ranges() {
     let source = "pub fn demo() -> &'static str {\n    let mut é = \"ok\";\n    é\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let start = source.find("mut ").unwrap();
 
     // Overlapping byte ranges
@@ -209,7 +217,7 @@ fn rejects_overlapping_and_invalid_byte_ranges() {
         start + 2,
         start + 5
     );
-    let catalog = parse_suggestions(project.path(), &overlap_stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &overlap_stream).unwrap();
     assert!(catalog.candidates().is_empty());
     assert!(matches!(
         catalog.rejected()[0].reason(),
@@ -226,7 +234,7 @@ fn rejects_overlapping_and_invalid_byte_ranges() {
         "e",
         "MachineApplicable",
     );
-    let catalog = parse_suggestions(project.path(), &utf8_stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &utf8_stream).unwrap();
     assert!(catalog.candidates().is_empty());
     assert!(matches!(
         catalog.rejected()[0].reason(),
@@ -242,7 +250,7 @@ fn rejects_overlapping_and_invalid_byte_ranges() {
         "",
         "MachineApplicable",
     );
-    let catalog = parse_suggestions(project.path(), &oob_stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &oob_stream).unwrap();
     assert!(catalog.candidates().is_empty());
     assert!(matches!(
         catalog.rejected()[0].reason(),
@@ -255,12 +263,13 @@ fn rejects_overlapping_and_invalid_byte_ranges() {
 fn excludes_config_and_non_rust_repairs() {
     let source = "pub fn clean() {}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     fs::write(project.path().join("ruvek.toml"), "preset = \"strict\"\n").unwrap();
 
     for config_path in ["Cargo.toml", "ruvek.toml"] {
         let stream =
             single_span_diagnostic("config_lint", config_path, 0, 5, "", "MachineApplicable");
-        let catalog = parse_suggestions(project.path(), &stream).unwrap();
+        let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
         assert!(catalog.candidates().is_empty(), "{config_path}");
         assert!(matches!(
             catalog.rejected()[0].reason(),
@@ -275,6 +284,7 @@ fn rejects_symlinks_and_parent_escape() {
     use std::os::unix::fs::symlink;
 
     let project = TempCrate::new("pub fn clean() {}\n");
+    let snap = project.snapshot();
     let outside = TempCrate::new("pub fn outside() {}\n");
     symlink(
         outside.path().join("src/lib.rs"),
@@ -284,7 +294,7 @@ fn rejects_symlinks_and_parent_escape() {
 
     for bad_path in ["src/link.rs", "../outside.rs"] {
         let stream = single_span_diagnostic("unused_mut", bad_path, 0, 3, "", "MachineApplicable");
-        let catalog = parse_suggestions(project.path(), &stream).unwrap();
+        let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
         assert!(catalog.candidates().is_empty(), "{bad_path}");
         assert!(matches!(
             catalog.rejected()[0].reason(),
@@ -297,6 +307,7 @@ fn rejects_symlinks_and_parent_escape() {
 fn refuses_changed_source_before_preview_and_during_validation_toctou() {
     let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let start = source.find("mut ").unwrap();
     let end = start + "mut ".len();
     let stream = single_span_diagnostic(
@@ -308,7 +319,7 @@ fn refuses_changed_source_before_preview_and_during_validation_toctou() {
         "MachineApplicable",
     );
 
-    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
     let candidate = &catalog.candidates()[0];
 
     // TOCTOU: mutate live source while staged validation is running.
@@ -338,6 +349,7 @@ fn refuses_changed_source_before_preview_and_during_validation_toctou() {
 fn refuses_when_validation_is_interrupted_and_cleans_up_staging() {
     let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let start = source.find("mut ").unwrap();
     let end = start + "mut ".len();
     let stream = single_span_diagnostic(
@@ -348,7 +360,7 @@ fn refuses_when_validation_is_interrupted_and_cleans_up_staging() {
         "",
         "MachineApplicable",
     );
-    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
     let id = catalog.candidates()[0].id().clone();
 
     let seen_stage_dir = RefCell::new(None);
@@ -375,36 +387,45 @@ fn refuses_when_validation_is_interrupted_and_cleans_up_staging() {
     let stage_path = seen_stage_dir.borrow().clone().unwrap();
     assert!(!stage_path.exists(), "staging directory must be cleaned up");
 
-    // Clean retry succeeds and second retry reports AlreadyApplied without duplicate edit.
+    // Clean retry succeeds on platforms with verified atomic exchange; fails closed on others.
     let ok_runner = runner(|_dir, _program, _args| Ok(build_finished_ok()));
-    let outcome = apply_selected_with_runner(
+    let result = apply_selected_with_runner(
         project.path(),
         &catalog,
         &Selection::exact(id.clone()),
         &ValidationPolicy::new(),
         &ok_runner,
-    )
-    .unwrap();
-    let expected_after = "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n";
-    assert_eq!(project.read_lib(), expected_after);
-    assert_eq!(outcome.path(), Path::new("src/lib.rs"));
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let outcome = result.unwrap();
+        let expected_after = "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n";
+        assert_eq!(project.read_lib(), expected_after);
+        assert_eq!(outcome.path(), Path::new("src/lib.rs"));
 
-    let retry_err = apply_selected_with_runner(
-        project.path(),
-        &catalog,
-        &Selection::exact(id),
-        &ValidationPolicy::new(),
-        &ok_runner,
-    )
-    .unwrap_err();
-    assert!(matches!(retry_err, SuggestionError::AlreadyApplied { .. }));
-    assert_eq!(project.read_lib(), expected_after);
+        let retry_err = apply_selected_with_runner(
+            project.path(),
+            &catalog,
+            &Selection::exact(id),
+            &ValidationPolicy::new(),
+            &ok_runner,
+        )
+        .unwrap_err();
+        assert!(matches!(retry_err, SuggestionError::AlreadyApplied { .. }));
+        assert_eq!(project.read_lib(), expected_after);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
+        assert_eq!(project.read_lib(), source);
+    }
 }
 
 #[test]
 fn refuses_when_originating_rule_still_fires_and_unknown_selection() {
     let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let start = source.find("mut ").unwrap();
     let end = start + "mut ".len();
     let stream = single_span_diagnostic(
@@ -415,7 +436,7 @@ fn refuses_when_originating_rule_still_fires_and_unknown_selection() {
         "",
         "MachineApplicable",
     );
-    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
     let id = catalog.candidates()[0].id().clone();
 
     let missing_err = apply_selected_with_runner(
@@ -521,6 +542,7 @@ fn capture_binds_to_pre_cargo_snapshot_and_rejects_mid_cargo_edit() {
 fn rejects_clippy_downgrade_to_check_and_requires_originating_target_artifact() {
     let source = "pub fn answer() -> u32 {\n    return 1;\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let ret_start = source.find("return 1").unwrap();
     let ret_end = ret_start + "return 1".len();
     let semi_end = ret_end + 1;
@@ -528,7 +550,7 @@ fn rejects_clippy_downgrade_to_check_and_requires_originating_target_artifact() 
     let stream = format!(
         r#"{{"reason":"compiler-message","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"clippy::needless_return","explanation":null}},"level":"warning","message":"unneeded `return` statement","spans":[{{"file_name":"src/lib.rs","byte_start":{ret_start},"byte_end":{ret_end},"line_start":2,"line_end":2,"column_start":5,"column_end":13,"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove `return`","spans":[{{"file_name":"src/lib.rs","byte_start":{ret_start},"byte_end":{ret_end},"line_start":2,"line_end":2,"column_start":5,"column_end":13,"is_primary":true,"suggested_replacement":"1","suggestion_applicability":"MachineApplicable"}},{{"file_name":"src/lib.rs","byte_start":{ret_end},"byte_end":{semi_end},"line_start":2,"line_end":2,"column_start":13,"column_end":14,"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#
     );
-    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
     let candidate = &catalog.candidates()[0];
     assert_eq!(candidate.origin(), SuggestionOrigin::Clippy);
     assert_eq!(candidate.target().unwrap().name(), "sample");
@@ -585,23 +607,31 @@ fn rejects_clippy_downgrade_to_check_and_requires_originating_target_artifact() 
             stderr: String::new(),
         })
     });
-    let outcome = apply_selected_with_runner(
+    let result = apply_selected_with_runner(
         project.path(),
         &catalog,
         &Selection::exact(id),
         &ValidationPolicy::new(),
         &valid_runner,
-    )
-    .unwrap();
+    );
     let args = observed_args.borrow();
     assert_eq!(args.first().map(String::as_str), Some("clippy"));
     assert!(args.iter().any(|arg| arg == "--lib"), "args={args:?}");
-    assert_eq!(outcome.path(), Path::new("src/lib.rs"));
-    assert_eq!(project.read_lib(), "pub fn answer() -> u32 {\n    1\n}\n");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let outcome = result.unwrap();
+        assert_eq!(outcome.path(), Path::new("src/lib.rs"));
+        assert_eq!(project.read_lib(), "pub fn answer() -> u32 {\n    1\n}\n");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
+        assert_eq!(project.read_lib(), source);
+    }
 }
 
 #[test]
-fn atomic_swap_preserves_concurrent_edit_after_temp_sync_before_rename() {
+fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() {
     let original = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
     let proposed = "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n";
     let project = TempCrate::new(original);
@@ -614,6 +644,7 @@ fn atomic_swap_preserves_concurrent_edit_after_temp_sync_before_rename() {
     {
         let concurrent_a = "pub fn demo() -> i32 {\n    let mut x = 777;\n    x\n}\n";
         let concurrent_b = "pub fn demo() -> i32 {\n    let mut x = 888;\n    x\n}\n";
+        let concurrent_c = "pub fn demo() -> i32 {\n    let mut x = 999;\n    x\n}\n";
 
         // Negative 1: concurrent atomic rename arrives after temp write+sync, before pre-commit check.
         let other_tmp_a = project.path().join("src/.concurrent-a.tmp");
@@ -628,13 +659,13 @@ fn atomic_swap_preserves_concurrent_edit_after_temp_sync_before_rename() {
                 fs::rename(&other_tmp_a, &abs_path).unwrap();
             },
             || {},
+            || {},
         )
         .unwrap_err();
         assert!(matches!(err_a, SuggestionError::SourceChanged { .. }));
         assert_eq!(project.read_lib(), concurrent_a);
 
-        // Negative 2: concurrent atomic rename arrives AFTER pre-commit check, right before
-        // RENAME_SWAP / RENAME_EXCHANGE commit; exchange detects mismatch and rolls back cleanly.
+        // Negative 2: concurrent atomic rename arrives right before commit exchange -> rolled back.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b = project.path().join("src/.concurrent-b.tmp");
         let err_b = apply::atomic_replace_if_unchanged_with_hooks(
@@ -648,15 +679,41 @@ fn atomic_swap_preserves_concurrent_edit_after_temp_sync_before_rename() {
                 fs::write(&other_tmp_b, concurrent_b).unwrap();
                 fs::rename(&other_tmp_b, &abs_path).unwrap();
             },
+            || {},
         )
         .unwrap_err();
         assert!(matches!(err_b, SuggestionError::SourceChanged { .. }));
+        assert_eq!(project.read_lib(), concurrent_b);
+
+        // Negative 3: SECOND concurrent edit (`concurrent_c`) arrives BETWEEN swap and rollback!
+        // `target_abs` must keep `concurrent_c` AND `Drop` must NOT delete `concurrent_b`.
+        fs::write(&abs_path, original).unwrap();
+        let other_tmp_b2 = project.path().join("src/.concurrent-b2.tmp");
+        let other_tmp_c = project.path().join("src/.concurrent-c.tmp");
+        let err_c = apply::atomic_replace_if_unchanged_with_hooks(
+            &abs_path,
+            rel_path,
+            &expected_hash,
+            &proposed_hash,
+            proposed.as_bytes(),
+            || {},
+            || {
+                fs::write(&other_tmp_b2, concurrent_b).unwrap();
+                fs::rename(&other_tmp_b2, &abs_path).unwrap();
+            },
+            || {
+                fs::write(&other_tmp_c, concurrent_c).unwrap();
+                fs::rename(&other_tmp_c, &abs_path).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_c, SuggestionError::SourceChanged { .. }));
         assert_eq!(
             project.read_lib(),
-            concurrent_b,
-            "concurrent atomic rename right before commit must be preserved by rollback"
+            concurrent_c,
+            "second concurrent edit between swap and rollback must be preserved"
         );
-        let leftover_tmps: Vec<_> = fs::read_dir(project.path().join("src"))
+        let preserved_b: Vec<_> = fs::read_dir(project.path().join("src"))
             .unwrap()
             .filter_map(Result::ok)
             .filter(|entry| {
@@ -666,23 +723,180 @@ fn atomic_swap_preserves_concurrent_edit_after_temp_sync_before_rename() {
                     .contains(".ruvek-suggest-")
             })
             .collect();
-        assert!(leftover_tmps.is_empty(), "temp file must be cleaned up");
+        assert_eq!(
+            preserved_b.len(),
+            1,
+            "displaced first concurrent edit must not be deleted by Drop"
+        );
+        assert_eq!(
+            fs::read_to_string(preserved_b[0].path()).unwrap(),
+            concurrent_b
+        );
+        fs::remove_file(preserved_b[0].path()).unwrap();
+
+        // Inverse control: no concurrent edit -> swap succeeds cleanly with zero leftover temp files.
+        fs::write(&abs_path, original).unwrap();
+        apply::atomic_replace_if_unchanged_with_hooks(
+            &abs_path,
+            rel_path,
+            &expected_hash,
+            &proposed_hash,
+            proposed.as_bytes(),
+            || {},
+            || {},
+            || {},
+        )
+        .unwrap();
+        assert_eq!(project.read_lib(), proposed);
+        let leftover: Vec<_> = fs::read_dir(project.path().join("src"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".ruvek-suggest-")
+            })
+            .collect();
+        assert!(leftover.is_empty());
     }
 
-    // Inverse control (all platforms, including Windows mandatory file locks): no concurrent edit ->
-    // swap succeeds cleanly without lock violations or leftover temp files.
-    fs::write(&abs_path, original).unwrap();
-    apply::atomic_replace_if_unchanged_with_hooks(
-        &abs_path,
-        rel_path,
-        &expected_hash,
-        &proposed_hash,
-        proposed.as_bytes(),
-        || {},
-        || {},
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        // Platforms without verified atomic exchange (including Windows) must refuse rather than
+        // dropping the lock and blindly overwriting.
+        let err = apply::atomic_replace_if_unchanged_with_hooks(
+            &abs_path,
+            rel_path,
+            &expected_hash,
+            &proposed_hash,
+            proposed.as_bytes(),
+            || {},
+            || {},
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, SuggestionError::Io { .. }));
+        assert_eq!(project.read_lib(), original);
+    }
+}
+
+#[test]
+fn captures_and_enforces_release_profile_and_debug_assertions() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let (ls, cs) = line_col(source, start);
+    let (le, ce) = line_col(source, end);
+
+    let capture_stdout = format!(
+        concat!(
+            r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+            "\n",
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"3","debug_assertions":false,"test":false}},"features":[]}}"#,
+            "\n",
+            r#"{{"reason":"build-finished","success":true}}"#,
+            "\n"
+        ),
+        start = start,
+        end = end,
+        ls = ls,
+        le = le,
+        cs = cs,
+        ce = ce
+    );
+
+    let capture_policy = ValidationPolicy::new().with_extra_cargo_arg("--release");
+    let catalog = capture_with_runner(
+        project.path(),
+        &capture_policy,
+        &runner(|_, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: capture_stdout.clone(),
+                stderr: String::new(),
+            })
+        }),
     )
     .unwrap();
-    assert_eq!(project.read_lib(), proposed);
+    let candidate = &catalog.candidates()[0];
+    let profile = candidate
+        .target()
+        .unwrap()
+        .profiles()
+        .iter()
+        .next()
+        .unwrap();
+    assert_eq!(profile.debug_assertions(), Some(false));
+    assert_eq!(profile.opt_level(), Some("3"));
+    let id = candidate.id().clone();
+
+    // Negative 1: conflicting policy scope (`--profile dev`) fails closed before invoking Cargo.
+    let called = RefCell::new(false);
+    let conflict_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new()
+            .with_extra_cargo_arg("--profile")
+            .with_extra_cargo_arg("dev"),
+        &runner(|_, _, _| {
+            *called.borrow_mut() = true;
+            Ok(build_finished_ok())
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        conflict_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+    assert!(!*called.borrow());
+
+    // Negative 2: validation emitting `dev` (`debug_assertions: true, opt_level: "0"`) fails.
+    let wrong_profile_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &runner(|_, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        wrong_profile_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+
+    // Inverse control: non-conflicting policy flag (`--quiet`) preserves captured `--release`
+    // scope and matches `opt_level: "3", debug_assertions: false`.
+    let seen_args = RefCell::new(Vec::<String>::new());
+    let result = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id),
+        &ValidationPolicy::new().with_extra_cargo_arg("--quiet"),
+        &runner(|_, _, args| {
+            *seen_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"3\",\"debug_assertions\":false,\"test\":false},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    );
+    let args = seen_args.borrow();
+    assert!(args.iter().any(|arg| arg == "--release"), "args={args:?}");
+    assert!(args.iter().any(|arg| arg == "--quiet"), "args={args:?}");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert!(result.is_ok());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
 }
 
 #[test]
@@ -698,7 +912,7 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
         concat!(
             r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
             "\n",
-            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"test":true}},"features":["extra"]}}"#,
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"opt_level":"0","debug_assertions":true,"test":true}},"features":["extra"]}}"#,
             "\n",
             r#"{{"reason":"build-finished","success":true}}"#,
             "\n"
@@ -749,7 +963,7 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
         &runner(|_, _, _| {
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"test\":true},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":true},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
                 stderr: String::new(),
             })
         }),
@@ -769,7 +983,7 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
         &runner(|_, _, _| {
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"test\":false},\"features\":[\"extra\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":false},\"features\":[\"extra\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
                 stderr: String::new(),
             })
         }),
@@ -783,7 +997,7 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
     // Inverse control: validation runs `cargo clippy ... --features extra --tests` and matches
     // package, target, features, and cfg(test) profile.
     let seen_args = RefCell::new(Vec::<String>::new());
-    apply_selected_with_runner(
+    let result = apply_selected_with_runner(
         project.path(),
         &catalog,
         &Selection::exact(id),
@@ -792,30 +1006,37 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
             *seen_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
             Ok(ToolOutput {
                 status: Some(0),
-                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"test\":true},\"features\":[\"extra\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"opt_level\":\"0\",\"debug_assertions\":true,\"test\":true},\"features\":[\"extra\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
                 stderr: String::new(),
             })
         }),
-    )
-    .unwrap();
+    );
     let args = seen_args.borrow();
     assert_eq!(args.first().map(String::as_str), Some("clippy"));
     assert!(args.iter().any(|arg| arg == "--features"));
     assert!(args.iter().any(|arg| arg == "extra"));
     assert!(args.iter().any(|arg| arg == "--tests"));
-    assert_eq!(
-        project.read_lib(),
-        "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n"
-    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        result.unwrap();
+        assert_eq!(
+            project.read_lib(),
+            "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n"
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
 }
 
 #[test]
-fn rejects_stale_json_after_earlier_line_edit() {
-    let original = "fn a() {}\npub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+fn rejects_stale_json_after_earlier_line_edit_and_same_length_edit_outside_span() {
+    let original =
+        "fn a() {}\npub fn demo() -> i32 {\n    let mut x = 1;\n    let y = 1;\n    x + y\n}\n";
     let project = TempCrate::new(original);
+    let original_snapshot = project.snapshot();
     let start = original.find("mut ").unwrap();
     let end = start + "mut ".len();
-    let stale_json = diagnostic_for_source(
+    let external_json = diagnostic_for_source(
         original,
         "unused_mut",
         "src/lib.rs",
@@ -825,24 +1046,38 @@ fn rejects_stale_json_after_earlier_line_edit() {
         "MachineApplicable",
     );
 
-    // Edit line 1 (+2 bytes) without changing line 3's text or line count.
-    let shifted = "fn aaa() {}\npub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    // Negative 1: earlier-line edit (+2 bytes) shifts byte offsets even with same target line text.
+    let shifted =
+        "fn aaa() {}\npub fn demo() -> i32 {\n    let mut x = 1;\n    let y = 1;\n    x + y\n}\n";
     fs::write(project.path().join("src/lib.rs"), shifted).unwrap();
-
-    let catalog = parse_suggestions(project.path(), &stale_json).unwrap();
-    assert!(
-        catalog.candidates().is_empty(),
-        "stale JSON after earlier-line edit must be rejected"
-    );
-    assert_eq!(catalog.rejected().len(), 1);
+    let shifted_snap = project.snapshot();
+    let catalog = parse_suggestions(project.path(), &shifted_snap, &external_json).unwrap();
+    assert!(catalog.candidates().is_empty());
     assert!(matches!(
         catalog.rejected()[0].reason(),
         SuggestionError::SourceChanged { .. }
     ));
 
-    // Inverse control: restoring original bytes accepts the diagnostic.
+    // Negative 2: edit AFTER the span with IDENTICAL byte length (`1` -> `2` on line 4).
+    // External JSON bound to `original_snapshot` must reject instead of recomputing from altered disk.
+    let same_len_altered =
+        "fn a() {}\npub fn demo() -> i32 {\n    let mut x = 1;\n    let y = 2;\n    x + y\n}\n";
+    assert_eq!(same_len_altered.len(), original.len());
+    fs::write(project.path().join("src/lib.rs"), same_len_altered).unwrap();
+    let altered_catalog =
+        parse_suggestions(project.path(), &original_snapshot, &external_json).unwrap();
+    assert!(
+        altered_catalog.candidates().is_empty(),
+        "external JSON must reject same-length edit outside span against original snapshot"
+    );
+    assert!(matches!(
+        altered_catalog.rejected()[0].reason(),
+        SuggestionError::SourceChanged { .. }
+    ));
+
+    // Inverse control: restoring original bytes accepts the external JSON.
     fs::write(project.path().join("src/lib.rs"), original).unwrap();
-    let ok_catalog = parse_suggestions(project.path(), &stale_json).unwrap();
+    let ok_catalog = parse_suggestions(project.path(), &original_snapshot, &external_json).unwrap();
     assert!(ok_catalog.rejected().is_empty());
     assert_eq!(ok_catalog.candidates().len(), 1);
 }
@@ -851,6 +1086,7 @@ fn rejects_stale_json_after_earlier_line_edit() {
 fn refuses_staging_directory_inside_workspace_root() {
     let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
     let project = TempCrate::new(source);
+    let snap = project.snapshot();
     let start = source.find("mut ").unwrap();
     let end = start + "mut ".len();
     let stream = single_span_diagnostic(
@@ -861,7 +1097,7 @@ fn refuses_staging_directory_inside_workspace_root() {
         "",
         "MachineApplicable",
     );
-    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let catalog = parse_suggestions(project.path(), &snap, &stream).unwrap();
     let id = catalog.candidates()[0].id().clone();
 
     for bad_stage_parent in [

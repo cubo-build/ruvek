@@ -5,7 +5,7 @@
 //! validation, and atomic source replacement for stable Rust `MachineApplicable`
 //! diagnostics.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -109,6 +109,88 @@ impl SuggestionOrigin {
     }
 }
 
+/// Content-addressed snapshot of authorized Rust source files captured before
+/// running Cargo externally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceSnapshot {
+    files: BTreeMap<PathBuf, (String, [u8; 32])>,
+}
+
+impl SourceSnapshot {
+    /// Snapshot all authorized `.rs` source files under `root`.
+    ///
+    /// # Errors
+    /// Returns [`SuggestionError`] if `root` cannot be resolved or a source file cannot be read.
+    pub fn capture(root: &Path) -> Result<Self, SuggestionError> {
+        parse::snapshot_authorized_sources(root)
+    }
+
+    /// Snapshot a single authorized `.rs` source file under `root`.
+    ///
+    /// # Errors
+    /// Returns [`SuggestionError`] if `rel_path` is unauthorized, excluded, or unreadable.
+    pub fn capture_file(root: &Path, rel_path: &Path) -> Result<Self, SuggestionError> {
+        parse::snapshot_authorized_file(root, rel_path)
+    }
+
+    /// Look up the captured [`SourceIdentity`] for a workspace-relative path.
+    #[must_use]
+    pub fn identity(&self, rel_path: &Path) -> Option<SourceIdentity> {
+        let (text, digest) = self.files.get(rel_path)?;
+        Some(SourceIdentity {
+            path: rel_path.to_path_buf(),
+            sha256: *digest,
+            byte_len: text.len(),
+        })
+    }
+}
+
+/// Compilation profile dimensions captured from a Cargo `compiler-artifact` record
+/// (`cfg(test)`, `cfg(debug_assertions)`, and `dev`/`release` `opt_level`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CompilationProfile {
+    test: bool,
+    debug_assertions: Option<bool>,
+    opt_level: Option<String>,
+}
+
+impl CompilationProfile {
+    /// Whether `cfg(test)` was enabled.
+    #[must_use]
+    pub const fn is_test(&self) -> bool {
+        self.test
+    }
+
+    /// Whether `cfg(debug_assertions)` was enabled, when reported by Cargo.
+    #[must_use]
+    pub const fn debug_assertions(&self) -> Option<bool> {
+        self.debug_assertions
+    }
+
+    /// Cargo optimization level (`"0"` for `dev`, `"3"` for `release`, etc.), when reported.
+    #[must_use]
+    pub fn opt_level(&self) -> Option<&str> {
+        self.opt_level.as_deref()
+    }
+
+    pub(super) fn matches(&self, actual: &Self) -> bool {
+        if self.test != actual.test {
+            return false;
+        }
+        if let Some(expected_da) = self.debug_assertions
+            && actual.debug_assertions != Some(expected_da)
+        {
+            return false;
+        }
+        if let Some(expected_opt) = &self.opt_level
+            && actual.opt_level.as_deref() != Some(expected_opt.as_str())
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Originating Cargo target identity captured from a compiler diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuggestionTarget {
@@ -116,7 +198,7 @@ pub struct SuggestionTarget {
     name: String,
     kinds: Vec<String>,
     features: Option<BTreeSet<String>>,
-    test_profiles: BTreeSet<bool>,
+    profiles: BTreeSet<CompilationProfile>,
 }
 
 impl SuggestionTarget {
@@ -138,10 +220,16 @@ impl SuggestionTarget {
         self.features.as_ref()
     }
 
+    /// Compilation profiles (`test`, `debug_assertions`, `opt_level`) observed for this target.
+    #[must_use]
+    pub fn profiles(&self) -> &BTreeSet<CompilationProfile> {
+        &self.profiles
+    }
+
     /// Whether `cfg(test)` compilation was observed for this target.
     #[must_use]
     pub fn requires_cfg_test(&self) -> bool {
-        self.test_profiles.contains(&true)
+        self.profiles.iter().any(CompilationProfile::is_test)
     }
 
     fn cargo_selector_args(&self) -> Vec<String> {
@@ -647,17 +735,23 @@ impl CommandRunner for ScopedCargoRunner {
     }
 }
 
-/// Parse a stable Cargo `--message-format=json` stream against authorized sources under `root`.
+/// Parse an external stable Cargo `--message-format=json` stream against a pre-captured
+/// [`SourceSnapshot`] under `root`.
+///
+/// Requiring `snapshot` prevents recomputing source identity from already-altered files
+/// (even when modified outside the diagnostic span with identical byte length).
 ///
 /// # Errors
 /// Returns [`SuggestionError::MalformedDiagnostic`] if the JSON stream itself is syntactically
 /// invalid. Per-diagnostic policy refusals (ambiguity, overlaps, non-`MachineApplicable`,
-/// config repairs, unauthorized paths) are recorded in [`SuggestionCatalog::rejected`].
+/// config repairs, unauthorized paths, changed source) are recorded in
+/// [`SuggestionCatalog::rejected`].
 pub fn parse_suggestions(
     root: &Path,
+    snapshot: &SourceSnapshot,
     json_stream: &str,
 ) -> Result<SuggestionCatalog, SuggestionError> {
-    parse::parse_suggestion_stream(root, json_stream, None, None, &[])
+    parse::parse_suggestion_stream(root, json_stream, snapshot, false, None, &[])
 }
 
 /// Run Cargo with `--message-format=json` in `root` using [`ScopedCargoRunner`] and capture
@@ -683,9 +777,9 @@ pub fn capture_with_runner(
     policy: &ValidationPolicy,
     runner: &dyn CommandRunner,
 ) -> Result<SuggestionCatalog, SuggestionError> {
-    let pre_cargo_snapshot = parse::snapshot_authorized_sources(root)?;
+    let pre_cargo_snapshot = SourceSnapshot::capture(root)?;
     let origin = policy.origin.unwrap_or(SuggestionOrigin::Rustc);
-    let args = build_cargo_args(origin, policy, policy.target_dir.as_deref(), None, &[]);
+    let args = build_cargo_args(origin, policy, policy.target_dir.as_deref(), None, &[])?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = runner.run(root, "cargo", &arg_refs).map_err(|error| {
         SuggestionError::ValidationInterrupted {
@@ -703,7 +797,8 @@ pub fn capture_with_runner(
     parse::parse_suggestion_stream(
         root,
         &output.stdout,
-        Some(&pre_cargo_snapshot),
+        &pre_cargo_snapshot,
+        true,
         Some(origin),
         &policy.extra_cargo_args,
     )
@@ -840,7 +935,7 @@ pub fn apply_selected_with_runner(
         Some(stage_target.as_path()),
         candidate.target.as_ref(),
         &candidate.capture_cargo_args,
-    );
+    )?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let invocation_display = format!("cargo {}", arg_refs.join(" "));
 
@@ -874,13 +969,71 @@ pub fn apply_selected_with_runner(
     })
 }
 
+fn is_scope_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--release"
+            | "--profile"
+            | "--features"
+            | "--no-default-features"
+            | "--all-features"
+            | "--lib"
+            | "--bin"
+            | "--bins"
+            | "--test"
+            | "--tests"
+            | "--example"
+            | "--examples"
+            | "--bench"
+            | "--benches"
+            | "--all-targets"
+            | "-p"
+            | "--package"
+    ) || arg.starts_with("--profile=")
+        || arg.starts_with("--features=")
+        || arg.starts_with("--package=")
+        || arg.starts_with("--bin=")
+        || arg.starts_with("--test=")
+        || arg.starts_with("--example=")
+        || arg.starts_with("--bench=")
+}
+
+fn scope_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut take_next = false;
+    for arg in args {
+        if take_next {
+            out.push(arg.clone());
+            take_next = false;
+            continue;
+        }
+        if is_scope_flag(arg) {
+            out.push(arg.clone());
+            if matches!(
+                arg.as_str(),
+                "--profile"
+                    | "--features"
+                    | "--bin"
+                    | "--test"
+                    | "--example"
+                    | "--bench"
+                    | "-p"
+                    | "--package"
+            ) {
+                take_next = true;
+            }
+        }
+    }
+    out
+}
+
 fn build_cargo_args(
     origin: SuggestionOrigin,
     policy: &ValidationPolicy,
     target_dir: Option<&Path>,
     target: Option<&SuggestionTarget>,
     captured_extra_args: &[String],
-) -> Vec<String> {
+) -> Result<Vec<String>, SuggestionError> {
     let mut args = vec![
         origin.cargo_subcommand().to_owned(),
         "--message-format=json".to_owned(),
@@ -896,11 +1049,32 @@ fn build_cargo_args(
     if policy.offline {
         args.push("--offline".to_owned());
     }
-    let effective_extra: &[String] = if policy.extra_cargo_args.is_empty() {
-        captured_extra_args
+
+    let captured_scope = scope_args(captured_extra_args);
+    let policy_scope = scope_args(&policy.extra_cargo_args);
+    if !policy_scope.is_empty() && !captured_scope.is_empty() && policy_scope != captured_scope {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "validation policy compilation scope ({policy_scope:?}) conflicts with captured scope ({captured_scope:?})"
+            ),
+        });
+    }
+
+    let effective_extra: Vec<String> = if policy.extra_cargo_args.is_empty() {
+        captured_extra_args.to_vec()
+    } else if policy.extra_cargo_args == captured_extra_args {
+        captured_extra_args.to_vec()
     } else {
-        &policy.extra_cargo_args
+        // Preserve captured scope flags while appending non-conflicting policy flags (e.g., `--quiet`).
+        let mut merged = captured_extra_args.to_vec();
+        for arg in &policy.extra_cargo_args {
+            if !merged.contains(arg) {
+                merged.push(arg.clone());
+            }
+        }
+        merged
     };
+
     if let Some(target) = target {
         let has_explicit_target_flag = effective_extra.iter().any(|arg| {
             matches!(
@@ -921,8 +1095,8 @@ fn build_cargo_args(
             args.extend(target.cargo_selector_args());
         }
     }
-    args.extend(effective_extra.iter().cloned());
-    args
+    args.extend(effective_extra);
+    Ok(args)
 }
 
 #[cfg(test)]

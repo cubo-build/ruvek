@@ -729,21 +729,45 @@ fn leader_exits_while_descendant_holds_pipes_respects_timeout_and_cancellation()
         CommandSpec::new(&leader_exits),
         CommandSpec::new(&leader_exits),
     )
-    .with_setup(CommandSpec::new(&setup))
     .with_teardown(CommandSpec::new(&teardown))
-    .with_command_timeout(Duration::from_millis(250));
+    .with_command_timeout(Duration::from_millis(2500));
 
     let started = Instant::now();
     let timeout_report = run(&config, &mut timeout_workload, &InterruptHandle::new());
     let timeout_elapsed = started.elapsed();
     assert!(
-        timeout_elapsed < Duration::from_secs(5),
+        timeout_elapsed < Duration::from_secs(8),
         "descendant holding pipes after leader exit must time out and be reaped promptly, took {timeout_elapsed:?}"
     );
     assert_eq!(timeout_report.status(), BenchStatus::Incomplete);
     assert_eq!(timeout_report.exit_code(), 2);
     assert!(timeout_report.timing_summary().is_none());
+    assert!(
+        matches!(
+            timeout_report.incomplete_reason(),
+            Some(IncompleteReason::ExecutionFailed {
+                phase: Phase::Measure,
+                message,
+                ..
+            }) if message.contains("timed out")
+        ),
+        "expected timeout ExecutionFailed, got {:?}",
+        timeout_report.incomplete_reason()
+    );
     assert!(timeout_report.teardown().all_succeeded());
+
+    // Confirm the descendant PID is no longer alive after timeout (kill -0 fails).
+    let timeout_pid_text = fs::read_to_string(&descendant_pid_file).unwrap();
+    let timeout_pid = timeout_pid_text.trim();
+    assert!(!timeout_pid.is_empty());
+    let timeout_alive = Command::new("kill")
+        .args(["-0", timeout_pid])
+        .status()
+        .unwrap();
+    assert!(
+        !timeout_alive.success(),
+        "descendant PID {timeout_pid} should have been killed and reaped after timeout"
+    );
 
     // 2. Cooperative cancellation must also terminate the lingering descendant holding pipes.
     let _ = fs::remove_file(&descendant_pid_file);
@@ -874,4 +898,113 @@ fn concurrent_cli_run_parsed_calls_never_mutate_process_sigint_handler() {
         after, sentinel_addr,
         "library cli::run_parsed must never mutate process-wide SIGINT disposition"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_teardown_respects_timeout_and_new_interrupt_and_reaps_descendant() {
+    use std::thread;
+    use std::time::Instant;
+
+    let fixture = TempFixture::new("blocked-teardown");
+    let pid_file = fixture.path().join("teardown-descendant.pid");
+    let fast_control = fixture.write_script("fast", "printf 'row-1\\n'", "echo row-1");
+    let blocked_teardown = fixture.write_script(
+        "blocked_teardown",
+        &format!("sleep 30 &\necho $! > \"{}\"\nwait", pid_file.display()),
+        "exit /b 0",
+    );
+
+    let config = BenchConfig::new(1).unwrap().with_warmup_rounds(0);
+
+    // 1. Blocked teardown hits teardown_timeout, kills/reaps descendant, and prevents Valid.
+    let mut timeout_workload = CommandWorkload::new(
+        CommandSpec::new(&fast_control),
+        CommandSpec::new(&fast_control),
+    )
+    .with_teardown(CommandSpec::new(&blocked_teardown))
+    .with_teardown_timeout(Duration::from_millis(800));
+
+    let started = Instant::now();
+    let timeout_report = run(&config, &mut timeout_workload, &InterruptHandle::new());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "blocked teardown must time out and be reaped promptly, took {elapsed:?}"
+    );
+    assert_eq!(timeout_report.status(), BenchStatus::Incomplete);
+    assert_eq!(timeout_report.exit_code(), 2);
+    assert!(timeout_report.timing_summary().is_none());
+    assert!(!timeout_report.teardown().all_succeeded());
+    assert!(
+        matches!(
+            timeout_report.incomplete_reason(),
+            Some(IncompleteReason::TeardownFailed { message }) if message.contains("timed out")
+        ),
+        "expected TeardownFailed timeout, got {:?}",
+        timeout_report.incomplete_reason()
+    );
+    let pid_text = fs::read_to_string(&pid_file).unwrap();
+    let pid = pid_text.trim();
+    assert!(!pid.is_empty());
+    let alive = Command::new("kill").args(["-0", pid]).status().unwrap();
+    assert!(
+        !alive.success(),
+        "teardown descendant PID {pid} should have been killed and reaped after teardown timeout"
+    );
+
+    // 2. Blocked teardown also respects a new interruption signal arriving during teardown.
+    let _ = fs::remove_file(&pid_file);
+    let interrupt = InterruptHandle::new();
+    let trigger = interrupt.clone();
+    let pid_file_for_thread = pid_file.clone();
+    let watcher = thread::spawn(move || {
+        for _ in 0..1000 {
+            if pid_file_for_thread.exists() {
+                trigger.interrupt();
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+
+    let mut signal_workload = CommandWorkload::new(
+        CommandSpec::new(&fast_control),
+        CommandSpec::new(&fast_control),
+    )
+    .with_teardown(CommandSpec::new(&blocked_teardown))
+    .with_interrupt(interrupt.clone())
+    .with_teardown_timeout(Duration::from_secs(30));
+
+    let started = Instant::now();
+    let signal_report = run(&config, &mut signal_workload, &interrupt);
+    let elapsed = started.elapsed();
+    assert!(watcher.join().unwrap(), "teardown descendant never started");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "blocked teardown must cancel promptly on new interrupt, took {elapsed:?}"
+    );
+    assert_eq!(signal_report.status(), BenchStatus::Incomplete);
+    assert_eq!(signal_report.exit_code(), 2);
+    assert!(signal_report.timing_summary().is_none());
+    assert!(!signal_report.teardown().all_succeeded());
+    let pid_text2 = fs::read_to_string(&pid_file).unwrap();
+    let pid2 = pid_text2.trim();
+    assert!(!pid2.is_empty());
+    let alive2 = Command::new("kill").args(["-0", pid2]).status().unwrap();
+    assert!(
+        !alive2.success(),
+        "teardown descendant PID {pid2} should have been killed and reaped on interrupt"
+    );
+
+    // 3. Post-failure control repeat confirms zero leaked state.
+    let mut repeat_workload = CommandWorkload::new(
+        CommandSpec::new(&fast_control),
+        CommandSpec::new(&fast_control),
+    );
+    let repeat_report = run(&config, &mut repeat_workload, &InterruptHandle::new());
+    assert_eq!(repeat_report.status(), BenchStatus::Valid);
+    assert_eq!(repeat_report.exit_code(), 0);
+    assert!(repeat_report.timing_summary().is_some());
 }

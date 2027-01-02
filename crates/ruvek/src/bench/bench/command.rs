@@ -21,6 +21,9 @@ use super::runner::Workload;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const REAP_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default upper bound for a single teardown command invocation before killing and reaping it.
+pub const DEFAULT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Executable program and literal arguments for a setup, workload, or teardown step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -72,6 +75,8 @@ pub struct CommandWorkload {
     working_dir: Option<PathBuf>,
     interrupt: Option<InterruptHandle>,
     command_timeout: Option<Duration>,
+    teardown_timeout: Duration,
+    teardown_interrupt_baseline: Option<usize>,
 }
 
 impl CommandWorkload {
@@ -86,6 +91,8 @@ impl CommandWorkload {
             working_dir: None,
             interrupt: None,
             command_timeout: None,
+            teardown_timeout: DEFAULT_TEARDOWN_TIMEOUT,
+            teardown_interrupt_baseline: None,
         }
     }
 
@@ -126,6 +133,13 @@ impl CommandWorkload {
         self
     }
 
+    /// Configures the upper bound for a teardown command invocation before killing and reaping it.
+    #[must_use]
+    pub const fn with_teardown_timeout(mut self, timeout: Duration) -> Self {
+        self.teardown_timeout = timeout;
+        self
+    }
+
     fn execute(
         &self,
         spec: &CommandSpec,
@@ -142,27 +156,10 @@ impl CommandWorkload {
         if let Some(dir) = &self.working_dir {
             command.current_dir(dir);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-
-        let mut child = command.spawn().map_err(|error| {
+        let (mut child, tree) = ProcessTree::spawn_contained(command).map_err(|error| {
             phase_error(
                 phase,
                 format!("failed to spawn `{}`: {error}", spec.program.display()),
-            )
-        })?;
-        let tree = ProcessTree::attach(&child).map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            phase_error(
-                phase,
-                format!(
-                    "failed to attach process-tree supervisor for `{}`: {error}",
-                    spec.program.display()
-                ),
             )
         })?;
 
@@ -187,12 +184,16 @@ impl CommandWorkload {
         let stderr_thread = spawn_pipe_reader(stderr_pipe, Arc::clone(&stderr_done));
 
         let started = Instant::now();
-        let cancel_on_interrupt = !matches!(phase, Phase::Teardown);
+        let teardown_baseline = self.teardown_interrupt_baseline.unwrap_or(0);
+        let effective_timeout = match phase {
+            Phase::Teardown => Some(self.teardown_timeout),
+            Phase::Setup | Phase::Warmup | Phase::Measure => self.command_timeout,
+        };
         let mut child_status: Option<ExitStatus> = None;
 
         // Supervise BOTH the child process and its stdout/stderr pipes until leader exit AND
         // both pipes reach EOF (so a descendant holding pipes open after leader exit still
-        // respects interruption and command_timeout).
+        // respects interruption and timeouts).
         let status: ExitStatus = loop {
             if child_status.is_none() {
                 match child.try_wait() {
@@ -227,12 +228,17 @@ impl CommandWorkload {
                 break status;
             }
 
-            if cancel_on_interrupt
-                && self
+            let should_cancel = match phase {
+                Phase::Teardown => self
                     .interrupt
                     .as_ref()
-                    .is_some_and(InterruptHandle::is_interrupted)
-            {
+                    .is_some_and(|handle| handle.interrupt_count() > teardown_baseline),
+                Phase::Setup | Phase::Warmup | Phase::Measure => self
+                    .interrupt
+                    .as_ref()
+                    .is_some_and(InterruptHandle::is_interrupted),
+            };
+            if should_cancel {
                 let reaped = terminate_tree_and_drain(
                     &tree,
                     &mut child,
@@ -258,7 +264,7 @@ impl CommandWorkload {
                 ));
             }
 
-            if let Some(limit) = self.command_timeout
+            if let Some(limit) = effective_timeout
                 && started.elapsed() >= limit
             {
                 let reaped = terminate_tree_and_drain(
@@ -403,11 +409,15 @@ struct ProcessTree {
 
 #[cfg(unix)]
 impl ProcessTree {
-    fn attach(child: &Child) -> io::Result<Self> {
+    fn spawn_contained(mut command: Command) -> io::Result<(Child, Self)> {
+        use std::os::unix::process::CommandExt;
+
+        command.process_group(0);
+        let child = command.spawn()?;
         let pgid = std::ffi::c_int::try_from(child.id())
             .ok()
             .filter(|&pid| pid > 0);
-        Ok(Self { pgid })
+        Ok((child, Self { pgid }))
     }
 
     fn kill_group(&self) {
@@ -488,15 +498,20 @@ struct ProcessTree {
 
 #[cfg(windows)]
 impl ProcessTree {
-    fn attach(child: &Child) -> io::Result<Self> {
+    fn spawn_contained(mut command: Command) -> io::Result<(Child, Self)> {
         use std::ffi::c_void;
         use std::mem;
         use std::os::windows::io::AsRawHandle as _;
+        use std::os::windows::process::CommandExt as _;
         use std::ptr;
 
         type Handle = *mut c_void;
         type Bool = i32;
 
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+        const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+        const INVALID_HANDLE_VALUE: Handle = ptr::without_provenance_mut(usize::MAX);
         const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
         const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
@@ -536,6 +551,17 @@ impl ProcessTree {
             peak_job_memory_used: usize,
         }
 
+        #[repr(C)]
+        struct ThreadEntry32 {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_thread_id: u32,
+            th32_owner_process_id: u32,
+            tp_base_pri: i32,
+            tp_delta_pri: i32,
+            dw_flags: u32,
+        }
+
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> Handle;
@@ -546,6 +572,24 @@ impl ProcessTree {
                 info_length: u32,
             ) -> Bool;
             fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+            fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+            fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
+            fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
+            fn OpenThread(desired_access: u32, inherit_handle: Bool, thread_id: u32) -> Handle;
+            fn ResumeThread(thread: Handle) -> u32;
+            fn CloseHandle(handle: Handle) -> Bool;
+        }
+
+        struct SnapshotHandle(Handle);
+        impl Drop for SnapshotHandle {
+            fn drop(&mut self) {
+                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                    // SAFETY: Owned exclusively by `SnapshotHandle`.
+                    unsafe {
+                        let _ = CloseHandle(self.0);
+                    }
+                }
+            }
         }
 
         // SAFETY: Creating an anonymous Job Object with null security attributes and name.
@@ -572,12 +616,68 @@ impl ProcessTree {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+
+        // Spawn suspended so the child is assigned to the Job Object before any code executes.
+        command.creation_flags(CREATE_SUSPENDED);
+        let mut child = command.spawn()?;
+
         // SAFETY: Both `tree.job` and `child.as_raw_handle()` are valid live OS handles.
         let assigned = unsafe { AssignProcessToJobObject(tree.job, child.as_raw_handle()) };
         if assigned == 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
         }
-        Ok(tree)
+
+        // Resume the suspended child's primary thread now that Job containment is active.
+        let pid = child.id();
+        let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if raw_snap == INVALID_HANDLE_VALUE || raw_snap.is_null() {
+            let err = io::Error::last_os_error();
+            let _ = tree.terminate_and_reap(&mut child);
+            return Err(err);
+        }
+        let snapshot = SnapshotHandle(raw_snap);
+        let entry_size = u32::try_from(mem::size_of::<ThreadEntry32>())
+            .map_err(|_| io::Error::other("thread entry struct size overflow"))?;
+        let mut entry = ThreadEntry32 {
+            dw_size: entry_size,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        };
+        let mut resumed = 0usize;
+        // SAFETY: `snapshot.0` is valid and `entry.dw_size` is initialized.
+        let mut has_entry = unsafe { Thread32First(snapshot.0, &raw mut entry) } != 0;
+        while has_entry {
+            if entry.th32_owner_process_id == pid {
+                // SAFETY: Opening and resuming a thread of the suspended child we own.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                if !thread.is_null() {
+                    let prev = unsafe { ResumeThread(thread) };
+                    unsafe {
+                        let _ = CloseHandle(thread);
+                    }
+                    if prev != u32::MAX {
+                        resumed += 1;
+                    }
+                }
+            }
+            entry.dw_size = entry_size;
+            has_entry = unsafe { Thread32Next(snapshot.0, &raw mut entry) } != 0;
+        }
+        if resumed == 0 {
+            let _ = tree.terminate_and_reap(&mut child);
+            return Err(io::Error::other(
+                "could not resume suspended child thread after job assignment",
+            ));
+        }
+
+        Ok((child, tree))
     }
 
     fn terminate_descendants(&self) -> bool {
@@ -631,8 +731,8 @@ struct ProcessTree;
 
 #[cfg(not(any(unix, windows)))]
 impl ProcessTree {
-    fn attach(_child: &Child) -> io::Result<Self> {
-        Ok(Self)
+    fn spawn_contained(mut command: Command) -> io::Result<(Child, Self)> {
+        Ok((command.spawn()?, Self))
     }
 
     fn terminate_descendants(&self) -> bool {
@@ -657,6 +757,7 @@ impl Workload for CommandWorkload {
     type Output = Vec<String>;
 
     fn setup(&mut self, variant: Variant) -> Result<Self::State, BenchError> {
+        self.teardown_interrupt_baseline = None;
         if let Some(setup) = &self.setup {
             self.execute(setup, variant, Phase::Setup)?;
         }
@@ -681,6 +782,21 @@ impl Workload for CommandWorkload {
     }
 
     fn teardown(&mut self, variant: Variant, _state: Self::State) -> Result<(), BenchError> {
+        let baseline = *self.teardown_interrupt_baseline.get_or_insert_with(|| {
+            self.interrupt
+                .as_ref()
+                .map_or(0, InterruptHandle::interrupt_count)
+        });
+        if self
+            .interrupt
+            .as_ref()
+            .is_some_and(|handle| handle.interrupt_count() > baseline)
+        {
+            return Err(BenchError::Teardown(format!(
+                "{} teardown skipped after teardown interruption",
+                variant.as_str()
+            )));
+        }
         if let Some(teardown) = &self.teardown {
             self.execute(teardown, variant, Phase::Teardown)?;
         }

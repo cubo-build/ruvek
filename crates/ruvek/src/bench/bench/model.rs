@@ -9,7 +9,7 @@ use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Schema version emitted in versioned JSON benchmark reports.
@@ -103,7 +103,8 @@ impl RoundOrder {
 /// Cooperative interruption handle shared between a benchmark runner and its caller.
 #[derive(Clone, Debug, Default)]
 pub struct InterruptHandle {
-    interrupted: Arc<AtomicBool>,
+    interrupted: Arc<AtomicUsize>,
+    external: Option<&'static AtomicUsize>,
 }
 
 impl InterruptHandle {
@@ -113,15 +114,34 @@ impl InterruptHandle {
         Self::default()
     }
 
-    /// Signals that the benchmark run should stop at the next safe checkpoint and run teardown.
-    pub fn interrupt(&self) {
-        self.interrupted.store(true, Ordering::SeqCst);
+    /// Creates a handle that also directly observes a caller-owned static atomic counter
+    /// (for example, an async-signal-safe `SIGINT` counter in the CLI binary) without polling lag.
+    #[must_use]
+    pub fn from_static_counter(counter: &'static AtomicUsize) -> Self {
+        Self {
+            interrupted: Arc::new(AtomicUsize::new(0)),
+            external: Some(counter),
+        }
     }
 
-    /// Returns whether interruption has been requested.
+    /// Signals that the benchmark run should stop at the next safe checkpoint and run teardown.
+    /// Calling this again during teardown cancels a blocked teardown immediately.
+    pub fn interrupt(&self) {
+        self.interrupted.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Returns the total number of interruption signals observed by this handle.
+    #[must_use]
+    pub fn interrupt_count(&self) -> usize {
+        let local = self.interrupted.load(Ordering::SeqCst);
+        let external = self.external.map_or(0, |flag| flag.load(Ordering::SeqCst));
+        local.saturating_add(external)
+    }
+
+    /// Returns whether at least one interruption has been requested.
     #[must_use]
     pub fn is_interrupted(&self) -> bool {
-        self.interrupted.load(Ordering::SeqCst)
+        self.interrupt_count() > 0
     }
 }
 

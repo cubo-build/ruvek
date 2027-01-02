@@ -18,7 +18,7 @@ mod runner;
 #[cfg(test)]
 mod tests;
 
-pub use command::{CommandSpec, CommandWorkload, validate_line_outputs};
+pub use command::{CommandSpec, CommandWorkload, DEFAULT_TEARDOWN_TIMEOUT, validate_line_outputs};
 pub use model::{
     BenchConfig, BenchError, BenchReport, BenchStatus, CURRENT_BENCH_SCHEMA_VERSION,
     EnvironmentMetadata, IncompleteReason, InterruptHandle, MAX_MEASURED_ROUNDS, MAX_WARMUP_ROUNDS,

@@ -8,8 +8,8 @@ use ruvek::bench::bench::InterruptHandle;
 use ruvek::sdk::contract::{BENCH_USAGE, BenchParseError, ParsedBenchCommand};
 
 pub(super) fn run(command: ParsedBenchCommand) -> ExitCode {
-    let interrupt = InterruptHandle::new();
     if matches!(command, ParsedBenchCommand::Help) {
+        let interrupt = InterruptHandle::new();
         let code = ruvek::bench::bench::cli::run_parsed(
             command,
             &interrupt,
@@ -19,9 +19,7 @@ pub(super) fn run(command: ParsedBenchCommand) -> ExitCode {
         return ExitCode::from(code);
     }
 
-    #[cfg(unix)]
-    let _watcher = install_sigint_watcher(interrupt.clone());
-
+    let interrupt = install_sigint_handle();
     let code = ruvek::bench::bench::cli::run_parsed(
         command,
         &interrupt,
@@ -32,33 +30,14 @@ pub(super) fn run(command: ParsedBenchCommand) -> ExitCode {
 }
 
 #[cfg(unix)]
-struct SigintWatcher {
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl Drop for SigintWatcher {
-    fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-#[cfg(unix)]
-fn install_sigint_watcher(interrupt: InterruptHandle) -> SigintWatcher {
+fn install_sigint_handle() -> InterruptHandle {
     use std::ffi::c_int;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
+    static SIGINT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn handle_sigint(_sig: c_int) {
-        SIGINT_RECEIVED.store(true, Ordering::SeqCst);
+        SIGINT_COUNT.fetch_add(1, Ordering::SeqCst);
     }
 
     const SIGINT: c_int = 2;
@@ -67,28 +46,19 @@ fn install_sigint_watcher(interrupt: InterruptHandle) -> SigintWatcher {
         fn signal(sig: c_int, handler: usize) -> usize;
     }
 
-    SIGINT_RECEIVED.store(false, Ordering::SeqCst);
+    SIGINT_COUNT.store(0, Ordering::SeqCst);
     // SAFETY: Isolated to the `ruvek` CLI binary's own single-command lifecycle;
-    // `handle_sigint` performs only a single async-signal-safe `AtomicBool::store`.
+    // `handle_sigint` performs only a single async-signal-safe `AtomicUsize::fetch_add`.
     unsafe {
         let _ = signal(SIGINT, handle_sigint as *const () as usize);
     }
 
-    let done = Arc::new(AtomicBool::new(false));
-    let done_for_thread = Arc::clone(&done);
-    let handle = thread::spawn(move || {
-        while !done_for_thread.load(Ordering::SeqCst) {
-            if SIGINT_RECEIVED.load(Ordering::SeqCst) {
-                interrupt.interrupt();
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    });
-    SigintWatcher {
-        done,
-        handle: Some(handle),
-    }
+    InterruptHandle::from_static_counter(&SIGINT_COUNT)
+}
+
+#[cfg(not(unix))]
+fn install_sigint_handle() -> InterruptHandle {
+    InterruptHandle::new()
 }
 
 pub(super) fn usage_error(error: &BenchParseError) -> ExitCode {

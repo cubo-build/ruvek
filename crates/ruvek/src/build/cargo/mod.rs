@@ -87,7 +87,7 @@ impl Request {
         self.resolve(env::vars_os().collect(), env::home_dir())
     }
 
-    fn resolve(
+    pub(super) fn resolve(
         self,
         environment: Environment,
         system_home: Option<PathBuf>,
@@ -265,6 +265,26 @@ impl Plan {
     /// Cargo subcommand and arguments, after the rustup toolchain selector.
     pub fn arguments(&self) -> &[OsString] {
         &self.arguments
+    }
+
+    pub(super) fn launcher(&self) -> &Path {
+        &self.launcher
+    }
+
+    pub(super) fn environment(&self) -> &[(OsString, OsString)] {
+        &self.environment
+    }
+
+    pub(super) fn system_home(&self) -> Option<&Path> {
+        self.system_home.as_deref()
+    }
+
+    pub(super) fn config_args(&self) -> &[OsString] {
+        &self.config_args
+    }
+
+    pub(super) fn target_identity(&self) -> &Path {
+        &self.target_identity
     }
 
     /// Executes Cargo and captures its process result, including failed builds.

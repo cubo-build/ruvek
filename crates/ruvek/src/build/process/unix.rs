@@ -16,7 +16,7 @@ use super::{
     CleanupReport, ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy,
     TerminationProof,
 };
-use descendants::Descendants;
+use descendants::{Descendants, Member, TableError, process_table};
 
 mod descendants;
 
@@ -62,13 +62,17 @@ pub(super) fn kill_group(group: Pid, signal: Signal) -> io::Result<()> {
     }
 }
 
-pub(super) fn process_alive(pid: Pid) -> bool {
+fn probe_pid_exists(pid: Pid) -> bool {
     if pid <= 1 {
         return false;
     }
     // SAFETY: `kill(pid, 0)` probes process existence without delivering a signal.
     let rc = unsafe { kill(pid, 0) };
-    if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+    !(rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH))
+}
+
+pub(super) fn process_alive(pid: Pid) -> bool {
+    if !probe_pid_exists(pid) {
         return false;
     }
     process_is_running(pid)
@@ -81,6 +85,7 @@ fn process_is_running(pid: Pid) -> bool {
             .rsplit_once(") ")
             .is_some_and(|(_, fields)| !fields.starts_with("Z ")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) if error.raw_os_error() == Some(ESRCH) => false,
         Err(_) => true,
     }
 }
@@ -95,10 +100,15 @@ fn process_is_running(pid: Pid) -> bool {
     else {
         return true;
     };
-    output.status.success()
-        && !String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .starts_with('Z')
+    if !output.status.success() {
+        return probe_pid_exists(pid);
+    }
+    let stat = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stat.trim();
+    if trimmed.is_empty() {
+        return probe_pid_exists(pid);
+    }
+    !trimmed.starts_with('Z')
 }
 
 pub(super) struct UnixSupervisor {
@@ -113,9 +123,18 @@ impl UnixSupervisor {
         if containment == ContainmentMode::Isolated {
             command.process_group(0);
         }
-        let child = command.spawn()?;
-        let pid = i32::try_from(child.id())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "child pid exceeds i32"))?;
+        let mut child = command.spawn()?;
+        let pid = match i32::try_from(child.id()) {
+            Ok(pid) => pid,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "child pid exceeds i32",
+                ));
+            }
+        };
         Ok(Self {
             child,
             pid,
@@ -136,6 +155,18 @@ impl UnixSupervisor {
         status: Option<ExitStatus>,
         reap_grace: Duration,
     ) -> CleanupReport {
+        self.verify_after_exit_with(status, reap_grace, process_table)
+    }
+
+    fn verify_after_exit_with<F>(
+        &mut self,
+        status: Option<ExitStatus>,
+        reap_grace: Duration,
+        mut table_fn: F,
+    ) -> CleanupReport
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
         if self.containment != ContainmentMode::Isolated {
             return CleanupReport {
                 status,
@@ -146,11 +177,37 @@ impl UnixSupervisor {
             };
         }
 
-        let mut descendants = Descendants::capture(self.pid);
-        if descendants.alive_count(self.pid) > 0 {
-            descendants.send(Signal::Kill);
+        let reap_deadline = Deadline::after(reap_grace);
+        let mut inspection_failed = false;
+        let mut descendants = match Descendants::capture_with(self.pid, &mut table_fn) {
+            Ok(descendants) => descendants,
+            Err(TableError) => {
+                inspection_failed = true;
+                let _ = kill_group(self.pid, Signal::Kill);
+                Descendants::default()
+            }
+        };
+
+        let initial_alive = match descendants.alive_count_with(self.pid, &mut table_fn) {
+            Ok(count) => count,
+            Err(TableError) => {
+                inspection_failed = true;
+                let _ = kill_group(self.pid, Signal::Kill);
+                0
+            }
+        };
+        if initial_alive > 0 {
+            if descendants.send_with(Signal::Kill, &mut table_fn).is_err() {
+                inspection_failed = true;
+            }
             let _ = kill_group(self.pid, Signal::Kill);
-            let remaining = wait_for_descendants_exit(&descendants, self.pid, reap_grace);
+            let remaining = wait_for_descendants_until(
+                &descendants,
+                self.pid,
+                reap_deadline,
+                &mut table_fn,
+                &mut inspection_failed,
+            );
             if remaining > 0 {
                 return CleanupReport {
                     status,
@@ -161,14 +218,31 @@ impl UnixSupervisor {
                 };
             }
         }
-        descendants.extend(self.pid);
-        let remaining = descendants.alive_count(self.pid);
+
+        if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+            inspection_failed = true;
+        }
+        let remaining = match descendants.alive_count_with(self.pid, &mut table_fn) {
+            Ok(count) => count,
+            Err(TableError) => {
+                inspection_failed = true;
+                0
+            }
+        };
         if remaining > 0 {
             CleanupReport {
                 status,
                 descendants: DescendantState::Surviving { count: remaining },
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::DescendantsRemaining,
+                },
+            }
+        } else if inspection_failed {
+            CleanupReport {
+                status,
+                descendants: DescendantState::Unknown,
+                proof: TerminationProof::Incomplete {
+                    reason: IncompleteReason::InspectionFailed,
                 },
             }
         } else {
@@ -185,9 +259,27 @@ impl UnixSupervisor {
         grace_period: Duration,
         reap_grace: Duration,
     ) -> CleanupReport {
+        self.terminate_and_reap_with(grace_period, reap_grace, process_table)
+    }
+
+    fn terminate_and_reap_with<F>(
+        &mut self,
+        grace_period: Duration,
+        reap_grace: Duration,
+        mut table_fn: F,
+    ) -> CleanupReport
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
         if self.containment != ContainmentMode::Isolated {
-            let _ = self.child.kill();
-            let status = wait_child_until(&mut self.child, reap_grace);
+            let grace_deadline = Deadline::after(grace_period);
+            let _ = kill_pid(self.pid, Signal::Term);
+            let mut status = wait_child_until_deadline(&mut self.child, grace_deadline);
+            if status.is_none() {
+                let reap_deadline = Deadline::after(reap_grace);
+                let _ = self.child.kill();
+                status = wait_child_until_deadline(&mut self.child, reap_deadline);
+            }
             return CleanupReport {
                 status,
                 descendants: DescendantState::Unknown,
@@ -197,22 +289,91 @@ impl UnixSupervisor {
             };
         }
 
-        let mut descendants = Descendants::capture(self.pid);
+        let grace_deadline = Deadline::after(grace_period);
+        let mut inspection_failed = false;
+        let mut descendants = match Descendants::capture_with(self.pid, &mut table_fn) {
+            Ok(descendants) => descendants,
+            Err(TableError) => {
+                inspection_failed = true;
+                Descendants::default()
+            }
+        };
+
         let _ = kill_group(self.pid, Signal::Term);
-        descendants.send(Signal::Term);
-
-        let mut status = wait_child_until(&mut self.child, grace_period);
-
-        descendants.extend(self.pid);
-        descendants.send(Signal::Kill);
-        let _ = kill_group(self.pid, Signal::Kill);
-        let _ = kill_pid(self.pid, Signal::Kill);
-
-        if status.is_none() {
-            status = wait_child_until(&mut self.child, reap_grace);
+        if descendants.send_with(Signal::Term, &mut table_fn).is_err() {
+            inspection_failed = true;
         }
 
-        let remaining = wait_for_descendants_exit(&descendants, self.pid, reap_grace);
+        // Wait within a single monotonic grace deadline across both the leader and
+        // any discovered/group descendants so an early leader exit does not cut off
+        // the descendants' soft-termination grace window.
+        let mut status = wait_child_until_deadline(&mut self.child, grace_deadline);
+        if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+            inspection_failed = true;
+        }
+        let _ = kill_group(self.pid, Signal::Term);
+        if descendants.send_with(Signal::Term, &mut table_fn).is_err() {
+            inspection_failed = true;
+        }
+        let grace_remaining_descendants = wait_for_descendants_until(
+            &descendants,
+            self.pid,
+            grace_deadline,
+            &mut table_fn,
+            &mut inspection_failed,
+        );
+        if status.is_none() {
+            status = self.child.try_wait().ok().flatten();
+        }
+
+        let reap_deadline = Deadline::after(reap_grace);
+        let mut remaining = grace_remaining_descendants;
+        if status.is_none() || remaining > 0 || inspection_failed {
+            if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+                inspection_failed = true;
+            }
+            if descendants.send_with(Signal::Kill, &mut table_fn).is_err() {
+                inspection_failed = true;
+            }
+            let _ = kill_group(self.pid, Signal::Kill);
+            let _ = kill_pid(self.pid, Signal::Kill);
+
+            if status.is_none() {
+                status = wait_child_until_deadline(&mut self.child, reap_deadline);
+            }
+            remaining = wait_for_descendants_until(
+                &descendants,
+                self.pid,
+                reap_deadline,
+                &mut table_fn,
+                &mut inspection_failed,
+            );
+        } else {
+            let _ = kill_group(self.pid, Signal::Kill);
+            if descendants.extend_with(self.pid, &mut table_fn).is_err() {
+                inspection_failed = true;
+            }
+            remaining = match descendants.alive_count_with(self.pid, &mut table_fn) {
+                Ok(count) => count,
+                Err(TableError) => {
+                    inspection_failed = true;
+                    0
+                }
+            };
+            if remaining > 0 {
+                if descendants.send_with(Signal::Kill, &mut table_fn).is_err() {
+                    inspection_failed = true;
+                }
+                let _ = kill_group(self.pid, Signal::Kill);
+                remaining = wait_for_descendants_until(
+                    &descendants,
+                    self.pid,
+                    reap_deadline,
+                    &mut table_fn,
+                    &mut inspection_failed,
+                );
+            }
+        }
 
         if status.is_none() {
             return CleanupReport {
@@ -236,6 +397,14 @@ impl UnixSupervisor {
                     reason: IncompleteReason::DescendantsRemaining,
                 },
             }
+        } else if inspection_failed {
+            CleanupReport {
+                status,
+                descendants: DescendantState::Unknown,
+                proof: TerminationProof::Incomplete {
+                    reason: IncompleteReason::InspectionFailed,
+                },
+            }
         } else {
             CleanupReport {
                 status,
@@ -246,13 +415,31 @@ impl UnixSupervisor {
     }
 }
 
-fn wait_child_until(child: &mut Child, budget: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + budget;
+#[derive(Clone, Copy)]
+struct Deadline {
+    started: Instant,
+    budget: Duration,
+}
+
+impl Deadline {
+    fn after(budget: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            budget,
+        }
+    }
+
+    fn remaining(self) -> Duration {
+        self.budget.saturating_sub(self.started.elapsed())
+    }
+}
+
+fn wait_child_until_deadline(child: &mut Child, deadline: Deadline) -> Option<ExitStatus> {
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             return Some(status);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.remaining();
         if remaining.is_zero() {
             return child.try_wait().ok().flatten();
         }
@@ -260,17 +447,88 @@ fn wait_child_until(child: &mut Child, budget: Duration) -> Option<ExitStatus> {
     }
 }
 
-fn wait_for_descendants_exit(descendants: &Descendants, leader: Pid, budget: Duration) -> usize {
-    let deadline = Instant::now() + budget;
+fn wait_for_descendants_until<F>(
+    descendants: &Descendants,
+    leader: Pid,
+    deadline: Deadline,
+    table_fn: &mut F,
+    inspection_failed: &mut bool,
+) -> usize
+where
+    F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+{
     loop {
-        let alive = descendants.alive_count(leader);
-        if alive == 0 {
-            return 0;
+        match descendants.alive_count_with(leader, &mut *table_fn) {
+            Ok(0) => return 0,
+            Ok(alive) => {
+                let remaining = deadline.remaining();
+                if remaining.is_zero() {
+                    return alive;
+                }
+                thread::sleep(REAP_POLL_INTERVAL.min(remaining));
+            }
+            Err(TableError) => {
+                *inspection_failed = true;
+                return 0;
+            }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return alive;
-        }
-        thread::sleep(REAP_POLL_INTERVAL.min(remaining));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::time::Duration;
+
+    use super::{
+        ContainmentMode, DescendantState, IncompleteReason, ProcessPolicy, TableError,
+        TerminationProof, UnixSupervisor,
+    };
+
+    #[test]
+    fn enumeration_failure_propagates_unknown_and_incomplete_after_exit_and_cancel() {
+        let mut exited_cmd = Command::new("/bin/sh");
+        exited_cmd.args(["-c", "exit 0"]);
+        let mut exited_sup = UnixSupervisor::spawn(exited_cmd, ProcessPolicy::new()).unwrap();
+        let status = exited_sup.child_mut().wait().unwrap();
+        let verify_report =
+            exited_sup.verify_after_exit_with(Some(status), Duration::from_millis(50), || {
+                Err(TableError)
+            });
+        assert_eq!(verify_report.descendants, DescendantState::Unknown);
+        assert_eq!(
+            verify_report.proof,
+            TerminationProof::Incomplete {
+                reason: IncompleteReason::InspectionFailed,
+            }
+        );
+
+        let mut running_cmd = Command::new("/bin/sh");
+        running_cmd.args(["-c", "sleep 5"]);
+        let mut running_sup = UnixSupervisor::spawn(running_cmd, ProcessPolicy::new()).unwrap();
+        let cancel_report = running_sup.terminate_and_reap_with(
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+            || Err(TableError),
+        );
+        assert!(cancel_report.status.is_some());
+        assert_eq!(cancel_report.descendants, DescendantState::Unknown);
+        assert_eq!(
+            cancel_report.proof,
+            TerminationProof::Incomplete {
+                reason: IncompleteReason::InspectionFailed,
+            }
+        );
+
+        // Repeat clean control verification right after failure to ensure no leaked state.
+        let mut control_cmd = Command::new("/bin/sh");
+        control_cmd.args(["-c", "exit 0"]);
+        let policy = ProcessPolicy::new().with_containment(ContainmentMode::Isolated);
+        let mut control_sup = UnixSupervisor::spawn(control_cmd, policy).unwrap();
+        let control_status = control_sup.child_mut().wait().unwrap();
+        let control_report =
+            control_sup.verify_after_exit(Some(control_status), Duration::from_millis(100));
+        assert_eq!(control_report.descendants, DescendantState::AccountedFor);
+        assert_eq!(control_report.proof, TerminationProof::Complete);
     }
 }

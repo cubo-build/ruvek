@@ -130,6 +130,119 @@ fn run_fixture(mode: &str) -> i32 {
                 }
             }
         }
+        "spawn-term-resistant-grandchild" => {
+            let Ok(address) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let Ok(mut stream) = TcpStream::connect(&address) else {
+                return 3;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            if stream.write_all(b"c").is_err() {
+                return 3;
+            }
+            let mut command = fixture_command("grandchild-ignore-term");
+            command
+                .env(FIXTURE_ADDR_ENV, &address)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if command.spawn().is_err() {
+                return 4;
+            }
+            let mut buf = [0_u8; 1];
+            match stream.read_exact(&mut buf) {
+                Ok(()) if buf[0] == b'q' => 0,
+                _ => 5,
+            }
+        }
+        "grandchild-ignore-term" => {
+            #[cfg(unix)]
+            {
+                unsafe extern "C" {
+                    fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
+                }
+                // SAFETY: Setting standard POSIX `SIG_IGN` (1) for `SIGTERM` (15) inside the
+                // short-lived isolated test fixture child.
+                unsafe {
+                    let _ = signal(15, 1);
+                }
+            }
+            let Ok(address) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let Ok(mut stream) = TcpStream::connect(&address) else {
+                return 3;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            if stream.write_all(b"g").is_err() {
+                return 3;
+            }
+            if stream.write_all(&std::process::id().to_be_bytes()).is_err() {
+                return 3;
+            }
+            let mut buf = [0_u8; 1];
+            let _ = stream.read_exact(&mut buf);
+            0
+        }
+        #[cfg(unix)]
+        "double-fork-hold-stdout" => {
+            use std::os::unix::process::CommandExt as _;
+
+            let Ok(address) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let _ = io::stdout().write_all(b"leader-output\n");
+            let _ = io::stdout().flush();
+            let mut mid = fixture_command("double-fork-mid");
+            mid.env(FIXTURE_ADDR_ENV, &address)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let Ok(mut child) = mid.spawn() else {
+                return 4;
+            };
+            let _ = child.wait();
+            0
+        }
+        #[cfg(unix)]
+        "double-fork-mid" => {
+            use std::os::unix::process::CommandExt as _;
+
+            let Ok(address) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let mut leaf = fixture_command("hold-stdout-leaf");
+            leaf.env(FIXTURE_ADDR_ENV, &address)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::null())
+                .process_group(0);
+            if leaf.spawn().is_err() {
+                return 4;
+            }
+            0
+        }
+        #[cfg(unix)]
+        "hold-stdout-leaf" => {
+            let Ok(address) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let Ok(mut stream) = TcpStream::connect(&address) else {
+                return 3;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            if stream.write_all(&std::process::id().to_be_bytes()).is_err() {
+                return 3;
+            }
+            let mut buf = [0_u8; 1];
+            let _ = stream.read_exact(&mut buf);
+            0
+        }
         _ => 99,
     }
 }
@@ -383,6 +496,127 @@ fn uncontained_mode_reports_incomplete_cleanup_even_on_zero_exit() {
             reason: IncompleteReason::UnsupportedContainment,
         }
     );
+}
+
+struct LeftoverGuard {
+    pid: Option<u32>,
+}
+
+impl Drop for LeftoverGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(raw_pid) = self.pid
+            && let Ok(pid) = i32::try_from(raw_pid)
+            && pid > 1
+        {
+            unsafe extern "C" {
+                fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            // SAFETY: Best-effort `SIGKILL` (9) cleanup of an isolated test fixture PID > 1.
+            unsafe {
+                let _ = kill(pid, 9);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = self.pid;
+    }
+}
+
+#[test]
+fn grace_period_preserved_for_descendants_when_leader_exits_early() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let mut command = fixture_command("spawn-term-resistant-grandchild");
+    command.env(FIXTURE_ADDR_ENV, &address);
+
+    let grace = Duration::from_millis(220);
+    let policy = ProcessPolicy::new()
+        .with_total_deadline(Duration::from_secs(20))
+        .with_grace_period(grace)
+        .with_reap_grace(Duration::from_millis(500));
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+
+    let worker = thread::spawn(move || run_supervised(command, &policy, &cancel));
+
+    let (mut child_stream, mut grandchild_stream) = accept_pair(&listener).unwrap();
+    let mut pid_bytes = [0_u8; 4];
+    grandchild_stream.read_exact(&mut pid_bytes).unwrap();
+    let mut leftover_guard = LeftoverGuard {
+        pid: Some(u32::from_be_bytes(pid_bytes)),
+    };
+
+    let cancel_started = Instant::now();
+    cancel_trigger.cancel();
+    thread::sleep(Duration::from_millis(25));
+    let _ = child_stream.write_all(b"q");
+
+    let outcome = worker.join().unwrap().unwrap();
+    let elapsed = cancel_started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_millis(180),
+        "descendant grace window cut short after early leader exit: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "monotonic cancellation/reap budget exceeded: {elapsed:?}"
+    );
+    assert!(!outcome.is_success());
+    assert_eq!(outcome.reason(), TerminationReason::Cancelled);
+    assert_eq!(outcome.descendant_state(), DescendantState::AccountedFor);
+    assert_eq!(outcome.proof(), TerminationProof::Complete);
+    assert_disconnected(grandchild_stream);
+    leftover_guard.pid = None;
+
+    assert_control_passes();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_rejects_missing_eof_even_when_allow_breakaway_is_set() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let mut command = fixture_command("double-fork-hold-stdout");
+    command.env(FIXTURE_ADDR_ENV, &address);
+
+    let policy = ProcessPolicy::new()
+        .with_total_deadline(Duration::from_secs(15))
+        .with_reap_grace(Duration::from_millis(120))
+        .with_allow_breakaway(true);
+    let cancel = CancellationToken::new();
+
+    let worker = thread::spawn(move || run_supervised(command, &policy, &cancel));
+
+    let mut leaf_stream = accept_stream(&listener).unwrap();
+    let mut pid_bytes = [0_u8; 4];
+    leaf_stream.read_exact(&mut pid_bytes).unwrap();
+    let mut leftover_guard = LeftoverGuard {
+        pid: Some(u32::from_be_bytes(pid_bytes)),
+    };
+
+    let outcome = worker.join().unwrap().unwrap();
+    assert!(!outcome.is_success());
+    assert_eq!(outcome.reason(), TerminationReason::Exited);
+    assert!(!outcome.stdout().eof_reached());
+    assert!(!outcome.streams_complete());
+    assert_eq!(outcome.descendant_state(), DescendantState::Unknown);
+    assert_eq!(
+        outcome.proof(),
+        TerminationProof::Incomplete {
+            reason: IncompleteReason::DescendantsRemaining,
+        }
+    );
+
+    let _ = leaf_stream.write_all(b"x");
+    assert_disconnected(leaf_stream);
+    leftover_guard.pid = None;
+
+    assert_control_passes();
 }
 
 #[cfg(windows)]

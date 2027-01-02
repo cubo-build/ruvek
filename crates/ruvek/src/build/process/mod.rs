@@ -94,7 +94,9 @@ impl ProcessPolicy {
         self
     }
 
-    /// Set the time budget to reap the child after forced kill.
+    /// Set the monotonic time budget to reap the child and descendants after forced kill,
+    /// and the equal monotonic post-reap budget shared across `stdout`/`stderr` draining
+    /// and reader-thread cancellation/join.
     pub fn with_reap_grace(mut self, grace: Duration) -> Self {
         self.reap_grace = grace;
         self
@@ -146,7 +148,9 @@ impl ProcessPolicy {
         self.grace_period
     }
 
-    /// Time budget to reap the child after forced kill.
+    /// Monotonic time budget to reap the child and descendants after forced kill,
+    /// and the equal monotonic post-reap budget shared across stream draining and
+    /// reader-thread cancellation/join.
     pub fn reap_grace(&self) -> Duration {
         self.reap_grace
     }
@@ -214,30 +218,46 @@ pub struct StreamCapture {
     truncated: bool,
     total_bytes: u64,
     eof_reached: bool,
+    read_failed: bool,
+    reader_joined: bool,
 }
 
 impl StreamCapture {
     #[cfg(test)]
     pub(crate) fn new(bytes: Vec<u8>, truncated: bool, total_bytes: u64) -> Self {
-        Self::with_eof(bytes, truncated, total_bytes, true)
+        Self::with_status(bytes, truncated, total_bytes, true, false, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_eof(
         bytes: Vec<u8>,
         truncated: bool,
         total_bytes: u64,
         eof_reached: bool,
     ) -> Self {
+        Self::with_status(bytes, truncated, total_bytes, eof_reached, false, true)
+    }
+
+    pub(crate) fn with_status(
+        bytes: Vec<u8>,
+        truncated: bool,
+        total_bytes: u64,
+        eof_reached: bool,
+        read_failed: bool,
+        reader_joined: bool,
+    ) -> Self {
         Self {
             bytes,
             truncated,
             total_bytes,
             eof_reached,
+            read_failed,
+            reader_joined,
         }
     }
 
     pub(crate) fn empty() -> Self {
-        Self::with_eof(Vec::new(), false, 0, true)
+        Self::with_status(Vec::new(), false, 0, true, false, true)
     }
 
     /// Captured bytes up to the configured stream limit.
@@ -260,9 +280,17 @@ impl StreamCapture {
         self.eof_reached
     }
 
-    /// Returns `true` when the stream reached EOF without exceeding its configured byte cap.
+    /// Returns `true` when the stream reached EOF without truncation, read failure, or reader detach.
     pub fn is_complete(&self) -> bool {
-        self.eof_reached && !self.truncated
+        self.eof_reached && !self.truncated && !self.read_failed && self.reader_joined
+    }
+
+    pub(crate) fn read_failed(&self) -> bool {
+        self.read_failed
+    }
+
+    pub(crate) fn reader_joined(&self) -> bool {
+        self.reader_joined
     }
 }
 
@@ -302,6 +330,8 @@ pub enum IncompleteReason {
     UnsupportedContainment,
     /// OS containment setup (such as Windows Job Object assignment) failed.
     ContainmentSetupFailed,
+    /// Process-tree enumeration or stream-reader inspection failed, preventing cleanup proof.
+    InspectionFailed,
     /// Descendants remained alive after forced termination.
     DescendantsRemaining,
     /// Direct child could not be reaped within the reap grace period.
@@ -540,10 +570,79 @@ pub(super) struct CleanupReport {
 /// # Errors
 /// Returns an [`io::Error`] if spawning the command or its stream drainer threads fails.
 pub fn run_supervised(
-    mut command: Command,
+    command: Command,
     policy: &ProcessPolicy,
     cancel: &CancellationToken,
 ) -> io::Result<ProcessOutcome> {
+    run_supervised_with(
+        command,
+        policy,
+        cancel,
+        StreamDrainer::spawn,
+        StreamDrainer::spawn,
+        PlatformSupervisor::try_wait,
+    )
+}
+
+struct ArmedSupervisor {
+    supervisor: PlatformSupervisor,
+    reap_grace: Duration,
+    armed: bool,
+}
+
+impl ArmedSupervisor {
+    fn new(supervisor: PlatformSupervisor, reap_grace: Duration) -> Self {
+        Self {
+            supervisor,
+            reap_grace,
+            armed: true,
+        }
+    }
+
+    fn supervisor_mut(&mut self) -> &mut PlatformSupervisor {
+        &mut self.supervisor
+    }
+
+    fn disarm(&mut self) -> &mut PlatformSupervisor {
+        self.armed = false;
+        &mut self.supervisor
+    }
+
+    fn abort_and_reap(&mut self, grace_period: Duration, reap_grace: Duration) {
+        self.armed = false;
+        drop(self.supervisor.child_mut().stdout.take());
+        drop(self.supervisor.child_mut().stderr.take());
+        let _ = self.supervisor.terminate_and_reap(grace_period, reap_grace);
+    }
+}
+
+impl Drop for ArmedSupervisor {
+    fn drop(&mut self) {
+        if self.armed {
+            drop(self.supervisor.child_mut().stdout.take());
+            drop(self.supervisor.child_mut().stderr.take());
+            let _ = self
+                .supervisor
+                .terminate_and_reap(Duration::ZERO, self.reap_grace);
+        }
+    }
+}
+
+fn run_supervised_with<OutSpawn, ErrSpawn, WaitFn>(
+    mut command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+    mut spawn_stdout: OutSpawn,
+    mut spawn_stderr: ErrSpawn,
+    mut try_wait: WaitFn,
+) -> io::Result<ProcessOutcome>
+where
+    OutSpawn:
+        FnMut(std::process::ChildStdout, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
+    ErrSpawn:
+        FnMut(std::process::ChildStderr, usize, Arc<StreamMonitor>) -> io::Result<StreamDrainer>,
+    WaitFn: FnMut(&mut PlatformSupervisor) -> io::Result<Option<ExitStatus>>,
+{
     let mut state = ProcessStateMachine::new();
     let started_at = SystemTime::now();
 
@@ -568,31 +667,68 @@ pub fn run_supervised(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut supervisor = PlatformSupervisor::spawn(command, *policy)?;
+    let mut guard = ArmedSupervisor::new(
+        PlatformSupervisor::spawn(command, *policy)?,
+        policy.reap_grace(),
+    );
     let _ = state.apply(ProcessEvent::Start);
 
     let started = Instant::now();
     let monitor = Arc::new(StreamMonitor::new(started));
 
-    let stdout_drainer = supervisor
+    let stdout_drainer = match guard
+        .supervisor_mut()
         .child_mut()
         .stdout
         .take()
-        .map(|pipe| StreamDrainer::spawn(pipe, policy.max_stdout_bytes(), Arc::clone(&monitor)))
-        .transpose()?;
-    let stderr_drainer = supervisor
+        .map(|pipe| spawn_stdout(pipe, policy.max_stdout_bytes(), Arc::clone(&monitor)))
+        .transpose()
+    {
+        Ok(drainer) => drainer,
+        Err(error) => {
+            guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
+            return Err(error);
+        }
+    };
+    let stderr_drainer = match guard
+        .supervisor_mut()
         .child_mut()
         .stderr
         .take()
-        .map(|pipe| StreamDrainer::spawn(pipe, policy.max_stderr_bytes(), Arc::clone(&monitor)))
-        .transpose()?;
+        .map(|pipe| spawn_stderr(pipe, policy.max_stderr_bytes(), Arc::clone(&monitor)))
+        .transpose()
+    {
+        Ok(drainer) => drainer,
+        Err(error) => {
+            guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
+            let _ = StreamDrainer::finish_pair(stdout_drainer, None, policy.reap_grace());
+            return Err(error);
+        }
+    };
 
     let total_deadline = policy
         .total_deadline()
         .and_then(|limit| started.checked_add(limit));
     let mut exit_status: Option<ExitStatus> = None;
     let reason = loop {
-        if let Some(status) = supervisor.try_wait()? {
+        let polled = match try_wait(guard.supervisor_mut()) {
+            Ok(polled) => polled,
+            Err(error) => {
+                guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
+                let _ =
+                    StreamDrainer::finish_pair(stdout_drainer, stderr_drainer, policy.reap_grace());
+                return Err(error);
+            }
+        };
+        if let Some(status) = polled {
+            if cancel.is_cancelled() {
+                let _ = state.apply(ProcessEvent::Cancel);
+                exit_status = Some(status);
+                let _ = state.apply(ProcessEvent::Exit {
+                    code: status.code(),
+                });
+                break TerminationReason::Cancelled;
+            }
             exit_status = Some(status);
             let _ = state.apply(ProcessEvent::Exit {
                 code: status.code(),
@@ -633,6 +769,7 @@ pub fn run_supervised(
         monitor.wait_timeout(wait);
     };
 
+    let supervisor = guard.disarm();
     let cleanup = if exit_status.is_some() {
         supervisor.verify_after_exit(exit_status, policy.reap_grace())
     } else {
@@ -648,16 +785,14 @@ pub fn run_supervised(
         });
     }
 
-    let drain_deadline = Instant::now().checked_add(policy.reap_grace());
-    let (stdout, stdout_eof) = stdout_drainer.map_or_else(
-        || (StreamCapture::empty(), true),
-        |drainer| drainer.finish_until(drain_deadline),
-    );
-    let (stderr, stderr_eof) = stderr_drainer.map_or_else(
-        || (StreamCapture::empty(), true),
-        |drainer| drainer.finish_until(drain_deadline),
-    );
-    let streams_drained = stdout_eof && stderr_eof;
+    let (stdout, stderr) =
+        StreamDrainer::finish_pair(stdout_drainer, stderr_drainer, policy.reap_grace());
+    let streams_drained = stdout.eof_reached() && stderr.eof_reached();
+    let streams_healthy = !stdout.read_failed()
+        && !stderr.read_failed()
+        && stdout.reader_joined()
+        && stderr.reader_joined();
+    let breakaway_excused = breakaway_excuses_undrained_streams(policy, &cleanup, &stdout, &stderr);
 
     let (final_reason, final_proof) = finalize_proof(
         reason,
@@ -666,10 +801,9 @@ pub fn run_supervised(
         &stderr,
         &cleanup,
         streams_drained,
-        policy.allow_breakaway(),
+        breakaway_excused,
     );
-    let final_descendants = if !streams_drained
-        && !policy.allow_breakaway()
+    let final_descendants = if (!streams_healthy || (!streams_drained && !breakaway_excused))
         && cleanup.descendants == DescendantState::AccountedFor
     {
         DescendantState::Unknown
@@ -694,6 +828,23 @@ pub fn run_supervised(
         proof: final_proof,
         transitions: state.transitions().to_vec(),
     })
+}
+
+fn breakaway_excuses_undrained_streams(
+    policy: &ProcessPolicy,
+    cleanup: &CleanupReport,
+    stdout: &StreamCapture,
+    stderr: &StreamCapture,
+) -> bool {
+    cfg!(windows)
+        && policy.containment() == ContainmentMode::Isolated
+        && policy.allow_breakaway()
+        && cleanup.proof == TerminationProof::Complete
+        && cleanup.descendants == DescendantState::AccountedFor
+        && !stdout.read_failed()
+        && !stderr.read_failed()
+        && stdout.reader_joined()
+        && stderr.reader_joined()
 }
 
 fn next_wait_slice(
@@ -721,7 +872,7 @@ fn finalize_proof(
     stderr: &StreamCapture,
     cleanup: &CleanupReport,
     streams_drained: bool,
-    allow_breakaway: bool,
+    breakaway_excused: bool,
 ) -> (TerminationReason, TerminationProof) {
     let truncated = stdout.truncated() || stderr.truncated();
     let final_reason = if truncated && reason == TerminationReason::Exited {
@@ -730,6 +881,11 @@ fn finalize_proof(
         reason
     };
 
+    let streams_healthy = !stdout.read_failed()
+        && !stderr.read_failed()
+        && stdout.reader_joined()
+        && stderr.reader_joined();
+
     let final_proof = match cleanup.proof {
         TerminationProof::Incomplete { reason } => TerminationProof::Incomplete { reason },
         TerminationProof::Complete if truncated && exit_status.is_none() => {
@@ -737,7 +893,10 @@ fn finalize_proof(
                 reason: IncompleteReason::OutputTruncatedWithoutExit,
             }
         }
-        TerminationProof::Complete if !streams_drained && !allow_breakaway => {
+        TerminationProof::Complete if !streams_healthy => TerminationProof::Incomplete {
+            reason: IncompleteReason::InspectionFailed,
+        },
+        TerminationProof::Complete if !streams_drained && !breakaway_excused => {
             TerminationProof::Incomplete {
                 reason: IncompleteReason::DescendantsRemaining,
             }
@@ -788,9 +947,12 @@ impl PlatformSupervisor {
         }
     }
 
-    fn terminate_and_reap(&mut self, _grace: Duration, _reap_grace: Duration) -> CleanupReport {
-        let _ = self.child.kill();
-        let status = self.child.wait().ok();
+    fn terminate_and_reap(&mut self, grace: Duration, reap_grace: Duration) -> CleanupReport {
+        let mut status = poll_child_until(&mut self.child, grace);
+        if status.is_none() {
+            let _ = self.child.kill();
+            status = poll_child_until(&mut self.child, reap_grace);
+        }
         CleanupReport {
             status,
             descendants: DescendantState::Unknown,
@@ -798,6 +960,21 @@ impl PlatformSupervisor {
                 reason: IncompleteReason::UnsupportedContainment,
             },
         }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn poll_child_until(child: &mut Child, budget: Duration) -> Option<ExitStatus> {
+    let started = Instant::now();
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return child.try_wait().ok().flatten();
+        }
+        std::thread::sleep(POLL_INTERVAL.min(remaining));
     }
 }
 
@@ -942,5 +1119,292 @@ mod tests {
         assert!(!breakaway_outcome.terminal_record().stdout_eof_reached());
         assert!(breakaway_outcome.terminal_record().stderr_eof_reached());
         assert!(!breakaway_outcome.terminal_record().streams_complete());
+
+        let detached_out =
+            StreamCapture::with_status(b"ok\n".to_vec(), false, 3, false, false, false);
+        let (_, detached_proof) = finalize_proof(
+            TerminationReason::Exited,
+            None,
+            &detached_out,
+            &clean_err,
+            &cleanup,
+            false,
+            true,
+        );
+        assert_eq!(
+            detached_proof,
+            TerminationProof::Incomplete {
+                reason: IncompleteReason::InspectionFailed,
+            }
+        );
+    }
+
+    #[test]
+    fn allow_breakaway_never_excuses_missing_eof_on_non_windows_or_unhealthy_streams() {
+        let policy = ProcessPolicy::new().with_allow_breakaway(true);
+        let cleanup = CleanupReport {
+            status: None,
+            descendants: DescendantState::AccountedFor,
+            proof: TerminationProof::Complete,
+        };
+        let undrained = StreamCapture::with_eof(b"ok\n".to_vec(), false, 3, false);
+        let clean = StreamCapture::empty();
+
+        #[cfg(not(windows))]
+        assert!(!breakaway_excuses_undrained_streams(
+            &policy, &cleanup, &undrained, &clean
+        ));
+        #[cfg(windows)]
+        assert!(breakaway_excuses_undrained_streams(
+            &policy, &cleanup, &undrained, &clean
+        ));
+
+        let uncontained = policy.with_containment(ContainmentMode::Uncontained);
+        assert!(!breakaway_excuses_undrained_streams(
+            &uncontained,
+            &cleanup,
+            &undrained,
+            &clean
+        ));
+
+        let read_failed = StreamCapture::with_status(Vec::new(), false, 0, false, true, true);
+        assert!(!breakaway_excuses_undrained_streams(
+            &policy,
+            &cleanup,
+            &read_failed,
+            &clean
+        ));
+
+        let reader_detached = StreamCapture::with_status(Vec::new(), false, 0, false, false, false);
+        assert!(!breakaway_excuses_undrained_streams(
+            &policy,
+            &cleanup,
+            &reader_detached,
+            &clean
+        ));
+    }
+
+    const ERROR_FIXTURE_ROLE_ENV: &str = "RUVEK_PROCESS_ERROR_FIXTURE_ROLE";
+    const ERROR_FIXTURE_ADDR_ENV: &str = "RUVEK_PROCESS_ERROR_FIXTURE_ADDR";
+
+    #[test]
+    fn error_cleanup_fixture_entrypoint() {
+        use std::io::Write as _;
+        use std::net::TcpStream;
+
+        let Ok(role) = std::env::var(ERROR_FIXTURE_ROLE_ENV) else {
+            return;
+        };
+        let Ok(addr) = std::env::var(ERROR_FIXTURE_ADDR_ENV) else {
+            std::process::exit(2);
+        };
+        if role == "leader" {
+            let exe = std::env::current_exe().expect("test binary");
+            let mut grandchild = Command::new(exe);
+            grandchild
+                .args([
+                    "--exact",
+                    "build::process::tests::error_cleanup_fixture_entrypoint",
+                    "--nocapture",
+                ])
+                .env(ERROR_FIXTURE_ROLE_ENV, "grandchild")
+                .env(ERROR_FIXTURE_ADDR_ENV, &addr)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if grandchild.spawn().is_err() {
+                std::process::exit(3);
+            }
+        }
+        let Ok(mut stream) = TcpStream::connect(&addr) else {
+            std::process::exit(4);
+        };
+        let pid_bytes = std::process::id().to_be_bytes();
+        let _ = stream.write_all(&pid_bytes);
+        std::thread::sleep(Duration::from_secs(10));
+        std::process::exit(0);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn drainer_and_try_wait_errors_terminate_spawned_tree_and_preserve_primary_error() {
+        use std::io::Read as _;
+        use std::net::{TcpListener, TcpStream};
+
+        struct TreeCleanupGuard {
+            pids: Vec<u32>,
+        }
+
+        impl Drop for TreeCleanupGuard {
+            fn drop(&mut self) {
+                #[cfg(unix)]
+                for &pid in &self.pids {
+                    if let Ok(pid) = i32::try_from(pid) {
+                        let _ = unix::kill_pid(pid, unix::Signal::Kill);
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = &self.pids;
+            }
+        }
+
+        fn accept_tagged(listener: &TcpListener) -> (TcpStream, u32) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for tree member"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0_u8; 4];
+            stream.read_exact(&mut buf).unwrap();
+            (stream, u32::from_be_bytes(buf))
+        }
+
+        fn assert_eof(mut stream: TcpStream) {
+            let mut byte = [0_u8; 1];
+            match stream.read(&mut byte) {
+                Ok(0) => {}
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected tree member socket to close, got {other:?}"),
+            }
+        }
+
+        fn tree_command(addr: &str) -> Command {
+            let exe = std::env::current_exe().expect("test binary");
+            let mut cmd = Command::new(exe);
+            cmd.args([
+                "--exact",
+                "build::process::tests::error_cleanup_fixture_entrypoint",
+                "--nocapture",
+            ])
+            .env(ERROR_FIXTURE_ROLE_ENV, "leader")
+            .env(ERROR_FIXTURE_ADDR_ENV, addr);
+            cmd
+        }
+
+        fn control_command() -> Command {
+            let exe = std::env::current_exe().expect("test binary");
+            let mut cmd = Command::new(exe);
+            cmd.args([
+                "--exact",
+                "build::process::tests::cancellation_token_is_idempotent_across_repeated_calls",
+            ])
+            .env_remove(ERROR_FIXTURE_ROLE_ENV)
+            .env_remove(ERROR_FIXTURE_ADDR_ENV);
+            cmd
+        }
+
+        let policy = ProcessPolicy::new()
+            .with_grace_period(Duration::from_millis(50))
+            .with_reap_grace(Duration::from_millis(500));
+
+        // 1. Failure creating stderr drainer after child + stdout drainer already started.
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let mut cleanup_guard = TreeCleanupGuard { pids: Vec::new() };
+            let mut sockets = Vec::new();
+
+            let error = run_supervised_with(
+                tree_command(&addr),
+                &policy,
+                &CancellationToken::new(),
+                StreamDrainer::spawn,
+                |_pipe, _max_bytes, _monitor| {
+                    let (s1, p1) = accept_tagged(&listener);
+                    let (s2, p2) = accept_tagged(&listener);
+                    cleanup_guard.pids.extend([p1, p2]);
+                    sockets.extend([s1, s2]);
+                    Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "injected stderr drainer failure",
+                    ))
+                },
+                PlatformSupervisor::try_wait,
+            )
+            .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+            assert!(
+                error
+                    .to_string()
+                    .contains("injected stderr drainer failure")
+            );
+            for stream in sockets {
+                assert_eof(stream);
+            }
+            #[cfg(unix)]
+            for &pid in &cleanup_guard.pids {
+                if let Ok(pid) = i32::try_from(pid) {
+                    assert!(
+                        !unix::process_alive(pid),
+                        "process {pid} survived drainer setup error"
+                    );
+                }
+            }
+            cleanup_guard.pids.clear();
+        }
+
+        // 2. Failure in `try_wait` after both child and grandchild are live.
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let mut cleanup_guard = TreeCleanupGuard { pids: Vec::new() };
+            let mut sockets = Vec::new();
+
+            let error = run_supervised_with(
+                tree_command(&addr),
+                &policy,
+                &CancellationToken::new(),
+                StreamDrainer::spawn,
+                StreamDrainer::spawn,
+                |_sup| {
+                    let (s1, p1) = accept_tagged(&listener);
+                    let (s2, p2) = accept_tagged(&listener);
+                    cleanup_guard.pids.extend([p1, p2]);
+                    sockets.extend([s1, s2]);
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "injected try_wait failure",
+                    ))
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("injected try_wait failure"));
+            for stream in sockets {
+                assert_eof(stream);
+            }
+            #[cfg(unix)]
+            for &pid in &cleanup_guard.pids {
+                if let Ok(pid) = i32::try_from(pid) {
+                    assert!(
+                        !unix::process_alive(pid),
+                        "process {pid} survived try_wait error"
+                    );
+                }
+            }
+            cleanup_guard.pids.clear();
+        }
+
+        // 3. Control verification right after both error-cleanup paths.
+        let outcome =
+            run_supervised(control_command(), &policy, &CancellationToken::new()).unwrap();
+        assert!(outcome.is_success());
     }
 }

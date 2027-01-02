@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use super::StreamCapture;
 
 const CHUNK_SIZE: usize = 4096;
-const READER_STOP_GRACE: Duration = Duration::from_millis(100);
+const READER_STOP_RESERVE: Duration = Duration::from_millis(50);
 const READER_STOP_POLL: Duration = Duration::from_millis(2);
 
 /// Shared activity and overflow state across concurrent stdout and stderr readers.
@@ -129,12 +129,32 @@ impl PipeSource for io::PipeReader {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DrainClock {
+    started: Instant,
+    budget: Duration,
+}
+
+impl DrainClock {
+    fn after(budget: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            budget,
+        }
+    }
+
+    fn remaining(self) -> Duration {
+        self.budget.saturating_sub(self.started.elapsed())
+    }
+}
+
 #[derive(Default)]
 struct SharedBuffer {
     bytes: Vec<u8>,
     truncated: bool,
     total_bytes: u64,
     eof_reached: bool,
+    read_failed: bool,
     finished: bool,
 }
 
@@ -205,65 +225,173 @@ impl StreamDrainer {
             .len()
     }
 
-    /// Waits until `deadline` for EOF, returning `(capture, eof_reached)`.
+    /// Drains up to two concurrent streams within a single monotonic `budget`
+    /// (`policy.reap_grace()`), including OS pipe-read cancellation and thread join.
     ///
-    /// If another process still holds the write end of the pipe at `deadline`,
-    /// cancels the background OS pipe read, joins the worker thread so reader
-    /// threads do not accumulate, and returns the bytes captured so far with
-    /// `eof_reached = false`.
-    pub(super) fn finish_until(mut self, deadline: Option<Instant>) -> (StreamCapture, bool) {
-        let shared = Arc::clone(&self.shared);
-        let mut guard = shared.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-        if !guard.finished {
-            if let Some(target) = deadline {
-                let remaining = target.saturating_duration_since(Instant::now());
-                if !remaining.is_zero() {
-                    (guard, _) = shared
-                        .done
-                        .wait_timeout_while(guard, remaining, |buf| !buf.finished)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-            } else {
-                guard = shared
-                    .done
-                    .wait_while(guard, |buf| !buf.finished)
-                    .unwrap_or_else(PoisonError::into_inner);
+    /// Reserves at most `min(50ms, budget / 2)` at the tail of `budget` to cancel
+    /// and join lingering OS pipe readers in parallel so neither reader adds extra
+    /// post-deadline wait. If a reader still cannot be joined before `budget`
+    /// expires, it is detached with `reader_joined() == false` so the supervisor
+    /// records incomplete inspection evidence.
+    pub(super) fn finish_pair(
+        mut stdout: Option<Self>,
+        mut stderr: Option<Self>,
+        budget: Duration,
+    ) -> (StreamCapture, StreamCapture) {
+        let total_clock = DrainClock::after(budget);
+        let stop_reserve = READER_STOP_RESERVE.min(budget / 2);
+        let eof_clock = DrainClock {
+            started: total_clock.started,
+            budget: budget.saturating_sub(stop_reserve),
+        };
+
+        if let Some(ref drainer) = stdout {
+            drainer.wait_for_eof(eof_clock);
+        }
+        if let Some(ref drainer) = stderr {
+            drainer.wait_for_eof(eof_clock);
+        }
+
+        let mut out_canceller = stdout.as_mut().and_then(Self::begin_cancel_if_running);
+        let mut err_canceller = stderr.as_mut().and_then(Self::begin_cancel_if_running);
+
+        while stdout.as_ref().is_some_and(|d| !d.is_finished())
+            || stderr.as_ref().is_some_and(|d| !d.is_finished())
+        {
+            if let (Some(drainer), Some(canceller)) = (stdout.as_ref(), out_canceller.as_mut())
+                && !drainer.is_finished()
+            {
+                canceller.cancel(drainer.handle.as_ref());
+            }
+            if let (Some(drainer), Some(canceller)) = (stderr.as_ref(), err_canceller.as_mut())
+                && !drainer.is_finished()
+            {
+                canceller.cancel(drainer.handle.as_ref());
+            }
+            let remaining = total_clock.remaining();
+            if remaining.is_zero() {
+                thread::yield_now();
+                break;
+            }
+            if let Some(ref drainer) = stdout
+                && !drainer.is_finished()
+            {
+                drainer.wait_step(remaining.min(READER_STOP_POLL));
+                continue;
+            }
+            if let Some(ref drainer) = stderr
+                && !drainer.is_finished()
+            {
+                drainer.wait_step(remaining.min(READER_STOP_POLL));
             }
         }
 
-        if !guard.finished {
-            guard = cancel_worker(&shared, &mut self.canceller, self.handle.as_ref(), guard);
-        }
+        let out_capture = stdout.map_or_else(StreamCapture::empty, Self::collect_after_wait);
+        let err_capture = stderr.map_or_else(StreamCapture::empty, Self::collect_after_wait);
+        (out_capture, err_capture)
+    }
 
+    fn is_finished(&self) -> bool {
+        self.shared
+            .buffer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finished
+    }
+
+    fn wait_for_eof(&self, clock: DrainClock) {
+        let guard = self
+            .shared
+            .buffer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if guard.finished {
-            let eof = guard.eof_reached;
-            let capture = StreamCapture::with_eof(
+            return;
+        }
+        let remaining = clock.remaining();
+        if remaining.is_zero() {
+            return;
+        }
+        drop(
+            self.shared
+                .done
+                .wait_timeout_while(guard, remaining, |buf| !buf.finished)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    fn wait_step(&self, step: Duration) {
+        if step.is_zero() {
+            return;
+        }
+        let guard = self
+            .shared
+            .buffer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.finished {
+            return;
+        }
+        drop(
+            self.shared
+                .done
+                .wait_timeout_while(guard, step, |buf| !buf.finished)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
+    fn begin_cancel_if_running(&mut self) -> Option<platform::PipeCanceller> {
+        if self.is_finished() {
+            return None;
+        }
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        let mut canceller = self.canceller.take();
+        if let Some(ref mut pipe_canceller) = canceller {
+            pipe_canceller.cancel(self.handle.as_ref());
+        }
+        canceller
+    }
+
+    fn collect_after_wait(mut self) -> StreamCapture {
+        let mut guard = self
+            .shared
+            .buffer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.finished {
+            let capture = StreamCapture::with_status(
                 mem::take(&mut guard.bytes),
                 guard.truncated,
                 guard.total_bytes,
-                eof,
+                guard.eof_reached,
+                guard.read_failed,
+                true,
             );
             drop(guard);
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
-            (capture, eof)
+            capture
         } else {
-            let capture = StreamCapture::with_eof(
-                guard.bytes.clone(),
+            let capture = StreamCapture::with_status(
+                mem::take(&mut guard.bytes),
                 guard.truncated,
                 guard.total_bytes,
+                false,
+                guard.read_failed,
                 false,
             );
             drop(guard);
             let _ = self.handle.take();
-            (capture, false)
+            capture
         }
     }
 
     #[cfg(test)]
     pub(super) fn finish_within(self, timeout: Duration) -> (StreamCapture, bool) {
-        self.finish_until(Instant::now().checked_add(timeout))
+        let (capture, _) = Self::finish_pair(Some(self), None, timeout);
+        let eof = capture.eof_reached();
+        (capture, eof)
     }
 }
 
@@ -274,7 +402,13 @@ impl Drop for StreamDrainer {
         }
         let shared = Arc::clone(&self.shared);
         let guard = shared.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-        let guard = cancel_worker(&shared, &mut self.canceller, self.handle.as_ref(), guard);
+        let guard = cancel_worker(
+            &shared,
+            &mut self.canceller,
+            self.handle.as_ref(),
+            guard,
+            DrainClock::after(READER_STOP_RESERVE),
+        );
         let finished = guard.finished;
         drop(guard);
         if finished && let Some(handle) = self.handle.take() {
@@ -288,17 +422,15 @@ fn cancel_worker<'a>(
     canceller: &mut Option<platform::PipeCanceller>,
     handle: Option<&JoinHandle<()>>,
     mut guard: MutexGuard<'a, SharedBuffer>,
+    stop_clock: DrainClock,
 ) -> MutexGuard<'a, SharedBuffer> {
     shared.stopped.store(true, Ordering::SeqCst);
     let Some(mut pipe_canceller) = canceller.take() else {
         return guard;
     };
-    let stop_deadline = Instant::now() + READER_STOP_GRACE;
     while !guard.finished {
         pipe_canceller.cancel(handle);
-        let step = stop_deadline
-            .saturating_duration_since(Instant::now())
-            .min(READER_STOP_POLL);
+        let step = stop_clock.remaining().min(READER_STOP_POLL);
         if step.is_zero() {
             break;
         }
@@ -319,11 +451,17 @@ fn drain_into<R: Read>(
 ) {
     let mut chunk = [0_u8; CHUNK_SIZE];
     let mut eof_reached = false;
+    let mut read_failed = false;
 
     loop {
         if let Some(ref pipe_watcher) = watcher {
-            if !pipe_watcher.wait_ready(&shared.stopped) {
-                break;
+            match pipe_watcher.wait_ready(&shared.stopped) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(()) => {
+                    read_failed = !shared.stopped.load(Ordering::SeqCst);
+                    break;
+                }
             }
         } else if shared.stopped.load(Ordering::SeqCst) {
             break;
@@ -336,8 +474,14 @@ fn drain_into<R: Read>(
             }
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => {
+                read_failed = !shared.stopped.load(Ordering::SeqCst);
+                break;
+            }
         };
+        if shared.stopped.load(Ordering::SeqCst) {
+            break;
+        }
         monitor.record_activity();
 
         let mut newly_truncated = false;
@@ -373,6 +517,7 @@ fn drain_into<R: Read>(
 
     let mut buf = shared.buffer.lock().unwrap_or_else(PoisonError::into_inner);
     buf.eof_reached = eof_reached;
+    buf.read_failed = read_failed;
     buf.finished = true;
     shared.done.notify_all();
 }
@@ -433,11 +578,11 @@ mod platform {
     }
 
     impl PipeWatcher {
-        pub(super) fn wait_ready(&self, stopped: &AtomicBool) -> bool {
+        pub(super) fn wait_ready(&self, stopped: &AtomicBool) -> Result<bool, ()> {
             let wake_fd = self.wake_reader.as_raw_fd();
             loop {
                 if stopped.load(Ordering::SeqCst) {
-                    return false;
+                    return Ok(false);
                 }
                 let mut fds = [
                     PollFd {
@@ -458,19 +603,19 @@ mod platform {
                     if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
-                    return false;
+                    return Err(());
                 }
                 if stopped.load(Ordering::SeqCst) {
-                    return false;
+                    return Ok(false);
                 }
                 if (fds[0].revents & POLLNVAL) != 0 {
-                    return false;
+                    return Err(());
                 }
                 if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
-                    return true;
+                    return Ok(true);
                 }
                 if fds[1].revents != 0 {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
@@ -538,14 +683,20 @@ mod platform {
     }
 
     impl PipeWatcher {
-        pub(super) fn wait_ready(&self, stopped: &AtomicBool) -> bool {
+        pub(super) fn wait_ready(&self, stopped: &AtomicBool) -> Result<bool, ()> {
             if stopped.load(Ordering::SeqCst) {
-                return false;
+                return Ok(false);
             }
-            self.slot
+            if self
+                .slot
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some()
+            {
+                Ok(true)
+            } else {
+                Err(())
+            }
         }
 
         pub(super) fn before_close(&self) {
@@ -594,8 +745,8 @@ mod platform {
     }
 
     impl PipeWatcher {
-        pub(super) fn wait_ready(&self, stopped: &AtomicBool) -> bool {
-            !stopped.load(Ordering::SeqCst)
+        pub(super) fn wait_ready(&self, stopped: &AtomicBool) -> Result<bool, ()> {
+            Ok(!stopped.load(Ordering::SeqCst))
         }
 
         pub(super) fn before_close(&self) {}
@@ -611,11 +762,13 @@ fn drain<R: Read>(reader: R, max_bytes: usize, monitor: &StreamMonitor) -> Strea
     let shared = SharedDrain::default();
     drain_into(reader, max_bytes, monitor, &shared, None);
     let mut buf = shared.buffer.lock().unwrap_or_else(PoisonError::into_inner);
-    StreamCapture::with_eof(
+    StreamCapture::with_status(
         mem::take(&mut buf.bytes),
         buf.truncated,
         buf.total_bytes,
         buf.eof_reached,
+        buf.read_failed,
+        true,
     )
 }
 
@@ -667,6 +820,8 @@ mod tests {
         assert_eq!(capture.bytes(), data);
         assert!(!capture.truncated());
         assert!(capture.eof_reached());
+        assert!(!capture.read_failed());
+        assert!(capture.reader_joined());
         assert!(capture.is_complete());
         assert_eq!(capture.total_bytes(), u64::try_from(data.len()).unwrap());
         assert!(!monitor.limit_exceeded());
@@ -704,6 +859,7 @@ mod tests {
         assert!(capture.bytes().is_empty());
         assert!(!capture.truncated());
         assert!(!capture.eof_reached());
+        assert!(capture.read_failed());
         assert!(!capture.is_complete());
     }
 
@@ -717,15 +873,25 @@ mod tests {
         let monitor = Arc::new(StreamMonitor::new(Instant::now()));
         let drainer = StreamDrainer::spawn_reader(reader, 1024, monitor).unwrap();
 
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while drainer.buffered_len() < b"prefix\n".len() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "mock drainer did not read initial prefix before deadline"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
         let start = Instant::now();
         let (capture, eof) = drainer.finish_within(Duration::from_millis(60));
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < Duration::from_millis(500),
             "bounded drain exceeded timeout: {:?}",
             start.elapsed()
         );
         assert!(!eof);
         assert!(!capture.eof_reached());
+        assert!(!capture.reader_joined());
         assert!(!capture.is_complete());
         assert_eq!(capture.bytes(), b"prefix\n");
         assert!(!capture.truncated());
@@ -738,7 +904,7 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
-    fn finish_until_cancels_os_pipe_readers_within_shared_budget() {
+    fn finish_pair_cancels_os_pipe_readers_within_monotonic_budget() {
         let (out_reader, mut out_writer) = io::pipe().unwrap();
         let (err_reader, mut err_writer) = io::pipe().unwrap();
         out_writer.write_all(b"stdout-prefix\n").unwrap();
@@ -761,19 +927,20 @@ mod tests {
 
         let start = Instant::now();
         let budget = Duration::from_millis(80);
-        let deadline = start.checked_add(budget);
-        let (out_capture, out_eof) = out_drainer.finish_until(deadline);
-        let (err_capture, err_eof) = err_drainer.finish_until(deadline);
+        let (out_capture, err_capture) =
+            StreamDrainer::finish_pair(Some(out_drainer), Some(err_drainer), budget);
 
         assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "shared post-exit drain exceeded budget: {:?}",
+            start.elapsed() < Duration::from_millis(500),
+            "shared post-exit drain exceeded monotonic budget: {:?}",
             start.elapsed()
         );
-        assert!(!out_eof);
-        assert!(!err_eof);
         assert!(!out_capture.eof_reached());
         assert!(!err_capture.eof_reached());
+        assert!(out_capture.reader_joined());
+        assert!(err_capture.reader_joined());
+        assert!(!out_capture.read_failed());
+        assert!(!err_capture.read_failed());
         assert!(!out_capture.is_complete());
         assert!(!err_capture.is_complete());
         assert_eq!(out_capture.bytes(), b"stdout-prefix\n");

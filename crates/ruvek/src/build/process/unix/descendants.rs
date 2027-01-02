@@ -4,9 +4,11 @@
 //! Unix descendant discovery and signaling for supervised process trees.
 
 use std::collections::{HashMap, HashSet};
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 use std::os::unix::process::CommandExt as _;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
+use std::path::Path;
+#[cfg(any(not(target_os = "linux"), test))]
 use std::process::Command;
 
 use super::{Pid, Signal, kill_group, kill_pid, process_alive};
@@ -14,14 +16,17 @@ use super::{Pid, Signal, kill_group, kill_pid, process_alive};
 #[cfg(any(target_os = "linux", test))]
 mod procfs;
 #[cfg(target_os = "linux")]
-use procfs::process_table;
+pub(super) use procfs::process_table;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TableError;
 
 #[derive(Default)]
 pub(super) struct Descendants {
     members: HashSet<Member>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Member {
     pub(super) pid: Pid,
     pub(super) group: Pid,
@@ -34,14 +39,22 @@ pub(super) type StartTime = u64;
 pub(super) type StartTime = String;
 
 impl Descendants {
-    pub(super) fn capture(leader: Pid) -> Self {
+    pub(super) fn capture_with<F>(leader: Pid, mut table_fn: F) -> Result<Self, TableError>
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
         let mut descendants = Self::default();
-        descendants.extend(leader);
-        descendants
+        descendants.extend_with(leader, &mut table_fn)?;
+        Ok(descendants)
     }
 
-    pub(super) fn extend(&mut self, leader: Pid) {
-        self.extend_from(leader, process_table());
+    pub(super) fn extend_with<F>(&mut self, leader: Pid, mut table_fn: F) -> Result<(), TableError>
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
+        let table = table_fn()?;
+        self.extend_from(leader, table);
+        Ok(())
     }
 
     fn extend_from(&mut self, leader: Pid, table: impl IntoIterator<Item = (Pid, Member)>) {
@@ -64,17 +77,24 @@ impl Descendants {
         }
     }
 
-    pub(super) fn send(&self, signal: Signal) {
+    pub(super) fn send_with<F>(&self, signal: Signal, mut table_fn: F) -> Result<(), TableError>
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
         if self.members.is_empty() {
-            return;
+            return Ok(());
         }
+        let table = table_fn()?;
         let owned: HashSet<_> = self
             .members
             .iter()
             .filter_map(|member| (member.pid == member.group).then_some(member.group))
             .collect();
         let mut groups = HashSet::new();
-        for (_, member) in process_table().filter(|(_, member)| self.members.contains(member)) {
+        for (_, member) in table
+            .into_iter()
+            .filter(|(_, member)| self.members.contains(member))
+        {
             if owned.contains(&member.group) {
                 groups.insert(member.group);
             } else {
@@ -84,11 +104,20 @@ impl Descendants {
         for group in groups {
             let _ = kill_group(group, signal);
         }
+        Ok(())
     }
 
-    pub(super) fn alive_count(&self, leader: Pid) -> usize {
+    pub(super) fn alive_count_with<F>(
+        &self,
+        leader: Pid,
+        mut table_fn: F,
+    ) -> Result<usize, TableError>
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
+        let table = table_fn()?;
         let mut alive = HashSet::new();
-        for (_, member) in process_table() {
+        for (_, member) in table {
             if member.pid == leader {
                 continue;
             }
@@ -98,56 +127,118 @@ impl Descendants {
                 alive.insert(member.pid);
             }
         }
-        alive.len()
+        Ok(alive.len())
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process_table() -> impl Iterator<Item = (Pid, Member)> {
-    let listing = Command::new("/bin/ps")
+pub(super) fn process_table() -> Result<Vec<(Pid, Member)>, TableError> {
+    let self_pid = Pid::try_from(std::process::id())
+        .ok()
+        .filter(|pid| *pid > 0);
+    run_ps_table(Path::new("/bin/ps"), self_pid)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn run_ps_table(
+    ps_program: &Path,
+    expected_self_pid: Option<Pid>,
+) -> Result<Vec<(Pid, Member)>, TableError> {
+    let output = Command::new(ps_program)
         .args([
             "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "lstart=",
         ])
         .env("LC_ALL", "C")
         .process_group(0)
         .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .unwrap_or_default();
-    listing
-        .lines()
-        .filter_map(process_row)
-        .collect::<Vec<_>>()
-        .into_iter()
+        .map_err(|_| TableError)?;
+    if !output.status.success() {
+        return Err(TableError);
+    }
+    let listing = String::from_utf8(output.stdout).map_err(|_| TableError)?;
+    parse_ps_output(&listing, expected_self_pid)
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
-fn process_row(line: &str) -> Option<(Pid, Member)> {
+fn parse_ps_output(
+    listing: &str,
+    expected_self_pid: Option<Pid>,
+) -> Result<Vec<(Pid, Member)>, TableError> {
+    let mut rows = Vec::new();
+    let mut saw_self = expected_self_pid.is_none();
+
+    for line in listing.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (pid, row) = parse_ps_line(line)?;
+        if expected_self_pid == Some(pid) {
+            saw_self = true;
+        }
+        if let Some(entry) = row {
+            rows.push(entry);
+        }
+    }
+
+    if !saw_self {
+        return Err(TableError);
+    }
+    Ok(rows)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn parse_ps_line(line: &str) -> Result<(Pid, Option<(Pid, Member)>), TableError> {
     let mut columns = line.split_whitespace();
-    let pid = columns.next()?.parse().ok().filter(|pid| *pid > 1)?;
-    let parent = columns.next()?.parse().ok()?;
-    let group = columns.next()?.parse().ok().filter(|pid| *pid > 1)?;
+    let pid: Pid = columns
+        .next()
+        .ok_or(TableError)?
+        .parse()
+        .map_err(|_| TableError)?;
+    let parent: Pid = columns
+        .next()
+        .ok_or(TableError)?
+        .parse()
+        .map_err(|_| TableError)?;
+    let group: Pid = columns
+        .next()
+        .ok_or(TableError)?
+        .parse()
+        .map_err(|_| TableError)?;
     let started = columns.collect::<Vec<_>>();
     if started.is_empty() {
-        return None;
+        return Err(TableError);
     }
-    Some((
-        parent,
-        Member {
-            pid,
-            group,
-            #[cfg(target_os = "linux")]
-            started: u64::try_from(started.join(" ").len()).unwrap_or(u64::MAX),
-            #[cfg(not(target_os = "linux"))]
-            started: started.join(" "),
-        },
+    if pid <= 1 || group <= 1 {
+        return Ok((pid, None));
+    }
+    Ok((
+        pid,
+        Some((
+            parent,
+            Member {
+                pid,
+                group,
+                #[cfg(target_os = "linux")]
+                started: u64::try_from(started.join(" ").len()).unwrap_or(u64::MAX),
+                #[cfg(not(target_os = "linux"))]
+                started: started.join(" "),
+            },
+        )),
     ))
 }
 
 #[cfg(test)]
+fn process_row(line: &str) -> Option<(Pid, Member)> {
+    parse_ps_line(line).ok().and_then(|(_, row)| row)
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{Descendants, Member, StartTime, process_row};
+    use std::path::Path;
+
+    use super::{
+        Descendants, Member, StartTime, TableError, parse_ps_output, process_row, run_ps_table,
+    };
 
     fn sample_start() -> StartTime {
         #[cfg(target_os = "linux")]
@@ -174,6 +265,33 @@ mod tests {
         assert!(process_row("1 0 1 Thu Jan 1 12:00:00 2027").is_none());
         assert!(process_row("42 10 1 Thu Jan 1 12:00:00 2027").is_none());
         assert!(process_row("42 10 42").is_none());
+    }
+
+    #[test]
+    fn ps_enumeration_distinguishes_empty_or_malformed_output_from_system_rows() {
+        assert_eq!(
+            run_ps_table(Path::new("/nonexistent/ruvek-ps-binary"), Some(50)),
+            Err(TableError)
+        );
+        assert_eq!(parse_ps_output("", Some(50)), Err(TableError));
+        assert_eq!(
+            parse_ps_output("1 0 1 Thu Jan 1 12:00:00 2027\n", Some(50)),
+            Err(TableError)
+        );
+        assert_eq!(
+            parse_ps_output("50 1 nope Thu Jan 1 12:00:00 2027\n", Some(50)),
+            Err(TableError)
+        );
+
+        let clean_listing = concat!(
+            "  1   0   1 Thu Jan  1 12:00:00 2027\n",
+            " 50   1   1 Thu Jan  1 12:00:01 2027\n",
+            "420 100 100 Thu Jan  1 12:00:02 2027\n",
+        );
+        let rows = parse_ps_output(clean_listing, Some(50)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 100);
+        assert_eq!(rows[0].1.pid, 420);
     }
 
     #[test]

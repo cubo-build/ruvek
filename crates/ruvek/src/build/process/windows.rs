@@ -281,14 +281,15 @@ impl WindowsSupervisor {
                     proof: TerminationProof::Complete,
                 },
                 Ok(_) => {
+                    let reap_deadline = Deadline::after(reap_grace);
                     let _ = job.terminate();
-                    verify_job_empty(job, status, reap_grace)
+                    verify_job_empty_until(job, status, reap_deadline)
                 }
                 Err(_) => CleanupReport {
                     status,
                     descendants: DescendantState::Unknown,
                     proof: TerminationProof::Incomplete {
-                        reason: IncompleteReason::ContainmentSetupFailed,
+                        reason: IncompleteReason::InspectionFailed,
                     },
                 },
             },
@@ -297,13 +298,18 @@ impl WindowsSupervisor {
 
     pub(super) fn terminate_and_reap(
         &mut self,
-        _grace_period: Duration,
+        grace_period: Duration,
         reap_grace: Duration,
     ) -> CleanupReport {
+        let grace_deadline = Deadline::after(grace_period);
         match &self.containment {
             Containment::Unsupported => {
-                let _ = self.child.kill();
-                let status = wait_child_until(&mut self.child, reap_grace);
+                let mut status = wait_child_until_deadline(&mut self.child, grace_deadline);
+                if status.is_none() {
+                    let reap_deadline = Deadline::after(reap_grace);
+                    let _ = self.child.kill();
+                    status = wait_child_until_deadline(&mut self.child, reap_deadline);
+                }
                 CleanupReport {
                     status,
                     descendants: DescendantState::Unknown,
@@ -313,8 +319,12 @@ impl WindowsSupervisor {
                 }
             }
             Containment::SetupFailed => {
-                let _ = self.child.kill();
-                let status = wait_child_until(&mut self.child, reap_grace);
+                let mut status = wait_child_until_deadline(&mut self.child, grace_deadline);
+                if status.is_none() {
+                    let reap_deadline = Deadline::after(reap_grace);
+                    let _ = self.child.kill();
+                    status = wait_child_until_deadline(&mut self.child, reap_deadline);
+                }
                 CleanupReport {
                     status,
                     descendants: DescendantState::Unknown,
@@ -324,8 +334,25 @@ impl WindowsSupervisor {
                 }
             }
             Containment::Job(job) => {
+                // Respect the full grace window across both the direct child and any
+                // assigned job descendants before escalating to `TerminateJobObject`.
+                let (mut status, job_empty) =
+                    wait_child_and_job_until(&mut self.child, job, grace_deadline);
+                if status.is_some() && job_empty == Some(true) {
+                    return CleanupReport {
+                        status,
+                        descendants: DescendantState::AccountedFor,
+                        proof: TerminationProof::Complete,
+                    };
+                }
+
+                // Share one monotonic `reap_grace` ceiling across direct-child reaping
+                // and job-emptiness verification.
+                let reap_deadline = Deadline::after(reap_grace);
                 let _ = job.terminate();
-                let status = wait_child_until(&mut self.child, reap_grace);
+                if status.is_none() {
+                    status = wait_child_until_deadline(&mut self.child, reap_deadline);
+                }
                 if status.is_none() {
                     return CleanupReport {
                         status: None,
@@ -339,18 +366,72 @@ impl WindowsSupervisor {
                         },
                     };
                 }
-                verify_job_empty(job, status, reap_grace)
+                verify_job_empty_until(job, status, reap_deadline)
             }
         }
     }
 }
 
-fn verify_job_empty(
+#[derive(Clone, Copy)]
+struct Deadline {
+    started: Instant,
+    budget: Duration,
+}
+
+impl Deadline {
+    fn after(budget: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            budget,
+        }
+    }
+
+    fn remaining(self) -> Duration {
+        self.budget.saturating_sub(self.started.elapsed())
+    }
+}
+
+fn wait_child_and_job_until(
+    child: &mut Child,
+    job: &JobHandle,
+    deadline: Deadline,
+) -> (Option<ExitStatus>, Option<bool>) {
+    let mut status = None;
+    loop {
+        if status.is_none()
+            && let Ok(Some(exited)) = child.try_wait()
+        {
+            status = Some(exited);
+        }
+        let job_empty = match job.assigned_process_count() {
+            Ok(0) => Some(true),
+            Ok(_) => Some(false),
+            Err(_) => None,
+        };
+        if status.is_some() && job_empty != Some(false) {
+            return (status, job_empty);
+        }
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            if status.is_none() {
+                status = child.try_wait().ok().flatten();
+            }
+            let final_empty = match job.assigned_process_count() {
+                Ok(0) => Some(true),
+                Ok(_) => Some(false),
+                Err(_) => None,
+            };
+            return (status, final_empty);
+        }
+        thread::sleep(REAP_POLL_INTERVAL.min(remaining));
+    }
+}
+
+fn verify_job_empty_until(
     job: &JobHandle,
     status: Option<ExitStatus>,
-    reap_grace: Duration,
+    deadline: Deadline,
 ) -> CleanupReport {
-    let deadline = Instant::now() + reap_grace;
     loop {
         match job.assigned_process_count() {
             Ok(0) => {
@@ -361,7 +442,7 @@ fn verify_job_empty(
                 };
             }
             Ok(count) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = deadline.remaining();
                 if remaining.is_zero() {
                     return CleanupReport {
                         status,
@@ -378,7 +459,7 @@ fn verify_job_empty(
                     status,
                     descendants: DescendantState::Unknown,
                     proof: TerminationProof::Incomplete {
-                        reason: IncompleteReason::ContainmentSetupFailed,
+                        reason: IncompleteReason::InspectionFailed,
                     },
                 };
             }
@@ -386,13 +467,12 @@ fn verify_job_empty(
     }
 }
 
-fn wait_child_until(child: &mut Child, budget: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + budget;
+fn wait_child_until_deadline(child: &mut Child, deadline: Deadline) -> Option<ExitStatus> {
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             return Some(status);
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.remaining();
         if remaining.is_zero() {
             return child.try_wait().ok().flatten();
         }

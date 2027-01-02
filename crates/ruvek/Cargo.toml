@@ -6,8 +6,9 @@ license = "Apache-2.0"
 publish = false
 
 [features]
-default = ["check"]
+default = ["check", "build"]
 check = ["dep:proc-macro2", "dep:syn"]
+build = []
 
 [[bin]]
 name = "ruvek"

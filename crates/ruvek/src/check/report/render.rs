@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::json_support::{Quoted, array};
-use super::{CheckDiagnostic, CheckOutcome, CheckReport, RULE_ID, ToolEvidenceEntry};
+use super::{CheckDiagnostic, CheckOutcome, CheckReport, PolicySummary, RULE_ID, ToolEvidenceEntry};
 
 impl CheckReport {
     /// Write the versioned machine report as one JSON document.
@@ -38,6 +38,22 @@ impl CheckReport {
             coverage.discovery_errors(),
         )?;
         array(out, self.diagnostics(), write_json_diagnostic)?;
+        if let Some(policy) = self.policy() {
+            write!(
+                out,
+                ",\"policy\":{{\"preset\":{},\"check_module\":{},\"blocking\":",
+                Quoted(policy.preset()),
+                policy.check_module_enabled(),
+            )?;
+            array(out, policy.blocking_rules(), |out, &rule| {
+                write!(out, "{}", Quoted(rule))
+            })?;
+            out.write_all(b",\"off\":")?;
+            array(out, policy.off_rules(), |out, &rule| {
+                write!(out, "{}", Quoted(rule))
+            })?;
+            out.write_all(b"}")?;
+        }
         if let Some(tools) = self.tool_evidence() {
             out.write_all(b",\"tools\":")?;
             array(out, tools, write_json_tool_evidence)?;
@@ -74,6 +90,21 @@ impl CheckReport {
             coverage.parse_errors(),
             coverage.discovery_errors(),
         )?;
+        if let Some(policy) = self.policy() {
+            let module_state = if policy.check_module_enabled() {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            writeln!(
+                out,
+                "Policy: preset={}, check_module={}, blocking=[{}], off=[{}]",
+                policy.preset(),
+                module_state,
+                policy.blocking_rules().join(", "),
+                policy.off_rules().join(", "),
+            )?;
+        }
         if let Some(tools) = self.tool_evidence() {
             writeln!(out, "Tools:")?;
             for entry in tools {
@@ -203,6 +234,18 @@ impl CheckReport {
                     )?;
                 }
                 write_summary_tool_coverage(out, tools)?;
+                if let Some(policy) = self.policy() {
+                    write_summary_policy(out, policy)?;
+                }
+            } else if self
+                .policy()
+                .is_some_and(|policy| policy.blocking_rules().is_empty())
+            {
+                writeln!(
+                    out,
+                    "passed [check] — all rules disabled ({} Rust source file(s) examined)",
+                    self.coverage().examined()
+                )?;
             } else {
                 writeln!(
                     out,
@@ -212,9 +255,27 @@ impl CheckReport {
             }
         } else if let Some(tools) = self.tool_evidence() {
             write_summary_tool_coverage(errors, tools)?;
+            if let Some(policy) = self.policy() {
+                write_summary_policy(errors, policy)?;
+            }
         }
         Ok(())
     }
+}
+
+fn write_summary_policy(out: &mut dyn Write, policy: &PolicySummary) -> io::Result<()> {
+    let module_state = if policy.check_module_enabled() {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    writeln!(
+        out,
+        "  policy: preset={}, check_module={module_state}, blocking=[{}], off=[{}]",
+        policy.preset(),
+        policy.blocking_rules().join(", "),
+        policy.off_rules().join(", "),
+    )
 }
 
 fn write_summary_tool_coverage(out: &mut dyn Write, tools: &[ToolEvidenceEntry]) -> io::Result<()> {

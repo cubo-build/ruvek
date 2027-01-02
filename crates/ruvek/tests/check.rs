@@ -3,6 +3,8 @@
 
 #![cfg(feature = "check")]
 
+#[path = "check/profiles.rs"]
+mod profiles;
 #[path = "check/report.rs"]
 mod report;
 #[path = "check/tools.rs"]

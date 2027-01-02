@@ -11,7 +11,7 @@ use ruvek_package_inventory_fixture::inventory::{
     ComponentInventory, ComponentRole, NoticeInventory, ProvenanceStatus, copy_bundle, snapshot_dir,
 };
 use ruvek_package_inventory_fixture::synthetic::{
-    HOST_DARWIN_TARGET, LINUX_X86_TARGET, SyntheticPackage,
+    HOST_DARWIN_TARGET, LINUX_X86_TARGET, SyntheticPackage, TempDirGuard,
 };
 
 #[test]
@@ -617,4 +617,176 @@ fn observed_paired_comparison_summary() {
     }
 
     assert_eq!(rows.len(), 22);
+}
+
+#[test]
+fn regression_temp_dir_collision_preserves_preexisting_directory() {
+    let parent = TempDirGuard::new("collision-parent").expect("create parent");
+    let occupied = parent.root.join("occupied-slot");
+    fs::create_dir(&occupied).expect("create occupied dir");
+    let sentinel = occupied.join("keep.txt");
+    fs::write(&sentinel, b"do-not-delete").expect("write sentinel");
+
+    let fresh_path = {
+        let allocated = TempDirGuard::create_exclusive_from_candidates(
+            &parent.root,
+            &["occupied-slot", "fresh-slot"],
+        )
+        .expect("allocate non-colliding dir");
+        assert_eq!(allocated.root, parent.root.join("fresh-slot"));
+        assert!(allocated.root.is_dir());
+        assert_eq!(
+            fs::read(&sentinel).expect("sentinel while alive"),
+            b"do-not-delete"
+        );
+        allocated.root.clone()
+    };
+
+    assert!(!fresh_path.exists(), "exclusive dir cleaned on drop");
+    assert!(occupied.is_dir(), "pre-existing dir preserved");
+    assert_eq!(
+        fs::read(&sentinel).expect("sentinel after drop"),
+        b"do-not-delete"
+    );
+}
+
+#[test]
+fn regression_notice_source_and_license_checked_even_when_bytes_match() {
+    let fixture = SyntheticPackage::create("notice-id", false).expect("create synthetic package");
+    let opts = fixture.resolve_options(HOST_DARWIN_TARGET, &[]);
+    let original = fixture
+        .build_clean_bundle("orig", &opts, ProvenanceStatus::UnsignedLocal)
+        .expect("build clean bundle");
+    let before_orig = snapshot_dir(&original.dir).expect("snapshot before");
+
+    let mutated =
+        copy_bundle(&original, &fixture.disposable_copy_dir("notice-tamper")).expect("copy bundle");
+    let raw = fs::read_to_string(&mutated.notices_path).expect("read copy notices");
+    let mut notice_inv = NoticeInventory::from_json_str(&raw).expect("parse copy notices");
+    let leaf_notice = notice_inv
+        .notices
+        .iter_mut()
+        .find(|n| n.name == "leaf-core" && n.notice_filename == "NOTICE")
+        .expect("leaf-core NOTICE present");
+    // Preserve identical `byte_len` and `digest_hex` while altering `source` and `license`
+    leaf_notice.source = Some("registry+https://example.invalid/tampered-index".to_owned());
+    leaf_notice.license = Some("MIT".to_owned());
+    fs::write(&mutated.notices_path, notice_inv.to_json().to_json_string())
+        .expect("write tampered notices");
+
+    let candidate =
+        evaluate_candidate(&fixture.workspace_root, &opts, &mutated).expect("candidate eval");
+    assert_eq!(candidate.verdict, OverallVerdict::Mismatch);
+    assert!(candidate.findings.iter().any(|f| matches!(
+        f,
+        FindingKind::NoticeIdentityMismatch {
+            name,
+            version,
+            notice_filename,
+            field: "source",
+            ..
+        } if name == "leaf-core" && version == "0.2.0" && notice_filename == "NOTICE"
+    )));
+    assert!(candidate.findings.iter().any(|f| matches!(
+        f,
+        FindingKind::NoticeIdentityMismatch {
+            name,
+            version,
+            notice_filename,
+            field: "license",
+            ..
+        } if name == "leaf-core" && version == "0.2.0" && notice_filename == "NOTICE"
+    )));
+
+    assert_eq!(
+        before_orig,
+        snapshot_dir(&original.dir).expect("snapshot after")
+    );
+    let post_failure =
+        evaluate_candidate(&fixture.workspace_root, &opts, &original).expect("post-failure eval");
+    assert_eq!(post_failure.verdict, OverallVerdict::LocalCompleteUnsigned);
+    assert!(post_failure.findings.is_empty());
+}
+
+#[test]
+fn regression_duplicate_keys_and_shipped_after_dev_only_rejected() {
+    let fixture = SyntheticPackage::create("dup-keys", false).expect("create synthetic package");
+    let opts = fixture.resolve_options(HOST_DARWIN_TARGET, &[]);
+    let original = fixture
+        .build_clean_bundle("orig", &opts, ProvenanceStatus::UnsignedLocal)
+        .expect("build clean bundle");
+    let before_orig = snapshot_dir(&original.dir).expect("snapshot before");
+
+    // 1. Duplicate component key: append a `Shipped` entry after the existing `DevOnly` entry
+    let dup_comp_copy =
+        copy_bundle(&original, &fixture.disposable_copy_dir("dup-comp")).expect("copy bundle");
+    let raw_comps = fs::read_to_string(&dup_comp_copy.components_path).expect("read comps");
+    let mut comp_inv = ComponentInventory::from_json_str(&raw_comps).expect("parse comps");
+    let mut forged = comp_inv
+        .components
+        .iter()
+        .find(|c| c.name == "test-harness")
+        .expect("test-harness present")
+        .clone();
+    assert_eq!(forged.role, ComponentRole::DevOnly);
+    forged.role = ComponentRole::Shipped;
+    comp_inv.components.push(forged);
+    fs::write(
+        &dup_comp_copy.components_path,
+        comp_inv.to_json().to_json_string(),
+    )
+    .expect("write dup comps");
+
+    let dup_comp_report =
+        evaluate_candidate(&fixture.workspace_root, &opts, &dup_comp_copy).expect("dup comp eval");
+    assert_eq!(dup_comp_report.verdict, OverallVerdict::Mismatch);
+    assert!(dup_comp_report.findings.iter().any(|f| matches!(
+        f,
+        FindingKind::DuplicateComponent { name, version, roles, .. }
+            if name == "test-harness"
+                && version == "0.1.0"
+                && roles == &[ComponentRole::DevOnly, ComponentRole::Shipped]
+    )));
+    assert!(dup_comp_report.findings.iter().any(|f| matches!(
+        f,
+        FindingKind::DevOnlyMisclassifiedAsShipped { name, version }
+            if name == "test-harness" && version == "0.1.0"
+    )));
+
+    // 2. Duplicate notice key: append a duplicate `leaf-core` NOTICE record
+    let dup_notice_copy =
+        copy_bundle(&original, &fixture.disposable_copy_dir("dup-notice")).expect("copy bundle");
+    let raw_notices = fs::read_to_string(&dup_notice_copy.notices_path).expect("read notices");
+    let mut notice_inv = NoticeInventory::from_json_str(&raw_notices).expect("parse notices");
+    let dup_notice = notice_inv
+        .notices
+        .iter()
+        .find(|n| n.name == "leaf-core" && n.notice_filename == "NOTICE")
+        .expect("leaf-core NOTICE present")
+        .clone();
+    notice_inv.notices.push(dup_notice);
+    fs::write(
+        &dup_notice_copy.notices_path,
+        notice_inv.to_json().to_json_string(),
+    )
+    .expect("write dup notices");
+
+    let dup_notice_report = evaluate_candidate(&fixture.workspace_root, &opts, &dup_notice_copy)
+        .expect("dup notice eval");
+    assert_eq!(dup_notice_report.verdict, OverallVerdict::Mismatch);
+    assert!(dup_notice_report.findings.iter().any(|f| matches!(
+        f,
+        FindingKind::DuplicateNotice { name, version, notice_filename, .. }
+            if name == "leaf-core" && version == "0.2.0" && notice_filename == "NOTICE"
+    )));
+
+    // Original bundle untouched + post-failure clean control passes
+    assert_eq!(
+        before_orig,
+        snapshot_dir(&original.dir).expect("snapshot after")
+    );
+    let post_failure =
+        evaluate_candidate(&fixture.workspace_root, &opts, &original).expect("post-failure eval");
+    assert_eq!(post_failure.verdict, OverallVerdict::LocalCompleteUnsigned);
+    assert!(post_failure.findings.is_empty());
 }

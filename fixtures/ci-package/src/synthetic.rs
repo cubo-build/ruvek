@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::inventory::{
     InventoryBundlePaths, ProvenanceStatus, generate_inventories, write_bundle,
@@ -24,14 +25,53 @@ pub struct TempDirGuard {
 
 impl TempDirGuard {
     pub fn new(prefix: &str) -> io::Result<Self> {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    /// Creates an exclusive directory under `base` using atomic `fs::create_dir`,
+    /// retrying with another name on collision and never removing any pre-existing directory.
+    pub fn new_in(base: &Path, prefix: &str) -> io::Result<Self> {
         let pid = std::process::id();
-        let root = std::env::temp_dir().join(format!("ruvek-ci-pkg-{prefix}-{pid}-{id}"));
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for attempt in 0..1024u64 {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = if attempt == 0 {
+                base.join(format!("ruvek-ci-pkg-{prefix}-{pid}-{nanos}-{id}"))
+            } else {
+                base.join(format!(
+                    "ruvek-ci-pkg-{prefix}-{pid}-{nanos}-{id}-r{attempt}"
+                ))
+            };
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self { root: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
         }
-        fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("unable to allocate exclusive temp dir for prefix `{prefix}`"),
+        ))
+    }
+
+    /// Allocates an exclusive directory from an ordered candidate list using atomic
+    /// `fs::create_dir`, skipping any pre-existing path without deleting or modifying it.
+    pub fn create_exclusive_from_candidates(base: &Path, candidates: &[&str]) -> io::Result<Self> {
+        for name in candidates {
+            let candidate = base.join(name);
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self { root: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "all candidate directory names already exist",
+        ))
     }
 }
 

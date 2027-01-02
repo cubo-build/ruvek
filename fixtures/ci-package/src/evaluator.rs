@@ -89,6 +89,26 @@ pub enum FindingKind {
         expected: String,
         observed: String,
     },
+    NoticeIdentityMismatch {
+        name: String,
+        version: String,
+        notice_filename: String,
+        field: &'static str,
+        expected: String,
+        observed: String,
+    },
+    DuplicateComponent {
+        name: String,
+        version: String,
+        source: Option<String>,
+        roles: Vec<ComponentRole>,
+    },
+    DuplicateNotice {
+        name: String,
+        version: String,
+        source: Option<String>,
+        notice_filename: String,
+    },
     RevisionMismatch {
         expected: String,
         observed: String,
@@ -359,27 +379,71 @@ pub fn evaluate_candidate(
     // 3. Classify resolved graph dependencies
     let classified = classify_reachable_packages(&graph);
 
-    let mut inv_by_name_ver: BTreeMap<(&str, &str), Vec<&InventoryComponent>> = BTreeMap::new();
-    for comp in &comp_inv.components {
+    // Detect duplicate component keys `(name, version, source)` before matching
+    let mut comp_roles_by_key: BTreeMap<(&str, &str, Option<&str>), Vec<ComponentRole>> =
+        BTreeMap::new();
+    let mut inv_by_name_ver: BTreeMap<(&str, &str), Vec<(usize, &InventoryComponent)>> =
+        BTreeMap::new();
+    for (idx, comp) in comp_inv.components.iter().enumerate() {
+        comp_roles_by_key
+            .entry((
+                comp.name.as_str(),
+                comp.version.as_str(),
+                comp.source.as_deref(),
+            ))
+            .or_default()
+            .push(comp.role);
         inv_by_name_ver
             .entry((comp.name.as_str(), comp.version.as_str()))
             .or_default()
-            .push(comp);
+            .push((idx, comp));
+    }
+    for ((name, version, source), roles) in &comp_roles_by_key {
+        if roles.len() > 1 {
+            findings.push(FindingKind::DuplicateComponent {
+                name: (*name).to_owned(),
+                version: (*version).to_owned(),
+                source: source.map(str::to_owned),
+                roles: roles.clone(),
+            });
+        }
     }
 
-    let mut notice_by_key: BTreeMap<(&str, &str, &str), &NoticeRecord> = BTreeMap::new();
+    // Detect duplicate notice keys `(name, version, source, notice_filename)` and index all notices
+    let mut notice_counts_by_full_key: BTreeMap<(&str, &str, Option<&str>, &str), usize> =
+        BTreeMap::new();
+    let mut notices_by_name_ver_file: BTreeMap<(&str, &str, &str), Vec<&NoticeRecord>> =
+        BTreeMap::new();
     for rec in &notice_inv.notices {
-        notice_by_key.insert(
-            (
+        *notice_counts_by_full_key
+            .entry((
+                rec.name.as_str(),
+                rec.version.as_str(),
+                rec.source.as_deref(),
+                rec.notice_filename.as_str(),
+            ))
+            .or_insert(0) += 1;
+        notices_by_name_ver_file
+            .entry((
                 rec.name.as_str(),
                 rec.version.as_str(),
                 rec.notice_filename.as_str(),
-            ),
-            rec,
-        );
+            ))
+            .or_default()
+            .push(rec);
+    }
+    for ((name, version, source, filename), count) in &notice_counts_by_full_key {
+        if *count > 1 {
+            findings.push(FindingKind::DuplicateNotice {
+                name: (*name).to_owned(),
+                version: (*version).to_owned(),
+                source: source.map(str::to_owned),
+                notice_filename: (*filename).to_owned(),
+            });
+        }
     }
 
-    let mut matched_inv_keys: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
+    let mut matched_inv_indices: BTreeSet<usize> = BTreeSet::new();
 
     for (pkg_id, (role, dep_path)) in &classified {
         let Some(pkg) = graph.packages.get(pkg_id) else {
@@ -410,57 +474,57 @@ pub fn evaluate_candidate(
             }
         }
 
-        // Match component inventory entry
+        // Match component inventory entry (checking all matching-source entries so duplicate
+        // entries such as `Shipped` after `DevOnly` are never masked)
         let candidates = inv_by_name_ver
             .get(&(pkg.name.as_str(), pkg.version.as_str()))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        if let Some(entry) = find_best_match(candidates, pkg) {
-            matched_inv_keys.insert((
-                entry.name.clone(),
-                entry.version.clone(),
-                entry.source.clone(),
-            ));
-            if *role == ComponentRole::DevOnly && entry.role != ComponentRole::DevOnly {
-                findings.push(FindingKind::DevOnlyMisclassifiedAsShipped {
-                    name: pkg.name.clone(),
-                    version: pkg.version.clone(),
-                });
-            } else if entry.role != *role {
-                findings.push(FindingKind::IdentityMismatch {
-                    name: pkg.name.clone(),
-                    field: "role",
-                    expected: role.as_str().to_owned(),
-                    observed: entry.role.as_str().to_owned(),
-                });
-            }
-            if entry.source != pkg.source {
-                findings.push(FindingKind::IdentityMismatch {
-                    name: pkg.name.clone(),
-                    field: "source",
-                    expected: pkg.source.clone().unwrap_or_else(|| "<none>".to_owned()),
-                    observed: entry.source.clone().unwrap_or_else(|| "<none>".to_owned()),
-                });
-            }
-            if entry.checksum != pkg.checksum {
-                findings.push(FindingKind::IdentityMismatch {
-                    name: pkg.name.clone(),
-                    field: "checksum",
-                    expected: pkg.checksum.clone().unwrap_or_else(|| "<none>".to_owned()),
-                    observed: entry
-                        .checksum
-                        .clone()
-                        .unwrap_or_else(|| "<none>".to_owned()),
-                });
-            }
-            if entry.license != pkg.license {
-                findings.push(FindingKind::IdentityMismatch {
-                    name: pkg.name.clone(),
-                    field: "license",
-                    expected: pkg.license.clone().unwrap_or_else(|| "<none>".to_owned()),
-                    observed: entry.license.clone().unwrap_or_else(|| "<none>".to_owned()),
-                });
+        let matched_entries = find_matching_components(candidates, pkg);
+        if !matched_entries.is_empty() {
+            for (idx, entry) in matched_entries {
+                matched_inv_indices.insert(idx);
+                if *role == ComponentRole::DevOnly && entry.role != ComponentRole::DevOnly {
+                    findings.push(FindingKind::DevOnlyMisclassifiedAsShipped {
+                        name: pkg.name.clone(),
+                        version: pkg.version.clone(),
+                    });
+                } else if entry.role != *role {
+                    findings.push(FindingKind::IdentityMismatch {
+                        name: pkg.name.clone(),
+                        field: "role",
+                        expected: role.as_str().to_owned(),
+                        observed: entry.role.as_str().to_owned(),
+                    });
+                }
+                if entry.source != pkg.source {
+                    findings.push(FindingKind::IdentityMismatch {
+                        name: pkg.name.clone(),
+                        field: "source",
+                        expected: pkg.source.clone().unwrap_or_else(|| "<none>".to_owned()),
+                        observed: entry.source.clone().unwrap_or_else(|| "<none>".to_owned()),
+                    });
+                }
+                if entry.checksum != pkg.checksum {
+                    findings.push(FindingKind::IdentityMismatch {
+                        name: pkg.name.clone(),
+                        field: "checksum",
+                        expected: pkg.checksum.clone().unwrap_or_else(|| "<none>".to_owned()),
+                        observed: entry
+                            .checksum
+                            .clone()
+                            .unwrap_or_else(|| "<none>".to_owned()),
+                    });
+                }
+                if entry.license != pkg.license {
+                    findings.push(FindingKind::IdentityMismatch {
+                        name: pkg.name.clone(),
+                        field: "license",
+                        expected: pkg.license.clone().unwrap_or_else(|| "<none>".to_owned()),
+                        observed: entry.license.clone().unwrap_or_else(|| "<none>".to_owned()),
+                    });
+                }
             }
         } else if matches!(role, ComponentRole::Shipped | ComponentRole::BuildTime) {
             findings.push(FindingKind::MissingComponent {
@@ -471,23 +535,58 @@ pub fn evaluate_candidate(
             });
         }
 
-        // Verify required notice evidence for shipped & build-time components
+        // Verify required notice evidence (source, license, and content digest)
+        // for shipped & build-time components
         if matches!(role, ComponentRole::Shipped | ComponentRole::BuildTime) {
             for expected_notice in &pkg.notices {
                 counts.notices_checked += 1;
-                match notice_by_key.get(&(
-                    pkg.name.as_str(),
-                    pkg.version.as_str(),
-                    expected_notice.filename.as_str(),
-                )) {
-                    None => {
-                        findings.push(FindingKind::MissingNotice {
-                            name: pkg.name.clone(),
-                            version: pkg.version.clone(),
-                            notice_filename: expected_notice.filename.clone(),
-                        });
-                    }
-                    Some(observed) => {
+                let notice_candidates = notices_by_name_ver_file
+                    .get(&(
+                        pkg.name.as_str(),
+                        pkg.version.as_str(),
+                        expected_notice.filename.as_str(),
+                    ))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
+                let matched_notices = find_matching_notices(notice_candidates, pkg);
+                if matched_notices.is_empty() {
+                    findings.push(FindingKind::MissingNotice {
+                        name: pkg.name.clone(),
+                        version: pkg.version.clone(),
+                        notice_filename: expected_notice.filename.clone(),
+                    });
+                } else {
+                    for observed in matched_notices {
+                        if observed.source != pkg.source {
+                            findings.push(FindingKind::NoticeIdentityMismatch {
+                                name: pkg.name.clone(),
+                                version: pkg.version.clone(),
+                                notice_filename: expected_notice.filename.clone(),
+                                field: "source",
+                                expected: pkg.source.clone().unwrap_or_else(|| "<none>".to_owned()),
+                                observed: observed
+                                    .source
+                                    .clone()
+                                    .unwrap_or_else(|| "<none>".to_owned()),
+                            });
+                        }
+                        if observed.license != pkg.license {
+                            findings.push(FindingKind::NoticeIdentityMismatch {
+                                name: pkg.name.clone(),
+                                version: pkg.version.clone(),
+                                notice_filename: expected_notice.filename.clone(),
+                                field: "license",
+                                expected: pkg
+                                    .license
+                                    .clone()
+                                    .unwrap_or_else(|| "<none>".to_owned()),
+                                observed: observed
+                                    .license
+                                    .clone()
+                                    .unwrap_or_else(|| "<none>".to_owned()),
+                            });
+                        }
                         if observed.digest_hex != expected_notice.digest_hex
                             || observed.byte_len != expected_notice.byte_len
                         {
@@ -508,14 +607,9 @@ pub fn evaluate_candidate(
         }
     }
 
-    // 4. Detect unexpected components in the inventory that are not in the resolved graph
-    for entry in &comp_inv.components {
-        let key = (
-            entry.name.clone(),
-            entry.version.clone(),
-            entry.source.clone(),
-        );
-        if !matched_inv_keys.contains(&key) {
+    // 4. Detect unexpected components in the inventory that are not matched by index
+    for (idx, entry) in comp_inv.components.iter().enumerate() {
+        if !matched_inv_indices.contains(&idx) {
             findings.push(FindingKind::UnexpectedComponent {
                 name: entry.name.clone(),
                 version: entry.version.clone(),
@@ -576,13 +670,34 @@ pub fn evaluate_candidate(
     })
 }
 
-fn find_best_match<'a>(
-    candidates: &'a [&'a InventoryComponent],
+fn find_matching_components<'a>(
+    candidates: &'a [(usize, &'a InventoryComponent)],
     pkg: &ResolvedPackage,
-) -> Option<&'a InventoryComponent> {
-    candidates
+) -> Vec<(usize, &'a InventoryComponent)> {
+    let exact: Vec<_> = candidates
         .iter()
         .copied()
-        .find(|c| c.source == pkg.source)
-        .or_else(|| candidates.first().copied())
+        .filter(|(_, c)| c.source == pkg.source)
+        .collect();
+    if !exact.is_empty() {
+        exact
+    } else {
+        candidates.first().copied().into_iter().collect()
+    }
+}
+
+fn find_matching_notices<'a>(
+    candidates: &'a [&'a NoticeRecord],
+    pkg: &ResolvedPackage,
+) -> Vec<&'a NoticeRecord> {
+    let exact: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|r| r.source == pkg.source)
+        .collect();
+    if !exact.is_empty() {
+        exact
+    } else {
+        candidates.first().copied().into_iter().collect()
+    }
 }

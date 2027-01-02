@@ -8,3 +8,5 @@ pub mod check;
 pub mod ci;
 pub mod project;
 pub mod sdk;
+#[cfg(feature = "build")]
+pub mod test;

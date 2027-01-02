@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unit tests for `ruvek::test::readiness` types and channel mechanics.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::channel::PollEvent;
+use super::{
+    ProcessGeneration, PublishStatus, ReadinessChannel, ReadinessEvent, ReadinessPolicy,
+    ReadinessReason, SupervisedFixture,
+};
+use crate::build::process::{CancellationToken, DescendantState, ProcessPolicy, TerminationProof};
+
+#[test]
+fn process_generation_rejects_zero_and_allocates_monotonically() {
+    assert_eq!(ProcessGeneration::from_raw(0), None);
+    let explicit = ProcessGeneration::from_raw(42).unwrap();
+    assert_eq!(explicit.raw(), 42);
+    assert_eq!(explicit.to_string(), "gen#42");
+
+    let first = ProcessGeneration::allocate();
+    let second = ProcessGeneration::allocate();
+    assert!(second > first);
+}
+
+#[test]
+fn readiness_policy_clamps_poll_interval_and_preserves_deadline() {
+    let process_policy = ProcessPolicy::new().with_grace_period(Duration::from_millis(120));
+    let policy = ReadinessPolicy::new(Duration::from_secs(3))
+        .with_poll_interval(Duration::ZERO)
+        .with_process_policy(process_policy);
+    assert_eq!(policy.deadline(), Duration::from_secs(3));
+    assert_eq!(policy.poll_interval(), Duration::from_millis(1));
+    assert_eq!(
+        policy.process_policy().grace_period(),
+        Duration::from_millis(120)
+    );
+
+    let clamped_high =
+        ReadinessPolicy::new(Duration::from_secs(1)).with_poll_interval(Duration::from_secs(5));
+    assert_eq!(clamped_high.poll_interval(), Duration::from_millis(50));
+}
+
+#[test]
+fn channel_delivers_early_event_and_ignores_stale_generations() {
+    let channel = ReadinessChannel::new();
+    let stale_gen = ProcessGeneration::from_raw(10).unwrap();
+    let current_gen = ProcessGeneration::from_raw(11).unwrap();
+
+    assert_eq!(
+        channel.publish(ReadinessEvent::new(stale_gen).with_detail("old")),
+        PublishStatus::Delivered
+    );
+    assert_eq!(
+        channel.publish(ReadinessEvent::new(current_gen).with_detail("ready")),
+        PublishStatus::Delivered
+    );
+
+    let mut cursor = 0;
+    let mut stale_ignored = 0;
+    match channel.poll_now(current_gen, &mut cursor, &mut stale_ignored) {
+        PollEvent::Ready(event) => {
+            assert_eq!(event.generation(), current_gen);
+            assert_eq!(event.detail(), Some("ready"));
+        }
+        PollEvent::Closed | PollEvent::Pending => panic!("expected matching readiness event"),
+    }
+    assert_eq!(stale_ignored, 1);
+    assert_eq!(channel.active_waiters(), 0);
+}
+
+#[test]
+fn channel_close_wakes_blocked_waiter_and_rejects_further_publishes() {
+    let channel = ReadinessChannel::new();
+    let target_gen = ProcessGeneration::from_raw(77).unwrap();
+    let waiting = Arc::new(AtomicBool::new(false));
+
+    let ch = channel.clone();
+    let waiting_flag = Arc::clone(&waiting);
+    let waiter = thread::spawn(move || {
+        let _guard = ch.enter_wait();
+        waiting_flag.store(true, Ordering::SeqCst);
+        let mut cursor = 0;
+        let mut stale = 0;
+        let started = Instant::now();
+        let result =
+            ch.wait_for_update(target_gen, &mut cursor, &mut stale, Duration::from_secs(5));
+        (matches!(result, PollEvent::Closed), started.elapsed())
+    });
+
+    let spin_deadline = Instant::now() + Duration::from_secs(2);
+    while !waiting.load(Ordering::SeqCst) || channel.active_waiters() == 0 {
+        assert!(
+            Instant::now() < spin_deadline,
+            "waiter thread never entered wait"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    channel.close();
+    let (was_closed, elapsed) = waiter.join().unwrap();
+    assert!(was_closed);
+    assert!(elapsed < Duration::from_secs(1));
+    assert!(channel.is_closed());
+    assert_eq!(channel.active_waiters(), 0);
+    assert_eq!(
+        channel.publish(ReadinessEvent::new(target_gen)),
+        PublishStatus::Closed
+    );
+}
+
+#[test]
+fn pre_cancelled_fixture_never_spawns_and_reports_cancelled_cleanly() {
+    let stale_gen = ProcessGeneration::allocate();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    // Nonexistent executable proves `spawn` fails closed as pre-cancelled without spawning.
+    let command = std::process::Command::new("/nonexistent/ruvek-readiness-never-run");
+    let policy = ReadinessPolicy::new(Duration::from_secs(1));
+    let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+    assert!(fixture.generation() > stale_gen);
+
+    let channel = ReadinessChannel::new();
+    channel.publish(ReadinessEvent::new(stale_gen));
+
+    let outcome = fixture.wait_ready(&channel).unwrap();
+    assert!(!outcome.is_ready());
+    assert_eq!(outcome.reason(), ReadinessReason::Cancelled);
+    assert_eq!(outcome.generation(), fixture.generation());
+    assert_eq!(outcome.stale_events_ignored(), 1);
+    assert_eq!(channel.active_waiters(), 0);
+
+    let cleanup = outcome.cleanup().expect("cleanup outcome");
+    assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+    assert_eq!(cleanup.proof(), TerminationProof::Complete);
+
+    let shutdown = fixture.shutdown();
+    assert_eq!(shutdown.descendant_state(), DescendantState::AccountedFor);
+    assert_eq!(shutdown.proof(), TerminationProof::Complete);
+}

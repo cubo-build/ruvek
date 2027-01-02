@@ -143,11 +143,61 @@ fn process_run_state(pid: Pid) -> Liveness {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const EINTR: c_int = 4;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const P_PID: std::ffi::c_uint = 1;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const WNOHANG: c_int = 1;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const WEXITED: c_int = 4;
+#[cfg(target_os = "linux")]
+const WNOWAIT: c_int = 0x0100_0000;
+#[cfg(target_os = "macos")]
+const WNOWAIT: c_int = 0x0000_0020;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[repr(C, align(16))]
+struct RawSigInfo([u8; 256]);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe extern "C" {
+    fn waitid(idtype: std::ffi::c_uint, id: u32, infop: *mut RawSigInfo, options: c_int) -> c_int;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn peek_child_exited(child_id: u32) -> io::Result<bool> {
+    loop {
+        let mut info = RawSigInfo([0u8; 256]);
+        // SAFETY: `RawSigInfo` is 16-byte aligned and 256 bytes wide (exceeding `siginfo_t`
+        // on both Linux and macOS), and `WNOWAIT` inspects zombie state without reaping.
+        let rc = unsafe { waitid(P_PID, child_id, &raw mut info, WNOHANG | WEXITED | WNOWAIT) };
+        if rc == 0 {
+            return Ok(info.0.iter().any(|&byte| byte != 0));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peek_child_exited(child_id: u32) -> io::Result<bool> {
+    let Ok(pid) = i32::try_from(child_id) else {
+        return Ok(false);
+    };
+    Ok(process_liveness(pid) == Liveness::Dead)
+}
+
 pub(super) struct UnixSupervisor {
     child: Child,
     pid: Pid,
     leader_started: Option<StartTime>,
     leader_reaped: bool,
+    pre_reap_descendants: Option<Descendants>,
+    pre_reap_inspection_failed: bool,
     containment: ContainmentMode,
 }
 
@@ -179,6 +229,8 @@ impl UnixSupervisor {
             pid,
             leader_started,
             leader_reaped: false,
+            pre_reap_descendants: None,
+            pre_reap_inspection_failed: false,
             containment,
         })
     }
@@ -188,9 +240,40 @@ impl UnixSupervisor {
     }
 
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.try_wait_with(process_table)
+    }
+
+    fn try_wait_with<F>(&mut self, mut table_fn: F) -> io::Result<Option<ExitStatus>>
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
+        if !self.leader_reaped && self.containment == ContainmentMode::Isolated {
+            match peek_child_exited(self.child.id()) {
+                Ok(false) => return Ok(None),
+                Ok(true) => {
+                    if self.pre_reap_descendants.is_none() && !self.pre_reap_inspection_failed {
+                        match Descendants::capture_with(self.leader_info(), &mut table_fn) {
+                            Ok(descendants) => {
+                                self.pre_reap_descendants = Some(descendants);
+                            }
+                            Err(TableError) => {
+                                self.pre_reap_inspection_failed = true;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
         let polled = self.child.try_wait()?;
         if polled.is_some() {
             self.leader_reaped = true;
+            if let Some(descendants) = self.pre_reap_descendants.as_mut() {
+                descendants.mark_leader_reaped();
+            }
+        } else {
+            self.pre_reap_descendants = None;
+            self.pre_reap_inspection_failed = false;
         }
         Ok(polled)
     }
@@ -253,6 +336,8 @@ impl UnixSupervisor {
         self.leader_reaped = true;
 
         if self.containment != ContainmentMode::Isolated {
+            self.pre_reap_descendants = None;
+            self.pre_reap_inspection_failed = false;
             return CleanupReport {
                 status,
                 descendants: DescendantState::Unknown,
@@ -262,13 +347,20 @@ impl UnixSupervisor {
             };
         }
 
-        let mut inspection_failed = false;
-        let leader = self.leader_info();
-        let mut descendants = match Descendants::capture_with(leader.clone(), &mut table_fn) {
-            Ok(descendants) => descendants,
-            Err(TableError) => {
+        let mut inspection_failed = std::mem::take(&mut self.pre_reap_inspection_failed);
+        let mut descendants = if let Some(mut pre_reap) = self.pre_reap_descendants.take() {
+            if pre_reap.extend_with(&mut table_fn).is_err() {
                 inspection_failed = true;
-                Descendants::new(leader)
+            }
+            pre_reap
+        } else {
+            let leader = self.leader_info();
+            match Descendants::capture_with(leader.clone(), &mut table_fn) {
+                Ok(descendants) => descendants,
+                Err(TableError) => {
+                    inspection_failed = true;
+                    Descendants::new(leader)
+                }
             }
         };
 
@@ -462,13 +554,20 @@ impl UnixSupervisor {
         }
 
         let grace_deadline = Deadline::after(grace_period);
-        let mut inspection_failed = false;
-        let leader = self.leader_info();
-        let mut descendants = match Descendants::capture_with(leader.clone(), &mut table_fn) {
-            Ok(descendants) => descendants,
-            Err(TableError) => {
+        let mut inspection_failed = std::mem::take(&mut self.pre_reap_inspection_failed);
+        let mut descendants = if let Some(mut pre_reap) = self.pre_reap_descendants.take() {
+            if pre_reap.extend_with(&mut table_fn).is_err() {
                 inspection_failed = true;
-                Descendants::new(leader)
+            }
+            pre_reap
+        } else {
+            let leader = self.leader_info();
+            match Descendants::capture_with(leader.clone(), &mut table_fn) {
+                Ok(descendants) => descendants,
+                Err(TableError) => {
+                    inspection_failed = true;
+                    Descendants::new(leader)
+                }
             }
         };
 
@@ -797,19 +896,49 @@ mod tests {
         assert_eq!(control_report.proof, TerminationProof::Complete);
     }
 
+    fn reap_via_try_wait_with<F>(
+        sup: &mut UnixSupervisor,
+        mut table_fn: F,
+    ) -> std::process::ExitStatus
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = sup.try_wait_with(&mut table_fn).unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for leader child to exit via try_wait_with"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn group_mutated_orphan_without_pipes_never_reports_complete_and_honors_post_exit_grace() {
-        // 1. Leader already exited; observed pipe-free `SIGTERM`-ignoring descendant mutates
-        // its group and reparents to `ppid = 1`. `verify_after_exit_with` must honor the full
-        // grace window before escalating `SIGKILL` to the updated sub-group.
+        // 1. Leader exits via `try_wait_with` (capturing pre-reap descendant identity before
+        // reaping); observed pipe-free `SIGTERM`-ignoring descendant mutates its group and
+        // reparents to `ppid = 1`. `verify_after_exit_with` must honor the full grace window
+        // before escalating `SIGKILL` to the updated sub-group.
         {
             let mut leader_cmd = Command::new("/bin/sh");
             leader_cmd.args(["-c", "exit 0"]);
             let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
             let leader_pid = sup.pid;
-            let status = sup.child_mut().wait().unwrap();
             let (term_resistant, orphan_pid, orphan_started) =
                 spawn_pipe_free_orphan("trap '' TERM; while :; do sleep 1; done");
+            let status = reap_via_try_wait_with(&mut sup, || {
+                Ok(vec![(
+                    leader_pid,
+                    Member {
+                        pid: orphan_pid,
+                        group: leader_pid,
+                        started: clone_started(&orphan_started),
+                    },
+                )])
+            });
 
             let step = AtomicUsize::new(0);
             let grace = Duration::from_millis(140);
@@ -846,16 +975,25 @@ mod tests {
             drop(term_resistant);
         }
 
-        // 2. If a group-mutated, orphaned, pipe-free descendant remains alive after kill/reap,
-        // `verify_after_exit_with_signals` must report `Surviving` + `Incomplete` (never
-        // `Complete`).
+        // 2. If a pre-reap verified, group-mutated, orphaned, pipe-free descendant remains
+        // alive after kill/reap, `verify_after_exit_with_signals` must report `Surviving` +
+        // `Incomplete` (never `Complete`).
         {
             let mut leader_cmd = Command::new("/bin/sh");
             leader_cmd.args(["-c", "exit 0"]);
             let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
             let leader_pid = sup.pid;
-            let status = sup.child_mut().wait().unwrap();
             let (surviving, orphan_pid, orphan_started) = spawn_pipe_free_orphan("sleep 10");
+            let status = reap_via_try_wait_with(&mut sup, || {
+                Ok(vec![(
+                    leader_pid,
+                    Member {
+                        pid: orphan_pid,
+                        group: leader_pid,
+                        started: clone_started(&orphan_started),
+                    },
+                )])
+            });
 
             let step = AtomicUsize::new(0);
             let report = sup.verify_after_exit_with_signals(
@@ -896,18 +1034,28 @@ mod tests {
             drop(surviving);
         }
 
-        // 3. If a group-mutated orphan shares its group with another non-member process
-        // (simulated with our own isolated stand-in child rather than any unowned host PID),
-        // that non-member is protected from `kill_group` and survives untouched while cleanup
-        // kills the verified orphan by PID and reports `Unknown` + `Incomplete`.
+        // 3. If a pre-reap verified, group-mutated orphan shares its group with another
+        // non-member process (simulated with our own isolated stand-in child rather than any
+        // unowned host PID), that non-member is protected from `kill_group` and survives
+        // untouched while cleanup kills the verified orphan by PID and reports `Unknown` +
+        // `Incomplete`.
         {
             let mut leader_cmd = Command::new("/bin/sh");
             leader_cmd.args(["-c", "exit 0"]);
             let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
             let leader_pid = sup.pid;
-            let status = sup.child_mut().wait().unwrap();
             let (colliding, orphan_pid, orphan_started) = spawn_pipe_free_orphan("sleep 10");
             let (mut standin, standin_pid, standin_started) = spawn_pipe_free_orphan("sleep 10");
+            let status = reap_via_try_wait_with(&mut sup, || {
+                Ok(vec![(
+                    leader_pid,
+                    Member {
+                        pid: orphan_pid,
+                        group: leader_pid,
+                        started: clone_started(&orphan_started),
+                    },
+                )])
+            });
 
             let step = AtomicUsize::new(0);
             let group_signals = RefCell::new(Vec::new());
@@ -965,7 +1113,59 @@ mod tests {
             drop(standin);
         }
 
-        // 4. Clean control verification passes immediately afterward.
+        // 4. Without pre-reap proof (`reaped = true` on the very first read), observing only
+        // `pid = 801` in `group = leader_pid` across the first two+ post-reap reads never
+        // adopts 801, delivers zero signals, and reports `Unknown` + `Incomplete`.
+        {
+            let mut leader_cmd = Command::new("/bin/sh");
+            leader_cmd.args(["-c", "exit 0"]);
+            let mut sup = UnixSupervisor::spawn(leader_cmd, ProcessPolicy::new()).unwrap();
+            let leader_pid = sup.pid;
+            let sample_started =
+                clone_started(sup.leader_started.as_ref().expect("leader start time"));
+            let status = sup.child_mut().wait().unwrap();
+
+            let reads = Cell::new(0_usize);
+            let pid_signals = RefCell::new(Vec::new());
+            let group_signals = RefCell::new(Vec::new());
+            let report = sup.verify_after_exit_with_signals(
+                Some(status),
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(vec![(
+                        1,
+                        Member {
+                            pid: 801,
+                            group: leader_pid,
+                            started: clone_started(&sample_started),
+                        },
+                    )])
+                },
+                |pid, sig| {
+                    pid_signals.borrow_mut().push((pid, sig));
+                    Ok(())
+                },
+                |group, sig| {
+                    group_signals.borrow_mut().push((group, sig));
+                    Ok(())
+                },
+            );
+            assert!(reads.get() >= 2, "expected at least two post-reap reads");
+            assert!(pid_signals.borrow().is_empty());
+            assert!(group_signals.borrow().is_empty());
+            assert_eq!(report.descendants, DescendantState::Unknown);
+            assert_eq!(
+                report.proof,
+                TerminationProof::Incomplete {
+                    reason: IncompleteReason::InspectionFailed,
+                }
+            );
+        }
+
+        // 5. Clean control verifications pass both via direct post-reap exit without
+        // descendants and via `try_wait` pre-reap capture.
         let mut control_cmd = Command::new("/bin/sh");
         control_cmd.args(["-c", "exit 0"]);
         let mut control_sup = UnixSupervisor::spawn(control_cmd, ProcessPolicy::new()).unwrap();
@@ -977,6 +1177,18 @@ mod tests {
         );
         assert_eq!(control_report.descendants, DescendantState::AccountedFor);
         assert_eq!(control_report.proof, TerminationProof::Complete);
+
+        let mut try_wait_cmd = Command::new("/bin/sh");
+        try_wait_cmd.args(["-c", "exit 0"]);
+        let mut try_wait_sup = UnixSupervisor::spawn(try_wait_cmd, ProcessPolicy::new()).unwrap();
+        let try_wait_status = reap_via_try_wait_with(&mut try_wait_sup, super::process_table);
+        let try_wait_report = try_wait_sup.verify_after_exit(
+            Some(try_wait_status),
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+        );
+        assert_eq!(try_wait_report.descendants, DescendantState::AccountedFor);
+        assert_eq!(try_wait_report.proof, TerminationProof::Complete);
     }
 
     #[test]

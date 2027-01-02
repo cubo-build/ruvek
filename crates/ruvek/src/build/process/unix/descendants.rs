@@ -61,7 +61,6 @@ pub(super) struct Descendants {
     leader_reaped: bool,
     leader_active: bool,
     leader_group_active: bool,
-    require_leader_group_witness: bool,
     saw_snapshot: bool,
     members: HashMap<Identity, TrackedMember>,
     active_subgroups: HashSet<Pid>,
@@ -93,7 +92,6 @@ impl Descendants {
             leader_reaped: leader.reaped,
             leader_active: !leader.reaped && !missing_identity,
             leader_group_active: !missing_identity,
-            require_leader_group_witness: false,
             saw_snapshot: false,
             members: HashMap::new(),
             active_subgroups: HashSet::new(),
@@ -108,7 +106,6 @@ impl Descendants {
     pub(super) fn mark_leader_reaped(&mut self) {
         self.leader_reaped = true;
         self.leader_active = false;
-        self.require_leader_group_witness = true;
         if !self.saw_snapshot {
             self.leader_group_active = false;
             self.uncertain = true;
@@ -227,7 +224,7 @@ impl Descendants {
             pending.push(leader_row);
         }
 
-        let must_witness_leader_group = self.leader_reaped && self.require_leader_group_witness;
+        let must_witness_leader_group = self.leader_reaped;
 
         for (_, member) in &rows {
             if member.pid == self.leader_pid || duplicate_pids.contains(&member.pid) {
@@ -452,9 +449,6 @@ impl Descendants {
         });
         if !leader_in_own_group && !member_in_leader_group {
             self.leader_group_active = false;
-        }
-        if self.leader_reaped {
-            self.require_leader_group_witness = true;
         }
 
         for (id, tracked) in &mut self.members {
@@ -1641,6 +1635,126 @@ mod tests {
                 .unwrap();
             assert_eq!(witness_alive, 2);
             assert!(!witnessed.is_uncertain());
+        }
+
+        // 6. A first post-reap read (`reaped = true`) cannot establish member 801's identity
+        // in `PGID 100` on its own and reuse 801 as its own continuous witness on the second
+        // read: both reads emit zero signals and mark `is_uncertain()` (`Incomplete`), normal
+        // post-reap exit without `PGID 100` members stays clean, and pre-reap verification of
+        // 801 (inverse control) preserves continuity across subsequent post-reap reads.
+        {
+            let reaped_leader = Leader {
+                pid: 100,
+                started: Some(sample_start_at(10)),
+                reaped: true,
+            };
+            let only_801 = vec![(
+                1,
+                Member {
+                    pid: 801,
+                    group: 100,
+                    started: sample_start_at(25),
+                },
+            )];
+
+            // Reading 1 after reap: cannot adopt 801 without pre-reap proof.
+            let mut post_reap_only =
+                Descendants::capture_with(reaped_leader.clone(), || Ok(only_801.clone())).unwrap();
+            assert!(post_reap_only.members.is_empty());
+            assert!(post_reap_only.is_uncertain());
+
+            // Reading 2 after reap: 801 still in `PGID 100`, zero signals delivered.
+            let mut killed_pids = Vec::new();
+            let mut killed_groups = Vec::new();
+            post_reap_only
+                .send_from(
+                    Signal::Kill,
+                    || Ok(only_801.clone()),
+                    |pid, sig| {
+                        killed_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        killed_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(killed_pids.is_empty());
+            assert!(killed_groups.is_empty());
+            let alive = post_reap_only
+                .alive_count_from(|| Ok(only_801.clone()), |_| Liveness::Alive)
+                .unwrap();
+            assert_eq!(alive, 0);
+            assert!(post_reap_only.is_uncertain());
+
+            // Normal exit without `PGID 100` descendants remains clean even with `reaped = true`.
+            let unrelated_only = vec![(
+                1,
+                Member {
+                    pid: 900,
+                    group: 900,
+                    started: sample_start_at(25),
+                },
+            )];
+            let mut clean_exit =
+                Descendants::capture_with(reaped_leader, || Ok(unrelated_only.clone())).unwrap();
+            let clean_alive = clean_exit
+                .alive_count_from(|| Ok(unrelated_only.clone()), |_| Liveness::Alive)
+                .unwrap();
+            assert_eq!(clean_alive, 0);
+            assert!(!clean_exit.is_uncertain());
+
+            // Inverse control with pre-reap proof: 801 verified before reaping remains
+            // a valid witness across both post-reap reads and allows signaling `PGID 100`.
+            let pre_reap_snap = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 801,
+                        group: 100,
+                        started: sample_start_at(25),
+                    },
+                ),
+            ];
+            let mut pre_verified =
+                Descendants::capture_with(active_leader(100, 10), || Ok(pre_reap_snap.clone()))
+                    .unwrap();
+            pre_verified.mark_leader_reaped();
+            pre_verified.extend_with(|| Ok(only_801.clone())).unwrap();
+            assert!(!pre_verified.is_uncertain());
+
+            let mut pre_pids = Vec::new();
+            let mut pre_groups = Vec::new();
+            pre_verified
+                .send_from(
+                    Signal::Kill,
+                    || Ok(only_801.clone()),
+                    |pid, sig| {
+                        pre_pids.push((pid, sig));
+                        Ok(())
+                    },
+                    |group, sig| {
+                        pre_groups.push((group, sig));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(pre_pids.is_empty());
+            assert_eq!(pre_groups, vec![(100, Signal::Kill)]);
+            let pre_alive = pre_verified
+                .alive_count_from(|| Ok(only_801.clone()), |_| Liveness::Alive)
+                .unwrap();
+            assert_eq!(pre_alive, 1);
+            assert!(!pre_verified.is_uncertain());
         }
     }
 }

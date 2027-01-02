@@ -539,7 +539,10 @@ jobs:
     let report = checker.check_str(".github/workflows/unquoted.yml", workflow);
     assert_eq!(report.outcome(), Outcome::Violation);
     assert_eq!(report.findings().len(), 2);
-    assert_eq!(report.findings()[0].rule(), Some(Rule::UntrustedExpressions));
+    assert_eq!(
+        report.findings()[0].rule(),
+        Some(Rule::UntrustedExpressions)
+    );
     assert_eq!(report.findings()[0].location().line(), 10);
     assert_eq!(
         report.findings()[0].kind(),
@@ -547,7 +550,10 @@ jobs:
             expression: "github.event.issue.title".to_owned(),
         })
     );
-    assert_eq!(report.findings()[1].rule(), Some(Rule::UntrustedExpressions));
+    assert_eq!(
+        report.findings()[1].rule(),
+        Some(Rule::UntrustedExpressions)
+    );
     assert_eq!(report.findings()[1].location().line(), 11);
     assert_eq!(
         report.findings()[1].kind(),
@@ -598,14 +604,20 @@ jobs:
     assert_eq!(report.outcome(), Outcome::Violation);
     assert_eq!(report.findings().len(), 2);
 
-    assert_eq!(report.findings()[0].rule(), Some(Rule::UntrustedExpressions));
+    assert_eq!(
+        report.findings()[0].rule(),
+        Some(Rule::UntrustedExpressions)
+    );
     assert_eq!(report.findings()[0].location().line(), 19);
     assert_eq!(
         report.findings()[0].location().step(),
         Some("Direct bash heredoc")
     );
 
-    assert_eq!(report.findings()[1].rule(), Some(Rule::OverriddenReferences));
+    assert_eq!(
+        report.findings()[1].rule(),
+        Some(Rule::OverriddenReferences)
+    );
     assert_eq!(report.findings()[1].location().line(), 24);
     assert_eq!(
         report.findings()[1].location().step(),

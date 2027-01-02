@@ -256,7 +256,10 @@ jobs:
     let report = checker.check_repository(shell_repo.path());
     assert_eq!(report.outcome(), Outcome::Violation);
     assert_eq!(report.findings().len(), 1);
-    assert_eq!(report.findings()[0].rule(), Some(Rule::UntrustedExpressions));
+    assert_eq!(
+        report.findings()[0].rule(),
+        Some(Rule::UntrustedExpressions)
+    );
     assert_eq!(report.findings()[0].location().line(), 18);
     assert_eq!(
         report.findings()[0].location().step(),

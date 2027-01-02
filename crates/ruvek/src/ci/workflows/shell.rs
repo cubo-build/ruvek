@@ -373,9 +373,9 @@ fn heredoc_is_executable(
         ShellCommand::Words { words, .. } => {
             matches!(shell_invocation(words), Some(ShellInvocation::Stdin))
         }
-        ShellCommand::EnterSubshell
-        | ShellCommand::ExitSubshell
-        | ShellCommand::Heredoc { .. } => false,
+        ShellCommand::EnterSubshell | ShellCommand::ExitSubshell | ShellCommand::Heredoc { .. } => {
+            false
+        }
     })
 }
 

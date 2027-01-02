@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use super::discover::extract_target_artifact;
+use super::discover::{extract_target_artifact, parse_compiled_targets};
 use super::execute::parse_nextest_output;
 use super::{
-    CatalogBuilder, CompletionProof, NormalizedOutcome, ObservedOutcome, ObservedTest,
-    OutcomeCounts, Phase, ReconciliationIssue, ReconciliationPolicy, RunStatus, RunnerEnvironment,
-    RunnerKind, SelectionError, SelectionSpec, ShardExpectation, TargetId, TargetKind,
-    TargetReceipt, TestCatalog, TestId, parse_doctest_path, reconcile, route_plan,
+    CatalogBuilder, CompletionProof, DiscoveryError, NormalizedOutcome, ObservedOutcome,
+    ObservedTest, OutcomeCounts, Phase, ReconciliationIssue, ReconciliationPolicy, RunStatus,
+    RunnerEnvironment, RunnerKind, SelectionError, SelectionSpec, ShardExpectation, TargetId,
+    TargetKind, TargetReceipt, TestCatalog, TestId, parse_doctest_path, reconcile,
+    reconcile_completion_receipt, route_plan,
 };
 
 fn mixed_fixture_catalog() -> (TestCatalog, TargetId, TargetId, TargetId, TargetId) {
@@ -418,7 +419,7 @@ fn duplicate_names_in_separate_targets_stay_distinct_while_exact_duplicates_are_
     builder.add(lib_smoke.clone());
     let catalog = builder.build();
     assert_eq!(catalog.len(), 2);
-    assert_eq!(catalog.duplicates(), &[lib_smoke.clone()]);
+    assert_eq!(catalog.duplicates(), std::slice::from_ref(&lib_smoke));
 
     let plan = SelectionSpec::all().select(&catalog).unwrap();
     let routing = route_plan(
@@ -671,75 +672,407 @@ fn failure_is_distinct_from_incomplete_and_contradictory_exits_are_incomplete() 
 }
 
 #[test]
-fn nextest_parser_validates_binary_raw_counts_only_skip_and_zero_executed() {
+fn nextest_parser_separates_filtered_siblings_from_selected_ignored_and_rejects_malformed_summaries()
+ {
     let it = TargetId::integration("core", "it").unwrap();
+    let sel_smoke = BTreeSet::from(["smoke".to_owned()]);
+    let no_siblings = BTreeSet::new();
+    let one_sibling = BTreeSet::from(["sibling".to_owned()]);
 
-    // Valid nextest output for `core::it`.
-    let valid = parse_nextest_output(
-        &it,
+    // 1. Valid single-test nextest output (plus right-aligned multi-digit progress counter).
+    for line in [
         "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: 1 passed, 0 skipped\n",
-    );
-    assert!(valid.validation_error(1).is_none());
-    assert_eq!(valid.observations.len(), 1);
-    assert_eq!(valid.observations[0].id.name(), "smoke");
+        "        PASS [   0.012s] ( 1/12) core::it smoke\n     Summary [   0.015s] 1 test run: 1 passed, 0 skipped\n",
+    ] {
+        let valid = parse_nextest_output(&it, &sel_smoke, &no_siblings, line);
+        assert!(valid.validation_error(&sel_smoke, &no_siblings).is_none());
+        assert_eq!(valid.observations.len(), 1);
+        assert_eq!(valid.observations[0].id.name(), "smoke");
+    }
 
-    // Zero tests executed must be rejected unconditionally.
+    // 2. Zero tests executed and only-SKIP runs must be rejected unconditionally.
     let zero = parse_nextest_output(
         &it,
+        &sel_smoke,
+        &no_siblings,
         "     Summary [   0.001s] 0 tests run: 0 passed, 0 skipped\n",
     );
-    assert!(zero.validation_error(1).is_some());
+    assert!(zero.validation_error(&sel_smoke, &no_siblings).is_some());
 
-    // Only SKIP (0 executed, 1 skipped) must also be rejected (no exception).
     let only_skip = parse_nextest_output(
         &it,
+        &sel_smoke,
+        &no_siblings,
         "        SKIP [   0.001s] (1/1) core::it smoke\n     Summary [   0.002s] 0 tests run: 0 passed, 1 skipped\n",
     );
-    assert!(only_skip.validation_error(1).is_some());
+    assert!(
+        only_skip
+            .validation_error(&sel_smoke, &no_siblings)
+            .is_some()
+    );
 
-    // Contradictory raw summary `0 tests run: 1 passed` must be rejected (no max-clamping).
+    // 3. Contradictory raw summary, wrong binary label, count mismatch, and repeated Summary.
     let deceptive_zero_run = parse_nextest_output(
         &it,
+        &sel_smoke,
+        &no_siblings,
         "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 0 tests run: 1 passed, 0 skipped\n",
     );
-    assert!(deceptive_zero_run.validation_error(1).is_some());
+    assert!(
+        deceptive_zero_run
+            .validation_error(&sel_smoke, &no_siblings)
+            .is_some()
+    );
 
-    // Mismatched binary label (`core` lib instead of `core::it`) must be rejected.
     let wrong_bin = parse_nextest_output(
         &it,
+        &sel_smoke,
+        &no_siblings,
         "        PASS [   0.012s] (1/1) core smoke\n     Summary [   0.015s] 1 test run: 1 passed, 0 skipped\n",
     );
     assert!(wrong_bin.observations.is_empty());
-    assert!(wrong_bin.validation_error(1).is_some());
+    assert!(
+        wrong_bin
+            .validation_error(&sel_smoke, &no_siblings)
+            .is_some()
+    );
 
-    // Summary count disagreement must be rejected.
+    let sel_two = BTreeSet::from(["smoke".to_owned(), "other".to_owned()]);
     let bad_counts = parse_nextest_output(
         &it,
+        &sel_two,
+        &no_siblings,
         "        PASS [   0.012s] (1/2) core::it smoke\n     Summary [   0.015s] 2 tests run: 2 passed, 0 skipped\n",
     );
-    assert!(bad_counts.validation_error(2).is_some());
+    assert!(
+        bad_counts
+            .validation_error(&sel_two, &no_siblings)
+            .is_some()
+    );
 
-    // Repeated Summary lines must be rejected.
     let repeated_summary = parse_nextest_output(
         &it,
+        &sel_smoke,
+        &no_siblings,
         "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: 1 passed, 0 skipped\n     Summary [   0.016s] 1 test run: 1 passed, 0 skipped\n",
     );
-    assert!(repeated_summary.validation_error(1).is_some());
-
-    // Malformed Summary line must be rejected.
-    let malformed_summary = parse_nextest_output(
-        &it,
-        "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: bogus\n",
+    assert!(
+        repeated_summary
+            .validation_error(&sel_smoke, &no_siblings)
+            .is_some()
     );
-    assert!(malformed_summary.validation_error(1).is_some());
 
-    // Partial selection with a filtered-out sibling (nextest omits SKIP line by default)
-    // remains valid when every expected test ran and was observed.
-    let filtered_sibling = parse_nextest_output(
+    // 4. Malformed Summary lines (brackets, run grammar, fractions, signs, trailing words, duplicates).
+    for bad_summary in [
+        "Summary [] 1 test run: 1 passed, 0 skipped",
+        "Summary [bogus] 1 test run: 1 passed, 0 skipped",
+        "Summary [   0.015s] 1 test run: bogus",
+        "Summary [   0.015s] 1 bogus tests run: 1 passed, 0 skipped",
+        "Summary [   0.015s] 1 tests run: 1 passed, 0 skipped",
+        "Summary [   0.015s] 2 test run: 2 passed, 0 skipped",
+        "Summary [   0.015s] 1/2 tests run: 1 passed, 0 skipped",
+        "Summary [   0.015s] 1/abc tests run: 1 passed, 0 skipped",
+        "Summary [   0.015s] +1 test run: 1 passed, 0 skipped",
+        "Summary [   0.015s] 1 test run: +1 passed, 0 skipped",
+        "Summary [   0.015s] 1 test run: 1 passed trailing",
+        "Summary [   0.015s] 1 test run: 0 passed, 1 timed",
+        "Summary [   0.015s] 1 test run: 0 passed, 1 timed bogus",
+        "Summary [   0.015s] 1 test run: 0 passed, 1 timed out extra",
+        "Summary [   0.015s] 1 test run: 1 passed, 0 passed",
+        "Summary [   0.015s] 1 test run: 0 skipped",
+        "Summary [   0.015s] 1 test run: 1 passed,",
+    ] {
+        let stderr = format!("        PASS [   0.012s] (1/1) core::it smoke\n     {bad_summary}\n");
+        let parsed = parse_nextest_output(&it, &sel_smoke, &no_siblings, &stderr);
+        assert!(
+            parsed.validation_error(&sel_smoke, &no_siblings).is_some(),
+            "expected malformed summary rejection for: {bad_summary}"
+        );
+    }
+
+    // Valid `1 timed out` summary counts as 1 failure matching `TIMEOUT` status line.
+    let timeout_ok = parse_nextest_output(
         &it,
+        &sel_smoke,
+        &no_siblings,
+        "     TIMEOUT [   1.001s] (1/1) core::it smoke\n     Summary [   1.002s] 1 test run: 0 passed, 1 timed out\n",
+    );
+    assert!(
+        timeout_ok
+            .validation_error(&sel_smoke, &no_siblings)
+            .is_none()
+    );
+    assert_eq!(timeout_ok.observed_failed, 1);
+
+    // 5. Filtered-out sibling SKIP (both omitted and `--status-level=all` explicit SKIP) is
+    //    separated from selected ignored tests without polluting `observations` or accepting
+    //    arbitrary `skipped` counts.
+    for filtered_stderr in [
+        "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: 1 passed, 1 skipped\n",
+        "        PASS [   0.012s] (1/1) core::it smoke\n        SKIP [          ] core::it sibling\n     Summary [   0.015s] 1 test run: 1 passed, 1 skipped\n",
+    ] {
+        let parsed = parse_nextest_output(&it, &sel_smoke, &one_sibling, filtered_stderr);
+        assert!(parsed.validation_error(&sel_smoke, &one_sibling).is_none());
+        assert_eq!(parsed.observations.len(), 1);
+        assert_eq!(parsed.observations[0].id.name(), "smoke");
+        assert_eq!(parsed.observed_selected_skipped, 0);
+    }
+
+    // Selected ignored test + filtered-out sibling together: ONLY selected ignored test enters
+    // `observations` as `ObservedOutcome::Ignored`.
+    let sel_active_and_ignored = BTreeSet::from(["smoke".to_owned(), "ignored_sel".to_owned()]);
+    let both_skips = parse_nextest_output(
+        &it,
+        &sel_active_and_ignored,
+        &one_sibling,
+        concat!(
+            "        PASS [   0.012s] (1/1) core::it smoke\n",
+            "        SKIP [          ] core::it ignored_sel\n",
+            "        SKIP [          ] core::it sibling\n",
+            "     Summary [   0.015s] 1 test run: 1 passed, 2 skipped\n",
+        ),
+    );
+    assert!(
+        both_skips
+            .validation_error(&sel_active_and_ignored, &one_sibling)
+            .is_none()
+    );
+    assert_eq!(both_skips.observed_selected_skipped, 1);
+    assert_eq!(both_skips.observed_filtered_skipped, 1);
+    assert_eq!(
+        both_skips.observations,
+        vec![
+            ObservedTest {
+                id: TestId::new(it.clone(), "smoke").unwrap(),
+                outcome: ObservedOutcome::Completed,
+            },
+            ObservedTest {
+                id: TestId::new(it.clone(), "ignored_sel").unwrap(),
+                outcome: ObservedOutcome::Ignored,
+            },
+        ]
+    );
+
+    // Filtered sibling SKIP must never mask a missing selected test.
+    let masked_missing = parse_nextest_output(
+        &it,
+        &sel_active_and_ignored,
+        &one_sibling,
+        concat!(
+            "        PASS [   0.012s] (1/1) core::it smoke\n",
+            "        SKIP [          ] core::it sibling\n",
+            "     Summary [   0.015s] 1 test run: 1 passed, 1 skipped\n",
+        ),
+    );
+    assert!(
+        masked_missing
+            .validation_error(&sel_active_and_ignored, &one_sibling)
+            .is_some()
+    );
+
+    // Arbitrary skipped counts and unknown SKIP identities must be rejected.
+    let arbitrary_no_siblings = parse_nextest_output(
+        &it,
+        &sel_smoke,
+        &no_siblings,
         "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: 1 passed, 1 skipped\n",
     );
-    assert!(filtered_sibling.validation_error(1).is_none());
+    assert!(
+        arbitrary_no_siblings
+            .validation_error(&sel_smoke, &no_siblings)
+            .is_some()
+    );
+
+    for bad_skipped in [2u64, 99u64] {
+        let stderr = format!(
+            "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: 1 passed, {bad_skipped} skipped\n"
+        );
+        let arbitrary = parse_nextest_output(&it, &sel_smoke, &one_sibling, &stderr);
+        assert!(
+            arbitrary
+                .validation_error(&sel_smoke, &one_sibling)
+                .is_some(),
+            "expected arbitrary skipped={bad_skipped} rejection"
+        );
+    }
+
+    let unknown_skip = parse_nextest_output(
+        &it,
+        &sel_smoke,
+        &one_sibling,
+        concat!(
+            "        PASS [   0.012s] (1/1) core::it smoke\n",
+            "        SKIP [          ] core::it ghost_case\n",
+            "     Summary [   0.015s] 1 test run: 1 passed, 1 skipped\n",
+        ),
+    );
+    assert!(
+        unknown_skip
+            .validation_error(&sel_smoke, &one_sibling)
+            .is_some()
+    );
+}
+
+#[test]
+fn discovery_rejects_duplicate_target_artifacts_and_empty_executables() {
+    let members = BTreeMap::from([
+        ("path+file:///ws/alpha#0.1.0".to_owned(), "alpha".to_owned()),
+        ("path+file:///ws/beta#0.1.0".to_owned(), "beta".to_owned()),
+    ]);
+    let clean_stdout = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"alpha","doctest":true},"executable":"/ws/target/alpha-lib","fresh":true}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","profile":{"test":true},"target":{"kind":["test"],"name":"it","doctest":false},"executable":"/ws/target/alpha-it","fresh":true}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/beta#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"beta","doctest":false},"executable":"/ws/target/beta-lib","fresh":false}"#,
+        "\n",
+    );
+    let discovered = parse_compiled_targets(clean_stdout, &members).expect("unique targets parse");
+    assert_eq!(discovered.len(), 3);
+
+    // Duplicate target artifact with distinct executable must fail closed.
+    let dup_distinct = format!(
+        "{clean_stdout}{}\n",
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"alpha","doctest":true},"executable":"/ws/target/alpha-lib-2","fresh":false}"#
+    );
+    assert!(matches!(
+        parse_compiled_targets(&dup_distinct, &members),
+        Err(DiscoveryError::MalformedOutput { detail }) if detail.contains("duplicate compiler-artifact")
+    ));
+
+    // Duplicate target artifact repeating the same executable must also fail closed.
+    let dup_same = format!(
+        "{clean_stdout}{}\n",
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"alpha","doctest":true},"executable":"/ws/target/alpha-lib","fresh":true}"#
+    );
+    assert!(matches!(
+        parse_compiled_targets(&dup_same, &members),
+        Err(DiscoveryError::MalformedOutput { detail }) if detail.contains("duplicate compiler-artifact")
+    ));
+    assert!(extract_target_artifact(&dup_same, &TargetId::lib("alpha").unwrap()).is_none());
+
+    // Empty executable path must fail closed.
+    let empty_exe = r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"alpha","doctest":true},"executable":"   ","fresh":true}"#;
+    assert!(matches!(
+        parse_compiled_targets(empty_exe, &members),
+        Err(DiscoveryError::MalformedOutput { detail }) if detail.contains("empty test executable")
+    ));
+}
+
+#[test]
+fn persisted_supervisor_only_receipt_is_never_inferred_as_nextest_or_cargo() {
+    use std::process::Command;
+
+    use crate::build::process::{CancellationToken, ProcessPolicy};
+    use crate::cache::completion::{
+        ArtifactRecord, CompletionTracker, ExpectedTarget, InvocationId, ReceiptStore,
+        run_bound_target,
+    };
+
+    let lib = TargetId::lib("core").unwrap();
+    let smoke = TestId::new(lib.clone(), "smoke").unwrap();
+    let mut builder = CatalogBuilder::default();
+    builder.add(smoke);
+    let catalog = builder.build();
+    let plan = SelectionSpec::all().select(&catalog).unwrap();
+
+    // Empty certified_outcomes in a proof must fail `validate_target_proof` even with empty observations.
+    let nextest_routing = route_plan(
+        &plan,
+        RunnerKind::Nextest,
+        &RunnerEnvironment::both_available(),
+    );
+    let empty_proof_receipt = TargetReceipt {
+        target: lib.clone(),
+        runner: RunnerKind::Nextest,
+        exit_code: Some(0),
+        completion: CompletionProof::verified_execution(
+            "empty-proof".to_owned(),
+            lib.clone(),
+            RunnerKind::Nextest,
+            Some(PathBuf::from("/fake/bin/core")),
+            Some(0),
+            BTreeMap::new(),
+            true,
+        ),
+    };
+    let empty_summary = reconcile(
+        &plan,
+        &nextest_routing,
+        &[empty_proof_receipt],
+        &[],
+        ReconciliationPolicy::default(),
+    );
+    assert_eq!(empty_summary.status(), RunStatus::Incomplete);
+    assert!(empty_summary.issues().iter().any(|issue| matches!(
+        issue,
+        ReconciliationIssue::MissingCompletionProof { target, .. } if target == &lib
+    )));
+
+    // Persist a real `supervisor_only` receipt (no harness origin, empty batches) to ReceiptStore
+    // and confirm neither Nextest nor Cargo accepts it after reload.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ruvek-sup-only-receipt-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let store = ReceiptStore::new(&temp_dir);
+    let inv = InvocationId::new("inv-sup-only").unwrap();
+    let ct = lib.to_completion_target();
+    let exe = std::env::current_exe().unwrap();
+
+    let mut tracker = CompletionTracker::new(
+        inv.clone(),
+        [ExpectedTarget::supervisor_only(ct.clone()).with_require_artifact(true)],
+    )
+    .unwrap();
+    tracker
+        .record_artifact(
+            &inv,
+            ArtifactRecord::new(ct.clone(), Some(exe.clone()), true, false),
+        )
+        .unwrap();
+    tracker.record_supervisor_start(&inv, &ct).unwrap();
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--help");
+    let bound = run_bound_target(
+        inv.clone(),
+        ct.clone(),
+        cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    tracker.record_supervisor_outcome(&ct, &bound).unwrap();
+    let committed = tracker.commit(&store).unwrap();
+    let loaded = ReceiptStore::new(&temp_dir)
+        .read(&inv)
+        .unwrap()
+        .expect("persisted receipt");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    assert_eq!(loaded, committed);
+    assert_eq!(loaded.targets()[&ct].harness_kind(), None);
+    assert!(loaded.targets()[&ct].batch_targets().is_empty());
+
+    assert!(
+        !CompletionProof::from_completion_receipt(&loaded, &lib, RunnerKind::Nextest).is_verified()
+    );
+    assert!(
+        !CompletionProof::from_completion_receipt(&loaded, &lib, RunnerKind::Cargo).is_verified()
+    );
+
+    let persisted_reconcile = reconcile_completion_receipt(
+        &plan,
+        &nextest_routing,
+        &loaded,
+        ReconciliationPolicy::default(),
+    );
+    assert_eq!(persisted_reconcile.status(), RunStatus::Incomplete);
+    assert!(persisted_reconcile.issues().iter().any(|issue| matches!(
+        issue,
+        ReconciliationIssue::MissingCompletionProof { target, .. } if target == &lib
+    )));
 }
 
 #[test]
@@ -784,8 +1117,8 @@ fn catalog_distinguishes_ignored_tests_and_explicit_requests_reconcile_both() {
 
     // Default wildcard selection excludes `#[ignore]` tests.
     let default_plan = SelectionSpec::all().select(&catalog).unwrap();
-    assert_eq!(default_plan.selected(), &[alpha.clone()]);
-    assert_eq!(default_plan.excluded(), &[skipped.clone()]);
+    assert_eq!(default_plan.selected(), std::slice::from_ref(&alpha));
+    assert_eq!(default_plan.excluded(), std::slice::from_ref(&skipped));
 
     // Explicitly requesting both active and ignored tests keeps BOTH in `selected` for reconciliation.
     let explicit_both = SelectionSpec::all()

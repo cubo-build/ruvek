@@ -13,9 +13,11 @@ use std::process::Command;
 use crate::build::process::{CancellationToken, DescendantState, ProcessPolicy, TerminationProof};
 use crate::cache::completion::{
     BoundProcessOutcome, CompletionReceipt, CompletionRejection, CompletionTracker, ExpectedTarget,
-    HarnessSignal, InvocationId, RejectionReason, TargetId as CompletionTargetId, run_bound_target,
+    HarnessSignal, InvocationId, NextestSignalParts, Receipt, RejectionReason,
+    TargetId as CompletionTargetId, TestCaseId, run_bound_target,
 };
 
+use super::catalog::DiscoveredTarget;
 use super::discover::extract_target_artifact;
 use super::identity::{TargetId, TargetKind, TestId};
 use super::reconcile::{
@@ -157,6 +159,14 @@ pub fn execute_plan(
             .insert(id.name().to_owned());
     }
 
+    let mut filtered_siblings_by_target: BTreeMap<TargetId, BTreeSet<String>> = BTreeMap::new();
+    for id in plan.excluded() {
+        filtered_siblings_by_target
+            .entry(id.target().clone())
+            .or_default()
+            .insert(id.name().to_owned());
+    }
+
     let mut expected_targets = Vec::new();
     for target in &selected_targets {
         let ct = target.to_completion_target();
@@ -165,10 +175,6 @@ pub fn execute_plan(
             ExpectedTarget::test(ct)
                 .with_require_artifact(false)
                 .with_expected_tests(names)
-        } else if options.runner == RunnerKind::Nextest {
-            // Nextest targets require a bound compiler-artifact executable in CompletionTracker
-            // plus strict binary-label, raw summary, and non-zero execution validation below.
-            ExpectedTarget::supervisor_only(ct).with_require_artifact(true)
         } else {
             ExpectedTarget::test(ct).with_expected_tests(names)
         };
@@ -184,6 +190,7 @@ pub fn execute_plan(
         observations: Vec::new(),
     };
 
+    let empty_names = BTreeSet::new();
     for phase in routing.phases() {
         match phase {
             Phase::Harness {
@@ -194,8 +201,7 @@ pub fn execute_plan(
                 for target in targets {
                     let selected_names: Vec<String> = expected_by_target
                         .get(target)
-                        .map(|set| set.iter().cloned().collect())
-                        .unwrap_or_default();
+                        .map_or_else(Vec::new, |set| set.iter().cloned().collect());
                     run_cargo_libtest_target(&mut ctx, target, &selected_names)?;
                 }
             }
@@ -205,19 +211,18 @@ pub fn execute_plan(
                 ..
             } => {
                 for target in targets {
-                    let selected_names: Vec<String> = expected_by_target
+                    let selected_set = expected_by_target.get(target).unwrap_or(&empty_names);
+                    let filtered_siblings = filtered_siblings_by_target
                         .get(target)
-                        .map(|set| set.iter().cloned().collect())
-                        .unwrap_or_default();
-                    run_nextest_target(&mut ctx, target, &selected_names)?;
+                        .unwrap_or(&empty_names);
+                    run_nextest_target(&mut ctx, target, selected_set, filtered_siblings)?;
                 }
             }
             Phase::Doctest { targets, .. } => {
                 for target in targets {
                     let selected_names: Vec<String> = expected_by_target
                         .get(target)
-                        .map(|set| set.iter().cloned().collect())
-                        .unwrap_or_default();
+                        .map_or_else(Vec::new, |set| set.iter().cloned().collect());
                     run_doctest_target(&mut ctx, target, &selected_names)?;
                 }
             }
@@ -504,14 +509,15 @@ fn record_libtest_bound(
 fn run_nextest_target(
     ctx: &mut ExecutionContext<'_>,
     target: &TargetId,
-    selected_names: &[String],
+    selected_set: &BTreeSet<String>,
+    filtered_siblings: &BTreeSet<String>,
 ) -> Result<(), ExecutionError> {
     let ct = target.to_completion_target();
     if let Some(tracker) = ctx.tracker.as_mut() {
         let _ = tracker.record_supervisor_start(&ctx.options.invocation_id, &ct);
     }
 
-    let filter_expr = nextest_filter_expr(selected_names);
+    let filter_expr = nextest_filter_expr(selected_set);
     let mut cmd = Command::new(&ctx.options.cargo);
     cmd.current_dir(&ctx.options.manifest_dir).args([
         "nextest",
@@ -520,6 +526,7 @@ fn run_nextest_target(
         target.package(),
         "--cargo-message-format=json",
         "--status-level=all",
+        "--final-status-level=none",
         "--no-fail-fast",
         "--color=never",
         "--offline",
@@ -567,14 +574,10 @@ fn run_nextest_target(
     let observed_executable = observed_artifact
         .as_ref()
         .and_then(|artifact| artifact.executable().map(std::path::Path::to_path_buf));
-
-    if let Some(tracker) = ctx.tracker.as_mut() {
-        if let Some(artifact) = &observed_artifact {
-            let _ =
-                tracker.record_artifact(&ctx.options.invocation_id, artifact.to_artifact_record());
-        }
-        let _ = tracker.record_supervisor_outcome(&ct, &bound);
-    }
+    let expected_discovered_exe = ctx
+        .plan
+        .target_metadata(target)
+        .and_then(DiscoveredTarget::executable);
 
     let record = bound.outcome().terminal_record();
     let clean_termination = record.proof() == TerminationProof::Complete
@@ -585,24 +588,97 @@ fn run_nextest_target(
         && record.stderr_eof_reached();
 
     let stderr = String::from_utf8_lossy(bound.outcome().stderr().bytes());
-    let parsed = parse_nextest_output(target, &stderr);
-    let mut detail = parsed.validation_error(selected_names.len());
+    let parsed = parse_nextest_output(target, selected_set, filtered_siblings, &stderr);
+    let mut detail = parsed.validation_error(selected_set, filtered_siblings);
     if detail.is_none() && observed_executable.is_none() {
         detail = Some(format!(
             "nextest did not emit a unique compiler-artifact executable for target '{target}'"
         ));
     }
+    if detail.is_none()
+        && let Some(expected_exe) = expected_discovered_exe
+        && observed_executable.as_deref() != Some(expected_exe)
+    {
+        detail = Some(format!(
+            "nextest compiler-artifact executable {observed_executable:?} did not match discovered binary '{}'",
+            expected_exe.display()
+        ));
+    }
     let summary_seen = parsed.summary_count == 1;
+    let final_sentinel_seen = clean_termination && summary_seen;
 
+    let ct_label = ct.to_string();
+    let mut completed_cases = BTreeSet::new();
+    let mut ignored_cases = BTreeSet::new();
+    let mut failed_cases = BTreeSet::new();
     let mut certified_outcomes = BTreeMap::new();
     for obs in &parsed.observations {
+        let case = TestCaseId {
+            target: ct_label.clone(),
+            name: obs.id.name().to_owned(),
+        };
         let normalized = match obs.outcome {
-            ObservedOutcome::Completed => NormalizedOutcome::Completed,
-            ObservedOutcome::Failed { .. } => NormalizedOutcome::Failed,
-            ObservedOutcome::Ignored => NormalizedOutcome::Ignored,
+            ObservedOutcome::Completed => {
+                completed_cases.insert(case);
+                NormalizedOutcome::Completed
+            }
+            ObservedOutcome::Failed { .. } => {
+                failed_cases.insert(case);
+                NormalizedOutcome::Failed
+            }
+            ObservedOutcome::Ignored => {
+                ignored_cases.insert(case);
+                NormalizedOutcome::Ignored
+            }
         };
         certified_outcomes.insert(obs.id.name().to_owned(), normalized);
     }
+
+    let executed = parsed.raw_executed.unwrap_or_else(|| {
+        parsed
+            .observed_passed
+            .saturating_add(parsed.observed_failed)
+    });
+    let picked = executed.saturating_add(parsed.observed_selected_skipped);
+    let filtered_count = u64::try_from(filtered_siblings.len()).unwrap_or(u64::MAX);
+    let nextest_receipt = Receipt {
+        listed: picked.saturating_add(filtered_count),
+        picked,
+        executed,
+        passed: parsed.observed_passed,
+        failed: parsed.observed_failed,
+        skipped: parsed.observed_selected_skipped,
+        cached: 0,
+    };
+    let batch_targets = if summary_seen {
+        BTreeSet::from([ct_label])
+    } else {
+        BTreeSet::new()
+    };
+    let signal = HarnessSignal::from_bound_nextest(
+        &bound,
+        NextestSignalParts {
+            receipt: nextest_receipt,
+            batch_targets,
+            completed_cases,
+            ignored_cases,
+            failed_cases,
+            validation_error: detail.clone(),
+            final_sentinel_seen,
+        },
+    );
+
+    if let Some(tracker) = ctx.tracker.as_mut() {
+        if let Some(artifact) = &observed_artifact
+            && expected_discovered_exe.is_none_or(|exp| artifact.executable() == Some(exp))
+        {
+            let _ =
+                tracker.record_artifact(&ctx.options.invocation_id, artifact.to_artifact_record());
+        }
+        let _ = tracker.record_supervisor_outcome(&ct, &bound);
+        let _ = tracker.record_harness_signal(signal);
+    }
+
     ctx.observations.extend(parsed.observations);
 
     let harness_corroborated = clean_termination && summary_seen && detail.is_none();
@@ -623,7 +699,7 @@ fn run_nextest_target(
     Ok(())
 }
 
-fn nextest_filter_expr(selected_names: &[String]) -> String {
+fn nextest_filter_expr(selected_names: &BTreeSet<String>) -> String {
     selected_names
         .iter()
         .map(|name| format!("test(={name})"))
@@ -643,6 +719,13 @@ const NEXTEST_FAILURE_STATUSES: [&str; 9] = [
     "LEAK-FAIL",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextestStatusKind {
+    Passed,
+    Failed,
+    Skipped,
+}
+
 pub(super) struct ParsedNextest {
     pub(super) observations: Vec<ObservedTest>,
     pub(super) summary_count: usize,
@@ -653,14 +736,19 @@ pub(super) struct ParsedNextest {
     pub(super) raw_skipped: u64,
     pub(super) observed_passed: u64,
     pub(super) observed_failed: u64,
-    pub(super) observed_skipped: u64,
-    pub(super) binary_mismatch: Option<String>,
+    pub(super) observed_selected_skipped: u64,
+    pub(super) observed_filtered_skipped: u64,
+    pub(super) line_error: Option<String>,
 }
 
 impl ParsedNextest {
-    pub(super) fn validation_error(&self, expected_count: usize) -> Option<String> {
-        if let Some(mismatch) = &self.binary_mismatch {
-            return Some(mismatch.clone());
+    pub(super) fn validation_error(
+        &self,
+        selected_names: &BTreeSet<String>,
+        filtered_siblings: &BTreeSet<String>,
+    ) -> Option<String> {
+        if let Some(error) = &self.line_error {
+            return Some(error.clone());
         }
         if let Some(malformed) = &self.malformed_summary {
             return Some(malformed.clone());
@@ -677,12 +765,13 @@ impl ParsedNextest {
         let Some(raw_executed) = self.raw_executed else {
             return Some("nextest Summary line had an unparseable executed count".to_owned());
         };
-        if expected_count > 0 && raw_executed == 0 {
+        if !selected_names.is_empty() && raw_executed == 0 {
             return Some(format!(
-                "nextest executed 0 tests for target expecting {expected_count} test(s)"
+                "nextest executed 0 tests for target expecting {} test(s)",
+                selected_names.len()
             ));
         }
-        if raw_executed != self.raw_passed.saturating_add(self.raw_failed) {
+        if Some(raw_executed) != self.raw_passed.checked_add(self.raw_failed) {
             return Some(format!(
                 "nextest Summary executed count ({raw_executed}) disagreed with passed ({}) + failed ({})",
                 self.raw_passed, self.raw_failed
@@ -690,34 +779,52 @@ impl ParsedNextest {
         }
         if self.observed_passed != self.raw_passed
             || self.observed_failed != self.raw_failed
-            || self.observed_passed.saturating_add(self.observed_failed) != raw_executed
+            || self.observed_passed.checked_add(self.observed_failed) != Some(raw_executed)
         {
             return Some(format!(
                 "nextest summary (executed={raw_executed}, passed={}, failed={}) disagreed with observed lines (passed={}, failed={})",
                 self.raw_passed, self.raw_failed, self.observed_passed, self.observed_failed
             ));
         }
-        // Nextest 0.9.155 may omit SKIP lines for filtered-out siblings while still reporting
-        // them in Summary's `skipped` count. Allow `raw_skipped >= observed_skipped` only when
-        // every expected test was accounted for by observed lines, and reject `observed_skipped > raw_skipped`.
-        let expected_u64 = u64::try_from(expected_count).unwrap_or(u64::MAX);
-        let observed_total = self
+        let Ok(expected_selected) = u64::try_from(selected_names.len()) else {
+            return Some("selected test count overflowed u64".to_owned());
+        };
+        let Ok(filtered_total) = u64::try_from(filtered_siblings.len()) else {
+            return Some("filtered sibling count overflowed u64".to_owned());
+        };
+        let accounted_selected = self
             .observed_passed
-            .saturating_add(self.observed_failed)
-            .saturating_add(self.observed_skipped);
-        if self.observed_skipped > self.raw_skipped
-            || (self.raw_skipped > self.observed_skipped && observed_total < expected_u64)
-        {
+            .checked_add(self.observed_failed)
+            .and_then(|n| n.checked_add(self.observed_selected_skipped));
+        if accounted_selected != Some(expected_selected) {
             return Some(format!(
-                "nextest summary skipped count ({}) disagreed with observed SKIP lines ({})",
-                self.raw_skipped, self.observed_skipped
+                "nextest accounted for {accounted_selected:?} of {expected_selected} selected test(s)"
+            ));
+        }
+        let expected_with_siblings = self.observed_selected_skipped.checked_add(filtered_total);
+        let skipped_matches = if self.observed_filtered_skipped > 0 {
+            self.observed_filtered_skipped == filtered_total
+                && Some(self.raw_skipped) == expected_with_siblings
+        } else {
+            self.raw_skipped == self.observed_selected_skipped
+                || Some(self.raw_skipped) == expected_with_siblings
+        };
+        if !skipped_matches {
+            return Some(format!(
+                "nextest summary skipped count ({}) disagreed with selected ignored ({}) and filtered siblings (observed={}, catalog={filtered_total})",
+                self.raw_skipped, self.observed_selected_skipped, self.observed_filtered_skipped
             ));
         }
         None
     }
 }
 
-pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNextest {
+pub(super) fn parse_nextest_output(
+    target: &TargetId,
+    selected_names: &BTreeSet<String>,
+    filtered_siblings: &BTreeSet<String>,
+    stderr: &str,
+) -> ParsedNextest {
     let mut observations = Vec::new();
     let mut summary_count = 0usize;
     let mut malformed_summary = None;
@@ -727,25 +834,26 @@ pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNex
     let mut raw_skipped = 0u64;
     let mut observed_passed = 0u64;
     let mut observed_failed = 0u64;
-    let mut observed_skipped = 0u64;
-    let mut binary_mismatch = None;
+    let mut observed_selected_skipped = 0u64;
+    let mut observed_filtered_skipped = 0u64;
+    let mut line_error = None;
+    let mut seen_tests = BTreeSet::new();
 
     for raw_line in stderr.lines() {
         let line = raw_line.trim_start();
         if let Some(summary) = line.strip_prefix("Summary [") {
             summary_count += 1;
-            if summary_count == 1 {
-                match parse_raw_nextest_summary(summary) {
-                    Some((executed, passed, failed, skipped)) => {
-                        raw_executed = Some(executed);
-                        raw_passed = passed;
-                        raw_failed = failed;
-                        raw_skipped = skipped;
-                    }
-                    None => {
-                        malformed_summary =
-                            Some(format!("malformed nextest Summary line: {line:?}"));
-                    }
+            match parse_raw_nextest_summary(summary) {
+                Some((executed, passed, failed, skipped)) if summary_count == 1 => {
+                    raw_executed = Some(executed);
+                    raw_passed = passed;
+                    raw_failed = failed;
+                    raw_skipped = skipped;
+                }
+                Some(_) => {}
+                None => {
+                    malformed_summary
+                        .get_or_insert_with(|| format!("malformed nextest Summary line: {line:?}"));
                 }
             }
             continue;
@@ -753,53 +861,121 @@ pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNex
         let Some((status, rest)) = line.split_once(" [") else {
             continue;
         };
-        let Some((_, after_bracket)) = rest.split_once(']') else {
-            continue;
-        };
-        let outcome = if status == "PASS" || status == "LEAK" {
-            ObservedOutcome::Completed
+        let status_kind = if status == "PASS" || status == "LEAK" {
+            NextestStatusKind::Passed
         } else if status == "SKIP" {
-            ObservedOutcome::Ignored
+            NextestStatusKind::Skipped
         } else if NEXTEST_FAILURE_STATUSES.contains(&status) {
-            ObservedOutcome::Failed { message: None }
+            NextestStatusKind::Failed
         } else {
             continue;
         };
-
-        let mut tokens = after_bracket.split_whitespace().peekable();
-        if tokens
-            .peek()
-            .is_some_and(|tok| tok.starts_with('(') && tok.ends_with(')'))
-        {
-            tokens.next();
+        let Some((bracket_body, after_bracket)) = rest.split_once(']') else {
+            line_error.get_or_insert_with(|| {
+                format!("malformed nextest status line missing closing bracket: {line:?}")
+            });
+            continue;
+        };
+        let valid_bracket = if status_kind == NextestStatusKind::Skipped {
+            bracket_body.trim().is_empty() || is_valid_nextest_duration(bracket_body.trim())
+        } else {
+            is_valid_nextest_duration(bracket_body.trim())
+        };
+        if !valid_bracket {
+            line_error.get_or_insert_with(|| {
+                format!("malformed nextest duration bracket in line: {line:?}")
+            });
+            continue;
         }
+
+        let Ok(after_counter) = strip_optional_progress_counter(after_bracket) else {
+            line_error.get_or_insert_with(|| {
+                format!("malformed nextest progress counter in line: {line:?}")
+            });
+            continue;
+        };
+        let mut tokens = after_counter.split_whitespace();
         let Some(binary_label) = tokens.next() else {
-            binary_mismatch
+            line_error
                 .get_or_insert_with(|| format!("nextest line missing binary identifier: {line:?}"));
             continue;
         };
         let Some(test_name) = tokens.next() else {
-            binary_mismatch.get_or_insert_with(|| {
+            line_error.get_or_insert_with(|| {
                 format!("nextest line missing test name after binary '{binary_label}': {line:?}")
             });
             continue;
         };
+        if tokens.next().is_some() {
+            line_error.get_or_insert_with(|| {
+                format!("nextest line contained unexpected trailing tokens: {line:?}")
+            });
+            continue;
+        }
         if !target.matches_nextest_binary(binary_label) {
-            binary_mismatch.get_or_insert_with(|| {
+            line_error.get_or_insert_with(|| {
                 format!(
                     "nextest reported binary '{binary_label}' for test '{test_name}', expected target '{target}'"
                 )
             });
             continue;
         }
+        let Ok(id) = TestId::new(target.clone(), test_name) else {
+            line_error.get_or_insert_with(|| {
+                format!("nextest reported invalid test identifier '{test_name}' in line: {line:?}")
+            });
+            continue;
+        };
+        if !seen_tests.insert(test_name.to_owned()) {
+            line_error.get_or_insert_with(|| {
+                format!("nextest emitted duplicate status line for test '{test_name}' in target '{target}'")
+            });
+        }
 
-        if let Ok(id) = TestId::new(target.clone(), test_name) {
-            match outcome {
-                ObservedOutcome::Completed => observed_passed += 1,
-                ObservedOutcome::Failed { .. } => observed_failed += 1,
-                ObservedOutcome::Ignored => observed_skipped += 1,
+        match status_kind {
+            NextestStatusKind::Passed => {
+                if !selected_names.contains(test_name) {
+                    line_error.get_or_insert_with(|| {
+                        format!(
+                            "nextest executed unselected test '{test_name}' in target '{target}'"
+                        )
+                    });
+                }
+                observed_passed += 1;
+                observations.push(ObservedTest {
+                    id,
+                    outcome: ObservedOutcome::Completed,
+                });
             }
-            observations.push(ObservedTest { id, outcome });
+            NextestStatusKind::Failed => {
+                if !selected_names.contains(test_name) {
+                    line_error.get_or_insert_with(|| {
+                        format!(
+                            "nextest executed unselected test '{test_name}' in target '{target}'"
+                        )
+                    });
+                }
+                observed_failed += 1;
+                observations.push(ObservedTest {
+                    id,
+                    outcome: ObservedOutcome::Failed { message: None },
+                });
+            }
+            NextestStatusKind::Skipped => {
+                if selected_names.contains(test_name) {
+                    observed_selected_skipped += 1;
+                    observations.push(ObservedTest {
+                        id,
+                        outcome: ObservedOutcome::Ignored,
+                    });
+                } else if filtered_siblings.contains(test_name) {
+                    observed_filtered_skipped += 1;
+                } else {
+                    line_error.get_or_insert_with(|| {
+                        format!("nextest reported SKIP for unknown test '{test_name}' in target '{target}'")
+                    });
+                }
+            }
         }
     }
 
@@ -813,52 +989,135 @@ pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNex
         raw_skipped,
         observed_passed,
         observed_failed,
-        observed_skipped,
-        binary_mismatch,
+        observed_selected_skipped,
+        observed_filtered_skipped,
+        line_error,
     }
+}
+
+fn strip_optional_progress_counter(after_bracket: &str) -> Result<&str, ()> {
+    let trimmed = after_bracket.trim_start();
+    let Some(inside) = trimmed.strip_prefix('(') else {
+        return Ok(trimmed);
+    };
+    let Some((counter, rest)) = inside.split_once(')') else {
+        return Err(());
+    };
+    let Some((done, total)) = counter.split_once('/') else {
+        return Err(());
+    };
+    if parse_strict_u64(done.trim()).is_none() || parse_strict_u64(total.trim()).is_none() {
+        return Err(());
+    }
+    Ok(rest.trim_start())
+}
+
+fn is_valid_nextest_duration(raw: &str) -> bool {
+    let Some(num) = raw.strip_suffix('s') else {
+        return false;
+    };
+    if num.is_empty() {
+        return false;
+    }
+    match num.split_once('.') {
+        None => num.bytes().all(|b| b.is_ascii_digit()),
+        Some((whole, frac)) => {
+            !whole.is_empty()
+                && !frac.is_empty()
+                && whole.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
+fn parse_strict_u64(raw: &str) -> Option<u64> {
+    (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse::<u64>().ok())
+        .flatten()
 }
 
 /// Parses a raw nextest summary tail (`0.071s] 3 tests run: 2 passed, 1 failed, 1 skipped`)
 /// without clamping `executed` upward to `passed`, rejecting malformed segments.
 fn parse_raw_nextest_summary(summary: &str) -> Option<(u64, u64, u64, u64)> {
-    let (_, rest) = summary.split_once("] ")?;
-    let (run_part, counts_part) = rest.split_once(':')?;
-    let run_part = run_part.trim();
-    if !run_part.ends_with("test run") && !run_part.ends_with("tests run") {
+    let (duration_part, rest) = summary.split_once("] ")?;
+    if !is_valid_nextest_duration(duration_part.trim()) {
         return None;
     }
-    let executed = run_part
-        .split(['/', ' '])
-        .next()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
+    let (run_part, counts_part) = rest.split_once(':')?;
+    let run_part = run_part.trim();
+    let (executed_raw, singular) = if let Some(num) = run_part.strip_suffix(" tests run") {
+        (num, false)
+    } else if let Some(num) = run_part.strip_suffix(" test run") {
+        (num, true)
+    } else {
+        return None;
+    };
+    let executed = parse_strict_u64(executed_raw)?;
+    if singular != (executed == 1) {
+        return None;
+    }
+
     let counts_part = counts_part.trim();
     if counts_part.is_empty() {
         return None;
     }
-    let mut passed = 0u64;
-    let mut failed = 0u64;
-    let mut skipped = 0u64;
-    let mut seen_any = false;
-    for segment in counts_part.split(',') {
-        let segment = segment.trim();
+    let mut passed: Option<u64> = None;
+    let mut failed: Option<u64> = None;
+    let mut skipped: Option<u64> = None;
+    let mut timed_out: Option<u64> = None;
+    let mut seen_leaky = false;
+    let mut seen_flaky = false;
+
+    for raw_segment in counts_part.split(',') {
+        let segment = raw_segment.trim();
         if segment.is_empty() {
             return None;
         }
         let mut words = segment.split_whitespace();
-        let count = words.next()?.parse::<u64>().ok()?;
+        let count = parse_strict_u64(words.next()?)?;
         let word = words.next()?;
-        seen_any = true;
         match word {
-            "passed" => passed = passed.saturating_add(count),
-            "failed" => failed = failed.saturating_add(count),
-            "skipped" => skipped = skipped.saturating_add(count),
-            "leaky" | "flaky" | "timed" => {}
+            "passed" => {
+                if words.next().is_some() || passed.replace(count).is_some() {
+                    return None;
+                }
+            }
+            "failed" => {
+                if words.next().is_some() || failed.replace(count).is_some() {
+                    return None;
+                }
+            }
+            "skipped" => {
+                if words.next().is_some() || skipped.replace(count).is_some() {
+                    return None;
+                }
+            }
+            "leaky" => {
+                if words.next().is_some() || std::mem::replace(&mut seen_leaky, true) {
+                    return None;
+                }
+            }
+            "flaky" => {
+                if words.next().is_some() || std::mem::replace(&mut seen_flaky, true) {
+                    return None;
+                }
+            }
+            "timed" => {
+                if words.next() != Some("out")
+                    || words.next().is_some()
+                    || timed_out.replace(count).is_some()
+                {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
-    seen_any.then_some((executed, passed, failed, skipped))
+
+    let passed = passed?;
+    let total_failed = failed.unwrap_or(0).checked_add(timed_out.unwrap_or(0))?;
+    let skipped = skipped.unwrap_or(0);
+    Some((executed, passed, total_failed, skipped))
 }
 
 fn non_failure_rejection_for_target<'a>(

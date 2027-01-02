@@ -18,7 +18,7 @@ pub use identity::{IdentityError, TargetId, TargetKind, TestId, parse_doctest_pa
 pub use reconcile::{
     CompletionProof, NormalizedOutcome, ObservedOutcome, ObservedTest, OutcomeCounts,
     ReconciliationIssue, ReconciliationPolicy, ReconciliationSummary, RunStatus, TargetReceipt,
-    reconcile,
+    reconcile, reconcile_completion_receipt,
 };
 pub use routing::{
     Phase, RoutingPlan, RunnerAvailability, RunnerEnvironment, RunnerKind, UnavailableRunner,

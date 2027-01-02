@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::build::process::{DescendantState, TerminationProof};
-use crate::cache::completion::CompletionReceipt;
+use crate::cache::completion::{CompletionReceipt, HarnessKind};
 
 use super::identity::{TargetId, TestId};
 use super::routing::{Phase, RoutingPlan, RunnerKind};
@@ -70,24 +70,41 @@ impl CompletionProof {
                 "target '{target}' lacked complete supervisor termination proof"
             ));
         }
-        let has_libtest_batches = !target_receipt.batch_targets().is_empty();
-        match runner {
-            RunnerKind::Cargo if !has_libtest_batches => {
+        if target_receipt.exit_code() != 0 {
+            return Self::missing(format!(
+                "completion receipt for '{target}' recorded non-zero exit code {}",
+                target_receipt.exit_code()
+            ));
+        }
+        if target.is_doctest() && runner == RunnerKind::Nextest {
+            return Self::missing(format!(
+                "doctest target '{target}' cannot be labeled as nextest"
+            ));
+        }
+        let Some(harness_kind) = target_receipt.harness_kind() else {
+            return Self::missing(format!(
+                "completion receipt for '{target}' has no recorded test harness origin"
+            ));
+        };
+        match (runner, harness_kind) {
+            (RunnerKind::Cargo, HarnessKind::Libtest)
+            | (RunnerKind::Nextest, HarnessKind::Nextest) => {}
+            _ => {
                 return Self::missing(format!(
-                    "completion receipt for '{target}' has no libtest batches and cannot be labeled as cargo"
+                    "completion receipt for '{target}' recorded harness '{harness_kind}' and cannot be labeled as '{runner}'"
                 ));
             }
-            RunnerKind::Nextest if target.is_doctest() => {
-                return Self::missing(format!(
-                    "doctest target '{target}' cannot be labeled as nextest"
-                ));
-            }
-            RunnerKind::Nextest if has_libtest_batches => {
-                return Self::missing(format!(
-                    "libtest-backed completion receipt for '{target}' cannot be relabeled as nextest"
-                ));
-            }
-            RunnerKind::Cargo | RunnerKind::Nextest => {}
+        }
+        let expected_label = ct.to_string();
+        if target_receipt.batch_targets().is_empty()
+            || target_receipt
+                .batch_targets()
+                .iter()
+                .any(|label| label != &expected_label)
+        {
+            return Self::missing(format!(
+                "completion receipt for '{target}' lacks a matching originating target batch"
+            ));
         }
         let executable = target_receipt
             .artifact()
@@ -97,15 +114,59 @@ impl CompletionProof {
                 "completion receipt for non-doctest target '{target}' is missing its compiled executable artifact"
             ));
         }
+        if target_receipt.receipt().executed == 0 {
+            return Self::missing(format!(
+                "completion receipt for '{target}' recorded zero executed tests"
+            ));
+        }
         let mut certified_outcomes = BTreeMap::new();
-        for name in target_receipt.completed_tests() {
-            certified_outcomes.insert(name.clone(), NormalizedOutcome::Completed);
+        for case in target_receipt.completed_cases() {
+            if case.target != expected_label {
+                return Self::missing(format!(
+                    "completion receipt for '{target}' contains case '{}' bound to mismatched target '{}'",
+                    case.name, case.target
+                ));
+            }
+            certified_outcomes.insert(case.name.clone(), NormalizedOutcome::Completed);
         }
-        for name in target_receipt.ignored_tests() {
-            certified_outcomes.insert(name.clone(), NormalizedOutcome::Ignored);
+        for case in target_receipt.ignored_cases() {
+            if case.target != expected_label {
+                return Self::missing(format!(
+                    "completion receipt for '{target}' contains ignored case '{}' bound to mismatched target '{}'",
+                    case.name, case.target
+                ));
+            }
+            if certified_outcomes
+                .insert(case.name.clone(), NormalizedOutcome::Ignored)
+                .is_some()
+            {
+                return Self::missing(format!(
+                    "completion receipt for '{target}' recorded conflicting outcomes for '{}'",
+                    case.name
+                ));
+            }
         }
-        for name in target_receipt.failed_tests() {
-            certified_outcomes.insert(name.clone(), NormalizedOutcome::Failed);
+        for case in target_receipt.failed_cases() {
+            if case.target != expected_label {
+                return Self::missing(format!(
+                    "completion receipt for '{target}' contains failed case '{}' bound to mismatched target '{}'",
+                    case.name, case.target
+                ));
+            }
+            if certified_outcomes
+                .insert(case.name.clone(), NormalizedOutcome::Failed)
+                .is_some()
+            {
+                return Self::missing(format!(
+                    "completion receipt for '{target}' recorded conflicting outcomes for '{}'",
+                    case.name
+                ));
+            }
+        }
+        if certified_outcomes.is_empty() {
+            return Self::missing(format!(
+                "completion receipt for '{target}' contains no named qualified test outcomes"
+            ));
         }
         Self::verified_execution(
             receipt.invocation().to_string(),
@@ -506,6 +567,81 @@ pub fn reconcile(
     }
 }
 
+/// Reconciles `plan` and `routing` directly against a persisted [`CompletionReceipt`],
+/// deriving each target's [`TargetReceipt`] and qualified [`ObservedTest`] outcomes from
+/// the persisted target proofs and running full [`reconcile`] validation.
+#[must_use]
+pub fn reconcile_completion_receipt(
+    plan: &SelectedPlan,
+    routing: &RoutingPlan,
+    receipt: &CompletionReceipt,
+    policy: ReconciliationPolicy,
+) -> ReconciliationSummary {
+    let mut receipts = Vec::new();
+    let mut observations = Vec::new();
+
+    for phase in routing.phases() {
+        let (runner, targets) = match phase {
+            Phase::Harness {
+                runner, targets, ..
+            }
+            | Phase::Doctest {
+                runner, targets, ..
+            } => (*runner, targets),
+        };
+        for target in targets {
+            let ct = target.to_completion_target();
+            let expected_label = ct.to_string();
+            let exit_code = receipt
+                .targets()
+                .get(&ct)
+                .map(crate::cache::completion::TargetReceipt::exit_code);
+            let completion = CompletionProof::from_completion_receipt(receipt, target, runner);
+            receipts.push(TargetReceipt {
+                target: target.clone(),
+                runner,
+                exit_code,
+                completion,
+            });
+
+            if let Some(persisted) = receipt.targets().get(&ct) {
+                for case in persisted.completed_cases() {
+                    if case.target == expected_label
+                        && let Ok(id) = TestId::new(target.clone(), case.name.clone())
+                    {
+                        observations.push(ObservedTest {
+                            id,
+                            outcome: ObservedOutcome::Completed,
+                        });
+                    }
+                }
+                for case in persisted.ignored_cases() {
+                    if case.target == expected_label
+                        && let Ok(id) = TestId::new(target.clone(), case.name.clone())
+                    {
+                        observations.push(ObservedTest {
+                            id,
+                            outcome: ObservedOutcome::Ignored,
+                        });
+                    }
+                }
+                for case in persisted.failed_cases() {
+                    if case.target == expected_label
+                        && let Ok(id) = TestId::new(target.clone(), case.name.clone())
+                    {
+                        observations.push(ObservedTest {
+                            id,
+                            outcome: ObservedOutcome::Failed { message: None },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    reconcile(plan, routing, &receipts, &observations, policy)
+}
+
 fn validate_target_proof(
     plan: &SelectedPlan,
     target: &TargetId,
@@ -609,6 +745,15 @@ fn validate_target_proof(
                         "completion proof executable {:?} did not match discovered binary '{}'",
                         proof.executable,
                         expected_exe.display()
+                    ),
+                });
+                return;
+            }
+            if proof.certified_outcomes.is_empty() {
+                issues.push(ReconciliationIssue::MissingCompletionProof {
+                    target: target.clone(),
+                    reason: format!(
+                        "bound execution proof for '{target}' certified zero named test outcomes"
                     ),
                 });
                 return;

@@ -111,65 +111,7 @@ pub fn discover_catalog(
     )?;
 
     let mut builder = CatalogBuilder::default();
-    let mut compiled_targets: Vec<DiscoveredTarget> = Vec::new();
-    let mut seen_targets = BTreeSet::new();
-
-    for line in build_stdout.lines() {
-        let Some(value) = parse_json(line) else {
-            continue;
-        };
-        if value.field("reason").and_then(Json::as_str) != Some("compiler-artifact") {
-            continue;
-        }
-        let Some(package_id) = value.field("package_id").and_then(Json::as_str) else {
-            continue;
-        };
-        let Some(package_name) = workspace.member_names.get(package_id) else {
-            continue;
-        };
-        let is_test_profile = value
-            .field("profile")
-            .and_then(|p| p.field("test"))
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
-        if !is_test_profile {
-            continue;
-        }
-        let Some(executable) = value.field("executable").and_then(Json::as_str) else {
-            continue;
-        };
-        let Some(target_obj) = value.field("target") else {
-            continue;
-        };
-        let Some(target_name) = target_obj.field("name").and_then(Json::as_str) else {
-            continue;
-        };
-        let Some(kinds) = target_obj.field("kind").and_then(Json::as_array) else {
-            continue;
-        };
-        let Some(target_kind) = map_target_kind(kinds, target_name) else {
-            continue;
-        };
-        let fresh = value
-            .field("fresh")
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
-        let has_doctests = target_obj
-            .field("doctest")
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
-
-        let target_id = TargetId::new(package_name.clone(), target_kind)?;
-        if seen_targets.insert(target_id.clone()) {
-            let discovered = DiscoveredTarget::new(
-                target_id,
-                Some(PathBuf::from(executable)),
-                fresh,
-                has_doctests,
-            );
-            compiled_targets.push(discovered);
-        }
-    }
+    let compiled_targets = parse_compiled_targets(&build_stdout, &workspace.member_names)?;
 
     for discovered in compiled_targets {
         let Some(exe) = discovered.executable() else {
@@ -265,10 +207,86 @@ pub fn discover_catalog(
     Ok(builder.build())
 }
 
+/// Parses unique test-profile `compiler-artifact` lines for workspace members, failing
+/// closed on duplicate target artifacts or empty executable paths.
+pub(super) fn parse_compiled_targets(
+    build_stdout: &str,
+    member_names: &BTreeMap<String, String>,
+) -> Result<Vec<DiscoveredTarget>, DiscoveryError> {
+    let mut compiled_targets = Vec::new();
+    let mut seen_targets = BTreeSet::new();
+
+    for line in build_stdout.lines() {
+        let Some(value) = parse_json(line) else {
+            continue;
+        };
+        if value.field("reason").and_then(Json::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        let Some(package_id) = value.field("package_id").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(package_name) = member_names.get(package_id) else {
+            continue;
+        };
+        let is_test_profile = value
+            .field("profile")
+            .and_then(|p| p.field("test"))
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        if !is_test_profile {
+            continue;
+        }
+        let Some(executable) = value.field("executable").and_then(Json::as_str) else {
+            continue;
+        };
+        if executable.trim().is_empty() {
+            return Err(DiscoveryError::MalformedOutput {
+                detail: format!("empty test executable path emitted for package '{package_name}'"),
+            });
+        }
+        let Some(target_obj) = value.field("target") else {
+            continue;
+        };
+        let Some(target_name) = target_obj.field("name").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(kinds) = target_obj.field("kind").and_then(Json::as_array) else {
+            continue;
+        };
+        let Some(target_kind) = map_target_kind(kinds, target_name) else {
+            continue;
+        };
+        let fresh = value
+            .field("fresh")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let has_doctests = target_obj
+            .field("doctest")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+
+        let target_id = TargetId::new(package_name.clone(), target_kind)?;
+        if !seen_targets.insert(target_id.clone()) {
+            return Err(DiscoveryError::MalformedOutput {
+                detail: format!("duplicate compiler-artifact emitted for target '{target_id}'"),
+            });
+        }
+        compiled_targets.push(DiscoveredTarget::new(
+            target_id,
+            Some(PathBuf::from(executable)),
+            fresh,
+            has_doctests,
+        ));
+    }
+
+    Ok(compiled_targets)
+}
+
 /// Extracts the unique compiled artifact metadata for `target` (keyed by both package
 /// name and target kind) from Cargo JSON artifact lines emitted on stdout.
 ///
-/// Returns `None` if no matching artifact was emitted or if multiple distinct executables
+/// Returns `None` if no matching artifact was emitted or if multiple artifact lines
 /// matched the same `(package, target)` pair.
 pub(super) fn extract_target_artifact(stdout: &str, target: &TargetId) -> Option<DiscoveredTarget> {
     let mut matched: Option<DiscoveredTarget> = None;
@@ -296,6 +314,9 @@ pub(super) fn extract_target_artifact(stdout: &str, target: &TargetId) -> Option
         let Some(executable) = value.field("executable").and_then(Json::as_str) else {
             continue;
         };
+        if executable.trim().is_empty() {
+            return None;
+        }
         let Some(target_obj) = value.field("target") else {
             continue;
         };
@@ -319,17 +340,15 @@ pub(super) fn extract_target_artifact(stdout: &str, target: &TargetId) -> Option
             .field("doctest")
             .and_then(Json::as_bool)
             .unwrap_or(false);
-        let candidate = DiscoveredTarget::new(
+        if matched.is_some() {
+            return None;
+        }
+        matched = Some(DiscoveredTarget::new(
             target.clone(),
             Some(PathBuf::from(executable)),
             fresh,
             has_doctests,
-        );
-        match &matched {
-            None => matched = Some(candidate),
-            Some(existing) if existing.executable() == candidate.executable() => {}
-            Some(_) => return None,
-        }
+        ));
     }
     matched
 }

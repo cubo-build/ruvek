@@ -3,19 +3,21 @@
 
 #![cfg(feature = "cache")]
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ruvek::build::process::{CancellationToken, ProcessPolicy};
-use ruvek::cache::completion::InvocationId;
+use ruvek::cache::completion::{HarnessKind, InvocationId, ReceiptStore, TestCaseId};
 use ruvek::test::runner::{
-    CompletionProof, ExecutionOptions, NormalizedOutcome, ObservedOutcome, ObservedTest, Phase,
-    ReconciliationIssue, ReconciliationPolicy, RunStatus, RunnerAvailability, RunnerEnvironment,
-    RunnerKind, SelectionSpec, TargetId, TargetReceipt, TestId, discover_catalog, execute_plan,
-    reconcile,
+    CompletionProof, ExecutionOptions, NormalizedOutcome, Phase, ReconciliationIssue,
+    ReconciliationPolicy, RunStatus, RunnerAvailability, RunnerEnvironment, RunnerKind,
+    SelectionSpec, TargetId, TestId, discover_catalog, execute_plan, reconcile_completion_receipt,
+    route_plan,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -169,6 +171,254 @@ fn policy() -> ProcessPolicy {
     ProcessPolicy::new().with_max_output_bytes(4 * 1024 * 1024)
 }
 
+const NEXTEST_SHIM_SOURCE: &str = r#"
+use std::collections::BTreeSet;
+use std::env;
+use std::io::{self, Write};
+use std::process::{Command, exit};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let real_cargo = env::var_os("RUVEK_TEST_REAL_CARGO").unwrap_or_else(|| "cargo".into());
+    if args.first().map(String::as_str) != Some("nextest") {
+        let status = Command::new(real_cargo)
+            .args(&args)
+            .status()
+            .expect("delegate to cargo");
+        exit(status.code().unwrap_or(1));
+    }
+    if args.get(1).map(String::as_str) == Some("--version") {
+        println!("cargo-nextest 0.9.155-shim");
+        return;
+    }
+    if args.get(1).map(String::as_str) != Some("run") {
+        eprintln!("unsupported nextest subcommand: {args:?}");
+        exit(2);
+    }
+
+    let mut pkg = String::new();
+    let mut target_flag = ("--lib", String::new());
+    let mut filters: Vec<String> = Vec::new();
+    let mut idx = 2usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-p" => {
+                idx += 1;
+                pkg.clone_from(&args[idx]);
+            }
+            "--lib" => {
+                target_flag = ("--lib", String::new());
+            }
+            "--bin" => {
+                idx += 1;
+                target_flag = ("--bin", args[idx].clone());
+            }
+            "--test" => {
+                idx += 1;
+                target_flag = ("--test", args[idx].clone());
+            }
+            "--example" => {
+                idx += 1;
+                target_flag = ("--example", args[idx].clone());
+            }
+            "--bench" => {
+                idx += 1;
+                target_flag = ("--bench", args[idx].clone());
+            }
+            "-E" => {
+                idx += 1;
+                filters.push(args[idx].clone());
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    let (target_args, binary_label) = match target_flag {
+        ("--lib", _) => (vec!["--lib".to_owned()], pkg.clone()),
+        ("--bin", name) => (vec!["--bin".to_owned(), name.clone()], format!("{pkg}::bin/{name}")),
+        ("--test", name) => (vec!["--test".to_owned(), name.clone()], format!("{pkg}::{name}")),
+        ("--example", name) => (
+            vec!["--example".to_owned(), name.clone()],
+            format!("{pkg}::example/{name}"),
+        ),
+        ("--bench", name) => (
+            vec!["--bench".to_owned(), name.clone()],
+            format!("{pkg}::bench/{name}"),
+        ),
+        _ => unreachable!(),
+    };
+
+    let build_out = Command::new(&real_cargo)
+        .args([
+            "test",
+            "--no-run",
+            "--message-format=json",
+            "--color=never",
+            "--offline",
+            "-p",
+            &pkg,
+        ])
+        .args(&target_args)
+        .output()
+        .expect("run cargo test --no-run");
+    io::stdout().write_all(&build_out.stdout).unwrap();
+    io::stdout().flush().unwrap();
+    if !build_out.status.success() {
+        io::stderr().write_all(&build_out.stderr).unwrap();
+        exit(build_out.status.code().unwrap_or(101));
+    }
+
+    let stdout_str = String::from_utf8_lossy(&build_out.stdout);
+    let exe = extract_test_executable(&stdout_str).expect("unique test executable in JSON");
+
+    let all_out = Command::new(&exe)
+        .args(["--list", "--format", "terse"])
+        .output()
+        .expect("list all tests");
+    assert!(all_out.status.success());
+    let ign_out = Command::new(&exe)
+        .args(["--list", "--format", "terse", "--ignored"])
+        .output()
+        .expect("list ignored tests");
+    assert!(ign_out.status.success());
+
+    let all_tests = parse_terse(&String::from_utf8_lossy(&all_out.stdout));
+    let ignored_tests: BTreeSet<String> = parse_terse(&String::from_utf8_lossy(&ign_out.stdout))
+        .into_iter()
+        .collect();
+
+    let matches_all = |name: &str| filters.iter().all(|expr| eval_filter(expr, name));
+    let total_to_run = all_tests
+        .iter()
+        .filter(|name| matches_all(name) && !ignored_tests.contains(*name))
+        .count();
+
+    let mut passed = 0u64;
+    let mut failed = 0u64;
+    let mut skipped = 0u64;
+    let mut run_index = 0usize;
+
+    for name in &all_tests {
+        if !matches_all(name) || ignored_tests.contains(name) {
+            eprintln!("        SKIP [          ] {binary_label} {name}");
+            skipped += 1;
+            continue;
+        }
+        run_index += 1;
+        let test_out = Command::new(&exe)
+            .args(["--test-threads=1", "--exact", name])
+            .output()
+            .expect("execute test case");
+        if test_out.status.success() {
+            eprintln!("        PASS [   0.002s] ({run_index}/{total_to_run}) {binary_label} {name}");
+            passed += 1;
+        } else {
+            eprintln!("        FAIL [   0.002s] ({run_index}/{total_to_run}) {binary_label} {name}");
+            failed += 1;
+        }
+    }
+
+    let executed = passed + failed;
+    let noun = if executed == 1 { "test" } else { "tests" };
+    eprintln!(
+        "     Summary [   0.005s] {executed} {noun} run: {passed} passed, {failed} failed, {skipped} skipped"
+    );
+    if failed > 0 {
+        exit(100);
+    }
+}
+
+fn parse_terse(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|raw| raw.trim().strip_suffix(": test"))
+        .map(|name| name.trim().to_owned())
+        .collect()
+}
+
+fn eval_filter(expr: &str, test_name: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed == "none()" {
+        return false;
+    }
+    trimmed.split('|').any(|clause| {
+        clause
+            .trim()
+            .strip_prefix("test(=")
+            .and_then(|rest| rest.strip_suffix(')'))
+            == Some(test_name)
+    })
+}
+
+fn extract_test_executable(stdout: &str) -> Option<String> {
+    let mut found = None;
+    for line in stdout.lines() {
+        if !line.contains("\"reason\":\"compiler-artifact\"") || !line.contains("\"test\":true") {
+            continue;
+        }
+        let marker = "\"executable\":\"";
+        let Some(start) = line.find(marker) else {
+            continue;
+        };
+        let bytes = &line.as_bytes()[start + marker.len()..];
+        let mut out = String::new();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'"' => {
+                    found = Some(out);
+                    break;
+                }
+                b'\\' => {
+                    idx += 1;
+                    match *bytes.get(idx)? {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        other => out.push(char::from(other)),
+                    }
+                }
+                byte if byte.is_ascii() => out.push(char::from(byte)),
+                _ => {
+                    let rest = std::str::from_utf8(&bytes[idx..]).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    idx += ch.len_utf8() - 1;
+                }
+            }
+            idx += 1;
+        }
+    }
+    found
+}
+"#;
+
+fn compile_nextest_shim(root: &Path) -> PathBuf {
+    let shim_dir = root.join("nextest-shim");
+    fs::create_dir_all(&shim_dir).expect("create shim dir");
+    let src = shim_dir.join("main.rs");
+    let bin = shim_dir.join(if cfg!(windows) {
+        "cargo_nextest_shim.exe"
+    } else {
+        "cargo_nextest_shim"
+    });
+    fs::write(&src, NEXTEST_SHIM_SOURCE).expect("write nextest shim source");
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let status = Command::new(rustc)
+        .arg("--edition=2024")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .expect("compile nextest shim with rustc");
+    assert!(status.success(), "failed to compile nextest shim");
+    bin
+}
+
 #[test]
 fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
     let fixture = TempFixture::new("control-partial-negative", false);
@@ -225,49 +475,55 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
     assert!(control.completion_receipt().is_some());
     assert!(control.completion_rejection().is_none());
 
-    // Reconstruct real TargetReceipts directly from the immutable CompletionReceipt and
-    // re-run reconcile, confirming round-trip revalidation and rejecting Cargo->Nextest relabeling.
+    let store_dir = fixture.root().join("receipt-store");
+    let store = ReceiptStore::new(&store_dir);
+
+    // Persist the Cargo CompletionReceipt to ReceiptStore, reload via a fresh reader,
+    // verify explicit Libtest harness origin + qualified cases, and run real reconciliation.
     let real_receipt = control
         .completion_receipt()
         .expect("verified completion receipt");
     assert_eq!(real_receipt.invocation().as_str(), "control-1");
-    assert!(
-        !CompletionProof::from_completion_receipt(real_receipt, &lib, RunnerKind::Nextest)
-            .is_verified(),
-        "must reject relabeling a Cargo libtest receipt as Nextest"
+    store
+        .publish(real_receipt)
+        .expect("publish cargo completion receipt");
+    let loaded_cargo = ReceiptStore::new(&store_dir)
+        .read(&inv("control-1"))
+        .expect("read persisted cargo receipt")
+        .expect("persisted cargo receipt exists");
+    assert_eq!(&loaded_cargo, real_receipt);
+    assert_eq!(
+        loaded_cargo.targets()[&lib.to_completion_target()].harness_kind(),
+        Some(HarnessKind::Libtest)
     );
-    let reconstructed_receipts: Vec<TargetReceipt> = [lib.clone(), bin.clone(), it.clone(), doc]
-        .into_iter()
-        .map(|target| {
-            let proof =
-                CompletionProof::from_completion_receipt(real_receipt, &target, RunnerKind::Cargo);
-            assert!(proof.is_verified(), "expected verified proof for {target}");
-            TargetReceipt {
-                target,
-                runner: RunnerKind::Cargo,
-                exit_code: Some(0),
-                completion: proof,
-            }
-        })
-        .collect();
-    let reconstructed_obs: Vec<ObservedTest> = full_plan
-        .selected()
-        .iter()
-        .cloned()
-        .map(|id| ObservedTest {
-            id,
-            outcome: ObservedOutcome::Completed,
-        })
-        .collect();
-    let revalidated = reconcile(
+    assert!(
+        !CompletionProof::from_completion_receipt(&loaded_cargo, &lib, RunnerKind::Nextest)
+            .is_verified(),
+        "must reject relabeling a persisted Cargo libtest receipt as Nextest"
+    );
+    let revalidated = reconcile_completion_receipt(
         &full_plan,
         control.routing(),
-        &reconstructed_receipts,
-        &reconstructed_obs,
+        &loaded_cargo,
         ReconciliationPolicy::default(),
     );
     assert_eq!(revalidated.status(), RunStatus::Passed);
     assert!(revalidated.issues().is_empty());
+    assert_eq!(revalidated.counts().completed, 7);
+
+    // Relabeling the persisted Cargo receipt under a Nextest routing plan must fail real reconciliation.
+    let nextest_routing = route_plan(&full_plan, RunnerKind::Nextest, &env);
+    let relabeled_cargo = reconcile_completion_receipt(
+        &full_plan,
+        &nextest_routing,
+        &loaded_cargo,
+        ReconciliationPolicy::default(),
+    );
+    assert_eq!(relabeled_cargo.status(), RunStatus::Incomplete);
+    assert!(relabeled_cargo.issues().iter().any(|issue| matches!(
+        issue,
+        ReconciliationIssue::MissingCompletionProof { target, .. } if target == &lib
+    )));
 
     // 2. Partial selection: selecting ONLY `lib::tests::alpha` executes ONLY `alpha` (not `smoke`).
     let partial_plan = SelectionSpec::all()
@@ -384,7 +640,132 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
     assert!(shard_ids.contains(&"fixture_pkg::bin/fixture_pkg::tests::smoke".to_owned()));
     assert!(shard_ids.contains(&"fixture_pkg::test/it::smoke".to_owned()));
 
-    // 8. Nextest full round-trip and Nextest partial selection when cargo-nextest is available.
+    // 8. Unconditional Nextest full + partial execution (with `--status-level=all` filtered-sibling
+    //    SKIP lines), ReceiptStore persistence, and real post-persistence reconciliation.
+    let shim_bin = compile_nextest_shim(fixture.root());
+    let shim_probed = RunnerEnvironment::probe(&shim_bin, &policy(), &cancel);
+    assert_eq!(shim_probed.nextest, RunnerAvailability::Available);
+
+    let mut shim_full_opts = ExecutionOptions::new(fixture.root(), inv("nextest-shim-full-1"));
+    shim_full_opts.cargo.clone_from(&shim_bin);
+    shim_full_opts.target_dir = Some(fixture.target_dir().to_path_buf());
+    shim_full_opts.runner = RunnerKind::Nextest;
+    let shim_full = execute_plan(&full_plan, &shim_probed, &shim_full_opts, &cancel)
+        .expect("execute nextest full via shim");
+    assert!(matches!(
+        &shim_full.routing().phases()[0],
+        Phase::Harness {
+            runner: RunnerKind::Nextest,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &shim_full.routing().phases()[1],
+        Phase::Doctest {
+            runner: RunnerKind::Cargo,
+            ..
+        }
+    ));
+    assert_eq!(shim_full.summary().status(), RunStatus::Passed);
+    assert_eq!(shim_full.summary().counts().completed, 7);
+    let shim_receipt = shim_full
+        .completion_receipt()
+        .expect("verified nextest completion receipt");
+    store
+        .publish(shim_receipt)
+        .expect("publish nextest completion receipt");
+    let loaded_nextest = ReceiptStore::new(&store_dir)
+        .read(&inv("nextest-shim-full-1"))
+        .expect("read persisted nextest receipt")
+        .expect("persisted nextest receipt exists");
+    assert_eq!(&loaded_nextest, shim_receipt);
+
+    let lib_ct = lib.to_completion_target();
+    let doc_ct = doc.to_completion_target();
+    assert_eq!(
+        loaded_nextest.targets()[&lib_ct].harness_kind(),
+        Some(HarnessKind::Nextest)
+    );
+    assert_eq!(
+        loaded_nextest.targets()[&doc_ct].harness_kind(),
+        Some(HarnessKind::Libtest)
+    );
+    assert_eq!(
+        loaded_nextest.targets()[&lib_ct].completed_cases(),
+        &BTreeSet::from([
+            TestCaseId {
+                target: lib_ct.to_string(),
+                name: "tests::alpha".to_owned(),
+            },
+            TestCaseId {
+                target: lib_ct.to_string(),
+                name: "tests::smoke".to_owned(),
+            },
+        ])
+    );
+    assert!(
+        !CompletionProof::from_completion_receipt(&loaded_nextest, &lib, RunnerKind::Cargo)
+            .is_verified(),
+        "must reject relabeling a persisted Nextest receipt as Cargo"
+    );
+
+    let nextest_revalidated = reconcile_completion_receipt(
+        &full_plan,
+        shim_full.routing(),
+        &loaded_nextest,
+        ReconciliationPolicy::default(),
+    );
+    assert_eq!(nextest_revalidated.status(), RunStatus::Passed);
+    assert!(nextest_revalidated.issues().is_empty());
+    assert_eq!(nextest_revalidated.counts().completed, 7);
+
+    // Relabeling the persisted Nextest receipt under Cargo routing must fail real reconciliation.
+    let relabeled_nextest = reconcile_completion_receipt(
+        &full_plan,
+        control.routing(),
+        &loaded_nextest,
+        ReconciliationPolicy::default(),
+    );
+    assert_eq!(relabeled_nextest.status(), RunStatus::Incomplete);
+    assert!(relabeled_nextest.issues().iter().any(|issue| matches!(
+        issue,
+        ReconciliationIssue::MissingCompletionProof { target, .. } if target == &lib
+    )));
+
+    // Nextest partial selection (`tests::alpha` only while `tests::smoke` emits a filtered-sibling
+    // `SKIP` line under `--status-level=all`) reconciles cleanly before and after persistence.
+    let mut shim_partial_opts =
+        ExecutionOptions::new(fixture.root(), inv("nextest-shim-partial-1"));
+    shim_partial_opts.cargo = shim_bin;
+    shim_partial_opts.target_dir = Some(fixture.target_dir().to_path_buf());
+    shim_partial_opts.runner = RunnerKind::Nextest;
+    let shim_partial = execute_plan(&partial_plan, &shim_probed, &shim_partial_opts, &cancel)
+        .expect("execute nextest partial via shim");
+    assert_eq!(shim_partial.summary().status(), RunStatus::Passed);
+    assert!(shim_partial.summary().issues().is_empty());
+    assert_eq!(shim_partial.summary().counts().selected, 1);
+    assert_eq!(shim_partial.summary().counts().completed, 1);
+    let partial_receipt = shim_partial
+        .completion_receipt()
+        .expect("verified nextest partial receipt");
+    store
+        .publish(partial_receipt)
+        .expect("publish nextest partial receipt");
+    let loaded_partial = ReceiptStore::new(&store_dir)
+        .read(&inv("nextest-shim-partial-1"))
+        .expect("read persisted nextest partial receipt")
+        .expect("persisted nextest partial receipt exists");
+    let partial_revalidated = reconcile_completion_receipt(
+        &partial_plan,
+        shim_partial.routing(),
+        &loaded_partial,
+        ReconciliationPolicy::default(),
+    );
+    assert_eq!(partial_revalidated.status(), RunStatus::Passed);
+    assert!(partial_revalidated.issues().is_empty());
+    assert_eq!(partial_revalidated.counts().completed, 1);
+
+    // 9. Also exercise host `cargo-nextest` directly when installed in the environment.
     let probed = RunnerEnvironment::probe(cargo, &policy(), &cancel);
     if matches!(probed.nextest, RunnerAvailability::Available) {
         let mut nextest_opts = ExecutionOptions::new(fixture.root(), inv("nextest-full-1"));
@@ -392,34 +773,26 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
         nextest_opts.runner = RunnerKind::Nextest;
         let nextest =
             execute_plan(&full_plan, &probed, &nextest_opts, &cancel).expect("execute nextest");
-        assert!(matches!(
-            &nextest.routing().phases()[0],
-            Phase::Harness {
-                runner: RunnerKind::Nextest,
-                ..
-            }
-        ));
-        assert!(matches!(
-            &nextest.routing().phases()[1],
-            Phase::Doctest {
-                runner: RunnerKind::Cargo,
-                ..
-            }
-        ));
         assert_eq!(nextest.summary().status(), RunStatus::Passed);
         assert_eq!(nextest.summary().counts().completed, 7);
         let nextest_receipt = nextest
             .completion_receipt()
             .expect("verified nextest completion receipt");
-        assert!(
-            CompletionProof::from_completion_receipt(nextest_receipt, &lib, RunnerKind::Nextest)
-                .is_verified()
+        store
+            .publish(nextest_receipt)
+            .expect("publish host nextest receipt");
+        let loaded_host_nextest = ReceiptStore::new(&store_dir)
+            .read(&inv("nextest-full-1"))
+            .expect("read host nextest receipt")
+            .expect("host nextest receipt exists");
+        let host_revalidated = reconcile_completion_receipt(
+            &full_plan,
+            nextest.routing(),
+            &loaded_host_nextest,
+            ReconciliationPolicy::default(),
         );
-        assert!(
-            !CompletionProof::from_completion_receipt(nextest_receipt, &lib, RunnerKind::Cargo)
-                .is_verified(),
-            "must reject relabeling a Nextest receipt as Cargo"
-        );
+        assert_eq!(host_revalidated.status(), RunStatus::Passed);
+        assert!(host_revalidated.issues().is_empty());
 
         let mut nextest_partial_opts =
             ExecutionOptions::new(fixture.root(), inv("nextest-partial-1"));
@@ -495,9 +868,101 @@ fn regression_ignored_discovery_explicit_request_unexpected_skip_and_unavailable
         skip_report
             .summary()
             .issues()
-            .contains(&ReconciliationIssue::UnexpectedSkip { id: skipped })
+            .contains(&ReconciliationIssue::UnexpectedSkip {
+                id: skipped.clone(),
+            })
     );
     assert!(skip_report.completion_receipt().is_none());
+
+    // Nextest with explicit active (`alpha`) + ignored (`skipped_unit`) selection while sibling
+    // `smoke` is filtered out: separates filtered-sibling `SKIP` from selected-ignored `SKIP`
+    // and persists qualified Nextest `completed_cases` + `ignored_cases` when `allow_ignored` is set.
+    let shim_bin = compile_nextest_shim(fixture.root());
+    let mut nextest_skip_opts = ExecutionOptions::new(fixture.root(), inv("nextest-skip-1"));
+    nextest_skip_opts.cargo.clone_from(&shim_bin);
+    nextest_skip_opts.target_dir = Some(fixture.target_dir().to_path_buf());
+    nextest_skip_opts.runner = RunnerKind::Nextest;
+    let nextest_skip_report = execute_plan(
+        &explicit_both_plan,
+        &RunnerEnvironment::both_available(),
+        &nextest_skip_opts,
+        &cancel,
+    )
+    .expect("execute nextest skip separation");
+    assert_eq!(
+        nextest_skip_report.summary().status(),
+        RunStatus::Incomplete
+    );
+    assert_eq!(
+        nextest_skip_report.summary().outcome_of(&alpha),
+        Some(NormalizedOutcome::Completed)
+    );
+    assert_eq!(
+        nextest_skip_report.summary().outcome_of(&skipped),
+        Some(NormalizedOutcome::Ignored)
+    );
+    assert_eq!(
+        nextest_skip_report.summary().issues(),
+        std::slice::from_ref(&ReconciliationIssue::UnexpectedSkip {
+            id: skipped.clone(),
+        })
+    );
+    assert!(nextest_skip_report.completion_receipt().is_none());
+
+    let mut nextest_allow_opts =
+        ExecutionOptions::new(fixture.root(), inv("nextest-allow-ignored-1"));
+    nextest_allow_opts.cargo = shim_bin;
+    nextest_allow_opts.target_dir = Some(fixture.target_dir().to_path_buf());
+    nextest_allow_opts.runner = RunnerKind::Nextest;
+    nextest_allow_opts.reconciliation_policy = ReconciliationPolicy {
+        allow_ignored: true,
+    };
+    let nextest_allow_report = execute_plan(
+        &explicit_both_plan,
+        &RunnerEnvironment::both_available(),
+        &nextest_allow_opts,
+        &cancel,
+    )
+    .expect("execute nextest with allow_ignored");
+    assert_eq!(nextest_allow_report.summary().status(), RunStatus::Passed);
+    assert!(nextest_allow_report.summary().issues().is_empty());
+    assert_eq!(nextest_allow_report.summary().counts().completed, 1);
+    assert_eq!(nextest_allow_report.summary().counts().ignored, 1);
+    let store = ReceiptStore::new(fixture.root().join("ignored-store"));
+    let allow_receipt = nextest_allow_report
+        .completion_receipt()
+        .expect("verified nextest allow_ignored receipt");
+    store
+        .publish(allow_receipt)
+        .expect("publish nextest allow_ignored receipt");
+    let loaded_allow = store
+        .read(&inv("nextest-allow-ignored-1"))
+        .expect("read nextest allow_ignored receipt")
+        .expect("persisted nextest allow_ignored receipt");
+    let revalidated_allow = reconcile_completion_receipt(
+        &explicit_both_plan,
+        nextest_allow_report.routing(),
+        &loaded_allow,
+        ReconciliationPolicy {
+            allow_ignored: true,
+        },
+    );
+    assert_eq!(revalidated_allow.status(), RunStatus::Passed);
+    assert_eq!(revalidated_allow.counts().completed, 1);
+    assert_eq!(revalidated_allow.counts().ignored, 1);
+    let revalidated_disallow = reconcile_completion_receipt(
+        &explicit_both_plan,
+        nextest_allow_report.routing(),
+        &loaded_allow,
+        ReconciliationPolicy {
+            allow_ignored: false,
+        },
+    );
+    assert_eq!(revalidated_disallow.status(), RunStatus::Incomplete);
+    assert_eq!(
+        revalidated_disallow.issues(),
+        std::slice::from_ref(&ReconciliationIssue::UnexpectedSkip { id: skipped })
+    );
 
     // Unavailable nextest runner is recorded explicitly without silently falling back to Cargo.
     let unavailable_env = RunnerEnvironment::cargo_only("cargo-nextest not installed");

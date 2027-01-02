@@ -220,11 +220,10 @@ fn control_before_and_after_edit_all_available_modes() {
 
     // Explicitly record stable rust-analyzer availability without installing anything.
     match probe_stable_rust_analyzer() {
-        RustAnalyzerAvailability::Available { binary, version } => {
+        RustAnalyzerAvailability::Available { version, .. } => {
             assert!(
                 !version.is_empty(),
-                "rust-analyzer at {} returned empty version",
-                binary.display()
+                "stable rust-analyzer returned empty version"
             );
         }
         RustAnalyzerAvailability::Unsupported { reason } => {
@@ -435,27 +434,71 @@ fn paired_cold_warm_comparison_and_summary() {
     let memory_idle_cpu_ms = memory.measure_idle_cpu_ms(Duration::from_millis(200));
     let ra_status = probe_stable_rust_analyzer();
 
+    for pair in &disk_pairs {
+        let order = if pair.control_first {
+            "control-first"
+        } else {
+            "candidate-first"
+        };
+        println!(
+            "PAIR | candidate={} | pair={} | order={} | control_us={} | candidate_us={}",
+            LookupMode::DiskBackedProcess.as_str(),
+            pair.pair_index,
+            order,
+            pair.control_us,
+            pair.candidate_us
+        );
+    }
+    for pair in &memory_pairs {
+        let order = if pair.control_first {
+            "control-first"
+        } else {
+            "candidate-first"
+        };
+        println!(
+            "PAIR | candidate={} | pair={} | order={} | control_us={} | candidate_us={}",
+            LookupMode::InMemoryProcess.as_str(),
+            pair.pair_index,
+            order,
+            pair.control_us,
+            pair.candidate_us
+        );
+    }
+
     println!(
-        "SUMMARY | mode={} | cold_us={} | warm_median_us={} | warm_iqr_us={}",
+        "SUMMARY | mode={} (control vs {}) | startup_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={}",
         LookupMode::FreshProcess.as_str(),
-        fresh_cold.wall_us,
+        LookupMode::DiskBackedProcess.as_str(),
+        fresh_cold.startup_us,
+        fresh_cold.total_us,
         disk_cmp.control.median_us,
         disk_cmp.control.iqr_us
     );
     println!(
-        "SUMMARY | mode={} | cold_us={} | warm_median_us={} | warm_iqr_us={} | baseline_var_us={} | verdict={}",
+        "SUMMARY | mode={} | startup_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={} | baseline_var_us={} | verdict={}",
         LookupMode::DiskBackedProcess.as_str(),
-        disk_cold.wall_us,
+        disk_cold.startup_us,
+        disk_cold.total_us,
         disk_cmp.candidate.median_us,
         disk_cmp.candidate.iqr_us,
         disk_cmp.baseline_variation_us,
         disk_cmp.verdict.as_str()
     );
     println!(
-        "SUMMARY | mode={} | startup_us={} | cold_us={} | warm_median_us={} | warm_iqr_us={} | baseline_var_us={} | verdict={} | rss_bytes={:?} | idle_cpu_200ms_ms={:?}",
+        "SUMMARY | mode={} (control vs {}) | startup_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={}",
+        LookupMode::FreshProcess.as_str(),
+        LookupMode::InMemoryProcess.as_str(),
+        fresh_cold.startup_us,
+        fresh_cold.total_us,
+        memory_cmp.control.median_us,
+        memory_cmp.control.iqr_us
+    );
+    println!(
+        "SUMMARY | mode={} | startup_us={} | cold_query_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={} | baseline_var_us={} | verdict={} | rss_bytes={:?} | idle_cpu_200ms_ms={:?}",
         LookupMode::InMemoryProcess.as_str(),
         memory_startup_us,
         memory_cold.wall_us,
+        memory_cold.total_us,
         memory_cmp.candidate.median_us,
         memory_cmp.candidate.iqr_us,
         memory_cmp.baseline_variation_us,
@@ -464,8 +507,8 @@ fn paired_cold_warm_comparison_and_summary() {
         memory_idle_cpu_ms
     );
     println!(
-        "SUMMARY | mode={} | availability={:?}",
+        "SUMMARY | mode={} | availability={}",
         LookupMode::RustAnalyzer.as_str(),
-        ra_status
+        ra_status.sanitized_summary()
     );
 }

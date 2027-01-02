@@ -183,26 +183,28 @@ pub fn evaluate_pairs(samples: &[PairedSample]) -> Option<PairedComparison> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     #[test]
     fn interleaved_pairs_alternate_order() {
-        let mut log = Vec::new();
+        let log = RefCell::new(Vec::new());
         let pairs = run_interleaved_pairs(
             4,
             || {
-                log.push("control");
+                log.borrow_mut().push("control");
                 Ok::<u64, ()>(100)
             },
             || {
-                log.push("candidate");
+                log.borrow_mut().push("candidate");
                 Ok::<u64, ()>(50)
             },
         )
         .expect("interleaved run");
         assert_eq!(pairs.len(), 4);
         assert_eq!(
-            log,
+            *log.borrow(),
             vec![
                 "control",
                 "candidate",

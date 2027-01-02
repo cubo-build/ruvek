@@ -13,7 +13,7 @@ Ranking or symbol-extraction quality alone does not establish the runtime, memor
 1. **Fresh process (Control, `fresh-process`)**: spawns a fresh subprocess per query, builds `ruvek::project::symbols::SymbolSnapshot` from scratch, answers the query, and exits.
 2. **Disk-backed process (`disk-backed`)**: spawns a subprocess per query backed by a revision-checked, checksummed, atomically written disk cache (`index.cache`). On a warm hit whose content-addressed workspace digest matches, `syn` parsing is skipped; on edits, branch switches, or corrupt/truncated cache state, the cache fails closed and rebuilds atomically.
 3. **Local in-memory process (`in-memory`)**: spawns a short-lived local subprocess scoped strictly to the caller session (RAII `Drop` sends `QUIT` and reaps; no persistent service is installed). On each query it verifies the live content-addressed workspace digest and serves directly from memory on a hit or rebuilds in place on change.
-4. **Compatible `rust-analyzer` session on official stable Rust (`rust-analyzer-stable`)**: probed read-only via `rustup which --toolchain stable rust-analyzer` without installing components or falling back to nightly toolchains.
+4. **Compatible `rust-analyzer` session on official stable Rust (`rust-analyzer-stable`)**: probed read-only via `rustup which --toolchain stable rust-analyzer` without installing components or falling back to nightly toolchains. Even when a compatible binary is present in an official stable toolchain on a runner, this fixture only records sanitized availability (`session_exercised=false`) and does **not** launch or exercise a live `rust-analyzer` LSP session.
 
 ## Candidate Architecture (Isolated Fixture Only)
 
@@ -42,7 +42,7 @@ Production code under `crates/ruvek/src/` is untouched. The investigation lives 
    - `disk-backed`: warms cache, calls `simulate_interrupted_update` (orphan `.tmp` + truncated/corrupt `index.cache`), replays the original snapshot, asserts `CacheState::DiskRecovered` with exact expected location, and verifies the subsequent query achieves `CacheState::DiskHit`.
    - `in-memory`: warms session, abruptly terminates the worker (`kill_abruptly`), starts a new `InMemorySession`, replays the original snapshot, and asserts `CacheState::MemoryRebuild` with exact expected location.
 4. **Paired cold/warm comparison (`paired_cold_warm_comparison_and_summary`)**:
-   - Records cold startup and cold first-correct-answer separately from `5` alternating warm interleaved pairs (`fresh-process` vs. `disk-backed` and `fresh-process` vs. `in-memory`), plus `in-memory` RSS and `200 ms` idle CPU, and prints the raw summary table with `--nocapture`.
+   - Standardizes `startup_us` and `cold_first_answer_us` across `fresh-process`, `disk-backed`, and `in-memory` (including `startup_us` in `in-memory`'s cold first-correct-answer time), emits every raw interleaved pair (`PAIR | ...`) and both paired control baselines (`fresh-process` vs. `disk-backed` and `fresh-process` vs. `in-memory`), captures `in-memory` RSS and `200 ms` idle CPU, and emits a sanitized `rust-analyzer-stable` availability line (redacting host paths and stderr and marking `session_exercised=false` even if available).
 
 ## Observed Outcomes, Availability, and Omissions
 
@@ -60,7 +60,7 @@ Per the 2027-01-02 remote-CI-only validation directive, **no local Cargo builds,
 | `fresh-process` (Control) | Pending remote CI | Pending remote CI | Pending remote CI | Pending remote CI | `0` (no resident process) | **Pending remote CI execution** |
 | `disk-backed` | Pending remote CI | Pending remote CI | Pending remote CI | Pending remote CI | `0` (no resident process) | **Pending remote CI execution** |
 | `in-memory` | Pending remote CI | Pending remote CI | Pending remote CI | Pending remote CI | Pending remote CI | **Pending remote CI execution** |
-| `rust-analyzer-stable` | N/A | N/A | N/A | N/A | N/A | **Unsupported** (absent in official stable toolchain) |
+| `rust-analyzer-stable` | N/A | N/A | N/A | N/A | N/A | **Unsupported / unexercised** (absent on macOS stable; fixture probes read-only and does not run an LSP session even if available) |
 
 ### Explicit Limits, CI Coverage Gaps, and Required Remote Commands
 
@@ -74,7 +74,8 @@ Per the 2027-01-02 remote-CI-only validation directive, **no local Cargo builds,
    *(If `crates.io` cache is cold on the remote runner, run `cargo +stable fetch --manifest-path fixtures/project-lookup/Cargo.toml --locked` before `--offline`.)*
 3. **Platform-specific RAM/CPU sampling**: `ps -o rss=` and `ps -o cputime=` are sampled on Unix targets (`ubuntu-latest`, macOS) and explicitly reported as `None` on Windows (`windows-latest`), and `fresh-process` / `disk-backed` short-lived subprocess peak RSS is not captured via `getrusage` in pure `std` without `libc`.
 4. **No large-workspace benchmark**: The synthetic fixture exercises a 3-file crate (`demo-crate`) to verify correctness, invalidation, recovery, and paired cold/warm separation; multi-crate workspace scaling remains unmeasured.
-5. **No production integration**: Wiring into `crates/ruvek/src/project/lookup` is intentionally excluded.
+5. **`rust-analyzer-stable` not exercised**: Even on runners where `rust-analyzer` is installed in official `stable`, this fixture only reports sanitized read-only availability (`session_exercised=false`) and does not run a live LSP session; evaluating live `rust-analyzer` query latency requires a dedicated LSP harness in a follow-up once remote CI evidence for the Rust-native modes is collected.
+6. **No production integration**: Wiring into `crates/ruvek/src/project/lookup` is intentionally excluded.
 
 ## Decision
 

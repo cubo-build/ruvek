@@ -93,20 +93,22 @@ impl fmt::Display for ProtocolError {
 
 impl std::error::Error for ProtocolError {}
 
-/// Escapes tabs, newlines, pipes, semicolons, and percent signs for single-line transport.
+/// Escapes tabs, newlines, pipes, semicolons, and percent signs for single-line transport
+/// while preserving valid multi-byte UTF-8 characters.
 #[must_use]
 pub fn escape_field(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        match byte {
-            b'%' | b'\t' | b'\n' | b'\r' | b'|' | b';' => {
+    for ch in input.chars() {
+        match ch {
+            '%' | '\t' | '\n' | '\r' | '|' | ';' => {
+                let byte = ch as u8;
                 out.push('%');
                 let hi = HEX[(byte >> 4) as usize] as char;
                 let lo = HEX[(byte & 0x0f) as usize] as char;
                 out.push(hi);
                 out.push(lo);
             }
-            _ => out.push(byte as char),
+            other => out.push(other),
         }
     }
     out
@@ -297,5 +299,16 @@ mod tests {
         let encoded = encode_response(&resp);
         let decoded = decode_response(&encoded).expect("decode response");
         assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn preserves_utf8_characters_through_escape_round_trip() {
+        let original = "café/módulo.rs\tpub fn cálculo_αβγ(v: u64) -> u64; 100%|ok";
+        let escaped = escape_field(original);
+        assert!(!escaped.contains('\t'));
+        assert!(!escaped.contains('|'));
+        assert!(!escaped.contains(';'));
+        let decoded = unescape_field(&escaped).expect("unescape utf-8");
+        assert_eq!(decoded, original);
     }
 }

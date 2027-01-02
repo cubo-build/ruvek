@@ -41,7 +41,13 @@ impl LookupMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryMeasurement {
     pub response: WorkerResponse,
+    /// Process spawn and readiness overhead attributed to this invocation (0 on warm in-memory hits).
+    pub startup_us: u64,
+    /// Per-query wall-clock duration observed by the caller (excluding one-time `InMemorySession::start`).
     pub wall_us: u64,
+    /// End-to-end time to answer including startup (`wall_us` for one-shot modes; `startup_us + wall_us`
+    /// on the first cold query of an `InMemorySession`).
+    pub total_us: u64,
     pub rss_bytes: Option<u64>,
 }
 
@@ -72,9 +78,12 @@ pub fn run_fresh_query(
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let response = decode_response(&stdout).map_err(|err| err.to_string())?;
+    let startup_us = wall_us.saturating_sub(response.build_us.saturating_add(response.query_us));
     Ok(QueryMeasurement {
         response,
+        startup_us,
         wall_us,
+        total_us: wall_us,
         rss_bytes: None,
     })
 }
@@ -109,9 +118,12 @@ pub fn run_disk_query(
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let response = decode_response(&stdout).map_err(|err| err.to_string())?;
+    let startup_us = wall_us.saturating_sub(response.build_us.saturating_add(response.query_us));
     Ok(QueryMeasurement {
         response,
+        startup_us,
         wall_us,
+        total_us: wall_us,
         rss_bytes: None,
     })
 }
@@ -123,6 +135,7 @@ pub struct InMemorySession {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    pending_startup_us: Option<u64>,
 }
 
 impl InMemorySession {
@@ -171,6 +184,7 @@ impl InMemorySession {
                 child,
                 stdin: Some(stdin),
                 stdout,
+                pending_startup_us: Some(startup_us),
             },
             startup_us,
         ))
@@ -202,9 +216,13 @@ impl InMemorySession {
 
         let response = decode_response(&line).map_err(|err| err.to_string())?;
         let rss_bytes = sample_process_rss_bytes(self.child.id());
+        let startup_us = self.pending_startup_us.take().unwrap_or(0);
+        let total_us = startup_us.saturating_add(wall_us);
         Ok(QueryMeasurement {
             response,
+            startup_us,
             wall_us,
+            total_us,
             rss_bytes,
         })
     }

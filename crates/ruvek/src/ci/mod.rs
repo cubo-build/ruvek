@@ -4,3 +4,4 @@
 //! Continuous integration verification primitives.
 
 pub mod changes;
+pub mod events;

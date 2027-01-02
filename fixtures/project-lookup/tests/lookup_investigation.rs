@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ruvek_project_lookup_fixture::disk_cache::simulate_interrupted_update;
-use ruvek_project_lookup_fixture::probe::{RustAnalyzerAvailability, probe_stable_rust_analyzer};
+use ruvek_project_lookup_fixture::probe::probe_stable_rust_analyzer;
 use ruvek_project_lookup_fixture::protocol::{CacheState, ResolvedLocation};
 use ruvek_project_lookup_fixture::runner::{
     InMemorySession, LookupMode, run_disk_query, run_fresh_query,
@@ -219,20 +219,11 @@ fn control_before_and_after_edit_all_available_modes() {
     assert_eq!(mem_after.response.matches, vec![after]);
 
     // Explicitly record stable rust-analyzer availability without installing anything.
-    match probe_stable_rust_analyzer() {
-        RustAnalyzerAvailability::Available { version, .. } => {
-            assert!(
-                !version.is_empty(),
-                "stable rust-analyzer returned empty version"
-            );
-        }
-        RustAnalyzerAvailability::Unsupported { reason } => {
-            assert!(
-                !reason.is_empty(),
-                "unsupported mode must record an explicit reason"
-            );
-        }
-    }
+    let ra_summary = probe_stable_rust_analyzer().sanitized_summary();
+    assert!(
+        !ra_summary.is_empty(),
+        "rust-analyzer probe must produce a canonical summary"
+    );
 }
 
 #[test]
@@ -396,18 +387,19 @@ fn paired_cold_warm_comparison_and_summary() {
     assert_eq!(memory_cold.response.matches, vec![expected.clone()]);
 
     // Warm interleaved paired comparisons (5 pairs alternating control/candidate order).
+    // Uses `total_us` (spawn-to-answer pre-exit for fresh/disk; query-to-answer for warm memory).
     let disk_pairs = run_interleaved_pairs(
         5,
         || {
             let m = run_fresh_query(worker, &workspace, QUERY_TARGET)?;
             assert_eq!(m.response.matches, vec![expected.clone()]);
-            Ok::<u64, String>(m.wall_us)
+            Ok::<u64, String>(m.total_us)
         },
         || {
             let m = run_disk_query(worker, &cache_dir, &workspace, QUERY_TARGET)?;
             assert_eq!(m.response.cache_state, CacheState::DiskHit);
             assert_eq!(m.response.matches, vec![expected.clone()]);
-            Ok::<u64, String>(m.wall_us)
+            Ok::<u64, String>(m.total_us)
         },
     )
     .expect("disk paired run");
@@ -417,13 +409,13 @@ fn paired_cold_warm_comparison_and_summary() {
         || {
             let m = run_fresh_query(worker, &workspace, QUERY_TARGET)?;
             assert_eq!(m.response.matches, vec![expected.clone()]);
-            Ok::<u64, String>(m.wall_us)
+            Ok::<u64, String>(m.total_us)
         },
         || {
             let m = memory.query(&workspace, QUERY_TARGET)?;
             assert_eq!(m.response.cache_state, CacheState::MemoryHit);
             assert_eq!(m.response.matches, vec![expected.clone()]);
-            Ok::<u64, String>(m.wall_us)
+            Ok::<u64, String>(m.total_us)
         },
     )
     .expect("memory paired run");
@@ -466,18 +458,20 @@ fn paired_cold_warm_comparison_and_summary() {
     }
 
     println!(
-        "SUMMARY | mode={} (control vs {}) | startup_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={}",
+        "SUMMARY | mode={} (control vs {}) | startup_us={} | cold_query_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={}",
         LookupMode::FreshProcess.as_str(),
         LookupMode::DiskBackedProcess.as_str(),
         fresh_cold.startup_us,
+        fresh_cold.wall_us,
         fresh_cold.total_us,
         disk_cmp.control.median_us,
         disk_cmp.control.iqr_us
     );
     println!(
-        "SUMMARY | mode={} | startup_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={} | baseline_var_us={} | verdict={}",
+        "SUMMARY | mode={} | startup_us={} | cold_query_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={} | baseline_var_us={} | verdict={}",
         LookupMode::DiskBackedProcess.as_str(),
         disk_cold.startup_us,
+        disk_cold.wall_us,
         disk_cold.total_us,
         disk_cmp.candidate.median_us,
         disk_cmp.candidate.iqr_us,
@@ -485,10 +479,11 @@ fn paired_cold_warm_comparison_and_summary() {
         disk_cmp.verdict.as_str()
     );
     println!(
-        "SUMMARY | mode={} (control vs {}) | startup_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={}",
+        "SUMMARY | mode={} (control vs {}) | startup_us={} | cold_query_us={} | cold_first_answer_us={} | warm_median_us={} | warm_iqr_us={}",
         LookupMode::FreshProcess.as_str(),
         LookupMode::InMemoryProcess.as_str(),
         fresh_cold.startup_us,
+        fresh_cold.wall_us,
         fresh_cold.total_us,
         memory_cmp.control.median_us,
         memory_cmp.control.iqr_us

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Short-lived symbol lookup worker supporting `fresh`, `disk`, and `memory` modes.
+//!
+//! All three modes share the exact same `PING`/`PONG` readiness handshake and `QUERY`/`OK`
+//! single-line protocol so startup and first-correct-answer milestones are measured identically.
 
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -33,8 +36,6 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut mode: Option<String> = None;
-    let mut workspace: Option<PathBuf> = None;
-    let mut query: Option<String> = None;
     let mut cache_dir: Option<PathBuf> = None;
 
     let mut idx = 0;
@@ -43,14 +44,6 @@ fn run() -> Result<(), String> {
             "--mode" => {
                 idx += 1;
                 mode = args.get(idx).cloned();
-            }
-            "--workspace" => {
-                idx += 1;
-                workspace = args.get(idx).map(PathBuf::from);
-            }
-            "--query" => {
-                idx += 1;
-                query = args.get(idx).cloned();
             }
             "--cache-dir" => {
                 idx += 1;
@@ -62,25 +55,69 @@ fn run() -> Result<(), String> {
     }
 
     match mode.as_deref() {
-        Some("fresh") => {
-            let root = workspace.ok_or_else(|| "missing --workspace for fresh mode".to_owned())?;
-            let target = query.ok_or_else(|| "missing --query for fresh mode".to_owned())?;
-            let resp = execute_fresh(&root, &target)?;
-            println!("{}", encode_response(&resp));
-            Ok(())
-        }
+        Some("fresh") => run_protocol_loop(true, |root, target| execute_fresh(root, target)),
         Some("disk") => {
-            let root = workspace.ok_or_else(|| "missing --workspace for disk mode".to_owned())?;
-            let target = query.ok_or_else(|| "missing --query for disk mode".to_owned())?;
             let cache = cache_dir.ok_or_else(|| "missing --cache-dir for disk mode".to_owned())?;
-            let resp = execute_disk(&root, &cache, &target)?;
-            println!("{}", encode_response(&resp));
-            Ok(())
+            run_protocol_loop(true, |root, target| execute_disk(root, &cache, target))
         }
-        Some("memory") => run_memory_loop(),
+        Some("memory") => {
+            let mut retained: Option<(PathBuf, CachedIndex)> = None;
+            run_protocol_loop(false, |root, target| {
+                execute_memory(root, target, &mut retained)
+            })
+        }
         Some(other) => Err(format!("unsupported mode '{other}'")),
         None => Err("missing --mode <fresh|disk|memory>".to_owned()),
     }
+}
+
+fn run_protocol_loop<F>(single_query: bool, mut handler: F) -> Result<(), String>
+where
+    F: FnMut(&Path, &str) -> Result<WorkerResponse, String>,
+{
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line_result in stdin.lock().lines() {
+        let line = line_result.map_err(|err| format!("failed reading stdin: {err}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "PING" {
+            writeln!(stdout, "PONG").map_err(|err| format!("failed writing PONG: {err}"))?;
+            stdout
+                .flush()
+                .map_err(|err| format!("failed flushing PONG: {err}"))?;
+            continue;
+        }
+        if trimmed == "QUIT" {
+            break;
+        }
+
+        let response_line = match decode_query_request(trimmed) {
+            Ok((root_str, target)) => {
+                let root = PathBuf::from(root_str);
+                match handler(&root, &target) {
+                    Ok(resp) => encode_response(&resp),
+                    Err(err) => format!("ERR\t{}", escape_field(&err)),
+                }
+            }
+            Err(err) => format!("ERR\t{}", escape_field(&err.to_string())),
+        };
+
+        writeln!(stdout, "{response_line}")
+            .map_err(|err| format!("failed writing response: {err}"))?;
+        stdout
+            .flush()
+            .map_err(|err| format!("failed flushing response: {err}"))?;
+
+        if single_query {
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 fn execute_fresh(root: &Path, target: &str) -> Result<WorkerResponse, String> {
@@ -164,49 +201,6 @@ fn execute_disk(root: &Path, cache_dir: &Path, target: &str) -> Result<WorkerRes
         query_us,
         matches,
     })
-}
-
-fn run_memory_loop() -> Result<(), String> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let mut retained: Option<(PathBuf, CachedIndex)> = None;
-
-    for line_result in stdin.lock().lines() {
-        let line = line_result.map_err(|err| format!("failed reading stdin: {err}"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "PING" {
-            writeln!(stdout, "PONG").map_err(|err| format!("failed writing PONG: {err}"))?;
-            stdout
-                .flush()
-                .map_err(|err| format!("failed flushing PONG: {err}"))?;
-            continue;
-        }
-        if trimmed == "QUIT" {
-            break;
-        }
-
-        let response_line = match decode_query_request(trimmed) {
-            Ok((root_str, target)) => {
-                let root = PathBuf::from(root_str);
-                match execute_memory(&root, &target, &mut retained) {
-                    Ok(resp) => encode_response(&resp),
-                    Err(err) => format!("ERR\t{}", escape_field(&err)),
-                }
-            }
-            Err(err) => format!("ERR\t{}", escape_field(&err.to_string())),
-        };
-
-        writeln!(stdout, "{response_line}")
-            .map_err(|err| format!("failed writing response: {err}"))?;
-        stdout
-            .flush()
-            .map_err(|err| format!("failed flushing response: {err}"))?;
-    }
-
-    Ok(())
 }
 
 fn execute_memory(

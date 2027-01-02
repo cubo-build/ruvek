@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Subprocess runners and RAII in-memory session harness for comparing lookup lifetimes.
+//!
+//! All three executable modes (`fresh`, `disk`, `memory`) share identical timing milestones:
+//! - `startup_us`: process spawn until `PING`/`PONG` readiness handshake completes.
+//! - `wall_us`: `QUERY` write until response line is received (before process exit).
+//! - `total_us`: `startup_us + wall_us` on cold/one-shot runs (measured pre-exit), and
+//!   `wall_us` on warm in-memory queries.
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -41,14 +48,113 @@ impl LookupMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryMeasurement {
     pub response: WorkerResponse,
-    /// Process spawn and readiness overhead attributed to this invocation (0 on warm in-memory hits).
+    /// Process spawn until `PING`/`PONG` readiness handshake (`0` on warm in-memory hits).
     pub startup_us: u64,
-    /// Per-query wall-clock duration observed by the caller (excluding one-time `InMemorySession::start`).
+    /// Query round-trip duration from `QUERY` write to response read (measured pre-exit).
     pub wall_us: u64,
-    /// End-to-end time to answer including startup (`wall_us` for one-shot modes; `startup_us + wall_us`
-    /// on the first cold query of an `InMemorySession`).
+    /// End-to-end time to answer measured pre-exit (`startup_us + wall_us` on cold/one-shot runs;
+    /// `wall_us` on warm in-memory hits).
     pub total_us: u64,
     pub rss_bytes: Option<u64>,
+}
+
+struct SpawnedWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    startup_us: u64,
+}
+
+fn spawn_and_handshake(
+    worker_bin: &Path,
+    args: &[&OsStr],
+    label: &str,
+) -> Result<SpawnedWorker, String> {
+    let start = Instant::now();
+    let mut child = Command::new(worker_bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("failed to spawn {label} lookup_worker: {err}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("{label} worker stdin unavailable"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{label} worker stdout unavailable"))?;
+    let mut stdout = BufReader::new(stdout_pipe);
+
+    stdin
+        .write_all(b"PING\n")
+        .and_then(|()| stdin.flush())
+        .map_err(|err| format!("failed to send PING to {label} worker: {err}"))?;
+
+    let mut line = String::new();
+    stdout
+        .read_line(&mut line)
+        .map_err(|err| format!("failed to read PONG from {label} worker: {err}"))?;
+    if line.trim() != "PONG" {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("expected PONG from {label} worker, got '{line}'"));
+    }
+
+    let startup_us = duration_to_us(start.elapsed());
+    Ok(SpawnedWorker {
+        child,
+        stdin,
+        stdout,
+        startup_us,
+    })
+}
+
+fn run_one_shot_query(
+    worker_bin: &Path,
+    args: &[&OsStr],
+    label: &str,
+    workspace: &Path,
+    symbol_query: &str,
+) -> Result<QueryMeasurement, String> {
+    let mut spawned = spawn_and_handshake(worker_bin, args, label)?;
+    let root_str = workspace.to_string_lossy();
+    let req = encode_query_request(&root_str, symbol_query);
+
+    let query_start = Instant::now();
+    writeln!(spawned.stdin, "{req}")
+        .and_then(|()| spawned.stdin.flush())
+        .map_err(|err| format!("failed to write QUERY to {label} worker: {err}"))?;
+
+    let mut line = String::new();
+    spawned
+        .stdout
+        .read_line(&mut line)
+        .map_err(|err| format!("failed to read response from {label} worker: {err}"))?;
+    let wall_us = duration_to_us(query_start.elapsed());
+    let total_us = spawned.startup_us.saturating_add(wall_us);
+
+    // Reap process strictly after timing milestones have been recorded.
+    drop(spawned.stdin);
+    let status = spawned
+        .child
+        .wait()
+        .map_err(|err| format!("failed to reap {label} lookup_worker: {err}"))?;
+    if !status.success() {
+        return Err(format!("{label} lookup_worker exited with {status}"));
+    }
+
+    let response = decode_response(&line).map_err(|err| err.to_string())?;
+    Ok(QueryMeasurement {
+        response,
+        startup_us: spawned.startup_us,
+        wall_us,
+        total_us,
+        rss_bytes: None,
+    })
 }
 
 /// Executes one query in a brand-new `fresh` worker subprocess.
@@ -57,35 +163,8 @@ pub fn run_fresh_query(
     workspace: &Path,
     symbol_query: &str,
 ) -> Result<QueryMeasurement, String> {
-    let start = Instant::now();
-    let output = Command::new(worker_bin)
-        .arg("--mode")
-        .arg("fresh")
-        .arg("--workspace")
-        .arg(workspace)
-        .arg("--query")
-        .arg(symbol_query)
-        .output()
-        .map_err(|err| format!("failed to spawn fresh lookup_worker: {err}"))?;
-    let wall_us = duration_to_us(start.elapsed());
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "fresh lookup_worker exited with {}: {stderr}",
-            output.status
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let response = decode_response(&stdout).map_err(|err| err.to_string())?;
-    let startup_us = wall_us.saturating_sub(response.build_us.saturating_add(response.query_us));
-    Ok(QueryMeasurement {
-        response,
-        startup_us,
-        wall_us,
-        total_us: wall_us,
-        rss_bytes: None,
-    })
+    let args = [OsStr::new("--mode"), OsStr::new("fresh")];
+    run_one_shot_query(worker_bin, &args, "fresh", workspace, symbol_query)
 }
 
 /// Executes one query in a `disk`-backed worker subprocess using `cache_dir`.
@@ -95,37 +174,13 @@ pub fn run_disk_query(
     workspace: &Path,
     symbol_query: &str,
 ) -> Result<QueryMeasurement, String> {
-    let start = Instant::now();
-    let output = Command::new(worker_bin)
-        .arg("--mode")
-        .arg("disk")
-        .arg("--cache-dir")
-        .arg(cache_dir)
-        .arg("--workspace")
-        .arg(workspace)
-        .arg("--query")
-        .arg(symbol_query)
-        .output()
-        .map_err(|err| format!("failed to spawn disk lookup_worker: {err}"))?;
-    let wall_us = duration_to_us(start.elapsed());
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "disk lookup_worker exited with {}: {stderr}",
-            output.status
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let response = decode_response(&stdout).map_err(|err| err.to_string())?;
-    let startup_us = wall_us.saturating_sub(response.build_us.saturating_add(response.query_us));
-    Ok(QueryMeasurement {
-        response,
-        startup_us,
-        wall_us,
-        total_us: wall_us,
-        rss_bytes: None,
-    })
+    let args = [
+        OsStr::new("--mode"),
+        OsStr::new("disk"),
+        OsStr::new("--cache-dir"),
+        cache_dir.as_os_str(),
+    ];
+    run_one_shot_query(worker_bin, &args, "disk", workspace, symbol_query)
 }
 
 /// RAII-scoped local in-memory worker session (not a persistent service).
@@ -143,47 +198,14 @@ impl InMemorySession {
     ///
     /// Returns `(session, startup_us)`.
     pub fn start(worker_bin: &Path) -> Result<(Self, u64), String> {
-        let start = Instant::now();
-        let mut child = Command::new(worker_bin)
-            .arg("--mode")
-            .arg("memory")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| format!("failed to spawn memory lookup_worker: {err}"))?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "memory worker stdin unavailable".to_owned())?;
-        let stdout_pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| "memory worker stdout unavailable".to_owned())?;
-        let mut stdout = BufReader::new(stdout_pipe);
-
-        stdin
-            .write_all(b"PING\n")
-            .and_then(|()| stdin.flush())
-            .map_err(|err| format!("failed to send PING to memory worker: {err}"))?;
-
-        let mut line = String::new();
-        stdout
-            .read_line(&mut line)
-            .map_err(|err| format!("failed to read PONG from memory worker: {err}"))?;
-        if line.trim() != "PONG" {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("expected PONG from memory worker, got '{line}'"));
-        }
-
-        let startup_us = duration_to_us(start.elapsed());
+        let args = [OsStr::new("--mode"), OsStr::new("memory")];
+        let spawned = spawn_and_handshake(worker_bin, &args, "memory")?;
+        let startup_us = spawned.startup_us;
         Ok((
             Self {
-                child,
-                stdin: Some(stdin),
-                stdout,
+                child: spawned.child,
+                stdin: Some(spawned.stdin),
+                stdout: spawned.stdout,
                 pending_startup_us: Some(startup_us),
             },
             startup_us,

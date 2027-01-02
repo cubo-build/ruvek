@@ -3,34 +3,71 @@
 
 //! Read-only availability probe for a compatible `rust-analyzer` binary on official stable Rust.
 //!
-//! Never installs toolchains or components, never falls back to nightly toolchains, and does not
-//! launch or exercise a live `rust-analyzer` LSP session even when a binary is present.
+//! Never installs toolchains or components, never falls back to nightly toolchains, never echoes
+//! host paths or raw `stderr`, and does not launch or exercise a live `rust-analyzer` LSP session
+//! even when a binary is present.
 
 use std::path::PathBuf;
 use std::process::Command;
 
-const MAX_SANITIZED_LEN: usize = 160;
+/// Fixed canonical reason why `rust-analyzer` is unsupported on the official `stable` toolchain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsupportedReason {
+    /// `rustup` binary could not be invoked on this host.
+    RustupUnavailable,
+    /// `rust-analyzer` is not installed in the official `stable` toolchain.
+    NotInstalledInStableToolchain,
+    /// `rustup which` succeeded but returned an empty path.
+    EmptyBinaryPath,
+    /// The resolved `rust-analyzer` binary could not be executed.
+    BinaryExecutionFailed,
+    /// The resolved `rust-analyzer` binary exited with a non-zero status on `--version`.
+    VersionCheckFailed,
+}
+
+impl UnsupportedReason {
+    /// Stable, path-free canonical code (never echoes host paths or `stderr`).
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RustupUnavailable => "rustup_unavailable",
+            Self::NotInstalledInStableToolchain => "not_installed_in_stable_toolchain",
+            Self::EmptyBinaryPath => "empty_binary_path",
+            Self::BinaryExecutionFailed => "binary_execution_failed",
+            Self::VersionCheckFailed => "version_check_failed",
+        }
+    }
+}
 
 /// Availability status of a compatible `rust-analyzer` binary on the official stable toolchain.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RustAnalyzerAvailability {
     /// Compatible binary found inside the official `stable` toolchain (not exercised by this fixture).
-    Available { binary: PathBuf, version: String },
-    /// Unavailable on the official `stable` toolchain; recorded explicitly without installing.
-    Unsupported { reason: String },
+    Available,
+    /// Unavailable on the official `stable` toolchain; recorded with a fixed canonical code.
+    Unsupported(UnsupportedReason),
 }
 
 impl RustAnalyzerAvailability {
-    /// Renders a single-line summary with host filesystem paths and control characters redacted.
+    /// Renders a fixed canonical summary that never echoes host paths, `stdout`, or `stderr`.
     #[must_use]
-    pub fn sanitized_summary(&self) -> String {
+    pub const fn sanitized_summary(self) -> &'static str {
         match self {
-            Self::Available { version, .. } => format!(
-                "available (version={}; session_exercised=false)",
-                sanitize_probe_text(version)
-            ),
-            Self::Unsupported { reason } => {
-                format!("unsupported (reason={})", sanitize_probe_text(reason))
+            Self::Available => "available (session_exercised=false)",
+            Self::Unsupported(UnsupportedReason::RustupUnavailable) => {
+                "unsupported (code=rustup_unavailable)"
+            }
+            Self::Unsupported(UnsupportedReason::NotInstalledInStableToolchain) => {
+                "unsupported (code=not_installed_in_stable_toolchain)"
+            }
+            Self::Unsupported(UnsupportedReason::EmptyBinaryPath) => {
+                "unsupported (code=empty_binary_path)"
+            }
+            Self::Unsupported(UnsupportedReason::BinaryExecutionFailed) => {
+                "unsupported (code=binary_execution_failed)"
+            }
+            Self::Unsupported(UnsupportedReason::VersionCheckFailed) => {
+                "unsupported (code=version_check_failed)"
             }
         }
     }
@@ -43,102 +80,47 @@ pub fn probe_stable_rust_analyzer() -> RustAnalyzerAvailability {
         .args(["which", "--toolchain", "stable", "rust-analyzer"])
         .output();
 
-    let binary = match which_output {
-        Ok(output) if output.status.success() => {
-            let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if raw.is_empty() {
-                return RustAnalyzerAvailability::Unsupported {
-                    reason: "rustup returned an empty path for stable rust-analyzer".to_owned(),
-                };
-            }
-            PathBuf::from(raw)
-        }
-        Ok(output) => {
-            let stderr = sanitize_probe_text(&String::from_utf8_lossy(&output.stderr));
-            let detail = if stderr.is_empty() {
-                format!("rustup exited with {}", output.status)
-            } else {
-                stderr
-            };
-            return RustAnalyzerAvailability::Unsupported {
-                reason: format!(
-                    "rust-analyzer is not installed in the official stable toolchain ({detail}); installation is prohibited by issue #79 scope"
-                ),
-            };
-        }
-        Err(err) => {
-            return RustAnalyzerAvailability::Unsupported {
-                reason: format!(
-                    "unable to invoke rustup to probe stable rust-analyzer: {}",
-                    sanitize_probe_text(&err.to_string())
-                ),
-            };
-        }
+    let binary = match classify_which_result(which_output.as_ref().ok().map(|output| {
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout),
+        )
+    })) {
+        Ok(path) => path,
+        Err(reason) => return RustAnalyzerAvailability::Unsupported(reason),
     };
 
-    match Command::new(&binary).arg("--version").output() {
-        Ok(output) if output.status.success() => {
-            let version = sanitize_probe_text(&String::from_utf8_lossy(&output.stdout));
-            RustAnalyzerAvailability::Available { binary, version }
-        }
-        Ok(output) => {
-            let stderr = sanitize_probe_text(&String::from_utf8_lossy(&output.stderr));
-            let detail = if stderr.is_empty() {
-                format!("exited with {}", output.status)
+    let version_ok = Command::new(&binary)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|output| output.status.success());
+    classify_version_result(version_ok)
+}
+
+fn classify_which_result<S: AsRef<str>>(
+    outcome: Option<(bool, S)>,
+) -> Result<PathBuf, UnsupportedReason> {
+    match outcome {
+        None => Err(UnsupportedReason::RustupUnavailable),
+        Some((false, _)) => Err(UnsupportedReason::NotInstalledInStableToolchain),
+        Some((true, stdout)) => {
+            let trimmed = stdout.as_ref().trim();
+            if trimmed.is_empty() {
+                Err(UnsupportedReason::EmptyBinaryPath)
             } else {
-                format!("exited with {}: {stderr}", output.status)
-            };
-            RustAnalyzerAvailability::Unsupported {
-                reason: format!("stable rust-analyzer binary failed --version ({detail})"),
+                Ok(PathBuf::from(trimmed))
             }
         }
-        Err(err) => RustAnalyzerAvailability::Unsupported {
-            reason: format!(
-                "failed to execute stable rust-analyzer binary: {}",
-                sanitize_probe_text(&err.to_string())
-            ),
-        },
     }
 }
 
-/// Redacts host filesystem paths, collapses control characters/whitespace, and bounds output length.
-#[must_use]
-pub fn sanitize_probe_text(raw: &str) -> String {
-    let mut sanitized_tokens = Vec::new();
-    for token in raw.split_whitespace() {
-        let cleaned: String = token.chars().filter(|ch| !ch.is_control()).collect();
-        if cleaned.is_empty() {
-            continue;
-        }
-        if looks_like_host_path(&cleaned) {
-            sanitized_tokens.push("<redacted-path>".to_owned());
-        } else {
-            sanitized_tokens.push(cleaned);
-        }
+fn classify_version_result(outcome: Option<bool>) -> RustAnalyzerAvailability {
+    match outcome {
+        None => RustAnalyzerAvailability::Unsupported(UnsupportedReason::BinaryExecutionFailed),
+        Some(false) => RustAnalyzerAvailability::Unsupported(UnsupportedReason::VersionCheckFailed),
+        Some(true) => RustAnalyzerAvailability::Available,
     }
-    let joined = sanitized_tokens.join(" ");
-    if joined.chars().count() <= MAX_SANITIZED_LEN {
-        return joined;
-    }
-    let truncated: String = joined.chars().take(MAX_SANITIZED_LEN).collect();
-    format!("{truncated}...")
-}
-
-fn looks_like_host_path(token: &str) -> bool {
-    let trimmed = token.trim_matches(|ch: char| matches!(ch, '\'' | '"' | '(' | ')' | ',' | ';'));
-    if trimmed.starts_with('/')
-        || trimmed.starts_with("~/")
-        || trimmed.starts_with("\\\\")
-        || trimmed.contains(":\\")
-        || trimmed.contains(":/")
-    {
-        return true;
-    }
-    let bytes = trimmed.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 #[cfg(test)]
@@ -146,22 +128,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitizes_host_paths_and_control_characters() {
-        let raw = "error: '/Users/alice/.rustup/toolchains/stable/bin/rust-analyzer'\nnot found at C:\\Users\\alice\\bin";
-        let sanitized = sanitize_probe_text(raw);
-        assert!(!sanitized.contains("alice"));
-        assert!(!sanitized.contains('\n'));
-        assert!(sanitized.contains("<redacted-path>"));
+    fn canonical_summaries_never_echo_paths_or_stderr() {
+        let all_states = [
+            RustAnalyzerAvailability::Available,
+            RustAnalyzerAvailability::Unsupported(UnsupportedReason::RustupUnavailable),
+            RustAnalyzerAvailability::Unsupported(UnsupportedReason::NotInstalledInStableToolchain),
+            RustAnalyzerAvailability::Unsupported(UnsupportedReason::EmptyBinaryPath),
+            RustAnalyzerAvailability::Unsupported(UnsupportedReason::BinaryExecutionFailed),
+            RustAnalyzerAvailability::Unsupported(UnsupportedReason::VersionCheckFailed),
+        ];
+        for state in all_states {
+            let summary = state.sanitized_summary();
+            assert!(!summary.is_empty());
+            assert!(!summary.contains('/'));
+            assert!(!summary.contains('\\'));
+            assert!(!summary.contains('\n'));
+        }
+        assert_eq!(
+            RustAnalyzerAvailability::Available.sanitized_summary(),
+            "available (session_exercised=false)"
+        );
     }
 
     #[test]
-    fn available_summary_omits_binary_path_and_marks_unexercised() {
-        let status = RustAnalyzerAvailability::Available {
-            binary: PathBuf::from("/Users/alice/.rustup/toolchains/stable/bin/rust-analyzer"),
-            version: "rust-analyzer 1.100.1".to_owned(),
-        };
-        let summary = status.sanitized_summary();
-        assert!(!summary.contains("alice"));
-        assert!(summary.contains("session_exercised=false"));
+    fn classifies_which_and_version_without_leaking_host_paths_with_spaces() {
+        assert_eq!(
+            classify_which_result::<&str>(None),
+            Err(UnsupportedReason::RustupUnavailable)
+        );
+        assert_eq!(
+            classify_which_result(Some((
+                false,
+                "path=/Users/alice/My Projects/bin/rust-analyzer"
+            ))),
+            Err(UnsupportedReason::NotInstalledInStableToolchain)
+        );
+        assert_eq!(
+            classify_which_result(Some((true, "   \n"))),
+            Err(UnsupportedReason::EmptyBinaryPath)
+        );
+        assert_eq!(
+            classify_which_result(Some((true, "/Users/alice/My Projects/bin/rust-analyzer\n"))),
+            Ok(PathBuf::from("/Users/alice/My Projects/bin/rust-analyzer"))
+        );
+
+        assert_eq!(
+            classify_version_result(None),
+            RustAnalyzerAvailability::Unsupported(UnsupportedReason::BinaryExecutionFailed)
+        );
+        assert_eq!(
+            classify_version_result(Some(false)),
+            RustAnalyzerAvailability::Unsupported(UnsupportedReason::VersionCheckFailed)
+        );
+        assert_eq!(
+            classify_version_result(Some(true)),
+            RustAnalyzerAvailability::Available
+        );
     }
 }

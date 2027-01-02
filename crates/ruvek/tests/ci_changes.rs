@@ -775,17 +775,13 @@ fn regression_service_cap_requests_local_comparison_or_reconciles_locally() {
     );
     assert_eq!(report.files_incomplete().unwrap().missing_count(), 2);
     assert_eq!(report.commits_incomplete().unwrap().missing_count(), 1);
-    assert!(
-        report
-            .commits_incomplete()
-            .unwrap()
-            .reasons()
-            .contains(&IncompleteReason::ServiceCapReached {
-                observed_unique: 1,
-                cap: 1,
-                declared_total: Some(2),
-            })
-    );
+    assert!(report.commits_incomplete().unwrap().reasons().contains(
+        &IncompleteReason::ServiceCapReached {
+            observed_unique: 1,
+            cap: 1,
+            declared_total: Some(2),
+        }
+    ));
 
     let with_git =
         capped_reconciler.reconcile_with_local_git(&scope, &limit_capped_adapter, &oracle);

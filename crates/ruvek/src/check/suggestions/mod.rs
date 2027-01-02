@@ -1,0 +1,811 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reviewable preview, explicit single-suggestion selection, disposable staging
+//! validation, and atomic source replacement for stable Rust `MachineApplicable`
+//! diagnostics.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+mod apply;
+mod parse;
+mod sha256;
+mod stage;
+
+use crate::check::tools::{CommandRunner, ToolOutput};
+
+/// Content-addressed identity of an authorized Rust source file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceIdentity {
+    path: PathBuf,
+    sha256: [u8; 32],
+    byte_len: usize,
+}
+
+impl SourceIdentity {
+    /// Workspace-relative normalized path of the source file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Lowercase hex SHA-256 digest of the source bytes at capture time.
+    #[must_use]
+    pub fn sha256_hex(&self) -> String {
+        sha256::to_hex(&self.sha256)
+    }
+
+    /// Exact byte length of the source file at capture time.
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+}
+
+/// One validated byte-range replacement within a Rust source file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ByteReplacement {
+    byte_start: usize,
+    byte_end: usize,
+    replacement: String,
+}
+
+impl ByteReplacement {
+    /// Half-open byte range `byte_start..byte_end` in the captured source file.
+    #[must_use]
+    pub const fn byte_range(&self) -> Range<usize> {
+        self.byte_start..self.byte_end
+    }
+
+    /// Replacement UTF-8 text to splice into [`Self::byte_range`].
+    #[must_use]
+    pub fn replacement(&self) -> &str {
+        &self.replacement
+    }
+}
+
+/// Deterministic identifier for one unambiguous `MachineApplicable` suggestion.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SuggestionId(String);
+
+impl SuggestionId {
+    /// Stable string representation of this suggestion identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SuggestionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Originating stable Cargo tool that emitted a suggestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SuggestionOrigin {
+    /// Diagnostic emitted by `cargo check` (`rustc`).
+    Rustc,
+    /// Diagnostic emitted by `cargo clippy`.
+    Clippy,
+}
+
+impl SuggestionOrigin {
+    /// Cargo subcommand used to capture or revalidate this origin.
+    #[must_use]
+    pub const fn cargo_subcommand(self) -> &'static str {
+        match self {
+            Self::Rustc => "check",
+            Self::Clippy => "clippy",
+        }
+    }
+}
+
+/// One validated, unambiguous, single-file `MachineApplicable` suggestion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestionCandidate {
+    id: SuggestionId,
+    origin: SuggestionOrigin,
+    rule: String,
+    diagnostic_message: String,
+    suggestion_message: String,
+    source: SourceIdentity,
+    replacements: Vec<ByteReplacement>,
+    proposed_sha256: [u8; 32],
+}
+
+impl SuggestionCandidate {
+    /// Deterministic identifier used for explicit selection.
+    #[must_use]
+    pub fn id(&self) -> &SuggestionId {
+        &self.id
+    }
+
+    /// Originating Cargo tool (`rustc` or `clippy`).
+    #[must_use]
+    pub const fn origin(&self) -> SuggestionOrigin {
+        self.origin
+    }
+
+    /// Diagnostic rule code (for example, `unused_mut` or `clippy::needless_return`).
+    #[must_use]
+    pub fn rule(&self) -> &str {
+        &self.rule
+    }
+
+    /// Top-level compiler diagnostic message.
+    #[must_use]
+    pub fn diagnostic_message(&self) -> &str {
+        &self.diagnostic_message
+    }
+
+    /// Help text describing the suggested replacement.
+    #[must_use]
+    pub fn suggestion_message(&self) -> &str {
+        &self.suggestion_message
+    }
+
+    /// Authorized source file identity at capture time.
+    #[must_use]
+    pub fn source(&self) -> &SourceIdentity {
+        &self.source
+    }
+
+    /// Sorted, non-overlapping byte replacements.
+    #[must_use]
+    pub fn replacements(&self) -> &[ByteReplacement] {
+        &self.replacements
+    }
+}
+
+/// A suggestion-bearing diagnostic that was refused during capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedSuggestion {
+    rule: Option<String>,
+    path: Option<PathBuf>,
+    reason: SuggestionError,
+}
+
+impl RejectedSuggestion {
+    /// Rule code if the diagnostic declared one.
+    #[must_use]
+    pub fn rule(&self) -> Option<&str> {
+        self.rule.as_deref()
+    }
+
+    /// Target path if one was present on the diagnostic.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Typed reason the suggestion was refused.
+    #[must_use]
+    pub fn reason(&self) -> &SuggestionError {
+        &self.reason
+    }
+}
+
+/// Captured `MachineApplicable` candidates and refused suggestions from a Cargo JSON stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SuggestionCatalog {
+    candidates: Vec<SuggestionCandidate>,
+    rejected: Vec<RejectedSuggestion>,
+}
+
+impl SuggestionCatalog {
+    /// Valid, unambiguous, single-file `MachineApplicable` candidates.
+    #[must_use]
+    pub fn candidates(&self) -> &[SuggestionCandidate] {
+        &self.candidates
+    }
+
+    /// Diagnostics whose suggestions were refused by policy.
+    #[must_use]
+    pub fn rejected(&self) -> &[RejectedSuggestion] {
+        &self.rejected
+    }
+
+    /// Look up a candidate by its explicit [`SuggestionId`].
+    #[must_use]
+    pub fn find(&self, id: &SuggestionId) -> Option<&SuggestionCandidate> {
+        self.candidates.iter().find(|candidate| candidate.id == *id)
+    }
+}
+
+/// Explicit selection of exactly one [`SuggestionCandidate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    id: SuggestionId,
+}
+
+impl Selection {
+    /// Explicitly select a single suggestion by its [`SuggestionId`].
+    #[must_use]
+    pub fn exact(id: SuggestionId) -> Self {
+        Self { id }
+    }
+
+    /// The selected [`SuggestionId`].
+    #[must_use]
+    pub fn id(&self) -> &SuggestionId {
+        &self.id
+    }
+}
+
+/// Reviewable diff preview for one selected suggestion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuggestionPreview {
+    suggestion_id: SuggestionId,
+    source: SourceIdentity,
+    rule: String,
+    unified_diff: String,
+    proposed_sha256: [u8; 32],
+    proposed_bytes: Vec<u8>,
+}
+
+impl SuggestionPreview {
+    /// Selected suggestion identifier.
+    #[must_use]
+    pub fn suggestion_id(&self) -> &SuggestionId {
+        &self.suggestion_id
+    }
+
+    /// Captured source identity before the edit.
+    #[must_use]
+    pub fn source(&self) -> &SourceIdentity {
+        &self.source
+    }
+
+    /// Originating diagnostic rule code.
+    #[must_use]
+    pub fn rule(&self) -> &str {
+        &self.rule
+    }
+
+    /// Unified diff showing the proposed replacement.
+    #[must_use]
+    pub fn diff(&self) -> &str {
+        &self.unified_diff
+    }
+
+    /// Lowercase hex SHA-256 digest of the proposed post-edit bytes.
+    #[must_use]
+    pub fn proposed_sha256_hex(&self) -> String {
+        sha256::to_hex(&self.proposed_sha256)
+    }
+}
+
+/// Policy controlling disposable staging and Cargo validation limits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationPolicy {
+    origin: Option<SuggestionOrigin>,
+    offline: bool,
+    cargo_jobs: Option<usize>,
+    incremental: bool,
+    stage_parent_dir: Option<PathBuf>,
+    target_dir: Option<PathBuf>,
+    extra_cargo_args: Vec<String>,
+}
+
+impl Default for ValidationPolicy {
+    fn default() -> Self {
+        Self {
+            origin: None,
+            offline: false,
+            cargo_jobs: Some(1),
+            incremental: false,
+            stage_parent_dir: None,
+            target_dir: None,
+            extra_cargo_args: Vec::new(),
+        }
+    }
+}
+
+impl ValidationPolicy {
+    /// Create a default policy (`jobs = 1`, `incremental = false`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override the Cargo subcommand origin (`check` or `clippy`).
+    #[must_use]
+    pub fn with_origin(mut self, origin: SuggestionOrigin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// Pass `--offline` to Cargo invocations.
+    #[must_use]
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    /// Set the `-j` / `CARGO_BUILD_JOBS` concurrency cap.
+    #[must_use]
+    pub fn with_cargo_jobs(mut self, jobs: Option<usize>) -> Self {
+        self.cargo_jobs = jobs;
+        self
+    }
+
+    /// Set whether Cargo incremental compilation is enabled (default `false`).
+    #[must_use]
+    pub fn with_incremental(mut self, incremental: bool) -> Self {
+        self.incremental = incremental;
+        self
+    }
+
+    /// Set the parent directory where exclusive disposable staging copies are created.
+    #[must_use]
+    pub fn with_stage_parent_dir(mut self, dir: PathBuf) -> Self {
+        self.stage_parent_dir = Some(dir);
+        self
+    }
+
+    /// Set an explicit exclusive `CARGO_TARGET_DIR` for Cargo capture or validation.
+    #[must_use]
+    pub fn with_target_dir(mut self, dir: PathBuf) -> Self {
+        self.target_dir = Some(dir);
+        self
+    }
+
+    /// Append extra arguments passed to Cargo (for example, `--lib`).
+    #[must_use]
+    pub fn with_extra_cargo_arg(mut self, arg: impl Into<String>) -> Self {
+        self.extra_cargo_args.push(arg.into());
+        self
+    }
+}
+
+/// Verified outcome of an atomic suggestion replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    suggestion_id: SuggestionId,
+    path: PathBuf,
+    previous_sha256: [u8; 32],
+    applied_sha256: [u8; 32],
+    validation_invocation: String,
+    diff: String,
+}
+
+impl ApplyOutcome {
+    /// Applied suggestion identifier.
+    #[must_use]
+    pub fn suggestion_id(&self) -> &SuggestionId {
+        &self.suggestion_id
+    }
+
+    /// Workspace-relative path of the atomically replaced source file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Hex SHA-256 digest of the source before replacement.
+    #[must_use]
+    pub fn previous_sha256_hex(&self) -> String {
+        sha256::to_hex(&self.previous_sha256)
+    }
+
+    /// Hex SHA-256 digest of the source after replacement.
+    #[must_use]
+    pub fn applied_sha256_hex(&self) -> String {
+        sha256::to_hex(&self.applied_sha256)
+    }
+
+    /// Exact Cargo validation invocation that succeeded on the disposable staging copy.
+    #[must_use]
+    pub fn validation_invocation(&self) -> &str {
+        &self.validation_invocation
+    }
+
+    /// Unified diff that was validated and atomically applied.
+    #[must_use]
+    pub fn diff(&self) -> &str {
+        &self.diff
+    }
+}
+
+/// Typed failure modes for suggestion capture, preview, validation, and atomic swap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SuggestionError {
+    MalformedDiagnostic(String),
+    UnsupportedConfigRepair {
+        path: PathBuf,
+    },
+    UnauthorizedSource {
+        path: PathBuf,
+        reason: String,
+    },
+    NotMachineApplicable {
+        rule: String,
+        applicability: String,
+    },
+    AmbiguousSuggestion {
+        rule: String,
+        reason: String,
+    },
+    ConflictingRanges {
+        path: PathBuf,
+        reason: String,
+    },
+    SelectionNotFound {
+        id: SuggestionId,
+    },
+    SourceChanged {
+        path: PathBuf,
+        expected_sha256: String,
+        actual_sha256: String,
+    },
+    AlreadyApplied {
+        path: PathBuf,
+        sha256: String,
+    },
+    ValidationInterrupted {
+        reason: String,
+    },
+    ValidationFailed {
+        reason: String,
+    },
+    Io {
+        path: Option<PathBuf>,
+        message: String,
+    },
+}
+
+impl fmt::Display for SuggestionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MalformedDiagnostic(detail) => write!(f, "malformed diagnostic: {detail}"),
+            Self::UnsupportedConfigRepair { path } => {
+                write!(
+                    f,
+                    "configuration and non-Rust repairs are excluded: {}",
+                    path.display()
+                )
+            }
+            Self::UnauthorizedSource { path, reason } => {
+                write!(f, "unauthorized source `{}`: {reason}", path.display())
+            }
+            Self::NotMachineApplicable {
+                rule,
+                applicability,
+            } => write!(
+                f,
+                "suggestion for `{rule}` is not MachineApplicable (got `{applicability}`)"
+            ),
+            Self::AmbiguousSuggestion { rule, reason } => {
+                write!(f, "ambiguous suggestion for `{rule}`: {reason}")
+            }
+            Self::ConflictingRanges { path, reason } => {
+                write!(
+                    f,
+                    "conflicting byte ranges in `{}`: {reason}",
+                    path.display()
+                )
+            }
+            Self::SelectionNotFound { id } => {
+                write!(f, "selected suggestion `{id}` was not found in catalog")
+            }
+            Self::SourceChanged {
+                path,
+                expected_sha256,
+                actual_sha256,
+            } => write!(
+                f,
+                "source `{}` changed since capture (expected {expected_sha256}, found {actual_sha256})",
+                path.display()
+            ),
+            Self::AlreadyApplied { path, sha256 } => {
+                write!(
+                    f,
+                    "suggestion already applied to `{}` (digest {sha256})",
+                    path.display()
+                )
+            }
+            Self::ValidationInterrupted { reason } => {
+                write!(f, "staged validation interrupted: {reason}")
+            }
+            Self::ValidationFailed { reason } => write!(f, "staged validation failed: {reason}"),
+            Self::Io {
+                path: Some(path),
+                message,
+            } => write!(f, "I/O error on `{}`: {message}", path.display()),
+            Self::Io {
+                path: None,
+                message,
+            } => write!(f, "I/O error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for SuggestionError {}
+
+/// OS Cargo runner enforcing `CARGO_INCREMENTAL` and `CARGO_BUILD_JOBS` limits.
+#[derive(Clone, Debug)]
+pub struct ScopedCargoRunner {
+    cargo_jobs: Option<usize>,
+    incremental: bool,
+}
+
+impl ScopedCargoRunner {
+    /// Construct a runner honoring the Cargo resource limits in `policy`.
+    #[must_use]
+    pub fn from_policy(policy: &ValidationPolicy) -> Self {
+        Self {
+            cargo_jobs: policy.cargo_jobs,
+            incremental: policy.incremental,
+        }
+    }
+}
+
+impl CommandRunner for ScopedCargoRunner {
+    fn run(&self, dir: &Path, program: &str, args: &[&str]) -> io::Result<ToolOutput> {
+        let mut command = Command::new(program);
+        command.args(args).current_dir(dir).stdin(Stdio::null());
+        if !self.incremental {
+            command.env("CARGO_INCREMENTAL", "0");
+        }
+        if let Some(jobs) = self.cargo_jobs {
+            command.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
+        let output = command.output()?;
+        Ok(ToolOutput {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Parse a stable Cargo `--message-format=json` stream against authorized sources under `root`.
+///
+/// # Errors
+/// Returns [`SuggestionError::MalformedDiagnostic`] if the JSON stream itself is syntactically
+/// invalid. Per-diagnostic policy refusals (ambiguity, overlaps, non-`MachineApplicable`,
+/// config repairs, unauthorized paths) are recorded in [`SuggestionCatalog::rejected`].
+pub fn parse_suggestions(
+    root: &Path,
+    json_stream: &str,
+) -> Result<SuggestionCatalog, SuggestionError> {
+    parse::parse_suggestion_stream(root, json_stream)
+}
+
+/// Run Cargo with `--message-format=json` in `root` using [`ScopedCargoRunner`] and capture
+/// valid `MachineApplicable` suggestions.
+///
+/// # Errors
+/// Returns [`SuggestionError`] if the Cargo process fails to spawn or emits malformed JSON.
+pub fn capture(
+    root: &Path,
+    policy: &ValidationPolicy,
+) -> Result<SuggestionCatalog, SuggestionError> {
+    let runner = ScopedCargoRunner::from_policy(policy);
+    capture_with_runner(root, policy, &runner)
+}
+
+/// Run Cargo with `--message-format=json` in `root` via a custom [`CommandRunner`] and capture
+/// valid `MachineApplicable` suggestions.
+///
+/// # Errors
+/// Returns [`SuggestionError`] if the runner fails or emits malformed JSON.
+pub fn capture_with_runner(
+    root: &Path,
+    policy: &ValidationPolicy,
+    runner: &dyn CommandRunner,
+) -> Result<SuggestionCatalog, SuggestionError> {
+    let origin = policy.origin.unwrap_or(SuggestionOrigin::Rustc);
+    let args = build_cargo_args(origin, policy, policy.target_dir.as_deref());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = runner.run(root, "cargo", &arg_refs).map_err(|error| {
+        SuggestionError::ValidationInterrupted {
+            reason: format!(
+                "could not run `cargo {}`: {error}",
+                origin.cargo_subcommand()
+            ),
+        }
+    })?;
+    if output.status.is_none() {
+        return Err(SuggestionError::ValidationInterrupted {
+            reason: "capture command was terminated by a signal".to_owned(),
+        });
+    }
+    parse::parse_suggestion_stream(root, &output.stdout)
+}
+
+/// Build a reviewable unified diff preview for one [`SuggestionCandidate`] without modifying disk.
+///
+/// # Errors
+/// Returns [`SuggestionError::AlreadyApplied`] if the source already matches the post-edit bytes,
+/// [`SuggestionError::SourceChanged`] if the source was modified since capture, or authorization /
+/// range conflict errors.
+pub fn preview(
+    root: &Path,
+    candidate: &SuggestionCandidate,
+) -> Result<SuggestionPreview, SuggestionError> {
+    let (rel_path, abs_path) =
+        apply::authorize_source_path(root, &candidate.source.path.to_string_lossy())?;
+    let current_bytes = fs::read(&abs_path).map_err(|error| SuggestionError::Io {
+        path: Some(rel_path.clone()),
+        message: format!("could not read source for preview: {error}"),
+    })?;
+    let current_hash = sha256::digest(&current_bytes);
+
+    let current_text = String::from_utf8(current_bytes).map_err(|_| SuggestionError::Io {
+        path: Some(rel_path.clone()),
+        message: "source file is not valid UTF-8".to_owned(),
+    })?;
+
+    if current_hash != candidate.source.sha256 {
+        if current_hash == candidate.proposed_sha256 {
+            return Err(SuggestionError::AlreadyApplied {
+                path: rel_path,
+                sha256: sha256::to_hex(&current_hash),
+            });
+        }
+        return Err(SuggestionError::SourceChanged {
+            path: rel_path,
+            expected_sha256: sha256::to_hex(&candidate.source.sha256),
+            actual_sha256: sha256::to_hex(&current_hash),
+        });
+    }
+
+    let proposed_bytes =
+        apply::apply_replacements(&current_text, &candidate.replacements, &rel_path)?;
+    let proposed_sha256 = sha256::digest(&proposed_bytes);
+    let proposed_text = String::from_utf8(proposed_bytes.clone()).map_err(|_| {
+        SuggestionError::ConflictingRanges {
+            path: rel_path.clone(),
+            reason: "replacement produced invalid UTF-8".to_owned(),
+        }
+    })?;
+    let unified_diff = apply::render_unified_diff(&rel_path, &current_text, &proposed_text);
+
+    Ok(SuggestionPreview {
+        suggestion_id: candidate.id.clone(),
+        source: candidate.source.clone(),
+        rule: candidate.rule.clone(),
+        unified_diff,
+        proposed_sha256,
+        proposed_bytes,
+    })
+}
+
+/// Preview, stage in a disposable copy, revalidate the originating rule, and atomically
+/// replace the unchanged authorized source for one explicitly selected suggestion.
+///
+/// # Errors
+/// Refuses the edit and preserves the source on any selection, authorization, conflict,
+/// stale-source, interruption, or validation failure.
+pub fn apply_selected(
+    root: &Path,
+    catalog: &SuggestionCatalog,
+    selection: &Selection,
+    policy: &ValidationPolicy,
+) -> Result<ApplyOutcome, SuggestionError> {
+    let runner = ScopedCargoRunner::from_policy(policy);
+    apply_selected_with_runner(root, catalog, selection, policy, &runner)
+}
+
+/// Same as [`apply_selected`], using a custom [`CommandRunner`] for deterministic testing.
+///
+/// # Errors
+/// Refuses the edit and preserves the source on any selection, authorization, conflict,
+/// stale-source, interruption, or validation failure.
+pub fn apply_selected_with_runner(
+    root: &Path,
+    catalog: &SuggestionCatalog,
+    selection: &Selection,
+    policy: &ValidationPolicy,
+    runner: &dyn CommandRunner,
+) -> Result<ApplyOutcome, SuggestionError> {
+    let candidate =
+        catalog
+            .find(&selection.id)
+            .ok_or_else(|| SuggestionError::SelectionNotFound {
+                id: selection.id.clone(),
+            })?;
+
+    let preview_result = preview(root, candidate)?;
+    let proposed_text = String::from_utf8(preview_result.proposed_bytes.clone()).map_err(|_| {
+        SuggestionError::ConflictingRanges {
+            path: candidate.source.path.clone(),
+            reason: "proposed edit is not valid UTF-8".to_owned(),
+        }
+    })?;
+
+    let staging = stage::create_staging_copy(
+        root,
+        policy.stage_parent_dir.as_deref(),
+        &candidate.source.path,
+        &preview_result.proposed_bytes,
+    )?;
+
+    let stage_target = policy
+        .target_dir
+        .clone()
+        .unwrap_or_else(|| staging.default_target_dir());
+    let origin = policy.origin.unwrap_or(candidate.origin);
+    let args = build_cargo_args(origin, policy, Some(stage_target.as_path()));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let invocation_display = format!("cargo {}", arg_refs.join(" "));
+
+    let output = runner
+        .run(staging.path(), "cargo", &arg_refs)
+        .map_err(|error| SuggestionError::ValidationInterrupted {
+            reason: format!("could not run staged validation `{invocation_display}`: {error}"),
+        })?;
+
+    parse::verify_validation_output(staging.path(), candidate, &proposed_text, &output)?;
+
+    // Re-authorize and re-verify source bytes right before atomic swap (TOCTOU guard).
+    let (rel_path, abs_path) =
+        apply::authorize_source_path(root, &candidate.source.path.to_string_lossy())?;
+    let live_bytes = fs::read(&abs_path).map_err(|error| SuggestionError::Io {
+        path: Some(rel_path.clone()),
+        message: format!("could not re-read source before atomic swap: {error}"),
+    })?;
+    let live_hash = sha256::digest(&live_bytes);
+
+    if live_hash == preview_result.proposed_sha256 {
+        return Err(SuggestionError::AlreadyApplied {
+            path: rel_path,
+            sha256: sha256::to_hex(&live_hash),
+        });
+    }
+    if live_hash != candidate.source.sha256 {
+        return Err(SuggestionError::SourceChanged {
+            path: rel_path,
+            expected_sha256: sha256::to_hex(&candidate.source.sha256),
+            actual_sha256: sha256::to_hex(&live_hash),
+        });
+    }
+
+    apply::atomic_replace_file(&abs_path, &preview_result.proposed_bytes)?;
+
+    Ok(ApplyOutcome {
+        suggestion_id: candidate.id.clone(),
+        path: rel_path,
+        previous_sha256: candidate.source.sha256,
+        applied_sha256: preview_result.proposed_sha256,
+        validation_invocation: invocation_display,
+        diff: preview_result.unified_diff,
+    })
+}
+
+fn build_cargo_args(
+    origin: SuggestionOrigin,
+    policy: &ValidationPolicy,
+    target_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        origin.cargo_subcommand().to_owned(),
+        "--message-format=json".to_owned(),
+    ];
+    if let Some(dir) = target_dir {
+        args.push("--target-dir".to_owned());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if let Some(jobs) = policy.cargo_jobs {
+        args.push("-j".to_owned());
+        args.push(jobs.to_string());
+    }
+    if policy.offline {
+        args.push("--offline".to_owned());
+    }
+    args.extend(policy.extra_cargo_args.iter().cloned());
+    args
+}
+
+#[cfg(test)]
+mod tests;

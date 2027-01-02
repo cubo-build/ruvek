@@ -1,0 +1,436 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::cell::RefCell;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::{
+    Selection, SuggestionError, SuggestionId, SuggestionOrigin, ValidationPolicy,
+    apply_selected_with_runner, parse_suggestions, preview,
+};
+use crate::check::tools::{CommandRunner, ToolOutput};
+
+struct TempCrate {
+    root: PathBuf,
+}
+
+impl TempCrate {
+    fn new(lib_rs: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let root = loop {
+            let candidate = base.join(format!(
+                "ruvek-suggest-unit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("could not create temp dir: {error}"),
+            }
+        };
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), lib_rs).unwrap();
+        Self { root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn read_lib(&self) -> String {
+        fs::read_to_string(self.root.join("src/lib.rs")).unwrap()
+    }
+}
+
+impl Drop for TempCrate {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct ClosureRunner<F> {
+    func: F,
+}
+
+fn runner<F>(func: F) -> ClosureRunner<F>
+where
+    F: Fn(&Path, &str, &[&str]) -> io::Result<ToolOutput>,
+{
+    ClosureRunner { func }
+}
+
+impl<F> CommandRunner for ClosureRunner<F>
+where
+    F: Fn(&Path, &str, &[&str]) -> io::Result<ToolOutput>,
+{
+    fn run(&self, dir: &Path, program: &str, args: &[&str]) -> io::Result<ToolOutput> {
+        (self.func)(dir, program, args)
+    }
+}
+
+fn build_finished_ok() -> ToolOutput {
+    ToolOutput {
+        status: Some(0),
+        stdout: "{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+        stderr: String::new(),
+    }
+}
+
+fn single_span_diagnostic(
+    rule: &str,
+    file_name: &str,
+    byte_start: usize,
+    byte_end: usize,
+    replacement: &str,
+    applicability: &str,
+) -> String {
+    format!(
+        r#"{{"reason":"compiler-message","message":{{"code":{{"code":"{rule}","explanation":null}},"level":"warning","message":"diagnostic message","spans":[{{"file_name":"{file_name}","byte_start":{byte_start},"byte_end":{byte_end},"line_start":2,"line_end":2,"column_start":5,"column_end":9,"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"apply fix","spans":[{{"file_name":"{file_name}","byte_start":{byte_start},"byte_end":{byte_end},"line_start":2,"line_end":2,"column_start":5,"column_end":9,"is_primary":true,"suggested_replacement":"{replacement}","suggestion_applicability":"{applicability}"}}]}}]}}}}"#
+    )
+}
+
+#[test]
+fn parses_and_deduplicates_multi_span_machine_applicable_suggestion() {
+    let source = "pub fn answer() -> u32 {\n    return 1;\n}\n";
+    let project = TempCrate::new(source);
+    let ret_start = source.find("return 1").unwrap();
+    let ret_end = ret_start + "return 1".len();
+    let semi_end = ret_end + 1;
+
+    let line = format!(
+        r#"{{"reason":"compiler-message","message":{{"code":{{"code":"clippy::needless_return","explanation":null}},"level":"warning","message":"unneeded `return` statement","spans":[{{"file_name":"src/lib.rs","byte_start":{ret_start},"byte_end":{ret_end},"line_start":2,"line_end":2,"column_start":5,"column_end":13,"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove `return`","spans":[{{"file_name":"src/lib.rs","byte_start":{ret_start},"byte_end":{ret_end},"line_start":2,"line_end":2,"column_start":5,"column_end":13,"is_primary":true,"suggested_replacement":"1","suggestion_applicability":"MachineApplicable"}},{{"file_name":"src/lib.rs","byte_start":{ret_end},"byte_end":{semi_end},"line_start":2,"line_end":2,"column_start":13,"column_end":14,"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#
+    );
+    // Emit twice (simulating lib + test targets).
+    let stream = format!("{line}\n{line}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
+
+    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    assert!(catalog.rejected().is_empty());
+    assert_eq!(catalog.candidates().len(), 1);
+    let candidate = &catalog.candidates()[0];
+    assert_eq!(candidate.origin(), SuggestionOrigin::Clippy);
+    assert_eq!(candidate.rule(), "clippy::needless_return");
+    assert_eq!(candidate.replacements().len(), 2);
+
+    let diff_preview = preview(project.path(), candidate).unwrap();
+    assert!(diff_preview.diff().contains("--- a/src/lib.rs"));
+    assert!(diff_preview.diff().contains("-    return 1;"));
+    assert!(diff_preview.diff().contains("+    1"));
+    assert_eq!(project.read_lib(), source);
+}
+
+#[test]
+fn rejects_non_machine_applicable_suggestions() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+
+    for applicability in ["MaybeIncorrect", "HasPlaceholders", "Unspecified"] {
+        let stream =
+            single_span_diagnostic("unused_mut", "src/lib.rs", start, end, "", applicability);
+        let catalog = parse_suggestions(project.path(), &stream).unwrap();
+        assert!(catalog.candidates().is_empty(), "{applicability}");
+        assert_eq!(catalog.rejected().len(), 1);
+        assert!(matches!(
+            catalog.rejected()[0].reason(),
+            SuggestionError::NotMachineApplicable { .. }
+        ));
+    }
+    assert_eq!(project.read_lib(), source);
+}
+
+#[test]
+fn rejects_ambiguous_alternatives_and_preserves_source() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+
+    let stream = format!(
+        r#"{{"reason":"compiler-message","message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[],"children":[{{"level":"help","message":"option A","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":2,"line_end":2,"column_start":9,"column_end":13,"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}},{{"level":"help","message":"option B","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":2,"line_end":2,"column_start":9,"column_end":13,"is_primary":true,"suggested_replacement":"/* keep */ ","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#
+    );
+
+    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    assert!(catalog.candidates().is_empty());
+    assert_eq!(catalog.rejected().len(), 1);
+    assert!(matches!(
+        catalog.rejected()[0].reason(),
+        SuggestionError::AmbiguousSuggestion { .. }
+    ));
+    assert_eq!(project.read_lib(), source);
+}
+
+#[test]
+fn rejects_overlapping_and_invalid_byte_ranges() {
+    let source = "pub fn demo() -> &'static str {\n    let mut é = \"ok\";\n    é\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+
+    // Overlapping byte ranges
+    let overlap_stream = format!(
+        r#"{{"reason":"compiler-message","message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"overlap","spans":[],"children":[{{"level":"help","message":"overlap","spans":[{{"file_name":"src/lib.rs","byte_start":{},"byte_end":{},"line_start":2,"line_end":2,"column_start":9,"column_end":13,"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}},{{"file_name":"src/lib.rs","byte_start":{},"byte_end":{},"line_start":2,"line_end":2,"column_start":11,"column_end":15,"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+        start,
+        start + 4,
+        start + 2,
+        start + 5
+    );
+    let catalog = parse_suggestions(project.path(), &overlap_stream).unwrap();
+    assert!(catalog.candidates().is_empty());
+    assert!(matches!(
+        catalog.rejected()[0].reason(),
+        SuggestionError::ConflictingRanges { .. }
+    ));
+
+    // Non-UTF-8 char boundary inside 'é'
+    let e_pos = source.find('é').unwrap();
+    let utf8_stream = single_span_diagnostic(
+        "unused_mut",
+        "src/lib.rs",
+        e_pos + 1,
+        e_pos + 2,
+        "e",
+        "MachineApplicable",
+    );
+    let catalog = parse_suggestions(project.path(), &utf8_stream).unwrap();
+    assert!(catalog.candidates().is_empty());
+    assert!(matches!(
+        catalog.rejected()[0].reason(),
+        SuggestionError::ConflictingRanges { .. }
+    ));
+
+    // Out-of-bounds range
+    let oob_stream = single_span_diagnostic(
+        "unused_mut",
+        "src/lib.rs",
+        0,
+        source.len() + 10,
+        "",
+        "MachineApplicable",
+    );
+    let catalog = parse_suggestions(project.path(), &oob_stream).unwrap();
+    assert!(catalog.candidates().is_empty());
+    assert!(matches!(
+        catalog.rejected()[0].reason(),
+        SuggestionError::ConflictingRanges { .. }
+    ));
+    assert_eq!(project.read_lib(), source);
+}
+
+#[test]
+fn excludes_config_and_non_rust_repairs() {
+    let source = "pub fn clean() {}\n";
+    let project = TempCrate::new(source);
+    fs::write(project.path().join("ruvek.toml"), "preset = \"strict\"\n").unwrap();
+
+    for config_path in ["Cargo.toml", "ruvek.toml"] {
+        let stream =
+            single_span_diagnostic("config_lint", config_path, 0, 5, "", "MachineApplicable");
+        let catalog = parse_suggestions(project.path(), &stream).unwrap();
+        assert!(catalog.candidates().is_empty(), "{config_path}");
+        assert!(matches!(
+            catalog.rejected()[0].reason(),
+            SuggestionError::UnsupportedConfigRepair { .. }
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinks_and_parent_escape() {
+    use std::os::unix::fs::symlink;
+
+    let project = TempCrate::new("pub fn clean() {}\n");
+    let outside = TempCrate::new("pub fn outside() {}\n");
+    symlink(
+        outside.path().join("src/lib.rs"),
+        project.path().join("src/link.rs"),
+    )
+    .unwrap();
+
+    for bad_path in ["src/link.rs", "../outside.rs"] {
+        let stream = single_span_diagnostic("unused_mut", bad_path, 0, 3, "", "MachineApplicable");
+        let catalog = parse_suggestions(project.path(), &stream).unwrap();
+        assert!(catalog.candidates().is_empty(), "{bad_path}");
+        assert!(matches!(
+            catalog.rejected()[0].reason(),
+            SuggestionError::UnauthorizedSource { .. }
+        ));
+    }
+}
+
+#[test]
+fn refuses_changed_source_before_preview_and_during_validation_toctou() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let stream = single_span_diagnostic(
+        "unused_mut",
+        "src/lib.rs",
+        start,
+        end,
+        "",
+        "MachineApplicable",
+    );
+
+    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let candidate = &catalog.candidates()[0];
+
+    // TOCTOU: mutate live source while staged validation is running.
+    let live_path = project.path().join("src/lib.rs");
+    let mutated = "pub fn demo() -> i32 {\n    let mut x = 2;\n    x\n}\n";
+    let runner = runner(|_dir, _program, _args| {
+        fs::write(&live_path, mutated).unwrap();
+        Ok(build_finished_ok())
+    });
+    let error = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(candidate.id().clone()),
+        &ValidationPolicy::new(),
+        &runner,
+    )
+    .unwrap_err();
+    assert!(matches!(error, SuggestionError::SourceChanged { .. }));
+    assert_eq!(project.read_lib(), mutated);
+
+    // Subsequent preview also sees SourceChanged.
+    let preview_err = preview(project.path(), candidate).unwrap_err();
+    assert!(matches!(preview_err, SuggestionError::SourceChanged { .. }));
+}
+
+#[test]
+fn refuses_when_validation_is_interrupted_and_cleans_up_staging() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let stream = single_span_diagnostic(
+        "unused_mut",
+        "src/lib.rs",
+        start,
+        end,
+        "",
+        "MachineApplicable",
+    );
+    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let id = catalog.candidates()[0].id().clone();
+
+    let seen_stage_dir = RefCell::new(None);
+    let interrupting_runner = runner(|dir, _program, _args| {
+        *seen_stage_dir.borrow_mut() = Some(dir.to_path_buf());
+        assert!(dir.exists());
+        Ok(ToolOutput {
+            status: None,
+            stdout: String::new(),
+            stderr: "killed".to_owned(),
+        })
+    });
+
+    let err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &interrupting_runner,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SuggestionError::ValidationInterrupted { .. }));
+    assert_eq!(project.read_lib(), source);
+    let stage_path = seen_stage_dir.borrow().clone().unwrap();
+    assert!(!stage_path.exists(), "staging directory must be cleaned up");
+
+    // Clean retry succeeds and second retry reports AlreadyApplied without duplicate edit.
+    let ok_runner = runner(|_dir, _program, _args| Ok(build_finished_ok()));
+    let outcome = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &ok_runner,
+    )
+    .unwrap();
+    let expected_after = "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n";
+    assert_eq!(project.read_lib(), expected_after);
+    assert_eq!(outcome.path(), Path::new("src/lib.rs"));
+
+    let retry_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id),
+        &ValidationPolicy::new(),
+        &ok_runner,
+    )
+    .unwrap_err();
+    assert!(matches!(retry_err, SuggestionError::AlreadyApplied { .. }));
+    assert_eq!(project.read_lib(), expected_after);
+}
+
+#[test]
+fn refuses_when_originating_rule_still_fires_and_unknown_selection() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let stream = single_span_diagnostic(
+        "unused_mut",
+        "src/lib.rs",
+        start,
+        end,
+        "",
+        "MachineApplicable",
+    );
+    let catalog = parse_suggestions(project.path(), &stream).unwrap();
+    let id = catalog.candidates()[0].id().clone();
+
+    let missing_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(SuggestionId("sugg-0000000000000000".to_owned())),
+        &ValidationPolicy::new(),
+        &runner(|_, _, _| Ok(build_finished_ok())),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        missing_err,
+        SuggestionError::SelectionNotFound { .. }
+    ));
+
+    let still_firing_stdout = format!(
+        "{}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+        single_span_diagnostic(
+            "unused_mut",
+            "src/lib.rs",
+            start,
+            start,
+            "",
+            "MachineApplicable"
+        )
+    );
+    let err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id),
+        &ValidationPolicy::new(),
+        &runner(|_, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: still_firing_stdout.clone(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(err, SuggestionError::ValidationFailed { .. }));
+    assert_eq!(project.read_lib(), source);
+}

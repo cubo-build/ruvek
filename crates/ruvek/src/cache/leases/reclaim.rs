@@ -74,6 +74,7 @@ pub struct ReclaimCandidate {
     expires_at: SystemTime,
     size_bytes: u64,
     object_identity: Option<ObjectIdentity>,
+    marker_token: Option<String>,
 }
 
 impl ReclaimCandidate {
@@ -218,7 +219,8 @@ pub enum SkipReason {
     ActiveLease,
     /// The lease generation changed between enumeration and lock revalidation.
     GenerationChanged,
-    /// The on-disk object identity changed between enumeration and revalidation.
+    /// The on-disk object identity or ownership marker did not match or was
+    /// missing, so the directory was preserved.
     IdentityChanged,
     /// The lease record disappeared before lock revalidation.
     RecordMissing,
@@ -272,7 +274,8 @@ pub enum FailureKind {
     Interrupted,
     /// Entry escaped containment or traversed a symlink.
     PathEscape,
-    /// An entry inside private trash lacked valid store provenance.
+    /// An entry inside private trash lacked valid store/object provenance or
+    /// contained unknown sibling entries.
     UntrustedTrash,
     /// Other filesystem I/O failure.
     Io,
@@ -355,8 +358,8 @@ impl ReclaimReport {
         self.reclaimed_trash_entries
     }
 
-    /// Total bytes that could not be reclaimed (failed, stranded in trash,
-    /// interrupted, skipped at revalidation, or residing in unrecognized
+    /// Total bytes that could not be reclaimed (failed, stranded/retained in
+    /// trash, interrupted, skipped at revalidation, or residing in unrecognized
     /// directories).
     #[must_use]
     pub const fn unreclaimed_bytes(&self) -> u64 {
@@ -367,7 +370,8 @@ impl ReclaimReport {
             .saturating_add(self.unrecognized_bytes)
     }
 
-    /// Bytes moved to private trash whose purge did not complete.
+    /// Bytes sitting in private trash (stranded on error/interruption or
+    /// retained due to budget limits).
     #[must_use]
     pub const fn stranded_bytes(&self) -> u64 {
         self.stranded_bytes
@@ -434,7 +438,8 @@ impl ReclaimReport {
     }
 
     /// Whether cleanup halted conservatively after an uncertain state
-    /// (untrusted trash, post-rename failure, or partial purge).
+    /// (untrusted trash, unknown trash siblings, post-rename failure, or
+    /// partial purge).
     #[must_use]
     pub const fn stopped_on_uncertainty(&self) -> bool {
         self.stopped_on_uncertainty
@@ -472,14 +477,15 @@ pub trait ReclaimHooks {
         Ok(())
     }
 
-    /// Invoked immediately before purging `entry` from private trash.
-    /// Returning an error leaves the entry stranded in trash.
+    /// Invoked under the store lock immediately before purging `entry`'s proven
+    /// payload from private trash. Returning an error leaves the entry stranded
+    /// in trash.
     fn before_purge(&mut self, _entry: &EntryPath) -> io::Result<()> {
         Ok(())
     }
 
-    /// Invoked immediately before purging a provenance-verified leftover trash
-    /// directory from an earlier interrupted sweep.
+    /// Invoked under the store lock immediately before purging a
+    /// provenance-verified leftover trash directory from an earlier sweep.
     fn before_purge_leftover_trash(&mut self, _trash_name: &str) -> io::Result<()> {
         Ok(())
     }
@@ -505,7 +511,14 @@ struct TrashScan {
 struct StashedEntry {
     trash_name: String,
     trash_path: PathBuf,
+    origin: TrashOrigin,
     actual_bytes: u64,
+}
+
+enum PurgeOutcome {
+    Complete,
+    PreservedUnknownSiblings { siblings: Vec<(PathBuf, u64)> },
+    Untrusted(String),
 }
 
 pub(crate) fn build_plan(
@@ -574,6 +587,7 @@ pub(crate) fn build_plan(
             expires_at: record.expires_at(),
             size_bytes: disk_bytes,
             object_identity,
+            marker_token: record.marker_token.clone(),
         });
     }
 
@@ -656,7 +670,8 @@ pub(crate) fn execute_plan(
     };
 
     // Phase 1: transactional, provenance-verified trash recovery under lock
-    // respecting per-item budget (including budget == 0).
+    // respecting per-item budget (including budget == 0) and accounting any
+    // retained valid trash.
     recover_leftover_trash(layout, budget, cancel, hooks, &mut report)?;
     if report.stopped_on_uncertainty {
         record_stopped_remaining(&plan.candidates, &mut report);
@@ -668,7 +683,8 @@ pub(crate) fn execute_plan(
     }
 
     // Phase 2: revalidate each candidate under lock, stash atomically with
-    // provenance receipt, and purge conservatively.
+    // provenance receipt and post-move verification, and purge strictly the
+    // proven payload serialized under lock.
     for (idx, candidate) in plan.candidates.iter().enumerate() {
         if is_cancelled(cancel) {
             report.interrupted = true;
@@ -720,6 +736,9 @@ pub(crate) fn execute_plan(
             break;
         }
 
+        // Serialized purge under exclusive store lock, restricted strictly to
+        // the proven `payload` child.
+        let _guard = layout.lock_exclusive()?;
         if let Err(error) = hooks.before_purge(&candidate.entry) {
             let remaining =
                 measure_remaining_conservatively(&stashed.trash_path, stashed.actual_bytes);
@@ -734,16 +753,14 @@ pub(crate) fn execute_plan(
             break;
         }
 
-        match purge_trash_dir(layout, &stashed.trash_path) {
-            Ok(()) => {
-                let _guard = layout.lock_exclusive()?;
+        match purge_proven_payload_under_lock(layout, &stashed.trash_path, &stashed.origin) {
+            Ok(PurgeOutcome::Complete) => {
                 if let Err(err) = layout.remove_trash_origin(&stashed.trash_name) {
-                    report.failures.push(ReclaimFailure {
-                        path: layout.trash_origin_path(&stashed.trash_name),
-                        size_bytes: 0,
-                        kind: FailureKind::Io,
-                        detail: err.to_string(),
-                    });
+                    report.failures.push(classify_lease_failure(
+                        &layout.trash_origin_path(&stashed.trash_name),
+                        0,
+                        &err,
+                    ));
                     report.stopped_on_uncertainty = true;
                     if idx + 1 < plan.candidates.len() {
                         record_stopped_remaining(&plan.candidates[idx + 1..], &mut report);
@@ -753,6 +770,34 @@ pub(crate) fn execute_plan(
                 report.reclaimed_bytes =
                     report.reclaimed_bytes.saturating_add(stashed.actual_bytes);
                 report.reclaimed_entries.push(candidate.entry.clone());
+            }
+            Ok(PurgeOutcome::PreservedUnknownSiblings { siblings }) => {
+                let _ = layout.remove_trash_origin(&stashed.trash_name);
+                report.reclaimed_bytes =
+                    report.reclaimed_bytes.saturating_add(stashed.actual_bytes);
+                report.reclaimed_entries.push(candidate.entry.clone());
+                record_unknown_trash_siblings(layout, siblings, &mut report);
+                report.stopped_on_uncertainty = true;
+                if idx + 1 < plan.candidates.len() {
+                    record_stopped_remaining(&plan.candidates[idx + 1..], &mut report);
+                }
+                break;
+            }
+            Ok(PurgeOutcome::Untrusted(detail)) => {
+                let remaining =
+                    measure_remaining_conservatively(&stashed.trash_path, stashed.actual_bytes);
+                report.stranded_bytes = report.stranded_bytes.saturating_add(remaining);
+                report.failures.push(ReclaimFailure {
+                    path: stashed.trash_path,
+                    size_bytes: remaining,
+                    kind: FailureKind::UntrustedTrash,
+                    detail,
+                });
+                report.stopped_on_uncertainty = true;
+                if idx + 1 < plan.candidates.len() {
+                    record_stopped_remaining(&plan.candidates[idx + 1..], &mut report);
+                }
+                break;
             }
             Err(error) => {
                 // Partial or failed purge: credit 0 bytes as reclaimed,
@@ -908,34 +953,6 @@ fn revalidate_and_stash(
         return Ok(None);
     };
 
-    // Verify persistent object identity matches both the plan and stored record.
-    if let Some(expected_id) = candidate.object_identity
-        && expected_id != live_id
-    {
-        report.revalidation_skipped_bytes = report
-            .revalidation_skipped_bytes
-            .saturating_add(candidate.size_bytes);
-        report.skipped.push(SkippedEntry {
-            entry: candidate.entry.clone(),
-            size_bytes: candidate.size_bytes,
-            reason: SkipReason::IdentityChanged,
-        });
-        return Ok(None);
-    }
-    if let Some(recorded_id) = current.object_identity
-        && recorded_id != live_id
-    {
-        report.revalidation_skipped_bytes = report
-            .revalidation_skipped_bytes
-            .saturating_add(candidate.size_bytes);
-        report.skipped.push(SkippedEntry {
-            entry: candidate.entry.clone(),
-            size_bytes: candidate.size_bytes,
-            reason: SkipReason::IdentityChanged,
-        });
-        return Ok(None);
-    }
-
     let actual_bytes = match measure_tree_bytes(&live_path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -948,6 +965,47 @@ fn revalidate_and_stash(
             report.stopped_on_uncertainty = true;
             return Ok(None);
         }
+    };
+
+    // Require complete, non-reusable ownership proof BEFORE moving:
+    // 1) live entry must be a real directory matching both plan and stored
+    //    metadata identity;
+    // 2) non-reusable ownership marker inside the directory must exist and
+    //    match store_id, entry, generation, and marker_token.
+    let proven_token = match (
+        live_id.is_dir,
+        candidate.object_identity,
+        current.object_identity,
+        candidate.marker_token.as_deref(),
+        current.marker_token.as_deref(),
+    ) {
+        (true, Some(plan_id), Some(rec_id), Some(plan_tok), Some(rec_tok))
+            if plan_id == live_id && rec_id == live_id && plan_tok == rec_tok =>
+        {
+            if layout.verify_ownership_marker(
+                &live_path,
+                &candidate.entry,
+                current.generation(),
+                rec_tok,
+            )? {
+                Some(rec_tok.to_owned())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let Some(marker_token) = proven_token else {
+        report.revalidation_skipped_bytes = report
+            .revalidation_skipped_bytes
+            .saturating_add(actual_bytes);
+        report.skipped.push(SkippedEntry {
+            entry: candidate.entry.clone(),
+            size_bytes: actual_bytes,
+            reason: SkipReason::IdentityChanged,
+        });
+        return Ok(None);
     };
 
     if let Err(error) = hooks.before_stash(&candidate.entry) {
@@ -977,6 +1035,7 @@ fn revalidate_and_stash(
         generation: current.generation(),
         size_bytes: actual_bytes,
         object_identity: Some(live_id),
+        marker_token: Some(marker_token.clone()),
     };
     if let Err(err) = layout.write_trash_origin(&origin) {
         let _ = fs::remove_dir(&trash_path);
@@ -995,6 +1054,30 @@ fn revalidate_and_stash(
         report
             .failures
             .push(classify_io_failure(&live_path, actual_bytes, &error));
+        return Ok(None);
+    }
+
+    // Revalidate the moved object AFTER rename under lock before removing the
+    // live record or allowing purge. Without complete post-move proof, preserve
+    // the moved payload and stop conservatively.
+    let post_move_ok = match inspect_object_identity(&dest) {
+        Ok(Some(moved_id)) if moved_id == live_id => layout.verify_ownership_marker(
+            &dest,
+            &candidate.entry,
+            current.generation(),
+            &marker_token,
+        )?,
+        _ => false,
+    };
+    if !post_move_ok {
+        report.stranded_bytes = report.stranded_bytes.saturating_add(actual_bytes);
+        report.failures.push(ReclaimFailure {
+            path: dest,
+            size_bytes: actual_bytes,
+            kind: FailureKind::UntrustedTrash,
+            detail: "moved payload failed post-rename ownership proof".to_owned(),
+        });
+        report.stopped_on_uncertainty = true;
         return Ok(None);
     }
 
@@ -1022,6 +1105,7 @@ fn revalidate_and_stash(
     Ok(Some(StashedEntry {
         trash_name,
         trash_path,
+        origin,
         actual_bytes,
     }))
 }
@@ -1039,8 +1123,8 @@ fn recover_leftover_trash(
         scan_trash_under_lock(layout)?
     };
 
-    // Never trust or delete any entry in private trash lacking valid store
-    // provenance. Report it and halt conservatively.
+    // Never trust or delete any entry in private trash lacking valid store and
+    // object provenance. Report it and halt conservatively.
     if !scan.untrusted.is_empty() {
         for (path, bytes, detail) in scan.untrusted {
             report.failures.push(ReclaimFailure {
@@ -1050,42 +1134,71 @@ fn recover_leftover_trash(
                 detail,
             });
         }
+        for item in scan.verified {
+            report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
+        }
         report.stopped_on_uncertainty = true;
         return Ok(());
     }
 
-    for item in scan.verified {
-        // Respect per-item budget, including ReclaimBudget::bytes(0).
+    for (idx, item) in scan.verified.iter().enumerate() {
+        // Respect per-item budget, including ReclaimBudget::bytes(0), and
+        // conservatively account all retained valid trash bytes.
         if budget.is_met(report.reclaimed_bytes) {
+            for retained in &scan.verified[idx..] {
+                report.stranded_bytes = report
+                    .stranded_bytes
+                    .saturating_add(retained.measured_bytes);
+            }
             break;
         }
         if is_cancelled(cancel) {
             report.interrupted = true;
-            report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
-            continue;
+            for remaining in &scan.verified[idx..] {
+                report.stranded_bytes = report
+                    .stranded_bytes
+                    .saturating_add(remaining.measured_bytes);
+            }
+            break;
         }
 
-        // Transactional recovery under exclusive store lock.
+        // Transactional recovery serialized under exclusive store lock.
         let _guard = layout.lock_exclusive()?;
         layout.verify_store_state()?;
 
-        // Re-verify provenance receipt and payload identity under lock.
+        // Re-verify provenance receipt (must include store_id, object_identity,
+        // and marker_token) under lock.
         let origin_path = layout.trash_origin_path(&item.trash_name);
         let current_origin = match layout.read_trash_origin(&origin_path) {
-            Ok(origin) if origin == item.origin && origin.store_id == layout.store_id => origin,
+            Ok(origin)
+                if origin == item.origin
+                    && origin.store_id == layout.store_id
+                    && origin.object_identity.is_some()
+                    && origin.marker_token.is_some() =>
+            {
+                origin
+            }
             Ok(_) => {
-                report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
+                for remaining in &scan.verified[idx..] {
+                    report.stranded_bytes = report
+                        .stranded_bytes
+                        .saturating_add(remaining.measured_bytes);
+                }
                 report.failures.push(ReclaimFailure {
-                    path: item.trash_path,
+                    path: item.trash_path.clone(),
                     size_bytes: item.measured_bytes,
                     kind: FailureKind::UntrustedTrash,
-                    detail: "trash origin provenance mismatch under lock".to_owned(),
+                    detail: "trash origin provenance or identity mismatch under lock".to_owned(),
                 });
                 report.stopped_on_uncertainty = true;
                 break;
             }
             Err(err) => {
-                report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
+                for remaining in &scan.verified[idx..] {
+                    report.stranded_bytes = report
+                        .stranded_bytes
+                        .saturating_add(remaining.measured_bytes);
+                }
                 report.failures.push(ReclaimFailure {
                     path: origin_path,
                     size_bytes: item.measured_bytes,
@@ -1097,38 +1210,12 @@ fn recover_leftover_trash(
             }
         };
 
-        let payload_path = item.trash_path.join("payload");
-        if let Some(expected_id) = current_origin.object_identity {
-            match inspect_object_identity(&payload_path) {
-                Ok(Some(actual_id)) if actual_id == expected_id => {}
-                Ok(_) => {
-                    report.stranded_bytes =
-                        report.stranded_bytes.saturating_add(item.measured_bytes);
-                    report.failures.push(ReclaimFailure {
-                        path: payload_path,
-                        size_bytes: item.measured_bytes,
-                        kind: FailureKind::UntrustedTrash,
-                        detail: "trash payload identity does not match origin receipt".to_owned(),
-                    });
-                    report.stopped_on_uncertainty = true;
-                    break;
-                }
-                Err(err) => {
-                    report.stranded_bytes =
-                        report.stranded_bytes.saturating_add(item.measured_bytes);
-                    report.failures.push(classify_lease_failure(
-                        &payload_path,
-                        item.measured_bytes,
-                        &err,
-                    ));
-                    report.stopped_on_uncertainty = true;
-                    break;
-                }
-            }
-        }
-
         if let Err(error) = hooks.before_purge_leftover_trash(&item.trash_name) {
-            report.stranded_bytes = report.stranded_bytes.saturating_add(item.measured_bytes);
+            for remaining in &scan.verified[idx..] {
+                report.stranded_bytes = report
+                    .stranded_bytes
+                    .saturating_add(remaining.measured_bytes);
+            }
             report.failures.push(classify_io_failure(
                 &item.trash_path,
                 item.measured_bytes,
@@ -1138,29 +1225,94 @@ fn recover_leftover_trash(
             break;
         }
 
-        match purge_trash_dir(layout, &item.trash_path) {
-            Ok(()) => {
-                // Also remove any stale live record matching the same generation
-                // (e.g., recovering from a post-rename failure).
-                if let Ok(Some(live)) = layout.read_record(&current_origin.entry)
-                    && live.generation() == current_origin.generation
-                {
-                    let _ = layout.remove_record(&current_origin.entry);
+        match purge_proven_payload_under_lock(layout, &item.trash_path, &current_origin) {
+            Ok(PurgeOutcome::Complete) => {
+                // Propagate live-record cleanup failure (e.g. recovering from a
+                // post-rename failure); never ignore cleanup errors.
+                match layout.read_record(&current_origin.entry) {
+                    Ok(Some(live)) if live.generation() == current_origin.generation => {
+                        if let Err(err) = layout.remove_record(&current_origin.entry) {
+                            report.failures.push(classify_lease_failure(
+                                &layout.record_path(&current_origin.entry),
+                                0,
+                                &err,
+                            ));
+                            report.stopped_on_uncertainty = true;
+                            for remaining in &scan.verified[idx + 1..] {
+                                report.stranded_bytes = report
+                                    .stranded_bytes
+                                    .saturating_add(remaining.measured_bytes);
+                            }
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        report.failures.push(classify_lease_failure(
+                            &layout.record_path(&current_origin.entry),
+                            0,
+                            &err,
+                        ));
+                        report.stopped_on_uncertainty = true;
+                        for remaining in &scan.verified[idx + 1..] {
+                            report.stranded_bytes = report
+                                .stranded_bytes
+                                .saturating_add(remaining.measured_bytes);
+                        }
+                        break;
+                    }
                 }
                 if let Err(err) = layout.remove_trash_origin(&item.trash_name) {
                     report
                         .failures
                         .push(classify_lease_failure(&origin_path, 0, &err));
                     report.stopped_on_uncertainty = true;
+                    for remaining in &scan.verified[idx + 1..] {
+                        report.stranded_bytes = report
+                            .stranded_bytes
+                            .saturating_add(remaining.measured_bytes);
+                    }
                     break;
                 }
                 report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(item.measured_bytes);
                 report.reclaimed_trash_entries += 1;
             }
+            Ok(PurgeOutcome::PreservedUnknownSiblings { siblings }) => {
+                let _ = layout.remove_trash_origin(&item.trash_name);
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(item.measured_bytes);
+                report.reclaimed_trash_entries += 1;
+                record_unknown_trash_siblings(layout, siblings, report);
+                for remaining in &scan.verified[idx + 1..] {
+                    report.stranded_bytes = report
+                        .stranded_bytes
+                        .saturating_add(remaining.measured_bytes);
+                }
+                report.stopped_on_uncertainty = true;
+                break;
+            }
+            Ok(PurgeOutcome::Untrusted(detail)) => {
+                for remaining in &scan.verified[idx..] {
+                    report.stranded_bytes = report
+                        .stranded_bytes
+                        .saturating_add(remaining.measured_bytes);
+                }
+                report.failures.push(ReclaimFailure {
+                    path: item.trash_path.clone(),
+                    size_bytes: item.measured_bytes,
+                    kind: FailureKind::UntrustedTrash,
+                    detail,
+                });
+                report.stopped_on_uncertainty = true;
+                break;
+            }
             Err(error) => {
                 let remaining =
                     measure_remaining_conservatively(&item.trash_path, item.measured_bytes);
                 report.stranded_bytes = report.stranded_bytes.saturating_add(remaining);
+                for other in &scan.verified[idx + 1..] {
+                    report.stranded_bytes =
+                        report.stranded_bytes.saturating_add(other.measured_bytes);
+                }
                 report
                     .failures
                     .push(classify_io_failure(&item.trash_path, remaining, &error));
@@ -1170,6 +1322,117 @@ fn recover_leftover_trash(
         }
     }
     Ok(())
+}
+
+/// Purges ONLY the proven `payload` child inside `trash_path` under lock.
+/// Unknown sibling entries inside `trash_path` are never deleted and are
+/// returned so the caller preserves them and halts conservatively.
+fn purge_proven_payload_under_lock(
+    layout: &PrivateStoreLayout,
+    trash_path: &Path,
+    origin: &TrashOrigin,
+) -> io::Result<PurgeOutcome> {
+    layout
+        .verify_store_state()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    if trash_path.parent() != Some(layout.trash_dir.path.as_path()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "trash directory is not directly inside private trash root",
+        ));
+    }
+    let meta = fs::symlink_metadata(trash_path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(PurgeOutcome::Untrusted(
+            "trash container is not a real directory".to_owned(),
+        ));
+    }
+
+    let (Some(expected_id), Some(expected_token)) =
+        (origin.object_identity, origin.marker_token.as_deref())
+    else {
+        return Ok(PurgeOutcome::Untrusted(
+            "trash origin receipt is missing object identity or ownership token".to_owned(),
+        ));
+    };
+
+    let mut unknown_siblings = Vec::new();
+    let mut saw_payload = false;
+    for entry in fs::read_dir(trash_path)? {
+        let entry = entry?;
+        let child_path = entry.path();
+        if entry.file_name() == "payload" {
+            saw_payload = true;
+        } else {
+            let bytes = measure_tree_bytes(&child_path).unwrap_or(0);
+            unknown_siblings.push((child_path, bytes));
+        }
+    }
+
+    if !saw_payload {
+        return Ok(PurgeOutcome::Untrusted(
+            "trash container is missing proven payload directory".to_owned(),
+        ));
+    }
+
+    let payload_path = trash_path.join("payload");
+    let payload_ok = match inspect_object_identity(&payload_path) {
+        Ok(Some(actual_id)) if actual_id == expected_id => layout
+            .verify_ownership_marker(
+                &payload_path,
+                &origin.entry,
+                origin.generation,
+                expected_token,
+            )
+            .unwrap_or(false),
+        _ => false,
+    };
+    if !payload_ok {
+        return Ok(PurgeOutcome::Untrusted(
+            "trash payload failed ownership marker or identity proof".to_owned(),
+        ));
+    }
+
+    // Remove ONLY the proven `payload` subtree; never remove `trash_path`
+    // recursively so unknown siblings can never be deleted.
+    fs::remove_dir_all(&payload_path)?;
+
+    if !unknown_siblings.is_empty() {
+        return Ok(PurgeOutcome::PreservedUnknownSiblings {
+            siblings: unknown_siblings,
+        });
+    }
+
+    // `fs::remove_dir` removes only an empty directory.
+    fs::remove_dir(trash_path)?;
+    Ok(PurgeOutcome::Complete)
+}
+
+fn record_unknown_trash_siblings(
+    layout: &PrivateStoreLayout,
+    siblings: Vec<(PathBuf, u64)>,
+    report: &mut ReclaimReport,
+) {
+    for (path, bytes) in siblings {
+        let rel = path
+            .strip_prefix(&layout.root.path)
+            .unwrap_or(&path)
+            .to_path_buf();
+        report.unrecognized_bytes = report.unrecognized_bytes.saturating_add(bytes);
+        report.unrecognized_entries.push(UnrecognizedEntry {
+            relative_path: rel,
+            size_bytes: bytes,
+        });
+        report.failures.push(ReclaimFailure {
+            path,
+            size_bytes: bytes,
+            kind: FailureKind::UntrustedTrash,
+            detail: "unknown sibling inside trash container preserved".to_owned(),
+        });
+    }
+    report
+        .unrecognized_entries
+        .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 }
 
 fn scan_trash_under_lock(layout: &PrivateStoreLayout) -> Result<TrashScan, LeaseError> {
@@ -1197,14 +1460,19 @@ fn scan_trash_under_lock(layout: &PrivateStoreLayout) -> Result<TrashScan, Lease
         }
         if let Some(stem) = name.strip_suffix(".origin") {
             match layout.read_trash_origin(&path) {
-                Ok(origin) if origin.store_id == layout.store_id && origin.trash_name == stem => {
+                Ok(origin)
+                    if origin.store_id == layout.store_id
+                        && origin.trash_name == stem
+                        && origin.object_identity.is_some()
+                        && origin.marker_token.is_some() =>
+                {
                     origins.insert(stem.to_owned(), (path, origin));
                 }
                 Ok(_) => {
                     untrusted.push((
                         path,
                         meta.len(),
-                        "trash origin receipt does not match store identity".to_owned(),
+                        "trash origin receipt is missing identity proof or store match".to_owned(),
                     ));
                 }
                 Err(err) => {
@@ -1219,11 +1487,11 @@ fn scan_trash_under_lock(layout: &PrivateStoreLayout) -> Result<TrashScan, Lease
     dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut verified = Vec::new();
     for (name, path) in dir_entries {
-        let bytes = measure_tree_bytes(&path)
-            .map_err(|error| LeaseError::io("measure trash entry", error))?;
         let meta = fs::symlink_metadata(&path)
             .map_err(|error| LeaseError::io("inspect trash entry", error))?;
         if !meta.file_type().is_dir() {
+            let bytes = measure_tree_bytes(&path)
+                .map_err(|error| LeaseError::io("measure trash entry", error))?;
             untrusted.push((
                 path,
                 bytes,
@@ -1232,6 +1500,8 @@ fn scan_trash_under_lock(layout: &PrivateStoreLayout) -> Result<TrashScan, Lease
             continue;
         }
         let Some((_, origin)) = origins.remove(&name) else {
+            let bytes = measure_tree_bytes(&path)
+                .map_err(|error| LeaseError::io("measure trash entry", error))?;
             untrusted.push((
                 path,
                 bytes,
@@ -1239,11 +1509,13 @@ fn scan_trash_under_lock(layout: &PrivateStoreLayout) -> Result<TrashScan, Lease
             ));
             continue;
         };
+        let payload_bytes = measure_tree_bytes(&path.join("payload"))
+            .map_err(|error| LeaseError::io("measure trash payload", error))?;
         verified.push(VerifiedTrashItem {
             trash_name: name,
             trash_path: path,
             origin,
-            measured_bytes: bytes,
+            measured_bytes: payload_bytes,
         });
     }
 
@@ -1284,28 +1556,8 @@ fn create_trash_dir(layout: &PrivateStoreLayout) -> io::Result<(String, PathBuf)
     ))
 }
 
-fn purge_trash_dir(layout: &PrivateStoreLayout, trash_path: &Path) -> io::Result<()> {
-    layout
-        .verify()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
-    if trash_path.parent() != Some(layout.trash_dir.path.as_path()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "trash directory is not directly inside private trash root",
-        ));
-    }
-    let meta = fs::symlink_metadata(trash_path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "trash target is not a real directory",
-        ));
-    }
-    fs::remove_dir_all(trash_path)
-}
-
 fn measure_remaining_conservatively(trash_path: &Path, fallback_bytes: u64) -> u64 {
-    match measure_tree_bytes(trash_path) {
+    match measure_tree_bytes(&trash_path.join("payload")) {
         Ok(remaining) if remaining > 0 => remaining,
         _ => fallback_bytes,
     }
@@ -1345,7 +1597,11 @@ fn scan_unrecognized_entries(
             let entry =
                 entry.map_err(|error| LeaseError::io("iterate managed root entries", error))?;
             let file_name = entry.file_name();
-            if rel_dir.as_os_str().is_empty() && file_name == PRIVATE_STORE_DIR {
+            if rel_dir.as_os_str().is_empty()
+                && file_name
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(PRIVATE_STORE_DIR))
+            {
                 continue;
             }
             let child_rel = if rel_dir.as_os_str().is_empty() {

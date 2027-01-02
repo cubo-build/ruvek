@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +29,10 @@ struct SyntheticSandbox {
 
 impl SyntheticSandbox {
     fn new(label: &str) -> Self {
+        #[cfg(unix)]
         let base = fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
         loop {
             let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!(
@@ -67,12 +70,15 @@ fn base_time() -> SystemTime {
 }
 
 /// Control check reusable before and after failure regressions to verify no
-/// state leaked across sweeps.
+/// state leaked across sweeps. `prior_active_count` and `prior_active_bytes`
+/// account for any intentionally active checkouts already present in `store`.
 fn assert_control_expired_reclaimed_while_active_protected(
     store: &LeaseStore,
     root: &Path,
     tag: &str,
     now: SystemTime,
+    prior_active_count: usize,
+    prior_active_bytes: u64,
 ) {
     let expired_rel = format!("wt-expired-{tag}");
     let active_rel = format!("wt-active-{tag}");
@@ -105,12 +111,15 @@ fn assert_control_expired_reclaimed_while_active_protected(
         )
         .unwrap();
 
+    let expected_active_count = prior_active_count + 1;
+    let expected_active_bytes = prior_active_bytes + 800;
+
     // Dry-run preview must select only the expired entry and mutate nothing.
     let plan = store.preview_at(now, ReclaimBudget::bytes(1_000)).unwrap();
     assert_eq!(plan.candidates().len(), 1);
     assert_eq!(plan.candidates()[0].entry(), &expired_entry);
-    assert_eq!(plan.protected_active_count(), 1);
-    assert_eq!(plan.protected_active_bytes(), 800);
+    assert_eq!(plan.protected_active_count(), expected_active_count);
+    assert_eq!(plan.protected_active_bytes(), expected_active_bytes);
     assert!(plan.budget_met());
     assert!(
         expired_dir.exists(),
@@ -118,7 +127,7 @@ fn assert_control_expired_reclaimed_while_active_protected(
     );
     assert!(active_dir.exists(), "active checkout must remain intact");
 
-    // Reclaim must delete only the expired entry and preserve the active one.
+    // Reclaim must delete only the expired entry and preserve active ones.
     let report = store
         .reclaim_at(now, ReclaimBudget::bytes(1_000), None)
         .unwrap();
@@ -128,8 +137,8 @@ fn assert_control_expired_reclaimed_while_active_protected(
     );
     assert_eq!(report.reclaimed_bytes(), 1_200);
     assert_eq!(report.unreclaimed_bytes(), 0);
-    assert_eq!(report.protected_active_count(), 1);
-    assert_eq!(report.protected_active_bytes(), 800);
+    assert_eq!(report.protected_active_count(), expected_active_count);
+    assert_eq!(report.protected_active_bytes(), expected_active_bytes);
     assert!(report.budget_met());
     assert!(!report.interrupted());
     assert!(!report.stopped_on_uncertainty());
@@ -149,7 +158,14 @@ fn control_expired_unused_entry_is_reclaimed_while_active_checkout_remains() {
     let store = LeaseStore::open(sandbox.path()).unwrap();
     let now = base_time();
 
-    assert_control_expired_reclaimed_while_active_protected(&store, sandbox.path(), "initial", now);
+    assert_control_expired_reclaimed_while_active_protected(
+        &store,
+        sandbox.path(),
+        "initial",
+        now,
+        0,
+        0,
+    );
 }
 
 #[test]
@@ -308,17 +324,20 @@ fn negative_active_lease_exclusivity_ancestors_descendants_and_post_preview_chil
     assert!(parent_dir.join("artifact.bin").is_file());
     assert!(child_dir.join("artifact.bin").is_file());
 
-    // Repeat control on a separate entry to confirm store remains healthy.
+    // Repeat control on the same store where `ws/parent/child` (500 B) remains
+    // active: expects 2 active leases totaling 1,300 B.
     assert_control_expired_reclaimed_while_active_protected(
         &store,
         sandbox.path(),
         "excl-ok",
         later,
+        1,
+        500,
     );
 }
 
 #[test]
-fn negative_plan_binding_generation_monotonicity_and_object_identity() {
+fn negative_plan_binding_generation_monotonicity_recreation_and_deterministic_swap() {
     let sandbox_a = SyntheticSandbox::new("plan-a");
     let sandbox_b = SyntheticSandbox::new("plan-b");
     let store_a = LeaseStore::open(sandbox_a.path()).unwrap();
@@ -391,25 +410,87 @@ fn negative_plan_binding_generation_monotonicity_and_object_identity() {
     );
     assert!(recreated_dir.join("artifact.bin").is_file());
 
-    // 3) Replacing the directory on disk (different inode on Unix) after
-    // enumeration must be rejected under lock without deleting the new dir.
-    #[cfg(unix)]
-    {
-        let plan_before_replace = store_a
-            .preview_at(now, ReclaimBudget::bytes(1_000))
-            .unwrap();
-        assert_eq!(plan_before_replace.candidates().len(), 1);
-        fs::remove_dir_all(&recreated_dir).unwrap();
-        let replacement = write_payload(sandbox_a.path(), "wt-reused", 1_000);
-        let id_report = store_a
-            .reclaim_plan_at(&plan_before_replace, now, ReclaimBudget::bytes(1_000), None)
-            .unwrap();
-        assert!(id_report.reclaimed_entries().is_empty());
-        assert_eq!(id_report.reclaimed_bytes(), 0);
-        assert_eq!(id_report.skipped().len(), 1);
-        assert_eq!(id_report.skipped()[0].reason(), SkipReason::IdentityChanged);
-        assert!(replacement.join("artifact.bin").is_file());
-    }
+    // 3) Recreation regression (all platforms, including Linux inode reuse and
+    // Windows): removing and recreating the directory after enumeration loses
+    // the non-reusable ownership marker and must be preserved.
+    let plan_before_recreate = store_a
+        .preview_at(now, ReclaimBudget::bytes(1_000))
+        .unwrap();
+    assert_eq!(plan_before_recreate.candidates().len(), 1);
+    fs::remove_dir_all(&recreated_dir).unwrap();
+    let replacement = write_payload(sandbox_a.path(), "wt-reused", 1_000);
+    let recreate_report = store_a
+        .reclaim_plan_at(
+            &plan_before_recreate,
+            now,
+            ReclaimBudget::bytes(1_000),
+            None,
+        )
+        .unwrap();
+    assert!(recreate_report.reclaimed_entries().is_empty());
+    assert_eq!(recreate_report.reclaimed_bytes(), 0);
+    assert_eq!(recreate_report.unreclaimed_bytes(), 1_000);
+    assert_eq!(recreate_report.skipped().len(), 1);
+    assert_eq!(
+        recreate_report.skipped()[0].reason(),
+        SkipReason::IdentityChanged
+    );
+    assert!(
+        replacement.join("artifact.bin").is_file(),
+        "recreated replacement directory must never be collected"
+    );
+
+    // 4) Deterministic swap regression (all platforms): swap a newly leased
+    // directory with another directory holding a different ownership marker;
+    // under-lock revalidation must reject the swapped directory and preserve it.
+    let swap_entry = EntryPath::new("wt-swap-target").unwrap();
+    let swap_dir = write_payload(sandbox_a.path(), "wt-swap-target", 900);
+    let donor_dir = write_payload(sandbox_b.path(), "donor-other-store", 900);
+    store_a
+        .acquire_at(
+            &LeaseRequest::new(
+                swap_entry.clone(),
+                OwnerId::new("owner-swap").unwrap(),
+                Duration::from_secs(0),
+                900,
+            ),
+            now,
+        )
+        .unwrap();
+    // Give donor_dir a valid marker from store_b (wrong store_id & token).
+    store_b
+        .acquire_at(
+            &LeaseRequest::new(
+                EntryPath::new("donor-other-store").unwrap(),
+                OwnerId::new("owner-b").unwrap(),
+                Duration::from_secs(60),
+                900,
+            ),
+            now,
+        )
+        .unwrap();
+
+    let plan_before_swap = store_a.preview_at(now, ReclaimBudget::unbounded()).unwrap();
+    let moved_aside = sandbox_a.path().join("aside-temp");
+    fs::rename(&swap_dir, &moved_aside).unwrap();
+    fs::rename(&donor_dir, &swap_dir).unwrap();
+
+    let swap_report = store_a
+        .reclaim_plan_at(&plan_before_swap, now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(swap_report.reclaimed_entries().is_empty());
+    assert_eq!(swap_report.reclaimed_bytes(), 0);
+    assert!(
+        swap_report
+            .skipped()
+            .iter()
+            .any(|s| s.entry() == &swap_entry && s.reason() == SkipReason::IdentityChanged)
+    );
+    assert!(
+        swap_dir.join("artifact.bin").is_file(),
+        "swapped directory must never be deleted"
+    );
+    let _ = fs::remove_dir_all(&moved_aside);
 }
 
 #[test]
@@ -523,13 +604,11 @@ fn negative_new_lease_between_enumeration_and_deletion_prevents_collection() {
 }
 
 #[test]
-fn regression_untrusted_trash_and_zero_or_per_item_budget_recovery() {
+fn regression_untrusted_trash_unknown_siblings_and_zero_or_per_item_budget_recovery() {
     let sandbox = SyntheticSandbox::new("trash-provenance");
     let store = LeaseStore::open(sandbox.path()).unwrap();
     let now = base_time();
 
-    // Create two expired entries and interrupt after stashing each so two
-    // provenance-verified trash items exist.
     let e1_dir = write_payload(sandbox.path(), "wt-t1", 600);
     let e2_dir = write_payload(sandbox.path(), "wt-t2", 600);
     for (name, age) in [("wt-t1", 120), ("wt-t2", 60)] {
@@ -567,12 +646,15 @@ fn regression_untrusted_trash_and_zero_or_per_item_budget_recovery() {
     assert!(!e1_dir.exists());
     assert!(e2_dir.exists());
 
-    // 1) Zero budget must NOT purge leftover trash or any candidate.
+    // 1) Zero budget must NOT purge leftover trash or any candidate, AND must
+    // still account the retained valid trash in stranded_bytes / unreclaimed_bytes.
     let zero_report = store
         .reclaim_at(now, ReclaimBudget::bytes(0), None)
         .unwrap();
     assert_eq!(zero_report.reclaimed_bytes(), 0);
     assert_eq!(zero_report.reclaimed_trash_entries(), 0);
+    assert_eq!(zero_report.stranded_bytes(), 600);
+    assert_eq!(zero_report.unreclaimed_bytes(), 600);
     assert!(zero_report.reclaimed_entries().is_empty());
     assert!(zero_report.budget_met());
     assert!(e2_dir.join("artifact.bin").is_file());
@@ -589,6 +671,7 @@ fn regression_untrusted_trash_and_zero_or_per_item_budget_recovery() {
     assert!(untrusted_report.stopped_on_uncertainty());
     assert_eq!(untrusted_report.reclaimed_bytes(), 0);
     assert_eq!(untrusted_report.reclaimed_trash_entries(), 0);
+    assert_eq!(untrusted_report.stranded_bytes(), 600);
     assert!(untrusted_report.reclaimed_entries().is_empty());
     assert!(
         untrusted_report
@@ -604,24 +687,39 @@ fn regression_untrusted_trash_and_zero_or_per_item_budget_recovery() {
         e2_dir.join("artifact.bin").is_file(),
         "sweep must stop conservatively on untrusted trash"
     );
-
-    // Clean up the synthetic forged dir and verify per-item budget recovery:
-    // budget 500 B purges the 600 B verified trash item and stops before e2.
     fs::remove_dir_all(&forged).unwrap();
-    let budgeted_recovery = store
-        .reclaim_at(now, ReclaimBudget::bytes(500), None)
+
+    // 3) Drop an unknown sibling inside the valid trash container alongside
+    // `payload`: recovery must purge ONLY `payload`, preserve the unknown
+    // sibling intact, and halt conservatively without touching e2.
+    let trash_root = sandbox.path().join(".ruvek-leases/trash");
+    let valid_trash_dir = fs::read_dir(&trash_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("verified trash dir must exist");
+    let unknown_sibling = valid_trash_dir.join("foreign-sibling.txt");
+    fs::write(&unknown_sibling, vec![b'k'; 111]).unwrap();
+
+    let sibling_report = store
+        .reclaim_at(now, ReclaimBudget::unbounded(), None)
         .unwrap();
-    assert!(!budgeted_recovery.stopped_on_uncertainty());
-    assert_eq!(budgeted_recovery.reclaimed_trash_entries(), 1);
-    assert_eq!(budgeted_recovery.reclaimed_bytes(), 600);
-    assert!(budgeted_recovery.budget_met());
-    assert!(budgeted_recovery.reclaimed_entries().is_empty());
+    assert!(sibling_report.stopped_on_uncertainty());
+    assert_eq!(sibling_report.reclaimed_trash_entries(), 1);
+    assert_eq!(sibling_report.reclaimed_bytes(), 600);
+    assert!(!valid_trash_dir.join("payload").exists());
+    assert!(
+        unknown_sibling.is_file(),
+        "unknown sibling inside trash container must be preserved"
+    );
     assert!(
         e2_dir.join("artifact.bin").is_file(),
-        "second entry must be spared once trash recovery satisfies budget"
+        "sweep must stop conservatively after discovering unknown trash sibling"
     );
+    fs::remove_dir_all(&valid_trash_dir).unwrap();
 
-    // Clean up e2 and run post-failure control.
+    // 4) Clean up e2 and run post-failure control.
     let finish = store
         .reclaim_at(now, ReclaimBudget::unbounded(), None)
         .unwrap();
@@ -631,6 +729,8 @@ fn regression_untrusted_trash_and_zero_or_per_item_budget_recovery() {
         sandbox.path(),
         "trash-ok",
         now + Duration::from_secs(10),
+        0,
+        0,
     );
 }
 
@@ -772,6 +872,8 @@ fn regression_missing_entry_post_rename_failure_and_partial_purge_stop_conservat
         sandbox.path(),
         "conservative-ok",
         now + Duration::from_secs(10),
+        0,
+        0,
     );
 }
 
@@ -919,6 +1021,8 @@ fn regression_enospc_interrupted_cleanup_unrecognized_dir_and_post_failure_contr
         sandbox.path(),
         "post-failure",
         now + Duration::from_secs(10),
+        0,
+        0,
     );
 }
 
@@ -929,8 +1033,16 @@ fn rejects_path_traversal_and_escape_attempts_on_all_platforms() {
         LeaseStore::open(sandbox.path().join("nonexistent-root")),
         Err(LeaseError::PathEscape { .. })
     ));
+    let traversal = sandbox.path().join("child").join("..");
+    assert!(
+        traversal
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)),
+        "traversal test path must contain a ParentDir component: {}",
+        traversal.display()
+    );
     assert!(matches!(
-        LeaseStore::open(sandbox.path().join("child/..")),
+        LeaseStore::open(&traversal),
         Err(LeaseError::PathEscape { .. })
     ));
     for bad in [
@@ -938,6 +1050,7 @@ fn rejects_path_traversal_and_escape_attempts_on_all_platforms() {
         "nested/../escape",
         "/absolute/path",
         ".ruvek-leases/entries",
+        ".RUVEK-LEASES/entries",
     ] {
         assert!(
             matches!(EntryPath::new(bad), Err(LeaseError::PathEscape { .. })),

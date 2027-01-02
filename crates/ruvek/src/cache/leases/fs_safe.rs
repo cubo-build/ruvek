@@ -5,15 +5,18 @@
 //!
 //! Every managed root and entry path is validated component-by-component without
 //! following symlinks. On Unix, directory and object `(dev, ino)` identities are
-//! pinned and re-verified before each lock acquisition or mutation; on Windows,
-//! containment relies on repeated component-wise symlink inspection, case-folded
-//! alias detection, and `share_mode` locking.
+//! pinned and re-verified before each lock acquisition or mutation; across all
+//! platforms, leased directories are additionally bound by a non-reusable
+//! private marker file so inode reuse or directory recreation/swaps are
+//! detected deterministically.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use super::error::LeaseError;
+
+pub(crate) const LEASE_MARKER_NAME: &str = ".ruvek-lease-marker";
 
 #[cfg(unix)]
 mod platform_flags {
@@ -113,7 +116,12 @@ pub(crate) struct DirIdentity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirIdentity;
 
-/// Platform-specific persistent identity for a managed filesystem object.
+/// Platform-specific filesystem metadata identity for a managed object.
+///
+/// On Unix this pairs `(dev, ino, is_dir)`; on all platforms this is combined
+/// with a non-reusable ownership marker token inside the directory so inode
+/// reuse (e.g. Linux ext4/tmpfs) and platforms without inode numbers (Windows)
+/// cannot confuse a recreated or swapped directory with the original object.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ObjectIdentity {
@@ -157,6 +165,18 @@ pub(crate) fn validate_existing_dir(path: &Path) -> Result<ValidatedDir, LeaseEr
                 saw_any = true;
             }
             Component::Normal(part) => {
+                // On Windows verbatim paths (`\\?\...`), `..` or embedded
+                // separators can appear inside `Component::Normal`.
+                if part == ".."
+                    || part
+                        .to_str()
+                        .is_some_and(|s| s.contains('/') || s.contains('\\'))
+                {
+                    return Err(LeaseError::path_escape(
+                        path,
+                        "parent directory traversal ('..') or raw separator is forbidden",
+                    ));
+                }
                 normalized.push(part);
                 saw_any = true;
                 let meta = fs::symlink_metadata(&normalized).map_err(|error| {
@@ -492,12 +512,36 @@ pub(crate) fn create_new_file_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Verifies that an opened lockfile is a regular file with a single hard link
-/// on Unix so locking cannot affect an external file through a hard link.
+/// Reads a single-link regular file without following symlinks.
+pub(crate) fn read_regular_file_nofollow(path: &Path) -> Result<String, LeaseError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| LeaseError::io("inspect regular file", error))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(LeaseError::path_escape(
+            path,
+            "expected regular file, found symlink or non-file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    platform_flags::apply_nofollow(&mut options);
+    let mut file = options
+        .open(path)
+        .map_err(|error| LeaseError::io("open regular file", error))?;
+    verify_single_link(path, &file)?;
+    let mut buf = String::new();
+    io::Read::read_to_string(&mut file, &mut buf)
+        .map_err(|error| LeaseError::io("read regular file", error))?;
+    Ok(buf)
+}
+
+/// Verifies that an opened handle is a regular file with a single hard link
+/// on Unix so locking or reading cannot reach an external file through a hard
+/// link.
 pub(crate) fn verify_single_link(path: &Path, file: &File) -> Result<(), LeaseError> {
     let meta = file
         .metadata()
-        .map_err(|error| LeaseError::io("inspect lockfile handle", error))?;
+        .map_err(|error| LeaseError::io("inspect file handle", error))?;
     #[cfg(unix)]
     let links = std::os::unix::fs::MetadataExt::nlink(&meta);
     #[cfg(not(unix))]
@@ -507,13 +551,14 @@ pub(crate) fn verify_single_link(path: &Path, file: &File) -> Result<(), LeaseEr
     } else {
         Err(LeaseError::path_escape(
             path,
-            "lockfile is not a single-link regular file",
+            "file is not a single-link regular file",
         ))
     }
 }
 
 /// Recursively sums the size of regular files under `path` without following
-/// symlinks.
+/// symlinks, excluding the internal lease ownership marker file so reported
+/// payload sizes match build artifact contents exactly.
 pub(crate) fn measure_tree_bytes(path: &Path) -> io::Result<u64> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -524,6 +569,9 @@ pub(crate) fn measure_tree_bytes(path: &Path) -> io::Result<u64> {
         return Ok(0);
     }
     if meta.file_type().is_file() {
+        if path.file_name().and_then(|n| n.to_str()) == Some(LEASE_MARKER_NAME) {
+            return Ok(0);
+        }
         return Ok(meta.len());
     }
     if !meta.file_type().is_dir() {
@@ -541,6 +589,9 @@ pub(crate) fn measure_tree_bytes(path: &Path) -> io::Result<u64> {
                 continue;
             }
             if child_meta.file_type().is_file() {
+                if entry.file_name() == LEASE_MARKER_NAME {
+                    continue;
+                }
                 total = total.saturating_add(child_meta.len());
             } else if child_meta.file_type().is_dir() {
                 stack.push(child_path);

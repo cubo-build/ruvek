@@ -9,8 +9,9 @@
 //! root:
 //!
 //! - **Private lease metadata**: records owner, store-wide monotonic
-//!   generation (never reused), expiry timestamp, byte size, and on-disk object
-//!   identity under `<root>/.ruvek-leases/`.
+//!   generation (never reused), expiry timestamp, byte size, on-disk object
+//!   identity, and a non-reusable ownership marker inside the directory under
+//!   `<root>/.ruvek-leases/`.
 //! - **Exclusive active coverage**: refuses to overwrite an active lease or to
 //!   acquire an overlapping ancestor, descendant, or alias while an active
 //!   lease exists.
@@ -18,14 +19,15 @@
 //!   enumerate reclaimable entries up to a declared [`ReclaimBudget`] without
 //!   mutating the filesystem, binding the plan to the store's persistent root
 //!   and object identities.
-//! - **Under-lock revalidation**: before removing any candidate, reclamation
-//!   re-acquires the exclusive store lock and verifies store identity, record
-//!   presence, matching generation, expired state, absence of active
-//!   descendants/ancestors/aliases, matching object identity, and symlink-free
+//! - **Under-lock revalidation**: before and after moving any candidate,
+//!   reclamation verifies store identity, record presence, matching generation,
+//!   expired state, absence of active descendants/ancestors/aliases, matching
+//!   object identity and non-reusable ownership marker, and symlink-free
 //!   containment.
 //! - **Provenance-verified crash-safe removal**: removals write a private
 //!   trash provenance receipt before atomically renaming the live entry into
-//!   trash, recover only provenance-verified trash transactionally under lock
+//!   trash, purge strictly the proven payload serialized under lock while
+//!   preserving any unknown siblings, recover only provenance-verified trash
 //!   within the per-item budget (including `0`), leave unrecognized directories
 //!   untouched, and halt conservatively on uncertainty while reporting
 //!   unreclaimed bytes.
@@ -145,7 +147,9 @@ impl LeaseStore {
     /// increasing generation number that is never reused.
     ///
     /// Refuses to overwrite an existing active lease or to overlap any active
-    /// ancestor, descendant, or filesystem alias.
+    /// ancestor, descendant, or filesystem alias. When the target entry exists
+    /// as a directory on disk, writes a non-reusable ownership marker inside it
+    /// so later recreation or swaps cannot spoof ownership.
     ///
     /// # Errors
     /// Returns [`LeaseError::ActiveLease`] if an active lease already covers
@@ -184,6 +188,14 @@ impl LeaseStore {
 
         let generation = self.layout.allocate_generation()?;
         let object_identity = inspect_object_identity(&contained)?;
+        let marker_token = if object_identity.is_some_and(|id| id.is_dir) {
+            Some(
+                self.layout
+                    .write_ownership_marker(&contained, &request.entry, generation)?,
+            )
+        } else {
+            None
+        };
         let record = LeaseRecord {
             entry: request.entry.clone(),
             owner: request.owner.clone(),
@@ -192,13 +204,14 @@ impl LeaseStore {
             size_bytes: request.size_bytes,
             active: true,
             object_identity,
+            marker_token,
         };
         self.layout.write_record(&record)?;
         Ok(record)
     }
 
     /// Renews an existing lease matching `owner` and `expected_generation`,
-    /// advancing its generation and expiry timestamp.
+    /// advancing its generation, ownership marker, and expiry timestamp.
     ///
     /// # Errors
     /// Returns [`LeaseError::UnknownEntry`], [`LeaseError::OwnerMismatch`],
@@ -258,6 +271,14 @@ impl LeaseStore {
         })?;
         let generation = self.layout.allocate_generation()?;
         let object_identity = inspect_object_identity(&contained)?;
+        let marker_token = if object_identity.is_some_and(|id| id.is_dir) {
+            Some(
+                self.layout
+                    .write_ownership_marker(&contained, entry, generation)?,
+            )
+        } else {
+            None
+        };
         let record = LeaseRecord {
             entry: entry.clone(),
             owner: owner.clone(),
@@ -266,6 +287,7 @@ impl LeaseStore {
             size_bytes,
             active: true,
             object_identity,
+            marker_token,
         };
         self.layout.write_record(&record)?;
         Ok(record)
@@ -305,6 +327,22 @@ impl LeaseStore {
             });
         }
         let generation = self.layout.allocate_generation()?;
+        let contained = resolve_contained_path(&self.layout.root, entry.as_path(), true)?;
+        let object_identity = inspect_object_identity(&contained)?;
+        let marker_token = if object_identity.is_some_and(|id| id.is_dir)
+            && existing.object_identity == object_identity
+            && existing.marker_token.as_deref().is_some_and(|tok| {
+                self.layout
+                    .verify_ownership_marker(&contained, entry, existing.generation(), tok)
+                    .unwrap_or(false)
+            }) {
+            Some(
+                self.layout
+                    .write_ownership_marker(&contained, entry, generation)?,
+            )
+        } else {
+            None
+        };
         let record = LeaseRecord {
             entry: existing.entry,
             owner: existing.owner,
@@ -312,7 +350,8 @@ impl LeaseStore {
             expires_at: existing.expires_at,
             size_bytes: existing.size_bytes,
             active: false,
-            object_identity: existing.object_identity,
+            object_identity,
+            marker_token,
         };
         self.layout.write_record(&record)?;
         Ok(record)
@@ -430,7 +469,7 @@ impl LeaseStore {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Component, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -444,7 +483,10 @@ mod tests {
 
     impl SyntheticRoot {
         fn new(label: &str) -> Self {
+            #[cfg(unix)]
             let base = fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+            #[cfg(not(unix))]
+            let base = std::env::temp_dir();
             loop {
                 let seq = UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
                 let path = base.join(format!(
@@ -476,6 +518,8 @@ mod tests {
             "/abs/path",
             ".",
             ".ruvek-leases/x",
+            ".RUVEK-LEASES/entries",
+            ".Ruvek-Leases",
         ] {
             assert!(
                 matches!(EntryPath::new(bad), Err(LeaseError::PathEscape { .. })),
@@ -499,8 +543,16 @@ mod tests {
             LeaseStore::open(dir.path.join("missing")),
             Err(LeaseError::PathEscape { .. })
         ));
+        let traversal = dir.path.join("sub").join("..");
+        assert!(
+            traversal
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)),
+            "traversal test path must contain a ParentDir component: {}",
+            traversal.display()
+        );
         assert!(matches!(
-            LeaseStore::open(dir.path.join("sub/..")),
+            LeaseStore::open(&traversal),
             Err(LeaseError::PathEscape { .. })
         ));
     }

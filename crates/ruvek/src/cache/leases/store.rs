@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Private lease metadata persistence, store identity, monotonic generations,
-//! trash provenance receipts, and exclusive store locking.
+//! non-reusable directory ownership markers, trash provenance receipts, and
+//! exclusive store locking.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -13,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::error::{LeaseError, is_no_space};
 use super::fs_safe::{
-    ObjectIdentity, ValidatedDir, create_new_file_nofollow, ensure_real_subdir,
-    open_or_create_lock_nofollow, verify_dir_identity,
+    LEASE_MARKER_NAME, ObjectIdentity, ValidatedDir, create_new_file_nofollow, ensure_real_subdir,
+    open_or_create_lock_nofollow, read_regular_file_nofollow, verify_dir_identity,
 };
 
 pub(crate) const PRIVATE_STORE_DIR: &str = ".ruvek-leases";
@@ -24,11 +25,13 @@ const STORE_LOCK_NAME: &str = "store.lock";
 const STORE_STATE_NAME: &str = "store.state";
 const STORE_STATE_HEADER: &str = "ruvek-lease-store-v1";
 const FORMAT_HEADER: &str = "ruvek-cache-lease-v1";
+const MARKER_HEADER: &str = "ruvek-lease-marker-v1";
 const TRASH_ORIGIN_HEADER: &str = "ruvek-lease-trash-v1";
 const FORMAT_END: &str = "END";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static STORE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static MARKER_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Validated non-empty identifier for the worktree or checkout owning a lease.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -78,7 +81,7 @@ pub struct EntryPath(PathBuf);
 impl EntryPath {
     /// Creates a validated [`EntryPath`], rejecting empty paths, absolute
     /// paths, `.` or `..` components, control characters, and paths targeting
-    /// the private lease store directory itself.
+    /// the private lease store directory (including case-insensitive aliases).
     ///
     /// # Errors
     /// Returns [`LeaseError::PathEscape`] or [`LeaseError::InvalidInput`] if
@@ -138,7 +141,10 @@ impl EntryPath {
                 "entry path has no concrete path component",
             ));
         }
-        if first_component.as_deref() == Some(PRIVATE_STORE_DIR) {
+        if first_component
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(PRIVATE_STORE_DIR))
+        {
             return Err(LeaseError::path_escape(
                 raw,
                 "entry path cannot target the private lease metadata store",
@@ -182,6 +188,7 @@ pub struct LeaseRecord {
     pub(crate) size_bytes: u64,
     pub(crate) active: bool,
     pub(crate) object_identity: Option<ObjectIdentity>,
+    pub(crate) marker_token: Option<String>,
 }
 
 impl LeaseRecord {
@@ -228,6 +235,15 @@ impl LeaseRecord {
     }
 }
 
+/// Non-reusable ownership marker persisted inside a leased directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnershipMarker {
+    pub(crate) store_id: String,
+    pub(crate) entry: EntryPath,
+    pub(crate) generation: u64,
+    pub(crate) token: String,
+}
+
 /// Persistent provenance receipt written alongside a stashed trash directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrashOrigin {
@@ -238,6 +254,7 @@ pub(crate) struct TrashOrigin {
     pub(crate) generation: u64,
     pub(crate) size_bytes: u64,
     pub(crate) object_identity: Option<ObjectIdentity>,
+    pub(crate) marker_token: Option<String>,
 }
 
 /// Persistent store state (root identity + monotonic generation counter).
@@ -342,6 +359,60 @@ impl PrivateStoreLayout {
         Ok(allocated)
     }
 
+    /// Writes a non-reusable ownership marker inside `dir_path` so recreated or
+    /// swapped directories cannot masquerade as the original object even when
+    /// an OS reuses inode numbers.
+    pub(crate) fn write_ownership_marker(
+        &self,
+        dir_path: &Path,
+        entry: &EntryPath,
+        generation: u64,
+    ) -> Result<String, LeaseError> {
+        let token = generate_marker_token(&self.store_id, generation);
+        let marker_path = dir_path.join(LEASE_MARKER_NAME);
+        let encoded = format!(
+            "{MARKER_HEADER}\nstore_id={}\nentry={}\ngeneration={generation}\ntoken={token}\n{FORMAT_END}\n",
+            self.store_id,
+            entry.canonical_key(),
+        );
+        atomic_write_file(dir_path, &marker_path, &encoded, "write ownership marker")?;
+        Ok(token)
+    }
+
+    /// Reads and validates the ownership marker inside `dir_path` without
+    /// following symlinks. Returns `Ok(None)` if the marker is missing or does
+    /// not match the expected store, entry, generation, and token.
+    pub(crate) fn verify_ownership_marker(
+        &self,
+        dir_path: &Path,
+        entry: &EntryPath,
+        generation: u64,
+        expected_token: &str,
+    ) -> Result<bool, LeaseError> {
+        let marker_path = dir_path.join(LEASE_MARKER_NAME);
+        match fs::symlink_metadata(&marker_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Ok(false);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(LeaseError::io("inspect ownership marker", error)),
+        }
+        let raw = match read_regular_file_nofollow(&marker_path) {
+            Ok(raw) => raw,
+            Err(LeaseError::PathEscape { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Ok(marker) = decode_ownership_marker(&marker_path, &raw) else {
+            return Ok(false);
+        };
+        Ok(marker.store_id == self.store_id
+            && &marker.entry == entry
+            && marker.generation == generation
+            && marker.token == expected_token)
+    }
+
     fn state_path(&self) -> PathBuf {
         self.meta_dir.path.join(STORE_STATE_NAME)
     }
@@ -372,16 +443,7 @@ impl PrivateStoreLayout {
 
     fn read_state(&self) -> Result<StoreState, LeaseError> {
         let path = self.state_path();
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|error| LeaseError::io("inspect store state", error))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(LeaseError::path_escape(
-                &path,
-                "store state is not a regular file",
-            ));
-        }
-        let raw =
-            fs::read_to_string(&path).map_err(|error| LeaseError::io("read store state", error))?;
+        let raw = read_regular_file_nofollow(&path)?;
         decode_store_state(&path, &raw)
     }
 
@@ -419,8 +481,7 @@ impl PrivateStoreLayout {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(LeaseError::io("inspect lease record", error)),
         }
-        let raw = fs::read_to_string(&path)
-            .map_err(|error| LeaseError::io("read lease record", error))?;
+        let raw = read_regular_file_nofollow(&path)?;
         let record = decode_record(&path, &raw)?;
         if &record.entry != entry {
             return Err(LeaseError::CorruptRecord {
@@ -448,16 +509,7 @@ impl PrivateStoreLayout {
             if !name.ends_with(".lease") || name.starts_with(".tmp-") {
                 continue;
             }
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|error| LeaseError::io("inspect lease record", error))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(LeaseError::path_escape(
-                    &path,
-                    "lease record is not a regular file",
-                ));
-            }
-            let raw = fs::read_to_string(&path)
-                .map_err(|error| LeaseError::io("read lease record", error))?;
+            let raw = read_regular_file_nofollow(&path)?;
             records.push(decode_record(&path, &raw)?);
         }
         records.sort_by(|a, b| a.entry.cmp(&b.entry));
@@ -505,16 +557,7 @@ impl PrivateStoreLayout {
 
     pub(crate) fn read_trash_origin(&self, path: &Path) -> Result<TrashOrigin, LeaseError> {
         self.verify()?;
-        let meta = fs::symlink_metadata(path)
-            .map_err(|error| LeaseError::io("inspect trash origin receipt", error))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(LeaseError::path_escape(
-                path,
-                "trash origin receipt is not a regular file",
-            ));
-        }
-        let raw = fs::read_to_string(path)
-            .map_err(|error| LeaseError::io("read trash origin receipt", error))?;
+        let raw = read_regular_file_nofollow(path)?;
         decode_trash_origin(path, &raw)
     }
 
@@ -569,6 +612,101 @@ fn generate_store_id(root: &ValidatedDir) -> String {
     #[cfg(not(unix))]
     let extra = format!("{:x}", root.path.as_os_str().len());
     format!("s-{secs:x}-{nanos:x}-{pid:x}-{seq:x}-{extra}")
+}
+
+fn generate_marker_token(store_id: &str, generation: u64) -> String {
+    let (secs, nanos) = system_time_to_epoch(SystemTime::now());
+    let seq = MARKER_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    format!("m-{store_id}-{generation:x}-{secs:x}-{nanos:x}-{pid:x}-{seq:x}")
+}
+
+fn decode_ownership_marker(path: &Path, raw: &str) -> Result<OwnershipMarker, LeaseError> {
+    let mut lines = raw.lines();
+    let Some(header) = lines.next() else {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "empty ownership marker".to_owned(),
+        });
+    };
+    if header != MARKER_HEADER {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: format!("unsupported marker header '{header}'"),
+        });
+    }
+    let mut store_id: Option<String> = None;
+    let mut entry: Option<EntryPath> = None;
+    let mut generation: Option<u64> = None;
+    let mut token: Option<String> = None;
+    let mut saw_end = false;
+    for line in lines {
+        if line == FORMAT_END {
+            saw_end = true;
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(LeaseError::CorruptRecord {
+                path: path.to_path_buf(),
+                detail: format!("malformed marker line '{line}'"),
+            });
+        };
+        match key {
+            "store_id" => store_id = Some(value.to_owned()),
+            "entry" => {
+                entry = Some(
+                    EntryPath::new(value).map_err(|err| LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: format!("invalid marker entry: {err}"),
+                    })?,
+                );
+            }
+            "generation" => {
+                generation =
+                    Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|err| LeaseError::CorruptRecord {
+                                path: path.to_path_buf(),
+                                detail: format!("invalid marker generation: {err}"),
+                            })?,
+                    );
+            }
+            "token" => {
+                if value.trim().is_empty() || value.chars().any(char::is_control) {
+                    return Err(LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: "invalid marker token".to_owned(),
+                    });
+                }
+                token = Some(value.to_owned());
+            }
+            other => {
+                return Err(LeaseError::CorruptRecord {
+                    path: path.to_path_buf(),
+                    detail: format!("unknown marker field '{other}'"),
+                });
+            }
+        }
+    }
+    if !saw_end {
+        return Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "missing END marker in ownership marker".to_owned(),
+        });
+    }
+    match (store_id, entry, generation, token) {
+        (Some(store_id), Some(entry), Some(generation), Some(token)) => Ok(OwnershipMarker {
+            store_id,
+            entry,
+            generation,
+            token,
+        }),
+        _ => Err(LeaseError::CorruptRecord {
+            path: path.to_path_buf(),
+            detail: "missing required ownership marker fields".to_owned(),
+        }),
+    }
 }
 
 fn decode_store_state(path: &Path, raw: &str) -> Result<StoreState, LeaseError> {
@@ -674,6 +812,9 @@ fn encode_record(record: &LeaseRecord) -> String {
         if record.active { "1" } else { "0" },
     );
     encode_object_identity(&mut out, record.object_identity);
+    if let Some(token) = &record.marker_token {
+        out.push_str(&format!("marker_token={token}\n"));
+    }
     out.push_str(FORMAT_END);
     out.push('\n');
     out
@@ -704,6 +845,7 @@ fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
     let mut obj_dev: Option<u64> = None;
     let mut obj_ino: Option<u64> = None;
     let mut obj_is_dir: Option<bool> = None;
+    let mut marker_token: Option<String> = None;
     let mut saw_end = false;
 
     for line in lines {
@@ -808,6 +950,15 @@ fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
             "obj_is_dir" => {
                 obj_is_dir = Some(parse_bool_flag(path, "obj_is_dir", value)?);
             }
+            "marker_token" => {
+                if value.trim().is_empty() || value.chars().any(char::is_control) {
+                    return Err(LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: "invalid marker_token".to_owned(),
+                    });
+                }
+                marker_token = Some(value.to_owned());
+            }
             other => {
                 return Err(LeaseError::CorruptRecord {
                     path: path.to_path_buf(),
@@ -865,6 +1016,7 @@ fn decode_record(path: &Path, raw: &str) -> Result<LeaseRecord, LeaseError> {
         size_bytes,
         active,
         object_identity,
+        marker_token,
     })
 }
 
@@ -879,6 +1031,9 @@ fn encode_trash_origin(origin: &TrashOrigin) -> String {
         origin.size_bytes,
     );
     encode_object_identity(&mut out, origin.object_identity);
+    if let Some(token) = &origin.marker_token {
+        out.push_str(&format!("marker_token={token}\n"));
+    }
     out.push_str(FORMAT_END);
     out.push('\n');
     out
@@ -908,6 +1063,7 @@ fn decode_trash_origin(path: &Path, raw: &str) -> Result<TrashOrigin, LeaseError
     let mut obj_dev: Option<u64> = None;
     let mut obj_ino: Option<u64> = None;
     let mut obj_is_dir: Option<bool> = None;
+    let mut marker_token: Option<String> = None;
     let mut saw_end = false;
 
     for line in lines {
@@ -985,6 +1141,15 @@ fn decode_trash_origin(path: &Path, raw: &str) -> Result<TrashOrigin, LeaseError
             "obj_is_dir" => {
                 obj_is_dir = Some(parse_bool_flag(path, "obj_is_dir", value)?);
             }
+            "marker_token" => {
+                if value.trim().is_empty() || value.chars().any(char::is_control) {
+                    return Err(LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: "invalid marker_token in trash origin".to_owned(),
+                    });
+                }
+                marker_token = Some(value.to_owned());
+            }
             other => {
                 return Err(LeaseError::CorruptRecord {
                     path: path.to_path_buf(),
@@ -1026,6 +1191,7 @@ fn decode_trash_origin(path: &Path, raw: &str) -> Result<TrashOrigin, LeaseError
         generation,
         size_bytes,
         object_identity,
+        marker_token,
     })
 }
 

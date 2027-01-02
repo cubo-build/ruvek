@@ -351,10 +351,21 @@ fn eval_filter(expr: &str, test_name: &str) -> bool {
     })
 }
 
+fn is_test_profile(line: &str) -> bool {
+    let Some(start) = line.find("\"profile\":{") else {
+        return false;
+    };
+    let rest = &line[start + "\"profile\":{".len()..];
+    let Some(end) = rest.find('}') else {
+        return false;
+    };
+    rest[..end].contains("\"test\":true")
+}
+
 fn extract_test_executable(stdout: &str) -> Option<String> {
     let mut found = None;
     for line in stdout.lines() {
-        if !line.contains("\"reason\":\"compiler-artifact\"") || !line.contains("\"test\":true") {
+        if !line.contains("\"reason\":\"compiler-artifact\"") || !is_test_profile(line) {
             continue;
         }
         let marker = "\"executable\":\"";
@@ -672,7 +683,13 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
             ..
         }
     ));
-    assert_eq!(shim_full.summary().status(), RunStatus::Passed);
+    assert_eq!(
+        shim_full.summary().status(),
+        RunStatus::Passed,
+        "shim_full summary={:?} rejection={:?}",
+        shim_full.summary(),
+        shim_full.completion_rejection()
+    );
     assert_eq!(shim_full.summary().counts().completed, 7);
     let shim_receipt = shim_full
         .completion_receipt()

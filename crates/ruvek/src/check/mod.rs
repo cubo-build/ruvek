@@ -13,6 +13,7 @@ pub mod layers;
 pub mod profiles;
 mod report;
 mod sources;
+pub mod tools;
 
 use report::Snapshot;
 pub use report::{

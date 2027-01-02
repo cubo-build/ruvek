@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::json_support::{Quoted, array};
-use super::{CheckDiagnostic, CheckOutcome, CheckReport};
+use super::{CheckDiagnostic, CheckOutcome, CheckReport, PolicySummary, ToolEvidenceEntry};
 
 impl CheckReport {
     /// Write the versioned machine report as one JSON document.
@@ -52,6 +53,10 @@ impl CheckReport {
                 write!(out, "{}", Quoted(rule))
             })?;
             out.write_all(b"}")?;
+        }
+        if let Some(tools) = self.tool_evidence() {
+            out.write_all(b",\"tools\":")?;
+            array(out, tools, write_json_tool_evidence)?;
         }
         writeln!(out, "}}")
     }
@@ -100,6 +105,33 @@ impl CheckReport {
                 policy.off_rules().join(", "),
             )?;
         }
+        if let Some(tools) = self.tool_evidence() {
+            writeln!(out, "Tools:")?;
+            for entry in tools {
+                writeln!(
+                    out,
+                    "  {}: {} (invocations: {}, targets: {}/{} checked, {} missing)",
+                    entry.name,
+                    entry.status,
+                    entry.invocations.len(),
+                    entry.checked_targets.len(),
+                    entry.required_targets.len(),
+                    entry.missing_targets.len(),
+                )?;
+                if !entry.invocations.is_empty() {
+                    writeln!(out, "    invocations: {}", entry.invocations.join(", "))?;
+                }
+                if !entry.required_targets.is_empty() {
+                    writeln!(out, "    required: {}", entry.required_targets.join(", "))?;
+                }
+                if !entry.checked_targets.is_empty() {
+                    writeln!(out, "    checked: {}", entry.checked_targets.join(", "))?;
+                }
+                if !entry.missing_targets.is_empty() {
+                    writeln!(out, "    missing: {}", entry.missing_targets.join(", "))?;
+                }
+            }
+        }
         for item in self.diagnostics() {
             let location = item.location();
             let path = wire_path(location.path());
@@ -109,6 +141,15 @@ impl CheckReport {
             }
             writeln!(out, " — {}", Quoted(item.message()))?;
             writeln!(out, "  id: {}", item.id())?;
+            if let Some(tool) = item.tool() {
+                writeln!(out, "  tool: {tool}")?;
+            }
+            if let Some(invocation) = item.invocation() {
+                writeln!(out, "  invocation: {invocation}")?;
+            }
+            if let Some(target) = item.target() {
+                writeln!(out, "  target: {target}")?;
+            }
             if let Some(error) = item.error_kind() {
                 writeln!(out, "  error: {}", error.as_str())?;
             }
@@ -159,10 +200,44 @@ impl CheckReport {
                 write!(errors, ":{line}:{column}")?;
             }
             writeln!(errors, " — {}", item.message())?;
+            if item.tool().is_some() || item.target().is_some() || item.invocation().is_some() {
+                let mut provenance = Vec::new();
+                if let Some(tool) = item.tool() {
+                    provenance.push(format!("tool: {tool}"));
+                }
+                if let Some(target) = item.target() {
+                    provenance.push(format!("target: {target}"));
+                }
+                if let Some(invocation) = item.invocation() {
+                    provenance.push(format!("invocation: {invocation}"));
+                }
+                writeln!(errors, "  {}", provenance.join(", "))?;
+            }
             writeln!(errors, "  action: {}", item.action())?;
         }
         if self.outcome() == CheckOutcome::Passed {
-            if let Some(policy) = self.policy() {
+            if let Some(tools) = self.tool_evidence() {
+                if tools.iter().all(|entry| entry.status == "disabled") {
+                    writeln!(
+                        out,
+                        "passed [check-tools] — all Cargo quality tools disabled (0 targets checked)"
+                    )?;
+                } else {
+                    let checked: BTreeSet<&str> = tools
+                        .iter()
+                        .flat_map(|entry| entry.checked_targets.iter().map(String::as_str))
+                        .collect();
+                    writeln!(
+                        out,
+                        "passed [check-tools] — checked {} required target(s)",
+                        checked.len()
+                    )?;
+                }
+                write_summary_tool_coverage(out, tools)?;
+                if let Some(policy) = self.policy() {
+                    write_summary_policy(out, policy)?;
+                }
+            } else if let Some(policy) = self.policy() {
                 if policy.blocking_rules().is_empty() {
                     writeln!(
                         out,
@@ -185,9 +260,52 @@ impl CheckReport {
                     self.coverage().examined()
                 )?;
             }
+        } else if let Some(tools) = self.tool_evidence() {
+            write_summary_tool_coverage(errors, tools)?;
+            if let Some(policy) = self.policy() {
+                write_summary_policy(errors, policy)?;
+            }
         }
         Ok(())
     }
+}
+
+fn write_summary_policy(out: &mut dyn Write, policy: &PolicySummary) -> io::Result<()> {
+    let module_state = if policy.check_module_enabled() {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    writeln!(
+        out,
+        "  policy: preset={}, check_module={module_state}, blocking=[{}], off=[{}]",
+        policy.preset(),
+        policy.blocking_rules().join(", "),
+        policy.off_rules().join(", "),
+    )
+}
+
+fn write_summary_tool_coverage(out: &mut dyn Write, tools: &[ToolEvidenceEntry]) -> io::Result<()> {
+    for entry in tools {
+        write!(
+            out,
+            "  tool {}: {} (invocations: {}, targets: {}/{} checked, {} missing)",
+            entry.name,
+            entry.status,
+            entry.invocations.len(),
+            entry.checked_targets.len(),
+            entry.required_targets.len(),
+            entry.missing_targets.len(),
+        )?;
+        if !entry.checked_targets.is_empty() {
+            write!(out, " — checked: {}", entry.checked_targets.join(", "))?;
+        }
+        if !entry.missing_targets.is_empty() {
+            write!(out, " — missing: {}", entry.missing_targets.join(", "))?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn status(item: &CheckDiagnostic) -> &'static str {
@@ -199,10 +317,26 @@ fn status(item: &CheckDiagnostic) -> &'static str {
 }
 
 fn wire_path(path: &Path) -> String {
-    path.components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    use std::path::Component;
+
+    let mut out = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                out.push_str(&prefix.as_os_str().to_string_lossy());
+            }
+            Component::RootDir => {
+                out.push('/');
+            }
+            other => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(&other.as_os_str().to_string_lossy());
+            }
+        }
+    }
+    out
 }
 
 fn write_json_diagnostic(out: &mut dyn Write, item: &CheckDiagnostic) -> io::Result<()> {
@@ -225,14 +359,17 @@ fn write_json_diagnostic(out: &mut dyn Write, item: &CheckDiagnostic) -> io::Res
         ",\"location\":{{\"path\":{},\"position\":",
         Quoted(&wire_path(location.path()))
     )?;
-    if let (Some((line, column)), Some(bytes)) = (location.position(), location.byte_range()) {
-        write!(
+    match (location.position(), location.byte_range()) {
+        (Some((line, column)), Some(bytes)) => write!(
             out,
             "{{\"line\":{line},\"column\":{column},\"byte_start\":{},\"byte_end\":{}}}",
             bytes.start, bytes.end,
-        )?;
-    } else {
-        out.write_all(b"null")?;
+        )?,
+        (Some((line, column)), None) => write!(
+            out,
+            "{{\"line\":{line},\"column\":{column},\"byte_start\":null,\"byte_end\":null}}",
+        )?,
+        (None, _) => out.write_all(b"null")?,
     }
     out.write_all(b"},\"excerpt\":")?;
     match item.excerpt() {
@@ -245,5 +382,51 @@ fn write_json_diagnostic(out: &mut dyn Write, item: &CheckDiagnostic) -> io::Res
         )?,
         None => out.write_all(b"null")?,
     }
+    if let Some(tool) = item.tool() {
+        write!(out, ",\"tool\":{}", Quoted(tool))?;
+    }
+    if let Some(invocation) = item.invocation() {
+        write!(out, ",\"invocation\":{}", Quoted(invocation))?;
+    }
+    if let Some(target) = item.target() {
+        write!(out, ",\"target\":{}", Quoted(target))?;
+    }
     out.write_all(b"}")
+}
+
+fn write_json_tool_evidence(out: &mut dyn Write, entry: &ToolEvidenceEntry) -> io::Result<()> {
+    write!(
+        out,
+        "{{\"name\":{},\"status\":{},\"invocations\":",
+        Quoted(entry.name),
+        Quoted(entry.status),
+    )?;
+    array(
+        out,
+        entry.invocations.iter().map(String::as_str),
+        write_json_string,
+    )?;
+    out.write_all(b",\"coverage\":{\"required\":")?;
+    array(
+        out,
+        entry.required_targets.iter().map(String::as_str),
+        write_json_string,
+    )?;
+    out.write_all(b",\"checked\":")?;
+    array(
+        out,
+        entry.checked_targets.iter().map(String::as_str),
+        write_json_string,
+    )?;
+    out.write_all(b",\"missing\":")?;
+    array(
+        out,
+        entry.missing_targets.iter().map(String::as_str),
+        write_json_string,
+    )?;
+    out.write_all(b"}}")
+}
+
+fn write_json_string(out: &mut dyn Write, value: &str) -> io::Result<()> {
+    write!(out, "{}", Quoted(value))
 }

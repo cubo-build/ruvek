@@ -280,7 +280,7 @@ impl CandidateAnalyzer<'_> {
         let mut saw_glob = false;
         for frame in self.scopes.iter().rev() {
             if saw_glob {
-                return ResolvedPath::GlobAmbiguous(first.clone());
+                return ResolvedPath::GlobAmbiguous(segs.join("::"));
             }
             if segs.len() == 1
                 && (frame.local_types.contains(first) || frame.local_values.contains(first))
@@ -353,11 +353,11 @@ impl CandidateAnalyzer<'_> {
     }
 
     fn is_justified_at(&self, line: usize) -> bool {
-        self.site
-            .as_ref()
-            .is_some_and(|site| self.justified.contains(&site.line))
-            || (!self.suppressed_justification_lines.contains(&line)
-                && self.justified.contains(&line))
+        self.site.as_ref().is_some_and(|site| {
+            !self.suppressed_justification_lines.contains(&site.line)
+                && self.justified.contains(&site.line)
+        }) || (!self.suppressed_justification_lines.contains(&line)
+            && self.justified.contains(&line))
     }
 
     fn record_violation(&mut self, target: String, ident: &syn::Ident) {
@@ -404,15 +404,20 @@ impl CandidateAnalyzer<'_> {
         type_visitor.visit_type(ty);
     }
 
-    fn short_name_is_protected(&self, name: &str) -> bool {
-        if self.policy.short_names().contains(&name) {
+    fn short_name_is_protected(&self, symbol: &str) -> bool {
+        if self.policy.is_protected_path(symbol) {
             return true;
         }
-        // If an enclosing module aliased `name` to a protected lock, keep unresolved
-        // uses in child modules explicitly Inconclusive rather than silently Clean.
+        let short = symbol.rsplit("::").next().unwrap_or(symbol);
+        if self.policy.short_names().contains(&short) {
+            return true;
+        }
+        let first = symbol.split("::").next().unwrap_or(symbol);
+        // If an enclosing module aliased `symbol` (or its leading segment) to a protected
+        // lock, keep unresolved uses in child/inner-glob scopes explicitly Inconclusive.
         for frame in &self.scopes {
             if frame.kind == ScopeKind::Module
-                && let Some(target) = frame.imports.get(name)
+                && let Some(target) = frame.imports.get(first)
                 && self.policy.is_protected_path(&target.join("::"))
             {
                 return true;

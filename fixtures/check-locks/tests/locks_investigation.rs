@@ -236,6 +236,8 @@ fn post_failure_control_repetition_is_stateless() {
         "24-regression-syntax-parse-error-fail-closed",
         "25-regression-fn-glob-ambiguity-over-module-alias",
         "26-regression-single-line-closure-outer-justification",
+        "27-regression-fn-glob-qualified-external-path",
+        "28-regression-single-line-block-closure-inner-let",
     ] {
         let scenario = all.iter().find(|s| s.id == id).unwrap();
         assert_ne!(
@@ -497,6 +499,89 @@ fn build() {
 }
 
 #[test]
+fn regression_fn_glob_qualified_external_path_never_becomes_clean() {
+    let policy = investigation_policy();
+    let all = scenarios();
+    let qualified_under_glob = all
+        .iter()
+        .find(|s| s.id == "27-regression-fn-glob-qualified-external-path")
+        .unwrap();
+
+    // `external_locks::FairMutex::new(0)` under `use other::*;` must stay Inconclusive, never Clean.
+    match candidate::evaluate(qualified_under_glob.source, &policy).verdict {
+        Verdict::Inconclusive(sites) => {
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].symbol, "external_locks::FairMutex");
+            assert_eq!(sites[0].reason, InconclusiveReason::GlobImportAmbiguity);
+        }
+        other => panic!("expected Inconclusive(GlobImportAmbiguity), got {other:?}"),
+    }
+
+    // Same for qualified type position under `use other::*;`.
+    let type_under_glob = r#"
+fn create() {
+    use other::*;
+    let _g: external_locks::FairMutex<u8>;
+}
+"#;
+    match candidate::evaluate(type_under_glob, &policy).verdict {
+        Verdict::Inconclusive(sites) => {
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].symbol, "external_locks::FairMutex");
+            assert_eq!(sites[0].reason, InconclusiveReason::GlobImportAmbiguity);
+        }
+        other => panic!("expected Inconclusive(GlobImportAmbiguity) in type pos, got {other:?}"),
+    }
+
+    // Control: explicit leading `::` bypasses local glob and reports a confident Violation.
+    let explicit_root = r#"
+fn create() {
+    use other::*;
+    let _g = ::external_locks::FairMutex::new(0);
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(explicit_root, &policy)
+            .verdict
+            .violation_count(),
+        1
+    );
+}
+
+#[test]
+fn regression_single_line_block_closure_inner_let_cannot_recover_outer_site() {
+    let policy = investigation_policy();
+    let all = scenarios();
+    let inner_let = all
+        .iter()
+        .find(|s| s.id == "28-regression-single-line-block-closure-inner-let")
+        .unwrap();
+
+    // Inner `let x = Mutex::new(0);` on the same line as outer `// INVARIANT:` must NOT be Clean.
+    let report = candidate::evaluate(inner_let.source, &policy);
+    assert_eq!(report.verdict.violation_count(), 1);
+    assert_eq!(report.verdict.inconclusive_count(), 0);
+
+    // Control: inner `let` on its own line with its own immediate justification remains Clean.
+    let inner_justified_let = r#"
+use std::sync::Mutex;
+
+fn build() {
+    let make = || {
+        // INVARIANT: protects shared closure state.
+        let x = Mutex::new(0);
+        x
+    };
+    let _ = make;
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(inner_justified_let, &policy).verdict,
+        Verdict::Clean
+    );
+}
+
+#[test]
 fn separate_from_issue_12_suspension_checks() {
     let policy = investigation_policy();
     let all = scenarios();
@@ -516,7 +601,7 @@ fn separate_from_issue_12_suspension_checks() {
 fn observed_comparison_matrix_and_cost_summary() {
     let policy = investigation_policy();
     let all = scenarios();
-    assert_eq!(all.len(), 26);
+    assert_eq!(all.len(), 28);
 
     let mut id_pass1_us = 0u128;
     let mut id_pass2_us = 0u128;

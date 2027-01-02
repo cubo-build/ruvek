@@ -319,5 +319,28 @@ fn build() {
 }
 "#,
         },
+        Scenario {
+            id: "27-regression-fn-glob-qualified-external-path",
+            factor_varied: "Function-scope glob: external_locks::FairMutex::new(0) with use other::* stays Inconclusive, never Clean",
+            source: r#"
+fn create() {
+    use other::*;
+    let _g = external_locks::FairMutex::new(0);
+}
+"#,
+        },
+        Scenario {
+            id: "28-regression-single-line-block-closure-inner-let",
+            factor_varied: "Justification locality: inner let inside single-line closure does not recover suppressed outer site line",
+            source: r#"
+use std::sync::Mutex;
+
+fn build() {
+    // INVARIANT: documents only the outer closure binding.
+    let make = || { let x = Mutex::new(0); x };
+    let _ = make;
+}
+"#,
+        },
     ]
 }

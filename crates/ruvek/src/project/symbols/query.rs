@@ -80,13 +80,17 @@ impl IndexCoverage {
     pub(super) fn new(
         discovered_files: usize,
         parsed_files: usize,
+        walked_roots: usize,
         indexed_symbols: usize,
         inactive_cfg_symbols: usize,
         mut gaps: Vec<CoverageGap>,
     ) -> Self {
         gaps.sort();
         gaps.dedup();
-        let status = if gaps.is_empty() && discovered_files > 0 && parsed_files == discovered_files
+        let status = if gaps.is_empty()
+            && discovered_files > 0
+            && parsed_files == discovered_files
+            && walked_roots > 0
         {
             CoverageStatus::Complete
         } else {
@@ -473,7 +477,7 @@ impl QueryResult {
 
         let status = if !matched.is_empty() {
             LookupStatus::Found
-        } else if index_coverage.is_complete() {
+        } else if index_coverage.is_complete() && index_coverage.gaps().is_empty() {
             LookupStatus::NotFound
         } else {
             LookupStatus::NotFoundIncomplete

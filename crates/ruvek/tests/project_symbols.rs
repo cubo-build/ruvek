@@ -1365,3 +1365,485 @@ edition = "2024"
         "beta_api::execute"
     );
 }
+
+#[test]
+fn hyphen_and_underscore_members_with_distinct_lib_names_isolate_features_and_dependencies() {
+    let ws = TempWorkspace::new("manifest-identity-foo-bar");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/foo-bar", "crates/foo_bar"]
+resolver = "3"
+"#,
+    );
+    ws.write(
+        "crates/foo-bar/Cargo.toml",
+        r#"[package]
+name = "foo-bar"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "hyphen_lib"
+
+[features]
+only_hyphen = []
+shared_toggle = ["hyphen_leaf"]
+hyphen_leaf = []
+
+[dependencies]
+opt_hyphen = { version = "1", optional = true }
+"#,
+    );
+    ws.write(
+        "crates/foo-bar/src/lib.rs",
+        r#"#[cfg(feature = "only_hyphen")]
+pub fn hyphen_only_fn() {}
+
+#[cfg(feature = "hyphen_leaf")]
+pub fn hyphen_transitive_fn() {}
+
+#[cfg(feature = "only_under")]
+pub fn leaked_under_in_hyphen() {}
+
+#[cfg(feature = "under_leaf")]
+pub fn leaked_under_leaf_in_hyphen() {}
+
+pub fn hyphen_always() {}
+"#,
+    );
+    ws.write(
+        "crates/foo_bar/Cargo.toml",
+        r#"[package]
+name = "foo_bar"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "under_lib"
+
+[features]
+only_under = []
+shared_toggle = ["under_leaf"]
+under_leaf = []
+
+[dependencies]
+opt_under = { version = "1", optional = true }
+"#,
+    );
+    ws.write(
+        "crates/foo_bar/src/lib.rs",
+        r#"#[cfg(feature = "only_under")]
+pub fn under_only_fn() {}
+
+#[cfg(feature = "under_leaf")]
+pub fn under_transitive_fn() {}
+
+#[cfg(feature = "only_hyphen")]
+pub fn leaked_hyphen_in_under() {}
+
+#[cfg(feature = "hyphen_leaf")]
+pub fn leaked_hyphen_leaf_in_under() {}
+
+pub fn under_always() {}
+"#,
+    );
+
+    let snap = SymbolSnapshot::build(
+        ws.path(),
+        &IndexOptions::new().with_feature_config(FeatureConfig::new().with_features([
+            "only_hyphen",
+            "only_under",
+            "shared_toggle",
+        ])),
+    );
+    assert!(snap.coverage().is_complete());
+
+    // `foo-bar` (`hyphen_lib`) preserves its own feature table and optional dependencies.
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name(
+            "hyphen_lib::hyphen_only_fn"
+        ))
+        .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name(
+            "hyphen_lib::hyphen_transitive_fn"
+        ))
+        .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name(
+            "hyphen_lib::leaked_under_in_hyphen"
+        ))
+        .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name(
+            "hyphen_lib::leaked_under_leaf_in_hyphen"
+        ))
+        .status(),
+        LookupStatus::NotFound
+    );
+
+    // `foo_bar` (`under_lib`) preserves its own feature table and optional dependencies.
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name("under_lib::under_only_fn"))
+            .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name(
+            "under_lib::under_transitive_fn"
+        ))
+        .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name(
+            "under_lib::leaked_hyphen_in_under"
+        ))
+        .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name(
+            "under_lib::leaked_hyphen_leaf_in_under"
+        ))
+        .status(),
+        LookupStatus::NotFound
+    );
+
+    let hyphen_always = snap.query(&SymbolQuery::by_qualified_name("hyphen_lib::hyphen_always"));
+    assert_eq!(hyphen_always.status(), LookupStatus::Found);
+    assert!(
+        hyphen_always.matches()[0]
+            .symbol()
+            .dependencies()
+            .contains("opt_hyphen")
+    );
+    assert!(
+        !hyphen_always.matches()[0]
+            .symbol()
+            .dependencies()
+            .contains("opt_under")
+    );
+
+    let under_always = snap.query(&SymbolQuery::by_qualified_name("under_lib::under_always"));
+    assert_eq!(under_always.status(), LookupStatus::Found);
+    assert!(
+        under_always.matches()[0]
+            .symbol()
+            .dependencies()
+            .contains("opt_under")
+    );
+    assert!(
+        !under_always.matches()[0]
+            .symbol()
+            .dependencies()
+            .contains("opt_hyphen")
+    );
+
+    let hyphen_pkg_deps = snap
+        .package_dependencies()
+        .get("hyphen_lib")
+        .expect("hyphen_lib package dependencies");
+    assert!(hyphen_pkg_deps.contains("opt_hyphen"));
+    assert!(!hyphen_pkg_deps.contains("opt_under"));
+
+    let under_pkg_deps = snap
+        .package_dependencies()
+        .get("under_lib")
+        .expect("under_lib package dependencies");
+    assert!(under_pkg_deps.contains("opt_under"));
+    assert!(!under_pkg_deps.contains("opt_hyphen"));
+
+    // Inverse control: without enabling features, gated symbols in both members stay inactive.
+    let snap_default = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap_default.coverage().is_complete());
+    assert_eq!(
+        snap_default
+            .query(&SymbolQuery::by_qualified_name(
+                "hyphen_lib::hyphen_only_fn"
+            ))
+            .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap_default
+            .query(&SymbolQuery::by_qualified_name(
+                "hyphen_lib::hyphen_transitive_fn"
+            ))
+            .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap_default
+            .query(&SymbolQuery::by_qualified_name("under_lib::under_only_fn"))
+            .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap_default
+            .query(&SymbolQuery::by_qualified_name(
+                "under_lib::under_transitive_fn"
+            ))
+            .status(),
+        LookupStatus::NotFound
+    );
+}
+
+#[test]
+fn explicit_lib_without_src_lib_rs_records_discovery_gap_even_when_main_is_present() {
+    let ws = TempWorkspace::new("missing-implicit-lib-with-main");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "pkg-missing-lib"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "api"
+"#,
+    );
+    ws.write(
+        "src/main.rs",
+        r#"pub fn cli_entry() -> u32 {
+    10
+}
+
+fn main() {}
+"#,
+    );
+
+    let snap_missing = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert_eq!(snap_missing.coverage().status(), CoverageStatus::Incomplete);
+    assert!(!snap_missing.coverage().is_complete());
+    assert!(snap_missing.coverage().gaps().iter().any(|gap| {
+        gap.kind() == CoverageGapKind::Discovery && gap.path() == Path::new("src/lib.rs")
+    }));
+
+    // Existing `src/main.rs` is still indexed, while misses report `NotFoundIncomplete`.
+    let main_res = snap_missing.query(&SymbolQuery::by_qualified_name(
+        "pkg_missing_lib::cli_entry",
+    ));
+    assert_eq!(main_res.status(), LookupStatus::Found);
+    assert!(!main_res.index_coverage().is_complete());
+
+    let missing_api_res = snap_missing.query(&SymbolQuery::by_qualified_name("api::f"));
+    assert_eq!(missing_api_res.status(), LookupStatus::NotFoundIncomplete);
+
+    // Positive control 1: adding `src/lib.rs` resolves `api::f` and restores complete coverage.
+    ws.write(
+        "src/lib.rs",
+        r#"pub fn f() -> u32 {
+    20
+}
+"#,
+    );
+    let snap_present = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap_present.coverage().is_complete());
+    assert_eq!(
+        snap_present
+            .query(&SymbolQuery::by_qualified_name("api::f"))
+            .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap_present
+            .query(&SymbolQuery::by_qualified_name("api::absent"))
+            .status(),
+        LookupStatus::NotFound
+    );
+
+    // Positive control 2: binary-only package without `[lib]` does not require `src/lib.rs`.
+    ws.remove("src/lib.rs");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "pkg-bin-only"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    let snap_bin_only = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap_bin_only.coverage().is_complete());
+    assert_eq!(
+        snap_bin_only
+            .query(&SymbolQuery::by_qualified_name("pkg_bin_only::cli_entry"))
+            .status(),
+        LookupStatus::Found
+    );
+}
+
+#[test]
+fn explicit_bin_without_path_under_autobins_false_is_preserved_and_missing_proof_stays_incomplete()
+{
+    let ws = TempWorkspace::new("explicit-bin-without-path");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "pkg-explicit-bin"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[[bin]]
+name = "tool"
+"#,
+    );
+    ws.write(
+        "src/bin/tool.rs",
+        r#"pub fn run_tool() -> u32 {
+    7
+}
+
+fn main() {}
+"#,
+    );
+    ws.write(
+        "src/bin/unlisted.rs",
+        r#"pub fn unlisted_bin_fn() {}
+fn main() {}
+"#,
+    );
+    ws.write(
+        "src/main.rs",
+        r#"pub fn unlisted_main_fn() {}
+fn main() {}
+"#,
+    );
+
+    // 1. `[[bin]] name = "tool"` without `path` resolves `src/bin/tool.rs` even with `autobins = false`,
+    //    while unlisted `src/bin/unlisted.rs` and `src/main.rs` remain excluded.
+    let snap = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap.coverage().is_complete());
+
+    let tool_res = snap.query(&SymbolQuery::by_qualified_name("tool::run_tool"));
+    assert_eq!(tool_res.status(), LookupStatus::Found);
+    assert_eq!(
+        tool_res.matches()[0].symbol().location().path(),
+        Path::new("src/bin/tool.rs")
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_name("unlisted_bin_fn"))
+            .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_name("unlisted_main_fn"))
+            .status(),
+        LookupStatus::NotFound
+    );
+
+    // 2. Ambiguous inferred paths (`src/bin/tool.rs` AND `src/bin/tool/main.rs`) keep coverage incomplete.
+    ws.write(
+        "src/bin/tool/main.rs",
+        r#"pub fn run_tool_dir() -> u32 {
+    8
+}
+
+fn main() {}
+"#,
+    );
+    let snap_ambiguous = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(!snap_ambiguous.coverage().is_complete());
+    assert!(
+        snap_ambiguous
+            .coverage()
+            .gaps()
+            .iter()
+            .any(|gap| gap.kind() == CoverageGapKind::Discovery)
+    );
+    assert_eq!(
+        snap_ambiguous
+            .query(&SymbolQuery::by_qualified_name("tool::run_tool_dir"))
+            .status(),
+        LookupStatus::NotFoundIncomplete
+    );
+
+    // 3. Removing `src/bin/tool.rs` resolves `src/bin/tool/main.rs` cleanly under `autobins = false`.
+    ws.remove("src/bin/tool.rs");
+    let snap_dir_layout = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap_dir_layout.coverage().is_complete());
+    let dir_res = snap_dir_layout.query(&SymbolQuery::by_qualified_name("tool::run_tool_dir"));
+    assert_eq!(dir_res.status(), LookupStatus::Found);
+    assert_eq!(
+        dir_res.matches()[0].symbol().location().path(),
+        Path::new("src/bin/tool/main.rs")
+    );
+
+    // 4. Missing source proof for declared `[[bin]] name = "tool"` (even when `src/lib.rs` exists)
+    //    records `CoverageGapKind::Discovery` and reports `LookupStatus::NotFoundIncomplete`.
+    ws.remove("src/bin/tool/main.rs");
+    ws.write(
+        "src/lib.rs",
+        r#"pub fn lib_ok() -> bool {
+    true
+}
+"#,
+    );
+    let snap_missing_bin = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(!snap_missing_bin.coverage().is_complete());
+    assert!(snap_missing_bin.coverage().gaps().iter().any(|gap| {
+        gap.kind() == CoverageGapKind::Discovery && gap.path() == Path::new("src/bin/tool.rs")
+    }));
+    assert_eq!(
+        snap_missing_bin
+            .query(&SymbolQuery::by_qualified_name("pkg_explicit_bin::lib_ok"))
+            .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap_missing_bin
+            .query(&SymbolQuery::by_qualified_name("tool::run_tool"))
+            .status(),
+        LookupStatus::NotFoundIncomplete
+    );
+
+    // 5. Multi-member workspace where one member lacks any resolved target root keeps coverage incomplete.
+    let ws_incomplete_member = TempWorkspace::new("member-without-target-proof");
+    ws_incomplete_member.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/ok-lib", "crates/no-target"]
+resolver = "3"
+"#,
+    );
+    ws_incomplete_member.write(
+        "crates/ok-lib/Cargo.toml",
+        r#"[package]
+name = "ok-lib"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    ws_incomplete_member.write("crates/ok-lib/src/lib.rs", "pub fn ok_fn() {}\n");
+    ws_incomplete_member.write(
+        "crates/no-target/Cargo.toml",
+        r#"[package]
+name = "no-target"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+"#,
+    );
+    ws_incomplete_member.write("crates/no-target/src/bin/old.rs", "fn main() {}\n");
+
+    let snap_member_gap = SymbolSnapshot::build(ws_incomplete_member.path(), &IndexOptions::new());
+    assert!(!snap_member_gap.coverage().is_complete());
+    assert!(snap_member_gap.coverage().gaps().iter().any(|gap| {
+        gap.kind() == CoverageGapKind::Discovery
+            && gap.path() == Path::new("crates/no-target/Cargo.toml")
+    }));
+    assert_eq!(
+        snap_member_gap
+            .query(&SymbolQuery::by_qualified_name("no_target::anything"))
+            .status(),
+        LookupStatus::NotFoundIncomplete
+    );
+}

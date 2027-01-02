@@ -182,7 +182,7 @@ fn control_negative_missing_output_and_post_failure_control_repeat() {
         control_report
             .raw_samples()
             .iter()
-            .map(|sample| sample.order())
+            .map(ruvek::bench::bench::RawSample::order)
             .collect::<Vec<_>>(),
         vec![
             RoundOrder::ControlFirst,

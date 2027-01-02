@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Conservative resource bounds for parsing local workflow YAML fixtures.
@@ -150,6 +150,75 @@ impl Job {
     #[must_use]
     pub fn is_disabled(&self) -> bool {
         self.condition.as_deref().is_some_and(is_always_false_if)
+    }
+
+    /// Returns pairwise-unique canonical labels for all steps in this job.
+    /// Any colliding `id`-less step names (or fallback labels) are disambiguated
+    /// by 1-based step occurrence (`<label>#<index>`) so ambiguous bare names
+    /// cannot alias multiple step occurrences.
+    #[must_use]
+    pub fn step_labels(&self) -> Vec<String> {
+        self.resolved_step_labels(&BTreeMap::new())
+    }
+
+    /// Returns pairwise-unique canonical labels for all steps in this job after
+    /// substituting concrete matrix cell values.
+    #[must_use]
+    pub fn resolved_step_labels(&self, cell_values: &BTreeMap<String, String>) -> Vec<String> {
+        let base_labels: Vec<String> = self
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(idx, step)| step.label(idx))
+            .collect();
+        let sub_labels: Vec<String> = base_labels
+            .iter()
+            .map(|lbl| substitute_matrix(lbl, cell_values))
+            .collect();
+
+        let mut base_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for lbl in &base_labels {
+            *base_counts.entry(lbl.as_str()).or_insert(0) += 1;
+        }
+        let mut sub_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for lbl in &sub_labels {
+            *sub_counts.entry(lbl.as_str()).or_insert(0) += 1;
+        }
+
+        let mut labels: Vec<String> = sub_labels
+            .iter()
+            .enumerate()
+            .map(|(idx, sub)| {
+                let base_collides = base_counts
+                    .get(base_labels[idx].as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+                let sub_collides = sub_counts.get(sub.as_str()).copied().unwrap_or(0) > 1;
+                if base_collides || sub_collides {
+                    format!("{sub}#{}", idx + 1)
+                } else {
+                    sub.clone()
+                }
+            })
+            .collect();
+
+        loop {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for lbl in &labels {
+                *counts.entry(lbl.clone()).or_insert(0) += 1;
+            }
+            if counts.values().all(|&c| c <= 1) {
+                break;
+            }
+            for (idx, lbl) in labels.iter_mut().enumerate() {
+                if counts.get(lbl.as_str()).copied().unwrap_or(0) > 1 {
+                    *lbl = format!("{lbl}@step-{}", idx + 1);
+                }
+            }
+        }
+
+        labels
     }
 
     /// Expands a static matrix into concrete cells, or returns `None` if the matrix is dynamic.
@@ -363,6 +432,7 @@ fn parse_jobs_block(
     jobs: &mut Vec<Job>,
 ) -> Result<usize, ParseError> {
     let mut job_indent: Option<usize> = None;
+    let mut seen_job_ids: BTreeSet<String> = BTreeSet::new();
     while i < lines.len() {
         let line = lines[i];
         let trimmed = strip_comment(line).trim();
@@ -390,6 +460,13 @@ fn parse_jobs_block(
                 detail: "expected `<job-id>:` mapping key".to_owned(),
             });
         };
+        let job_id_trimmed = job_id.trim();
+        if !seen_job_ids.insert(job_id_trimmed.to_owned()) {
+            return Err(ParseError::MalformedLine {
+                line: i + 1,
+                detail: format!("duplicate job id `{job_id_trimmed}`"),
+            });
+        }
         if jobs.len() >= limits.max_jobs {
             return Err(ParseError::TooManyJobs {
                 count: jobs.len() + 1,
@@ -397,7 +474,7 @@ fn parse_jobs_block(
             });
         }
         i += 1;
-        let (job, next_i) = parse_job(lines, i, expected, job_id.trim(), limits)?;
+        let (job, next_i) = parse_job(lines, i, expected, job_id_trimmed, limits)?;
         jobs.push(job);
         i = next_i;
     }
@@ -744,8 +821,10 @@ fn parse_steps(
     steps: &mut Vec<Step>,
 ) -> Result<usize, ParseError> {
     let mut item_indent: Option<usize> = None;
+    let mut seen_step_ids: BTreeSet<String> = BTreeSet::new();
 
     while i < lines.len() {
+        let step_start_line = i + 1;
         let line = lines[i];
         let trimmed = strip_comment(line).trim();
         if trimmed.is_empty() {
@@ -796,6 +875,14 @@ fn parse_steps(
                 break;
             }
             i = apply_step_kv(lines, i, sub_indent, sub_trimmed, &mut step)?;
+        }
+        if let Some(id) = step.id.as_deref().filter(|s| !s.is_empty())
+            && !seen_step_ids.insert(id.to_owned())
+        {
+            return Err(ParseError::MalformedLine {
+                line: step_start_line,
+                detail: format!("duplicate step id `{id}` in job `{job_id}`"),
+            });
         }
         steps.push(step);
     }

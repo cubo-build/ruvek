@@ -1477,6 +1477,277 @@ jobs:
 }
 
 #[test]
+fn regression_duplicate_unnamed_step_labels_and_single_evidence_consumption() {
+    let limits = Limits::default();
+    let dup_name_yaml = r#"name: Duplicate Unnamed Step Names
+on: [push]
+jobs:
+  opaque:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Package
+        run: cargo xtask package
+      - name: Package
+        run: cargo xtask package
+"#;
+
+    // 1. Ambiguous single capture (`step: "Package"`): rejected as ambiguous rather than reused
+    // across both `name: Package` steps.
+    let mut one_ambiguous = input_with_workflow(dup_name_yaml);
+    one_ambiguous.invocations.push(record(
+        "opaque",
+        None,
+        "Package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let ambig_one_report = run_audit(&one_ambiguous, Strategy::CandidateReconciled, &limits);
+    assert_eq!(ambig_one_report.routed, 0);
+    assert_eq!(ambig_one_report.unknowns, 2);
+    assert_eq!(ambig_one_report.unmatched_invocations.len(), 1);
+    assert!(!ambig_one_report.full_coverage);
+
+    // Even two captures carrying the ambiguous bare `step: "Package"` label are rejected because
+    // they do not disambiguate whether both captures came from one step or one from each.
+    one_ambiguous.invocations.push(record(
+        "opaque",
+        None,
+        "Package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let ambig_two_report = run_audit(&one_ambiguous, Strategy::CandidateReconciled, &limits);
+    assert_eq!(ambig_two_report.routed, 0);
+    assert_eq!(ambig_two_report.unknowns, 2);
+    assert_eq!(ambig_two_report.unmatched_invocations.len(), 2);
+    assert!(!ambig_two_report.full_coverage);
+
+    // 2. Insufficient single disambiguated capture (`step: "Package#1"`): reconciles only the
+    // first step occurrence and cannot be reused by `Package#2` (single consumption).
+    let mut one_disambiguated = input_with_workflow(dup_name_yaml);
+    one_disambiguated.invocations.push(record_for_command(
+        "opaque",
+        None,
+        "Package#1",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let one_disambig_report = run_audit(&one_disambiguated, Strategy::CandidateReconciled, &limits);
+    assert_eq!(one_disambig_report.routed, 1);
+    assert_eq!(one_disambig_report.unknowns, 1);
+    assert!(one_disambig_report.unmatched_invocations.is_empty());
+    assert!(!one_disambig_report.full_coverage);
+    assert_eq!(
+        one_disambig_report
+            .find_step("opaque", "Package#1")
+            .map(|s| &s.verdict),
+        Some(&StepVerdict::Routed)
+    );
+    assert!(matches!(
+        one_disambig_report
+            .find_step("opaque", "Package#2")
+            .map(|s| &s.verdict),
+        Some(StepVerdict::Unknown { .. })
+    ));
+
+    // 3. Positive control: two distinct evidences unambiguously attributed to `Package#1` and
+    // `Package#2` reconcile both occurrences 1-to-1.
+    one_disambiguated.invocations.push(record_for_command(
+        "opaque",
+        None,
+        "Package#2",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let two_disambig_report = run_audit(&one_disambiguated, Strategy::CandidateReconciled, &limits);
+    assert_eq!(two_disambig_report.routed, 2);
+    assert_eq!(two_disambig_report.unknowns, 0);
+    assert!(two_disambig_report.unmatched_invocations.is_empty());
+    assert!(two_disambig_report.full_coverage);
+
+    // 4. Positive control via explicit distinct `id:` fields (`package-a`, `package-b`) sharing
+    // the same display `name: Package`, plus fail-closed parse rejection on duplicate `id:`.
+    let mut explicit_ids = input_with_workflow(
+        r#"name: Explicit Distinct Step IDs
+on: [push]
+jobs:
+  opaque:
+    runs-on: ubuntu-latest
+    steps:
+      - id: package-a
+        name: Package
+        run: cargo xtask package
+      - id: package-b
+        name: Package
+        run: cargo xtask package
+"#,
+    );
+    explicit_ids.invocations.push(record_for_command(
+        "opaque",
+        None,
+        "package-a",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let explicit_one = run_audit(&explicit_ids, Strategy::CandidateReconciled, &limits);
+    assert_eq!(explicit_one.routed, 1);
+    assert_eq!(explicit_one.unknowns, 1);
+    assert!(!explicit_one.full_coverage);
+
+    explicit_ids.invocations.push(record_for_command(
+        "opaque",
+        None,
+        "package-b",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let explicit_two = run_audit(&explicit_ids, Strategy::CandidateReconciled, &limits);
+    assert_eq!(explicit_two.routed, 2);
+    assert_eq!(explicit_two.unknowns, 0);
+    assert!(explicit_two.full_coverage);
+
+    let duplicate_explicit_id = input_with_workflow(
+        r#"name: Duplicate Explicit Step IDs
+on: [push]
+jobs:
+  opaque:
+    runs-on: ubuntu-latest
+    steps:
+      - id: dup-step
+        run: cargo xtask package
+      - id: dup-step
+        run: cargo xtask package
+"#,
+    );
+    let dup_id_report = run_audit(
+        &duplicate_explicit_id,
+        Strategy::CandidateReconciled,
+        &limits,
+    );
+    assert_eq!(dup_id_report.parse_errors.len(), 1);
+    assert!(!dup_id_report.full_coverage);
+}
+
+#[test]
+fn regression_non_posix_cmd_compound_does_not_certify_ambiguous_coverage() {
+    let limits = Limits::default();
+
+    // `shell: cmd` with two commands joined by `&&`: must never certify `Routed` / `full_coverage`
+    // from a single (or even bound) capture because non-POSIX `cmd`/`pwsh` statement splitting is
+    // not implemented in this fixture.
+    let mut cmd_compound = input_with_workflow(
+        r#"name: Windows Cmd Compound
+on: [push]
+jobs:
+  win-build:
+    runs-on: windows-latest
+    steps:
+      - id: compound-cmd
+        shell: cmd
+        run: ruvek build --workspace && cargo xtask package
+"#,
+    );
+    let cmd_no_ev = run_audit(&cmd_compound, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cmd_no_ev.routed, 0);
+    assert_eq!(cmd_no_ev.unknowns, 1);
+    assert!(!cmd_no_ev.full_coverage);
+
+    cmd_compound.invocations.push(record(
+        "win-build",
+        None,
+        "compound-cmd",
+        &["ruvek", "build", "--workspace"],
+        true,
+    ));
+    let cmd_with_routed_ev = run_audit(&cmd_compound, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cmd_with_routed_ev.routed, 0);
+    assert_eq!(cmd_with_routed_ev.unknowns, 1);
+    assert!(!cmd_with_routed_ev.full_coverage);
+
+    cmd_compound.invocations.push(record_for_command(
+        "win-build",
+        None,
+        "compound-cmd",
+        "ruvek build --workspace && cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let cmd_with_bound_ev = run_audit(&cmd_compound, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cmd_with_bound_ev.routed, 0);
+    assert_eq!(cmd_with_bound_ev.unknowns, 1);
+    assert!(!cmd_with_bound_ev.full_coverage);
+
+    // Observed unrouted build-capable Cargo capture under `shell: cmd` still surfaces as Deviation.
+    let mut cmd_observed_dev = input_with_workflow(
+        r#"name: Windows Cmd Observed Deviation
+on: [push]
+jobs:
+  win-build:
+    runs-on: windows-latest
+    steps:
+      - id: compound-cmd
+        shell: cmd
+        run: ruvek build --workspace && cargo test --workspace
+"#,
+    );
+    cmd_observed_dev.invocations.push(record(
+        "win-build",
+        None,
+        "compound-cmd",
+        &["cargo", "test", "--workspace"],
+        false,
+    ));
+    let cmd_dev_report = run_audit(&cmd_observed_dev, Strategy::CandidateReconciled, &limits);
+    assert_eq!(cmd_dev_report.deviations, 1);
+    assert_eq!(cmd_dev_report.unknowns, 0);
+    assert!(!cmd_dev_report.full_coverage);
+
+    // POSIX comparison control (`shell: bash`) on the exact same `&&`-joined command line:
+    // splits both commands, rejects an unattributed `ruvek build` capture alone, and reconciles
+    // once `cargo xtask package` receives its own explicitly bound routed capture.
+    let mut posix_compound = input_with_workflow(
+        r#"name: POSIX Bash Compound Control
+on: [push]
+jobs:
+  linux-build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: compound-bash
+        shell: bash
+        run: ruvek build --workspace && cargo xtask package
+"#,
+    );
+    posix_compound.invocations.push(record(
+        "linux-build",
+        None,
+        "compound-bash",
+        &["ruvek", "build", "--workspace"],
+        true,
+    ));
+    let posix_unattr = run_audit(&posix_compound, Strategy::CandidateReconciled, &limits);
+    assert_eq!(posix_unattr.routed, 0);
+    assert_eq!(posix_unattr.unknowns, 1);
+    assert!(!posix_unattr.full_coverage);
+
+    posix_compound.invocations.push(record_for_command(
+        "linux-build",
+        None,
+        "compound-bash",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let posix_bound = run_audit(&posix_compound, Strategy::CandidateReconciled, &limits);
+    assert_eq!(posix_bound.routed, 1);
+    assert_eq!(posix_bound.unknowns, 0);
+    assert!(posix_bound.full_coverage);
+}
+
+#[test]
 fn observed_comparison_summary() {
     let limits = Limits::default();
     let scenarios: Vec<(&str, AuditInput)> = vec![

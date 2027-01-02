@@ -23,6 +23,7 @@ pub fn run_audit(input: &AuditInput, strategy: Strategy, limits: &Limits) -> Aud
     let mut steps = Vec::new();
     let mut parse_errors = Vec::new();
     let mut matched_invocations = vec![false; input.invocations.len()];
+    let mut consumed_invocations = vec![false; input.invocations.len()];
 
     for (workflow_path, yaml_text) in &input.workflows {
         cost.workflows_parsed += 1;
@@ -53,6 +54,7 @@ pub fn run_audit(input: &AuditInput, strategy: Strategy, limits: &Limits) -> Aud
                         &mut cost,
                         &mut parse_errors,
                         &mut matched_invocations,
+                        &mut consumed_invocations,
                         &mut steps,
                     );
                 }
@@ -119,12 +121,13 @@ fn evaluate_job_control(
     cost: &mut AuditCost,
     steps: &mut Vec<StepAudit>,
 ) {
+    let step_labels = job.step_labels();
     for (idx, step) in job.steps.iter().enumerate() {
         if step.is_disabled() {
             continue;
         }
         cost.steps_evaluated += 1;
-        let step_label = step.label(idx);
+        let step_label = step_labels[idx].clone();
         let Some(run_script) = step.run.as_deref() else {
             steps.push(StepAudit {
                 workflow: workflow_path.to_owned(),
@@ -205,6 +208,7 @@ fn evaluate_job_candidate(
     cost: &mut AuditCost,
     parse_errors: &mut Vec<String>,
     matched_invocations: &mut [bool],
+    consumed_invocations: &mut [bool],
     steps: &mut Vec<StepAudit>,
 ) {
     let expanded = match job.expand_matrix(limits) {
@@ -221,16 +225,18 @@ fn evaluate_job_candidate(
                 if cell.label.is_some() {
                     cost.matrix_cells_expanded += 1;
                 }
+                let step_labels = job.resolved_step_labels(&cell.values);
                 for (idx, step) in job.steps.iter().enumerate() {
                     evaluate_step_candidate(
                         workflow_path,
                         job,
                         Some(cell),
-                        idx,
+                        &step_labels[idx],
                         step,
                         input,
                         cost,
                         matched_invocations,
+                        consumed_invocations,
                         steps,
                     );
                 }
@@ -249,32 +255,32 @@ fn evaluate_job_candidate(
                 .filter(|rec| rec.workflow == workflow_path && rec.job == job.id)
                 .filter_map(|rec| rec.matrix_cell.clone())
                 .collect();
+            let base_step_labels = job.step_labels();
+            let cell_contexts: BTreeMap<String, (BTreeMap<String, String>, Vec<String>)> =
+                known_cells
+                    .iter()
+                    .map(|cell_name| {
+                        let vals = parse_cell_values(cell_name);
+                        let lbls = job.resolved_step_labels(&vals);
+                        (cell_name.clone(), (vals, lbls))
+                    })
+                    .collect();
 
             for (idx, step) in job.steps.iter().enumerate() {
                 if step.is_disabled() {
                     continue;
                 }
                 cost.steps_evaluated += 1;
-                let step_label = step.label(idx);
-                let observed = collect_matching_invocations(
+                let base_step_label = &base_step_labels[idx];
+                let cell_less = collect_matching_invocations(
                     input,
                     matched_invocations,
                     workflow_path,
                     &job.id,
                     None,
-                    &step_label,
-                    true,
+                    base_step_label,
                 );
-                cost.invocations_reconciled += observed.len();
-
-                let mut by_cell: BTreeMap<String, Vec<&InvocationRecord>> = BTreeMap::new();
-                let mut cell_less: Vec<&InvocationRecord> = Vec::new();
-                for rec in observed {
-                    match &rec.matrix_cell {
-                        Some(cell_name) => by_cell.entry(cell_name.clone()).or_default().push(rec),
-                        None => cell_less.push(rec),
-                    }
-                }
+                cost.invocations_reconciled += cell_less.len();
 
                 if known_cells.is_empty() && cell_less.is_empty() {
                     let verdict = if step.run.is_some() {
@@ -282,7 +288,7 @@ fn evaluate_job_candidate(
                             reason: format!(
                                 "dynamic matrix `{expr}` cannot be statically enumerated without captured invocation evidence"
                             ),
-                            source: format!("{workflow_path}:{}:{step_label}", job.id),
+                            source: format!("{workflow_path}:{}:{base_step_label}", job.id),
                         }
                     } else {
                         StepVerdict::Unrelated
@@ -291,7 +297,7 @@ fn evaluate_job_candidate(
                         workflow: workflow_path.to_owned(),
                         job: job.id.clone(),
                         matrix_cell: Some("<dynamic>".to_owned()),
-                        step: step_label,
+                        step: base_step_label.clone(),
                         verdict,
                         declared_commands: step.run.iter().cloned().collect(),
                         observed_invocations: 0,
@@ -299,8 +305,17 @@ fn evaluate_job_candidate(
                     continue;
                 }
 
-                for cell_name in &known_cells {
-                    let cell_records = by_cell.remove(cell_name).unwrap_or_default();
+                for (cell_name, (cell_values, cell_step_labels)) in &cell_contexts {
+                    let step_label = &cell_step_labels[idx];
+                    let cell_records = collect_matching_invocations(
+                        input,
+                        matched_invocations,
+                        workflow_path,
+                        &job.id,
+                        Some(cell_name.as_str()),
+                        step_label,
+                    );
+                    cost.invocations_reconciled += cell_records.len();
                     let cell_source =
                         format!("{workflow_path}:{}[{cell_name}]:{step_label}", job.id);
                     let mut declared_commands: Vec<String> = step.run.iter().cloned().collect();
@@ -316,13 +331,12 @@ fn evaluate_job_candidate(
                             StepVerdict::Unrelated
                         }
                     } else if let Some(raw_run) = step.run.as_deref() {
-                        let cell_values = parse_cell_values(cell_name);
-                        let resolved_run = substitute_matrix(raw_run, &cell_values);
+                        let resolved_run = substitute_matrix(raw_run, cell_values);
                         let effective_shell = step
                             .shell
                             .as_deref()
                             .or(job.default_shell.as_deref())
-                            .map(|s| substitute_matrix(s, &cell_values));
+                            .map(|s| substitute_matrix(s, cell_values));
                         if let Some(shell_tpl) = effective_shell.as_deref()
                             && !is_supported_posix_shell(shell_tpl)
                         {
@@ -333,18 +347,13 @@ fn evaluate_job_candidate(
                                 &cell_source,
                                 workflow_path,
                                 &job.id,
-                                &step_label,
+                                step_label,
                                 &cell_records,
                                 &input.policy,
                             )
                         } else {
-                            let mut scanner = ScriptScanner::new(
-                                workflow_path,
-                                &job.id,
-                                &step_label,
-                                input,
-                                cost,
-                            );
+                            let mut scanner =
+                                ScriptScanner::new(workflow_path, &job.id, step_label, input, cost);
                             scanner.scan_top_level_run(&resolved_run, &cell_source);
                             if !scanner.declared.is_empty() {
                                 declared_commands = scanner.declared;
@@ -357,17 +366,18 @@ fn evaluate_job_candidate(
                                 reconcile_observed_for_unknown(
                                     workflow_path,
                                     &job.id,
-                                    &step_label,
+                                    step_label,
                                     &cell_records,
                                     &input.policy,
                                     &scanner.unknowns,
                                     require_explicit,
+                                    consumed_invocations,
                                 )
                             } else {
                                 match reconcile_observed_only(
                                     workflow_path,
                                     &job.id,
-                                    &step_label,
+                                    step_label,
                                     &cell_records,
                                     &input.policy,
                                 ) {
@@ -388,7 +398,7 @@ fn evaluate_job_candidate(
                         reconcile_observed_only(
                             workflow_path,
                             &job.id,
-                            &step_label,
+                            step_label,
                             &cell_records,
                             &input.policy,
                         )
@@ -410,12 +420,12 @@ fn evaluate_job_candidate(
                         workflow: workflow_path.to_owned(),
                         job: job.id.clone(),
                         matrix_cell: Some("<dynamic>".to_owned()),
-                        step: step_label.clone(),
+                        step: base_step_label.clone(),
                         verdict: StepVerdict::Unknown {
                             reason: format!(
                                 "dynamic matrix `{expr}` invocation lacks matrix cell identity"
                             ),
-                            source: format!("{workflow_path}:{}:{step_label}", job.id),
+                            source: format!("{workflow_path}:{}:{base_step_label}", job.id),
                         },
                         declared_commands: step.run.iter().cloned().collect(),
                         observed_invocations: cell_less.len(),
@@ -431,11 +441,12 @@ fn evaluate_step_candidate(
     workflow_path: &str,
     job: &crate::workflow::Job,
     cell: Option<&MatrixCell>,
-    step_idx: usize,
+    resolved_step_label: &str,
     step: &Step,
     input: &AuditInput,
     cost: &mut AuditCost,
     matched_invocations: &mut [bool],
+    consumed_invocations: &mut [bool],
     steps: &mut Vec<StepAudit>,
 ) {
     let empty_map = BTreeMap::new();
@@ -456,7 +467,7 @@ fn evaluate_step_candidate(
     }
 
     cost.steps_evaluated += 1;
-    let step_label = substitute_matrix(&step.label(step_idx), cell_values);
+    let step_label = resolved_step_label.to_owned();
 
     let observed = collect_matching_invocations(
         input,
@@ -465,7 +476,6 @@ fn evaluate_step_candidate(
         &job.id,
         cell_label.as_deref(),
         &step_label,
-        false,
     );
     cost.invocations_reconciled += observed.len();
 
@@ -505,7 +515,8 @@ fn evaluate_step_candidate(
         None => format!("{workflow_path}:{}:{step_label}", job.id),
     };
 
-    // Check unsupported non-POSIX shell templates (fail closed unless single-command conclusive invocation evidence exists).
+    // Unsupported non-POSIX shell templates fail closed as Unknown (unless an observed capture
+    // proves a Deviation), never certifying ambiguous coverage without a non-POSIX parser.
     if let Some(shell_tpl) = effective_shell.as_deref()
         && !is_supported_posix_shell(shell_tpl)
     {
@@ -561,6 +572,7 @@ fn evaluate_step_candidate(
         &step_label,
         &observed,
         &input.policy,
+        consumed_invocations,
     );
 
     steps.push(StepAudit {
@@ -890,17 +902,17 @@ fn collect_matching_invocations<'a>(
     job: &str,
     matrix_cell: Option<&str>,
     step: &str,
-    any_cell: bool,
-) -> Vec<&'a InvocationRecord> {
+) -> Vec<(usize, &'a InvocationRecord)> {
     let mut found = Vec::new();
     for (idx, rec) in input.invocations.iter().enumerate() {
-        if rec.workflow == workflow
+        if !matched[idx]
+            && rec.workflow == workflow
             && rec.job == job
             && rec.step == step
-            && (any_cell || rec.matrix_cell.as_deref() == matrix_cell)
+            && rec.matrix_cell.as_deref() == matrix_cell
         {
             matched[idx] = true;
-            found.push(rec);
+            found.push((idx, rec));
         }
     }
     found
@@ -954,14 +966,14 @@ fn reconcile_observed_only(
     workflow: &str,
     job: &str,
     step: &str,
-    observed: &[&InvocationRecord],
+    observed: &[(usize, &InvocationRecord)],
     policy: &RoutingPolicy,
 ) -> StepVerdict {
     let mut saw_routed = false;
     let mut exempt_reason = None;
     let mut opaque_unknown = None;
 
-    for rec in observed {
+    for (_, rec) in observed {
         match classify_observed_record(workflow, job, step, rec, policy) {
             ObservedOutcome::Deviation(dev) => return dev,
             ObservedOutcome::Opaque(unk) => {
@@ -988,24 +1000,27 @@ fn reconcile_observed_only(
 
 /// Resolves an `Unknown` static step or dynamic matrix cell against observed records.
 /// Preserves `Unknown` unless every declared unknown command occurrence has a distinct
-/// conclusive routed or exempt capture bound to it (1-to-1 consumption, no opaque/inconclusive
-/// observed invocation remaining). When a step contains multiple commands (e.g. `ruvek build`
-/// followed by `cargo xtask package`) or multiple unknown occurrences (including identical ones),
-/// explicit `declared_command` attribution is required so an unattributed capture from another
-/// command or a single capture cannot vouch for uncovered occurrences.
+/// conclusive routed or exempt capture bound to it (global single-consumption across the
+/// entire audit run, no opaque/inconclusive observed invocation remaining). When a step
+/// contains multiple commands (e.g. `ruvek build` followed by `cargo xtask package`) or
+/// multiple unknown occurrences (including identical ones), explicit `declared_command`
+/// attribution is required so an unattributed capture from another command or a single
+/// capture cannot vouch for uncovered occurrences.
+#[allow(clippy::too_many_arguments)]
 fn reconcile_observed_for_unknown(
     workflow: &str,
     job: &str,
     step: &str,
-    observed: &[&InvocationRecord],
+    observed: &[(usize, &InvocationRecord)],
     policy: &RoutingPolicy,
     unknowns: &[UnknownItem],
     require_explicit_binding: bool,
+    consumed_invocations: &mut [bool],
 ) -> StepVerdict {
-    let mut conclusive: Vec<(&InvocationRecord, Option<String>)> = Vec::new();
+    let mut conclusive: Vec<(usize, &InvocationRecord, Option<String>)> = Vec::new();
     let mut opaque_unknown = None;
 
-    for rec in observed {
+    for (inv_idx, rec) in observed {
         match classify_observed_record(workflow, job, step, rec, policy) {
             ObservedOutcome::Deviation(dev) => return dev,
             ObservedOutcome::Opaque(unk) => {
@@ -1013,8 +1028,8 @@ fn reconcile_observed_for_unknown(
                     opaque_unknown = Some(unk);
                 }
             }
-            ObservedOutcome::Routed => conclusive.push((rec, None)),
-            ObservedOutcome::Exempt(reason) => conclusive.push((rec, Some(reason))),
+            ObservedOutcome::Routed => conclusive.push((*inv_idx, *rec, None)),
+            ObservedOutcome::Exempt(reason) => conclusive.push((*inv_idx, *rec, Some(reason))),
             ObservedOutcome::Unrelated => {}
         }
     }
@@ -1033,14 +1048,13 @@ fn reconcile_observed_for_unknown(
     let must_bind = require_explicit_binding
         || unknowns.len() > 1
         || unknowns.iter().any(|item| item.requires_explicit_binding);
-    let mut used = vec![false; conclusive.len()];
     let mut saw_routed = false;
     let mut exempt_reason = None;
 
     for item in unknowns {
         let item_must_bind = must_bind || item.requires_explicit_binding;
-        let matched_idx = conclusive.iter().enumerate().find_map(|(idx, (rec, _))| {
-            if used[idx] {
+        let matched_entry = conclusive.iter().find_map(|(inv_idx, rec, exempt)| {
+            if consumed_invocations[*inv_idx] {
                 return None;
             }
             let matches_cmd = if item_must_bind {
@@ -1050,16 +1064,16 @@ fn reconcile_observed_for_unknown(
                     .as_deref()
                     .is_none_or(|cmd| cmd == item.command)
             };
-            matches_cmd.then_some(idx)
+            matches_cmd.then_some((*inv_idx, exempt.as_ref()))
         });
-        let Some(idx) = matched_idx else {
+        let Some((inv_idx, exempt)) = matched_entry else {
             return StepVerdict::Unknown {
                 reason: item.reason.clone(),
                 source: item.source.clone(),
             };
         };
-        used[idx] = true;
-        if let Some(reason) = &conclusive[idx].1 {
+        consumed_invocations[inv_idx] = true;
+        if let Some(reason) = exempt {
             exempt_reason = Some(reason.clone());
         } else {
             saw_routed = true;
@@ -1088,8 +1102,9 @@ fn reconcile_static_and_observed(
     workflow: &str,
     job: &str,
     step: &str,
-    observed: &[&InvocationRecord],
+    observed: &[(usize, &InvocationRecord)],
     policy: &RoutingPolicy,
+    consumed_invocations: &mut [bool],
 ) -> StepVerdict {
     if matches!(static_verdict, StepVerdict::Deviation { .. }) {
         return static_verdict;
@@ -1098,7 +1113,7 @@ fn reconcile_static_and_observed(
     // Any observed unrouted non-exempt build-capable invocation is a hard deviation,
     // and any observed opaque invocation without route proof fails closed as Unknown.
     let mut observed_opaque = None;
-    for rec in observed {
+    for (_, rec) in observed {
         match classify_observed_record(workflow, job, step, rec, policy) {
             ObservedOutcome::Deviation(dev) => return dev,
             ObservedOutcome::Opaque(unk) => {
@@ -1123,6 +1138,7 @@ fn reconcile_static_and_observed(
                     policy,
                     unknown_items,
                     require_explicit_binding,
+                    consumed_invocations,
                 )
             }
         }
@@ -1344,46 +1360,27 @@ fn reconcile_non_posix_shell(
     workflow: &str,
     job: &str,
     step: &str,
-    observed: &[&InvocationRecord],
+    observed: &[(usize, &InvocationRecord)],
     policy: &RoutingPolicy,
 ) -> StepVerdict {
-    let has_unresolved_expr = contains_unresolved_gha_expression(resolved_run);
-    let active_lines = resolved_run
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .count();
-    let multi_statement = active_lines > 1 || resolved_run.contains(';');
-    let fallback_reason = if has_unresolved_expr {
+    for (_, rec) in observed {
+        if let ObservedOutcome::Deviation(dev) =
+            classify_observed_record(workflow, job, step, rec, policy)
+        {
+            return dev;
+        }
+    }
+    let reason = if contains_unresolved_gha_expression(resolved_run) {
         "unresolved dynamic expression in `run:` script".to_owned()
     } else {
         format!(
-            "non-POSIX shell `{shell_tpl}` cannot be statically audited without captured invocation evidence"
+            "non-POSIX shell `{shell_tpl}` cannot be statically split into commands to certify routing coverage"
         )
     };
-    if observed.is_empty() {
-        return StepVerdict::Unknown {
-            reason: fallback_reason,
-            source: source.to_owned(),
-        };
-    }
-    let require_explicit = has_unresolved_expr || multi_statement;
-    let unknown_item = UnknownItem {
-        command: resolved_run.trim().to_owned(),
-        reason: fallback_reason,
+    StepVerdict::Unknown {
+        reason,
         source: source.to_owned(),
-        requires_explicit_binding: require_explicit,
-        reconcilable: !require_explicit,
-    };
-    reconcile_observed_for_unknown(
-        workflow,
-        job,
-        step,
-        observed,
-        policy,
-        &[unknown_item],
-        require_explicit,
-    )
+    }
 }
 
 fn contains_unresolved_gha_expression(text: &str) -> bool {

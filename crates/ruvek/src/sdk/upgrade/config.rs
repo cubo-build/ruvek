@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::sdk::init::{
-    CONFIG_VERSION, EffectiveConfig, InitError, InvocationOverrides, Module, Preset, ProjectConfig,
+    CONFIG_VERSION, InitError, InvocationOverrides, Module, Preset, ProjectConfig, ValueSource,
     resolve_effective,
 };
 
@@ -37,28 +37,119 @@ impl ConfigSchemaVersion {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LegacySemantics {
+    preset: Option<Preset>,
+    modules: BTreeMap<Module, bool>,
+    rules: BTreeMap<String, String>,
+    rule_settings: BTreeMap<(String, String), String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfigBefore {
+    V0(LegacySemantics),
+    V1(ProjectConfig),
+}
+
 /// Effective configuration behavior combining layered module/preset resolution
 /// with persisted rule states and per-rule settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveSnapshot {
-    effective: EffectiveConfig,
+    preset: Preset,
+    preset_source: ValueSource,
+    modules: BTreeMap<Module, (bool, ValueSource)>,
     rules: BTreeMap<String, String>,
     rule_settings: BTreeMap<(String, String), String>,
 }
 
 impl EffectiveSnapshot {
     pub(crate) fn from_project(project: &ProjectConfig, overrides: &InvocationOverrides) -> Self {
+        let effective = resolve_effective(Some(project), overrides);
+        let modules = Module::ALL
+            .into_iter()
+            .map(|module| {
+                (
+                    module,
+                    (
+                        effective.is_module_enabled(module),
+                        effective.module_source(module),
+                    ),
+                )
+            })
+            .collect();
         Self {
-            effective: resolve_effective(Some(project), overrides),
+            preset: effective.preset(),
+            preset_source: effective.preset_source(),
+            modules,
             rules: project.rules().clone(),
             rule_settings: project.rule_settings().clone(),
         }
     }
 
-    /// Layered preset and module resolution from `sdk::init`.
+    fn from_v0(legacy: &LegacySemantics, overrides: &InvocationOverrides) -> Self {
+        let mut preset = Preset::default();
+        let mut preset_source = ValueSource::BuiltinDefault;
+        let mut modules: BTreeMap<Module, (bool, ValueSource)> = Module::ALL
+            .into_iter()
+            .map(|module| (module, (false, ValueSource::BuiltinDefault)))
+            .collect();
+
+        if let Some(project_preset) = legacy.preset {
+            preset = project_preset;
+            preset_source = ValueSource::Project;
+        }
+        if let Some(override_preset) = overrides.preset() {
+            preset = override_preset;
+            preset_source = ValueSource::InvocationOverride;
+        }
+
+        for module in Module::ALL {
+            if preset.default_module_enabled(module) {
+                modules.insert(module, (true, ValueSource::FrameworkPreset));
+            }
+        }
+        for (&module, &enabled) in &legacy.modules {
+            modules.insert(module, (enabled, ValueSource::Project));
+        }
+        for (&module, &enabled) in overrides.modules() {
+            modules.insert(module, (enabled, ValueSource::InvocationOverride));
+        }
+
+        Self {
+            preset,
+            preset_source,
+            modules,
+            rules: legacy.rules.clone(),
+            rule_settings: legacy.rule_settings.clone(),
+        }
+    }
+
+    /// Effective framework preset.
     #[must_use]
-    pub const fn effective(&self) -> &EffectiveConfig {
-        &self.effective
+    pub const fn preset(&self) -> Preset {
+        self.preset
+    }
+
+    /// Layer that supplied [`Self::preset`].
+    #[must_use]
+    pub const fn preset_source(&self) -> ValueSource {
+        self.preset_source
+    }
+
+    /// Whether `module` is enabled in the effective configuration.
+    #[must_use]
+    pub fn is_module_enabled(&self, module: Module) -> bool {
+        self.modules
+            .get(&module)
+            .is_some_and(|&(enabled, _)| enabled)
+    }
+
+    /// Layer that supplied the effective state of `module`.
+    #[must_use]
+    pub fn module_source(&self, module: Module) -> ValueSource {
+        self.modules
+            .get(&module)
+            .map_or(ValueSource::BuiltinDefault, |&(_, source)| source)
     }
 
     /// Effective persisted rule state overrides (`blocking` / `off`).
@@ -78,7 +169,7 @@ impl EffectiveSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MigratedConfig {
     source_version: ConfigSchemaVersion,
-    before: ProjectConfig,
+    before: ConfigBefore,
     after: ProjectConfig,
     rendered_toml: String,
 }
@@ -114,13 +205,16 @@ impl MigratedConfig {
         &self.rendered_toml
     }
 
-    /// Effective behavior resolved from the pre-migration representation.
+    /// Effective behavior resolved independently from the pre-migration representation.
     #[must_use]
     pub fn effective_before(&self, overrides: &InvocationOverrides) -> EffectiveSnapshot {
-        EffectiveSnapshot::from_project(&self.before, overrides)
+        match &self.before {
+            ConfigBefore::V0(legacy) => EffectiveSnapshot::from_v0(legacy, overrides),
+            ConfigBefore::V1(project) => EffectiveSnapshot::from_project(project, overrides),
+        }
     }
 
-    /// Effective behavior resolved from the post-migration representation.
+    /// Effective behavior resolved from the post-migration representation via `sdk::init`.
     #[must_use]
     pub fn effective_after(&self, overrides: &InvocationOverrides) -> EffectiveSnapshot {
         EffectiveSnapshot::from_project(&self.after, overrides)
@@ -140,7 +234,7 @@ pub fn migrate_config_str(input: &str) -> Result<MigratedConfig, UpgradeError> {
             let parsed = ProjectConfig::parse(input).map_err(map_init_error)?;
             Ok(MigratedConfig {
                 source_version: ConfigSchemaVersion::V1,
-                before: parsed.clone(),
+                before: ConfigBefore::V1(parsed.clone()),
                 after: parsed,
                 rendered_toml: input.to_owned(),
             })
@@ -474,7 +568,12 @@ fn migrate_v0_config(input: &str) -> Result<MigratedConfig, UpgradeError> {
     let project = ProjectConfig::parse(&rendered).map_err(UpgradeError::ConfigValidation)?;
     Ok(MigratedConfig {
         source_version: ConfigSchemaVersion::V0,
-        before: project.clone(),
+        before: ConfigBefore::V0(LegacySemantics {
+            preset,
+            modules,
+            rules,
+            rule_settings,
+        }),
         after: project,
         rendered_toml: rendered,
     })

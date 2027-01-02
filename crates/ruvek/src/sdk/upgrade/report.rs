@@ -556,7 +556,7 @@ fn parse_v0_report(entries: &[(String, JsonValue)]) -> Result<ReportSummary, Upg
         findings.push(parse_v0_finding(item, index)?);
     }
 
-    validate_outcome_and_completion(&outcome, complete, &findings)?;
+    validate_outcome_and_completion(&outcome, complete, coverage, &findings)?;
 
     let policy = match lookup(entries, "profile") {
         None | Some(JsonValue::Null) => None,
@@ -790,7 +790,7 @@ fn parse_v1_report(entries: &[(String, JsonValue)]) -> Result<ReportSummary, Upg
         findings.push(parse_v1_finding(item, index)?);
     }
 
-    validate_outcome_and_completion(outcome, complete, &findings)?;
+    validate_outcome_and_completion(outcome, complete, coverage, &findings)?;
 
     let policy = match lookup(entries, "policy") {
         None => None,
@@ -986,16 +986,59 @@ fn validate_finding_status_and_error(
 fn validate_outcome_and_completion(
     outcome: &str,
     complete: bool,
+    coverage: ReportCoverage,
     findings: &[ReportFinding],
 ) -> Result<(), UpgradeError> {
-    let has_incomplete = findings.iter().any(|f| f.status == "incomplete");
-    let has_violation = findings.iter().any(|f| f.status == "violation");
-    let expected_complete = !has_incomplete;
+    let mut read_diags: u64 = 0;
+    let mut parse_diags: u64 = 0;
+    let mut discovery_diags: u64 = 0;
+    let mut has_incomplete = false;
+    let mut has_violation = false;
+
+    for finding in findings {
+        if finding.status == "incomplete" {
+            has_incomplete = true;
+        } else if finding.status == "violation" {
+            has_violation = true;
+        }
+        match finding.error_category.as_deref() {
+            Some("read") => read_diags += 1,
+            Some("parse") => parse_diags += 1,
+            Some("discovery") => discovery_diags += 1,
+            _ => {}
+        }
+    }
+
+    if coverage.read_errors != read_diags {
+        return Err(UpgradeError::InvalidValue {
+            artifact: "report",
+            field: "coverage.read_errors".to_owned(),
+            expected: "a count matching `read` incomplete diagnostics",
+        });
+    }
+    if coverage.parse_errors != parse_diags {
+        return Err(UpgradeError::InvalidValue {
+            artifact: "report",
+            field: "coverage.parse_errors".to_owned(),
+            expected: "a count matching `parse` incomplete diagnostics",
+        });
+    }
+    if coverage.discovery_errors != discovery_diags {
+        return Err(UpgradeError::InvalidValue {
+            artifact: "report",
+            field: "coverage.discovery_errors".to_owned(),
+            expected: "a count matching `discovery` incomplete diagnostics",
+        });
+    }
+
+    let has_coverage_errors =
+        coverage.read_errors > 0 || coverage.parse_errors > 0 || coverage.discovery_errors > 0;
+    let expected_complete = !has_incomplete && !has_coverage_errors;
     if complete != expected_complete {
         return Err(UpgradeError::InvalidValue {
             artifact: "report",
             field: "complete".to_owned(),
-            expected: "consistency with incomplete diagnostics",
+            expected: "consistency with incomplete diagnostics and coverage errors",
         });
     }
     let expected_outcome = if !complete {

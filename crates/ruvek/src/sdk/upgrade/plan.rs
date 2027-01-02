@@ -245,16 +245,22 @@ impl UpgradePlan {
             report_path: self.report_path.clone(),
         };
 
+        let mut applied = AppliedTargets {
+            config: false,
+            report: false,
+        };
+
         if let Err(reason) = apply_staged_targets(
-            &self.config_path,
-            &self.report_path,
+            &staged,
             self.config.changed(),
             self.report.changed(),
             &config_staged,
             &report_staged,
+            &mut applied,
         ) {
             return Err(rollback_and_cleanup(
                 &staged,
+                applied,
                 &self.original_config_bytes,
                 &self.original_report_bytes,
                 UpgradeStage::Applying,
@@ -265,6 +271,7 @@ impl UpgradePlan {
         if let Err(reason) = verify(&staged) {
             return Err(rollback_and_cleanup(
                 &staged,
+                applied,
                 &self.original_config_bytes,
                 &self.original_report_bytes,
                 UpgradeStage::Verification,
@@ -430,46 +437,65 @@ fn write_staged_entries(entries: &[(&Path, &[u8])]) -> Result<(), UpgradeError> 
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct AppliedTargets {
+    config: bool,
+    report: bool,
+}
+
 fn apply_staged_targets(
-    config_path: &Path,
-    report_path: &Path,
+    staged: &StagedUpgrade,
     config_changed: bool,
     report_changed: bool,
     config_staged: &Path,
     report_staged: &Path,
+    applied: &mut AppliedTargets,
 ) -> Result<(), String> {
     if config_changed {
         let bytes = fs::read(config_staged).map_err(|err| err.to_string())?;
-        fs::write(config_path, bytes).map_err(|err| err.to_string())?;
+        applied.config = true;
+        fs::write(&staged.config_path, bytes).map_err(|err| err.to_string())?;
     }
     if report_changed {
         let bytes = fs::read(report_staged).map_err(|err| err.to_string())?;
-        fs::write(report_path, bytes).map_err(|err| err.to_string())?;
+        applied.report = true;
+        fs::write(&staged.report_path, bytes).map_err(|err| err.to_string())?;
     }
     Ok(())
 }
 
 fn rollback_and_cleanup(
     staged: &StagedUpgrade,
+    applied: AppliedTargets,
     original_config: &[u8],
     original_report: &[u8],
     stage: UpgradeStage,
     reason: String,
 ) -> UpgradeError {
-    for (target, backup, expected) in [
-        (&staged.config_path, &staged.config_backup, original_config),
-        (&staged.report_path, &staged.report_backup, original_report),
+    let mut first_failure: Option<(PathBuf, io::Error)> = None;
+    for (affected, target, expected) in [
+        (applied.config, &staged.config_path, original_config),
+        (applied.report, &staged.report_path, original_report),
     ] {
-        let bytes = fs::read(backup).unwrap_or_else(|_| expected.to_vec());
-        if let Err(source) = fs::write(target, &bytes) {
-            let _ = fs::remove_dir_all(&staged.scratch_dir);
-            return UpgradeError::RollbackFailed {
-                stage,
-                reason,
-                path: target.clone(),
-                source,
-            };
+        if !affected {
+            continue;
         }
+        if fs::read(target).ok().as_deref() == Some(expected) {
+            continue;
+        }
+        if let Err(source) = fs::write(target, expected)
+            && first_failure.is_none()
+        {
+            first_failure = Some((target.clone(), source));
+        }
+    }
+    if let Some((path, source)) = first_failure {
+        return UpgradeError::RollbackFailed {
+            stage,
+            reason,
+            path,
+            source,
+        };
     }
     let _ = fs::remove_dir_all(&staged.scratch_dir);
     UpgradeError::RolledBack { stage, reason }

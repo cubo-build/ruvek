@@ -188,14 +188,19 @@ fn control_round_trips_disabled_module_overrides_and_report_with_preview_and_ide
     let before_base = plan.effective_before(&no_overrides);
     let after_base = plan.effective_after(&no_overrides);
     assert_eq!(before_base, after_base);
-    assert_eq!(after_base.effective().preset(), Preset::Strict);
-    assert_eq!(after_base.effective().preset_source(), ValueSource::Project);
-    assert!(!after_base.effective().is_module_enabled(Module::Bench));
+    assert_eq!(after_base.preset(), Preset::Strict);
+    assert_eq!(after_base.preset_source(), ValueSource::Project);
+    assert!(!after_base.is_module_enabled(Module::Bench));
     assert_eq!(
-        after_base.effective().module_source(Module::Bench),
+        after_base.module_source(Module::Bench),
         ValueSource::Project
     );
-    assert!(after_base.effective().is_module_enabled(Module::Check));
+    assert!(after_base.is_module_enabled(Module::Check));
+    assert!(!after_base.is_module_enabled(Module::Sandbox));
+    assert_eq!(
+        after_base.module_source(Module::Sandbox),
+        ValueSource::BuiltinDefault
+    );
     assert_eq!(
         after_base
             .rules()
@@ -224,13 +229,9 @@ fn control_round_trips_disabled_module_overrides_and_report_with_preview_and_ide
     let before_overridden = plan.effective_before(&with_overrides);
     let after_overridden = plan.effective_after(&with_overrides);
     assert_eq!(before_overridden, after_overridden);
-    assert!(
-        after_overridden
-            .effective()
-            .is_module_enabled(Module::Bench)
-    );
+    assert!(after_overridden.is_module_enabled(Module::Bench));
     assert_eq!(
-        after_overridden.effective().module_source(Module::Bench),
+        after_overridden.module_source(Module::Bench),
         ValueSource::InvocationOverride
     );
 
@@ -244,10 +245,19 @@ fn control_round_trips_disabled_module_overrides_and_report_with_preview_and_ide
     assert!(loaded.exists());
     assert_eq!(loaded.config().version(), CURRENT_CONFIG_VERSION);
     assert_eq!(loaded.config().module(Module::Bench), Some(false));
-    assert_eq!(
-        resolve_effective(Some(loaded.config()), &no_overrides),
-        *after_base.effective()
-    );
+    let live_effective = resolve_effective(Some(loaded.config()), &no_overrides);
+    assert_eq!(live_effective.preset(), before_base.preset());
+    assert_eq!(live_effective.preset_source(), before_base.preset_source());
+    for module in Module::ALL {
+        assert_eq!(
+            live_effective.is_module_enabled(module),
+            before_base.is_module_enabled(module)
+        );
+        assert_eq!(
+            live_effective.module_source(module),
+            before_base.module_source(module)
+        );
+    }
 
     // Migrated report preserves scope, findings, completion, Unicode excerpt, and policy.
     let migrated_report_text = String::from_utf8(ws.read_bytes(REPORT_FILE_NAME)).unwrap();
@@ -532,4 +542,200 @@ fn migrated_v1_schema_matches_live_check_report_json_contract() {
         validated.summary().coverage().parse_errors(),
         live.coverage().parse_errors() as u64
     );
+}
+
+#[test]
+fn rejects_reports_with_coverage_errors_missing_matching_diagnostics() {
+    let ws = ScratchWorkspace::new("coverage-mismatch");
+    ws.write_bytes(CONFIG_FILE_NAME, V0_CONFIG_FIXTURE.as_bytes());
+
+    let v0_parse_without_findings = concat!(
+        "{",
+        "\"format_version\":0,\"root\":\".\",\"commit\":null,",
+        "\"runner\":{\"name\":\"ruvek\",\"version\":\"0.0.9\"},",
+        "\"status\":\"passed\",\"completed\":true,",
+        "\"files\":{\"total\":1,\"checked\":0,\"read_failures\":0,\"parse_failures\":1,\"walk_failures\":0},",
+        "\"findings\":[]}"
+    );
+    ws.write_bytes(REPORT_FILE_NAME, v0_parse_without_findings.as_bytes());
+    assert!(matches!(
+        plan_upgrade(&ws.0, REPORT_FILE_NAME),
+        Err(UpgradeError::InvalidValue {
+            artifact: "report",
+            ref field,
+            ..
+        }) if field == "coverage.parse_errors"
+    ));
+    assert_eq!(
+        ws.read_bytes(CONFIG_FILE_NAME),
+        V0_CONFIG_FIXTURE.as_bytes()
+    );
+    assert_eq!(
+        ws.read_bytes(REPORT_FILE_NAME),
+        v0_parse_without_findings.as_bytes()
+    );
+
+    let v0_walk_without_findings = concat!(
+        "{",
+        "\"format_version\":0,\"root\":\".\",\"commit\":null,",
+        "\"runner\":{\"name\":\"ruvek\",\"version\":\"0.0.9\"},",
+        "\"status\":\"passed\",\"completed\":true,",
+        "\"files\":{\"total\":0,\"checked\":0,\"read_failures\":0,\"parse_failures\":0,\"walk_failures\":1},",
+        "\"findings\":[]}"
+    );
+    assert!(matches!(
+        migrate_report_str(v0_walk_without_findings),
+        Err(UpgradeError::InvalidValue {
+            artifact: "report",
+            ref field,
+            ..
+        }) if field == "coverage.discovery_errors"
+    ));
+
+    let v1_parse_without_diagnostics = concat!(
+        "{",
+        "\"schema_version\":1,\"scope\":\".\",\"revision\":\"unavailable\",",
+        "\"tool\":{\"name\":\"ruvek\",\"version\":\"0.1.0\"},",
+        "\"outcome\":\"passed\",\"complete\":true,",
+        "\"coverage\":{\"selected\":1,\"examined\":0,\"read_errors\":0,\"parse_errors\":1,\"discovery_errors\":0},",
+        "\"diagnostics\":[]}"
+    );
+    assert!(matches!(
+        migrate_report_str(v1_parse_without_diagnostics),
+        Err(UpgradeError::InvalidValue {
+            artifact: "report",
+            ref field,
+            ..
+        }) if field == "coverage.parse_errors"
+    ));
+}
+
+#[test]
+fn rollback_ignores_tampered_backup_files_and_restores_trusted_in_memory_bytes() {
+    let ws = ScratchWorkspace::new("tampered-backup");
+    let orig_config = V0_CONFIG_FIXTURE.as_bytes();
+    let orig_report = V0_REPORT_FIXTURE.as_bytes();
+    ws.write_bytes(CONFIG_FILE_NAME, orig_config);
+    ws.write_bytes(REPORT_FILE_NAME, orig_report);
+
+    let plan = plan_upgrade(&ws.0, REPORT_FILE_NAME).unwrap();
+    let err = plan
+        .apply_with_verification(Confirmation::Confirmed, |staged| {
+            fs::write(staged.config_backup(), b"TAMPERED_CONFIG").unwrap();
+            fs::write(staged.report_backup(), b"TAMPERED_REPORT").unwrap();
+            Err("abort after backup tampering".to_owned())
+        })
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        UpgradeError::RolledBack {
+            stage: UpgradeStage::Verification,
+            ..
+        }
+    ));
+    assert_eq!(ws.read_bytes(CONFIG_FILE_NAME), orig_config);
+    assert_eq!(ws.read_bytes(REPORT_FILE_NAME), orig_report);
+    assert!(!ws.has_scratch_dirs());
+
+    let retry = plan_upgrade(&ws.0, REPORT_FILE_NAME).unwrap();
+    assert!(matches!(
+        retry.apply(Confirmation::Confirmed).unwrap(),
+        UpgradeOutcome::Applied { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_skips_untouched_readonly_config_and_restores_writable_report() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = ScratchWorkspace::new("readonly-untouched");
+    let v1_config = b"version = 1\npreset = \"strict\"\n\n[modules]\nbench = false\n";
+    let orig_report = V0_REPORT_FIXTURE.as_bytes();
+    ws.write_bytes(CONFIG_FILE_NAME, v1_config);
+    ws.write_bytes(REPORT_FILE_NAME, orig_report);
+
+    let config_path = ws.0.join(CONFIG_FILE_NAME);
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let plan = plan_upgrade(&ws.0, REPORT_FILE_NAME).unwrap();
+    assert!(!plan.config().changed());
+    assert!(plan.report().changed());
+
+    let err = plan
+        .apply_with_verification(Confirmation::Confirmed, |_| {
+            Err("verification failed with readonly v1 config".to_owned())
+        })
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        UpgradeError::RolledBack {
+            stage: UpgradeStage::Verification,
+            ..
+        }
+    ));
+    assert_eq!(ws.read_bytes(CONFIG_FILE_NAME), v1_config);
+    assert_eq!(ws.read_bytes(REPORT_FILE_NAME), orig_report);
+    assert!(!ws.has_scratch_dirs());
+
+    let retry = plan_upgrade(&ws.0, REPORT_FILE_NAME).unwrap();
+    assert!(matches!(
+        retry.apply(Confirmation::Confirmed).unwrap(),
+        UpgradeOutcome::Applied { .. }
+    ));
+    assert_eq!(ws.read_bytes(CONFIG_FILE_NAME), v1_config);
+
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_rollback_failure_still_restores_remaining_targets_and_preserves_backups() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = ScratchWorkspace::new("partial-rollback-fail");
+    let orig_config = V0_CONFIG_FIXTURE.as_bytes();
+    let orig_report = V0_REPORT_FIXTURE.as_bytes();
+    ws.write_bytes(CONFIG_FILE_NAME, orig_config);
+    ws.write_bytes(REPORT_FILE_NAME, orig_report);
+
+    let config_path = ws.0.join(CONFIG_FILE_NAME);
+    let mut captured_scratch: Option<PathBuf> = None;
+
+    let plan = plan_upgrade(&ws.0, REPORT_FILE_NAME).unwrap();
+    let err = plan
+        .apply_with_verification(Confirmation::Confirmed, |staged| {
+            captured_scratch = Some(staged.scratch_dir().to_path_buf());
+            // Make mutated config read-only so its rollback fails while report stays writable.
+            fs::set_permissions(staged.config_path(), fs::Permissions::from_mode(0o444)).unwrap();
+            Err("force partial rollback failure".to_owned())
+        })
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        UpgradeError::RollbackFailed {
+            stage: UpgradeStage::Verification,
+            ref path,
+            ..
+        } if path == &config_path
+    ));
+    // Report was still restored byte-for-byte even though config rollback failed.
+    assert_eq!(ws.read_bytes(REPORT_FILE_NAME), orig_report);
+    // Scratch backups were preserved for manual recovery.
+    let scratch_dir = captured_scratch.expect("scratch dir captured");
+    assert!(scratch_dir.is_dir());
+    assert_eq!(
+        fs::read(scratch_dir.join("config.orig")).unwrap(),
+        orig_config
+    );
+    assert_eq!(
+        fs::read(scratch_dir.join("report.orig")).unwrap(),
+        orig_report
+    );
+
+    // Restore permissions so workspace drop cleans up cleanly.
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644)).unwrap();
 }

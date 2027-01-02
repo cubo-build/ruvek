@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Field, ForeignItem, ImplItem, Item, ItemImpl, ItemMacro, Path, TraitItem, Type,
-    Variant, Visibility,
+    Attribute, Field, ForeignItem, Ident, ImplItem, Item, ItemImpl, ItemMacro, Path, TraitItem,
+    Type, Variant, Visibility,
 };
 
 /// Collects the starting byte offsets (in the original file text) of doc comments attached to
@@ -51,11 +51,8 @@ impl PublicDocs {
     }
 
     fn is_private_path(&self, path: &Path) -> bool {
-        if path.leading_colon.is_none() && path.segments.len() == 1 {
-            let ident = path.segments[0].ident.to_string();
-            return self.private_types.contains(&ident);
-        }
-        false
+        current_scope_ident(path)
+            .is_some_and(|ident| self.private_types.contains(&ident.to_string()))
     }
 
     fn is_private_type(&self, ty: &Type) -> bool {
@@ -238,6 +235,19 @@ impl PublicDocs {
             _ => None,
         };
         attrs.map(Vec::as_slice)
+    }
+}
+
+fn current_scope_ident(path: &Path) -> Option<&Ident> {
+    if path.leading_colon.is_some() {
+        return None;
+    }
+    match path.segments.len() {
+        1 => Some(&path.segments[0].ident),
+        2 if path.segments[0].ident == "self" && path.segments[0].arguments.is_none() => {
+            Some(&path.segments[1].ident)
+        }
+        _ => None,
     }
 }
 

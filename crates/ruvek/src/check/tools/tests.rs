@@ -3049,8 +3049,70 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
     let violation_coexist =
         check_tools_with_runner(Path::new("/repo"), &format_only_config(), &diff_runner)
             .into_report()
-            .with_policy(active_policy);
+            .with_policy(active_policy.clone());
     assert_eq!(violation_coexist.outcome(), CheckOutcome::Violation);
+    let native_rel = Path::new("src").join("lib.rs");
+    assert_eq!(violation_coexist.diagnostics().len(), 1);
+    let viol_diag = &violation_coexist.diagnostics()[0];
+    assert_eq!(viol_diag.rule(), "rustfmt::format");
+    assert_eq!(viol_diag.location().path(), native_rel.as_path());
+    assert_eq!(viol_diag.location().position(), Some((1, 1)));
+    assert_eq!(viol_diag.tool(), Some("rustfmt"));
+    assert_eq!(viol_diag.invocation(), Some("rustfmt:0:all"));
+
+    let mut viol_json_buf = Vec::new();
+    violation_coexist.write_json(&mut viol_json_buf).unwrap();
+    let viol_json_raw = String::from_utf8(viol_json_buf).unwrap();
+    assert!(
+        viol_json_raw.contains(
+            r#""location":{"path":"src/lib.rs","position":{"line":1,"column":1,"byte_start":null,"byte_end":null}}"#
+        ),
+        "{viol_json_raw}"
+    );
+    let viol_json = Json::parse(&viol_json_raw).unwrap();
+    assert_eq!(
+        viol_json.at(&["policy", "preset"]).and_then(Json::text),
+        Some("strict")
+    );
+    assert_eq!(viol_json.get("tools").unwrap().items().len(), 2);
+    let viol_json_diag = &viol_json.get("diagnostics").unwrap().items()[0];
+    let viol_loc = viol_json_diag.get("location").unwrap();
+    let viol_pos = viol_loc.get("position").unwrap();
+    let path_val = viol_loc.get("path").and_then(Json::text);
+    let line_val = viol_pos.get("line").and_then(Json::usize_number);
+    let col_val = viol_pos.get("column").and_then(Json::usize_number);
+    let tool_val = viol_json_diag.get("tool").and_then(Json::text);
+    let inv_val = viol_json_diag.get("invocation").and_then(Json::text);
+    assert_eq!(path_val, Some("src/lib.rs"));
+    assert_eq!(line_val, Some(1));
+    assert_eq!(col_val, Some(1));
+    assert_eq!(tool_val, Some("rustfmt"));
+    assert_eq!(inv_val, Some("rustfmt:0:all"));
+
+    let mut viol_text_buf = Vec::new();
+    violation_coexist.write_text(&mut viol_text_buf).unwrap();
+    let viol_text = String::from_utf8(viol_text_buf).unwrap();
+    assert!(
+        viol_text.contains(
+            "Policy: preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[]\n"
+        ),
+        "{viol_text}"
+    );
+    assert!(
+        viol_text.contains(
+            "Tools:\n  rustfmt: violation (invocations: 1, targets: 1/1 checked, 0 missing)\n"
+        ),
+        "{viol_text}"
+    );
+    assert!(
+        viol_text.contains(
+            r#"violation [rustfmt::format] "src/lib.rs":1:1 — "file is not formatted according to rustfmt""#
+        ),
+        "{viol_text}"
+    );
+    assert!(viol_text.contains("  tool: rustfmt\n"), "{viol_text}");
+    assert!(viol_text.contains("  invocation: rustfmt:0:all\n"), "{viol_text}");
+
     let mut viol_sum_out = Vec::new();
     let mut viol_sum_err = Vec::new();
     violation_coexist
@@ -3058,12 +3120,25 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
         .unwrap();
     assert!(viol_sum_out.is_empty());
     let viol_sum_err = String::from_utf8(viol_sum_err).unwrap();
+    let expected_sum_headline = format!(
+        "violation [rustfmt::format] {}:1:1 — file is not formatted according to rustfmt\n",
+        native_rel.display()
+    );
+    assert!(viol_sum_err.contains(&expected_sum_headline), "{viol_sum_err}");
     assert!(
-        viol_sum_err.contains("violation [rustfmt::format] src/lib.rs:1:1"),
+        viol_sum_err.contains("  tool: rustfmt, invocation: rustfmt:0:all\n"),
         "{viol_sum_err}"
     );
     assert!(
-        viol_sum_err.contains("  tool rustfmt: violation"),
+        viol_sum_err.contains(
+            "  tool rustfmt: violation (invocations: 1, targets: 1/1 checked, 0 missing) — checked: demo:demo (lib)\n"
+        ),
+        "{viol_sum_err}"
+    );
+    assert!(
+        viol_sum_err.contains(
+            "  tool clippy: disabled (invocations: 0, targets: 0/0 checked, 0 missing)\n"
+        ),
         "{viol_sum_err}"
     );
     assert!(
@@ -3072,4 +3147,62 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
         ),
         "{viol_sum_err}"
     );
+
+    // 4. Unstripped backslash / UNC path preserves JSON escaping, wire quoting in text,
+    // and native path display in summary alongside policy and tool evidence.
+    let unc_runner = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo fmt --all -- --check --color=never",
+            Some(1),
+            "Diff in \\\\server\\share\\outside.rs:7:\n-fn x(){}\n+fn x() {}\n",
+            "",
+        );
+    let unc_coexist =
+        check_tools_with_runner(Path::new("/repo"), &format_only_config(), &unc_runner)
+            .into_report()
+            .with_policy(active_policy);
+    assert_eq!(unc_coexist.outcome(), CheckOutcome::Violation);
+    let unc_raw_path = r"\\server\share\outside.rs";
+    let unc_diag = &unc_coexist.diagnostics()[0];
+    assert_eq!(unc_diag.location().path(), Path::new(unc_raw_path));
+    assert_eq!(unc_diag.location().position(), Some((7, 1)));
+    let expected_unc_wire = if cfg!(windows) {
+        r"\\server\share/outside.rs"
+    } else {
+        r"\\server\share\outside.rs"
+    };
+    let expected_unc_escaped = if cfg!(windows) {
+        r#""\\\\server\\share/outside.rs""#
+    } else {
+        r#""\\\\server\\share\\outside.rs""#
+    };
+
+    let mut unc_json_buf = Vec::new();
+    unc_coexist.write_json(&mut unc_json_buf).unwrap();
+    let unc_json_raw = String::from_utf8(unc_json_buf).unwrap();
+    let expected_json_path = format!(r#""path":{expected_unc_escaped}"#);
+    assert!(unc_json_raw.contains(&expected_json_path), "{unc_json_raw}");
+    let unc_json = Json::parse(&unc_json_raw).unwrap();
+    let unc_json_diag = &unc_json.get("diagnostics").unwrap().items()[0];
+    let unc_json_loc = unc_json_diag.get("location").unwrap();
+    let unc_decoded = unc_json_loc.get("path").and_then(Json::text);
+    assert_eq!(unc_decoded, Some(expected_unc_wire));
+
+    let mut unc_text_buf = Vec::new();
+    unc_coexist.write_text(&mut unc_text_buf).unwrap();
+    let unc_text = String::from_utf8(unc_text_buf).unwrap();
+    let expected_text_head = format!("violation [rustfmt::format] {expected_unc_escaped}:7:1");
+    assert!(unc_text.contains(&expected_text_head), "{unc_text}");
+
+    let mut unc_sum_out = Vec::new();
+    let mut unc_sum_err = Vec::new();
+    unc_coexist
+        .write_summary(Path::new("/repo"), &mut unc_sum_out, &mut unc_sum_err)
+        .unwrap();
+    assert!(unc_sum_out.is_empty());
+    let unc_sum_err = String::from_utf8(unc_sum_err).unwrap();
+    let expected_unc_sum = format!("violation [rustfmt::format] {unc_raw_path}:7:1");
+    assert!(unc_sum_err.contains(&expected_unc_sum), "{unc_sum_err}");
 }

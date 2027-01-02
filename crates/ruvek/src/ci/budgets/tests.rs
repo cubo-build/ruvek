@@ -581,3 +581,154 @@ jobs:
         BudgetFindingKind::Violation(BudgetViolationKind::InvalidTimingEvidence { .. })
     )));
 }
+
+#[test]
+fn adding_independent_push_workflow_does_not_hide_uncalled_workflow_call_increase() {
+    let reusable_base = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let reusable_head = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+";
+    let independent_push = "\
+on: push
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/reusable.yml"), reusable_base)],
+    );
+    let head_unchanged = WorkflowSnapshot::from_files(
+        "rev-head-ok",
+        &[
+            (Path::new(".github/workflows/reusable.yml"), reusable_base),
+            (Path::new(".github/workflows/push.yml"), independent_push),
+        ],
+    );
+    let head_increased = WorkflowSnapshot::from_files(
+        "rev-head-bad",
+        &[
+            (Path::new(".github/workflows/reusable.yml"), reusable_head),
+            (Path::new(".github/workflows/push.yml"), independent_push),
+        ],
+    );
+
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+
+    // Control: adding push.yml with unchanged reusable.yml passes.
+    let control = checker.check(Some(&base), &head_unchanged, &[], &[]);
+    assert_eq!(
+        control.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        control.findings()
+    );
+
+    // Negative: adding push.yml must not hide 10m -> 30m increase in uncalled reusable.yml.
+    let report = checker.check(Some(&base), &head_increased, &[], &[]);
+    assert_eq!(
+        report.outcome(),
+        BudgetOutcome::Violation,
+        "{:?}",
+        report.findings()
+    );
+    assert!(report.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/reusable.yml"))
+            && f.stage().map(|s| s.job()) == Some("suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Post-failure control repeat.
+    let repeated = checker.check(Some(&base), &head_unchanged, &[], &[]);
+    assert_eq!(repeated, control);
+}
+
+#[test]
+fn workflow_dispatch_with_inputs_limit_is_incomplete_even_with_workflow_call_default() {
+    let base_wf = "\
+on:
+  workflow_dispatch:
+  workflow_call:
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let dual_trigger_dynamic = "\
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        default: 10
+  workflow_call:
+    inputs:
+      limit:
+        default: 10
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.limit }}
+";
+    let dispatch_only_dynamic = "\
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        default: 10
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.limit }}
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let dual_head = WorkflowSnapshot::from_files(
+        "rev-head-dual",
+        &[(Path::new(".github/workflows/ci.yml"), dual_trigger_dynamic)],
+    );
+    let dispatch_head = WorkflowSnapshot::from_files(
+        "rev-head-dispatch",
+        &[(Path::new(".github/workflows/ci.yml"), dispatch_only_dynamic)],
+    );
+
+    let checker = BudgetChecker::default();
+    let control = checker.check(Some(&base), &base, &[], &[]);
+    assert_eq!(control.outcome(), BudgetOutcome::Passed);
+
+    for (label, head) in [("dual", &dual_head), ("dispatch-only", &dispatch_head)] {
+        let report = checker.check(Some(&base), head, &[], &[]);
+        assert_eq!(
+            report.outcome(),
+            BudgetOutcome::Incomplete,
+            "{label}: {:?}",
+            report.findings()
+        );
+        assert!(
+            report.findings().iter().any(|f| matches!(
+                f.kind(),
+                BudgetFindingKind::Incomplete(BudgetIncompleteKind::DynamicTimeout { expression })
+                    if expression == "${{ inputs.limit }}"
+            )),
+            "{label}: {:?}",
+            report.findings()
+        );
+    }
+
+    // Post-failure control repeat.
+    assert_eq!(checker.check(Some(&base), &base, &[], &[]), control);
+}

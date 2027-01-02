@@ -362,3 +362,119 @@ jobs:
         BudgetFindingKind::Incomplete(BudgetIncompleteKind::RecursiveAlias { name }) if name == "loop"
     )));
 }
+
+#[test]
+fn uncalled_workflow_call_root_and_dispatch_dynamic_inputs_regressions() {
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+
+    // 1. Uncalled workflow_call increase (10m -> 30m) is not hidden when an
+    //    independent push workflow is added in head.
+    let base_repo = TempRepo::new("p1-base");
+    base_repo.write(
+        ".github/workflows/reusable.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+",
+    );
+    let head_control_repo = TempRepo::new("p1-head-control");
+    head_control_repo.write(
+        ".github/workflows/reusable.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+",
+    );
+    head_control_repo.write(
+        ".github/workflows/push.yml",
+        "\
+on: push
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+",
+    );
+    let head_hidden_increase_repo = TempRepo::new("p1-head-increase");
+    head_hidden_increase_repo.write(
+        ".github/workflows/reusable.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+",
+    );
+    head_hidden_increase_repo.write(
+        ".github/workflows/push.yml",
+        "\
+on: push
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+",
+    );
+
+    let limits = checker.policy().limits();
+    let base = WorkflowSnapshot::from_repository("rev-base", base_repo.path(), limits);
+    let head_control =
+        WorkflowSnapshot::from_repository("rev-head-ctrl", head_control_repo.path(), limits);
+    let head_increase =
+        WorkflowSnapshot::from_repository("rev-head-inc", head_hidden_increase_repo.path(), limits);
+
+    let control_before = checker.check(Some(&base), &head_control, &[], &[]);
+    assert_eq!(control_before.outcome(), BudgetOutcome::Passed);
+
+    let increase_report = checker.check(Some(&base), &head_increase, &[], &[]);
+    assert_eq!(increase_report.outcome(), BudgetOutcome::Violation);
+    assert!(increase_report.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/reusable.yml"))
+            && f.stage().map(|s| s.job()) == Some("suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // 2. workflow_dispatch with dynamic inputs.limit fails closed as Incomplete
+    //    even when workflow_call declares a default for limit.
+    let head_dispatch_repo = TempRepo::new("p1-head-dispatch");
+    head_dispatch_repo.write(
+        ".github/workflows/reusable.yml",
+        "\
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        default: 10
+  workflow_call:
+    inputs:
+      limit:
+        default: 10
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.limit }}
+",
+    );
+    let head_dispatch =
+        WorkflowSnapshot::from_repository("rev-head-disp", head_dispatch_repo.path(), limits);
+    let dispatch_report = checker.check(Some(&base), &head_dispatch, &[], &[]);
+    assert_eq!(dispatch_report.outcome(), BudgetOutcome::Incomplete);
+    assert!(dispatch_report.findings().iter().any(|f| matches!(
+        f.kind(),
+        BudgetFindingKind::Incomplete(BudgetIncompleteKind::DynamicTimeout { expression })
+            if expression == "${{ inputs.limit }}"
+    )));
+
+    // 3. Post-failure control repeat confirms zero leaked state.
+    let control_after = checker.check(Some(&base), &head_control, &[], &[]);
+    assert_eq!(control_after, control_before);
+}

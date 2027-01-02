@@ -186,14 +186,17 @@ pub(crate) fn resolve_snapshot(
         .map(|(path, _)| path.clone())
         .collect();
 
-    let all_callable_only = !parsed.is_empty() && callable_only.len() == parsed.len();
+    let locally_called = collect_locally_called_workflows(&parsed);
+    let mut visited = BTreeSet::new();
 
+    // 1. Evaluate every non-callable-only workflow as a root.
     for (path, doc) in &parsed {
-        if !all_callable_only && callable_only.contains(path) {
+        if callable_only.contains(path) {
             continue;
         }
         let mut stack = vec![path.clone()];
         let empty_inputs = BTreeMap::new();
+        visited.insert(path.clone());
         resolve_workflow(
             path,
             path,
@@ -203,11 +206,75 @@ pub(crate) fn resolve_snapshot(
             &empty_inputs,
             policy,
             &mut stack,
+            &mut visited,
+            &mut out,
+        );
+    }
+
+    // 2. Evaluate every uncalled workflow_call workflow as its own root so
+    //    adding an unrelated trigger workflow cannot hide its budget changes.
+    for (path, doc) in &parsed {
+        if !callable_only.contains(path) || locally_called.contains(path) {
+            continue;
+        }
+        let mut stack = vec![path.clone()];
+        let empty_inputs = BTreeMap::new();
+        visited.insert(path.clone());
+        resolve_workflow(
+            path,
+            path,
+            None,
+            doc,
+            &parsed,
+            &empty_inputs,
+            policy,
+            &mut stack,
+            &mut visited,
+            &mut out,
+        );
+    }
+
+    // 3. Evaluate any remaining unvisited workflow_call workflows (e.g. an
+    //    uncalled cycle of reusable workflows) so cycles fail closed.
+    for (path, doc) in &parsed {
+        if visited.contains(path) {
+            continue;
+        }
+        let mut stack = vec![path.clone()];
+        let empty_inputs = BTreeMap::new();
+        visited.insert(path.clone());
+        resolve_workflow(
+            path,
+            path,
+            None,
+            doc,
+            &parsed,
+            &empty_inputs,
+            policy,
+            &mut stack,
+            &mut visited,
             &mut out,
         );
     }
 
     out
+}
+
+fn collect_locally_called_workflows(parsed: &BTreeMap<PathBuf, Node>) -> BTreeSet<PathBuf> {
+    let mut called = BTreeSet::new();
+    for doc in parsed.values() {
+        let Some(jobs_node) = doc.get("jobs") else {
+            continue;
+        };
+        for (_, job_node) in jobs_node.entries() {
+            if let Some(uses_node) = job_node.get("uses")
+                && let Ok(JobUses::Local(callee)) = parse_job_uses(uses_node)
+            {
+                called.insert(callee);
+            }
+        }
+    }
+    called
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -220,9 +287,18 @@ fn resolve_workflow(
     caller_inputs: &BTreeMap<String, String>,
     policy: &BudgetPolicy,
     stack: &mut Vec<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
     out: &mut ResolvedSnapshot,
 ) {
-    let input_defaults = collect_workflow_call_defaults(doc);
+    // Only a local `workflow_call` invocation binds `inputs.*` statically from
+    // `with:` and `on.workflow_call.inputs.*.default`. Direct triggers such as
+    // `workflow_dispatch` (or uncalled reusable workflows) accept arbitrary
+    // runtime inputs and must fail closed as dynamic unresolved timeouts.
+    let input_defaults = if caller_prefix.is_some() {
+        collect_workflow_call_defaults(doc)
+    } else {
+        BTreeMap::new()
+    };
     let workflow_default = match parse_workflow_default_timeout(doc, caller_inputs, &input_defaults)
     {
         Ok(limit) => limit,
@@ -302,6 +378,7 @@ fn resolve_workflow(
                 &input_defaults,
                 policy,
                 stack,
+                visited,
                 out,
             );
             continue;
@@ -367,6 +444,7 @@ fn resolve_reusable_job(
     caller_defaults: &BTreeMap<String, String>,
     policy: &BudgetPolicy,
     stack: &mut Vec<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
     out: &mut ResolvedSnapshot,
 ) {
     let raw_ref = uses_node.text().map_or("", str::trim);
@@ -434,6 +512,7 @@ fn resolve_reusable_job(
         }
     }
 
+    visited.insert(callee.clone());
     stack.push(callee.clone());
     resolve_workflow(
         owner_path,
@@ -444,6 +523,7 @@ fn resolve_reusable_job(
         &passed_inputs,
         policy,
         stack,
+        visited,
         out,
     );
     stack.pop();

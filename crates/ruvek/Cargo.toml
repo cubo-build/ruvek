@@ -6,10 +6,11 @@ license = "Apache-2.0"
 publish = false
 
 [features]
-default = ["check", "build", "ci"]
+default = ["check", "build", "ci", "sandbox"]
 check = ["dep:proc-macro2", "dep:syn"]
 build = []
 ci = []
+sandbox = ["build"]
 
 [[bin]]
 name = "ruvek"

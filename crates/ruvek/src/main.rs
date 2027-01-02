@@ -1,5 +1,7 @@
 #[cfg(feature = "build")]
 mod cargo_cli;
+#[cfg(feature = "sandbox")]
+mod sandbox_cli;
 
 use std::io;
 use std::path::Path;
@@ -28,17 +30,18 @@ Exit codes:
   2  Scan incomplete (input missing, unreadable, invalid, or empty), or invalid usage.";
 
 fn top_usage() -> String {
-    #[cfg(not(feature = "build"))]
-    {
-        CHECK_USAGE.to_owned()
-    }
-    #[cfg(feature = "build")]
-    {
-        let cargo_clause = ruvek::sdk::contract::CARGO_USAGE
+    let clauses = [
+        CHECK_USAGE,
+        #[cfg(feature = "build")]
+        ruvek::sdk::contract::CARGO_USAGE
             .strip_prefix("Usage: ")
-            .unwrap_or(ruvek::sdk::contract::CARGO_USAGE);
-        format!("{CHECK_USAGE}\n       {cargo_clause}")
-    }
+            .unwrap_or(ruvek::sdk::contract::CARGO_USAGE),
+        #[cfg(feature = "sandbox")]
+        ruvek::sdk::contract::SANDBOX_USAGE
+            .strip_prefix("Usage: ")
+            .unwrap_or(ruvek::sdk::contract::SANDBOX_USAGE),
+    ];
+    clauses.join("\n       ")
 }
 
 fn main() -> ExitCode {
@@ -46,6 +49,8 @@ fn main() -> ExitCode {
         Ok(ParsedCliCommand::Help) => help(),
         #[cfg(feature = "build")]
         Ok(ParsedCliCommand::Cargo(command)) => cargo_cli::run(command),
+        #[cfg(feature = "sandbox")]
+        Ok(ParsedCliCommand::Sandbox(command)) => sandbox_cli::run(command),
         Ok(ParsedCliCommand::Check(ParsedCheckCommand::Help)) => help(),
         Ok(ParsedCliCommand::Check(ParsedCheckCommand::Run(parsed))) => run(&parsed),
         Ok(ParsedCliCommand::Init(command)) => {
@@ -63,6 +68,8 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "build")]
         Err(CliParseError::Cargo(_)) => cargo_cli::usage_error(),
+        #[cfg(feature = "sandbox")]
+        Err(CliParseError::Sandbox(error)) => sandbox_cli::parse_error(&error),
         Ok(_) | Err(_) => usage_error(),
     }
 }

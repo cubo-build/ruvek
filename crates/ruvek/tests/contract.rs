@@ -993,6 +993,8 @@ fn shared_cli_inventory_cross_checks_help_and_parser_in_both_directions() {
         ruvek::sdk::contract::CHECK_USAGE,
         #[cfg(feature = "build")]
         ruvek::sdk::contract::CARGO_USAGE,
+        #[cfg(feature = "sandbox")]
+        ruvek::sdk::contract::SANDBOX_USAGE,
         ruvek::sdk::init::cli::USAGE,
     ];
     let canonical_help = format!("{}\n", usage_lines.join("\n"));

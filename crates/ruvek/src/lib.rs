@@ -7,4 +7,6 @@ pub mod check;
 #[cfg(feature = "ci")]
 pub mod ci;
 pub mod project;
+#[cfg(feature = "sandbox")]
+pub mod sandbox;
 pub mod sdk;

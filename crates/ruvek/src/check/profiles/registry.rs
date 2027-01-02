@@ -47,27 +47,58 @@ impl fmt::Display for UnknownNameError {
 
 impl Error for UnknownNameError {}
 
-/// A rule ID was registered twice in the same [`RuleRegistry`].
+/// A rule ID or alias collided with an existing registration in the same [`RuleRegistry`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DuplicateRuleError {
     id: &'static str,
+    alias_collision: bool,
 }
 
 impl DuplicateRuleError {
     pub(crate) const fn new(id: &'static str) -> Self {
-        Self { id }
+        Self {
+            id,
+            alias_collision: false,
+        }
     }
 
-    /// The canonical ID that was already registered.
+    pub(crate) const fn alias_collision(id: &'static str) -> Self {
+        Self {
+            id,
+            alias_collision: true,
+        }
+    }
+
+    /// The ID or alias that collided.
     #[must_use]
     pub const fn id(&self) -> &'static str {
         self.id
+    }
+
+    /// Whether the collision occurred between a canonical rule ID and an alias.
+    #[must_use]
+    pub const fn is_alias_collision(&self) -> bool {
+        self.alias_collision
+    }
+
+    /// Process exit code associated with a registry configuration error (`2`).
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        2
     }
 }
 
 impl fmt::Display for DuplicateRuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "rule `{}` is already registered", self.id)
+        if self.alias_collision {
+            write!(
+                f,
+                "rule `{}` collides with an existing rule id or alias",
+                self.id
+            )
+        } else {
+            write!(f, "rule `{}` is already registered", self.id)
+        }
     }
 }
 
@@ -359,7 +390,9 @@ impl RuleRegistry {
             .register(TEST_CONDITIONAL_ASSERTION)
             .expect("built-in rule ids are unique");
         for &alias in BUILTIN_RULE_ALIASES {
-            registry.register_alias(alias);
+            registry
+                .register_alias(alias)
+                .expect("built-in aliases do not collide with canonical rule ids");
         }
         registry
     }
@@ -367,10 +400,14 @@ impl RuleRegistry {
     /// Registers a rule descriptor.
     ///
     /// # Errors
-    /// Returns [`DuplicateRuleError`] if a rule with the same canonical ID is already registered.
+    /// Returns [`DuplicateRuleError`] (exit code 2) if a rule with the same canonical ID is
+    /// already registered or if the ID collides with an existing alias.
     pub fn register(&mut self, rule: RuleDescriptor) -> Result<(), DuplicateRuleError> {
         if self.rules.contains_key(rule.id()) {
             return Err(DuplicateRuleError::new(rule.id()));
+        }
+        if self.aliases.contains_key(rule.id()) {
+            return Err(DuplicateRuleError::alias_collision(rule.id()));
         }
         self.rules.insert(rule.id(), rule);
         Ok(())
@@ -379,7 +416,7 @@ impl RuleRegistry {
     /// Registers all rules and aliases provided by an external [`RuleModule`].
     ///
     /// # Errors
-    /// Returns [`DuplicateRuleError`] if any canonical rule ID is already registered.
+    /// Returns [`DuplicateRuleError`] if any canonical rule ID or alias collides.
     pub fn register_module(&mut self, module: &dyn RuleModule) -> Result<(), DuplicateRuleError> {
         module.register(self)
     }
@@ -388,12 +425,20 @@ impl RuleRegistry {
     ///
     /// Registering the same former spelling for two distinct canonical IDs marks that alias as
     /// ambiguous so resolution rejects it before execution.
-    pub fn register_alias(&mut self, alias: RuleAlias) {
+    ///
+    /// # Errors
+    /// Returns [`DuplicateRuleError`] (exit code 2) if `alias.former` collides with an already
+    /// registered canonical rule ID or points to itself.
+    pub fn register_alias(&mut self, alias: RuleAlias) -> Result<(), DuplicateRuleError> {
+        if alias.former == alias.canonical || self.rules.contains_key(alias.former) {
+            return Err(DuplicateRuleError::alias_collision(alias.former));
+        }
         let targets = self.aliases.entry(alias.former).or_default();
         if !targets.contains(&alias.canonical) {
             targets.push(alias.canonical);
             targets.sort_unstable();
         }
+        Ok(())
     }
 
     /// Every registered rule descriptor, in deterministic canonical ID order.

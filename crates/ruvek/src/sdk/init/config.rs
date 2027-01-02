@@ -24,6 +24,8 @@ pub struct ProjectConfig {
     version: u32,
     preset: Option<Preset>,
     modules: BTreeMap<Module, bool>,
+    rules: BTreeMap<String, String>,
+    rule_settings: BTreeMap<(String, String), String>,
 }
 
 impl Default for ProjectConfig {
@@ -32,6 +34,8 @@ impl Default for ProjectConfig {
             version: CONFIG_VERSION,
             preset: None,
             modules: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            rule_settings: BTreeMap::new(),
         }
     }
 }
@@ -59,6 +63,18 @@ impl ProjectConfig {
     #[must_use]
     pub const fn modules(&self) -> &BTreeMap<Module, bool> {
         &self.modules
+    }
+
+    /// Explicit per-rule state overrides declared under `[rules]` in the project file.
+    #[must_use]
+    pub const fn rules(&self) -> &BTreeMap<String, String> {
+        &self.rules
+    }
+
+    /// Explicit per-rule settings declared under `[rules.<id>]` in the project file.
+    #[must_use]
+    pub const fn rule_settings(&self) -> &BTreeMap<(String, String), String> {
+        &self.rule_settings
     }
 
     pub(crate) fn set_preset(&mut self, preset: Preset) {
@@ -93,6 +109,20 @@ impl ProjectConfig {
                 out.push_str(&format!("{module} = {enabled}\n"));
             }
         }
+        if !self.rules.is_empty() {
+            out.push_str("\n[rules]\n");
+            for (rule, state) in &self.rules {
+                out.push_str(&format!("{rule} = \"{state}\"\n"));
+            }
+        }
+        let mut current_rule: Option<&str> = None;
+        for ((rule, key), value) in &self.rule_settings {
+            if current_rule != Some(rule.as_str()) {
+                out.push_str(&format!("\n[rules.{rule}]\n"));
+                current_rule = Some(rule.as_str());
+            }
+            out.push_str(&format!("{key} = \"{value}\"\n"));
+        }
         out
     }
 }
@@ -105,10 +135,12 @@ impl FromStr for ProjectConfig {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Section {
     Root,
     Modules,
+    Rules,
+    RuleTable(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +173,9 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
     let mut seen_preset = false;
     let mut seen_modules_table = false;
     let mut seen_dotted_modules = false;
+    let mut seen_rules_table = false;
+    let mut seen_dotted_rules = false;
+    let mut seen_rule_tables = BTreeMap::<String, ()>::new();
     let mut section = Section::Root;
     let mut parsed_lines = Vec::new();
 
@@ -195,6 +230,35 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
                 });
                 continue;
             }
+            if table == "rules" {
+                if seen_rules_table || seen_dotted_rules {
+                    return Err(InitError::DuplicateKey {
+                        key: "rules".to_owned(),
+                    });
+                }
+                seen_rules_table = true;
+                section = Section::Rules;
+                parsed_lines.push(ParsedLine {
+                    body: line_body.to_owned(),
+                    eol: eol.to_owned(),
+                    kind: ParsedLineKind::BlankOrComment,
+                });
+                continue;
+            }
+            if let Some(rule_id) = parse_rule_table_header(table, line_no)? {
+                if seen_rule_tables.insert(rule_id.to_owned(), ()).is_some() {
+                    return Err(InitError::DuplicateKey {
+                        key: format!("rules.{rule_id}"),
+                    });
+                }
+                section = Section::RuleTable(rule_id.to_owned());
+                parsed_lines.push(ParsedLine {
+                    body: line_body.to_owned(),
+                    eol: eol.to_owned(),
+                    kind: ParsedLineKind::BlankOrComment,
+                });
+                continue;
+            }
             return Err(InitError::UnknownSetting {
                 key: table.to_owned(),
             });
@@ -219,7 +283,7 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
         let value_start = eq_pos + 1 + leading_ws;
         let value_end = value_start + value.len();
 
-        let kind = match section {
+        let kind = match &section {
             Section::Root => {
                 if let Some(module_key) = parse_dotted_module_key(key, line_no)? {
                     seen_dotted_modules = true;
@@ -230,6 +294,10 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
                         value_start,
                         value_end,
                     }
+                } else if let Some(rule_key) = parse_dotted_rule_key(key, line_no)? {
+                    seen_dotted_rules = true;
+                    parse_rule_state_entry(&mut config, rule_key, value, line_no)?;
+                    ParsedLineKind::BlankOrComment
                 } else if key == "version" {
                     if seen_version {
                         return Err(InitError::DuplicateKey {
@@ -274,6 +342,14 @@ pub(crate) fn parse_document(text: &str) -> Result<(ProjectConfig, Vec<ParsedLin
                     value_start,
                     value_end,
                 }
+            }
+            Section::Rules => {
+                parse_rule_state_entry(&mut config, key, value, line_no)?;
+                ParsedLineKind::BlankOrComment
+            }
+            Section::RuleTable(rule_id) => {
+                parse_rule_table_entry(&mut config, rule_id, key, value, line_no)?;
+                ParsedLineKind::BlankOrComment
             }
         };
 
@@ -341,6 +417,104 @@ fn parse_module_entry(
         });
     }
     Ok(module)
+}
+
+fn parse_rule_table_header(table: &str, line_no: usize) -> Result<Option<&str>, InitError> {
+    if !table.contains('.') {
+        return Ok(None);
+    }
+    let mut parts = table.split('.');
+    let first = parts.next().unwrap_or("").trim();
+    if first != "rules" {
+        return Ok(None);
+    }
+    let second = parts.next().map_or("", str::trim);
+    if parts.next().is_some() {
+        return Err(InitError::UnknownSetting {
+            key: table.to_owned(),
+        });
+    }
+    if second.is_empty() {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected rule id".to_owned(),
+        });
+    }
+    Ok(Some(second))
+}
+
+fn parse_dotted_rule_key(key: &str, line_no: usize) -> Result<Option<&str>, InitError> {
+    if !key.contains('.') {
+        return Ok(None);
+    }
+    let mut parts = key.split('.');
+    let first = parts.next().unwrap_or("").trim();
+    if first != "rules" {
+        return Ok(None);
+    }
+    let second = parts.next().map_or("", str::trim);
+    if parts.next().is_some() {
+        return Err(InitError::UnknownSetting {
+            key: key.to_owned(),
+        });
+    }
+    if second.is_empty() {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected rule id".to_owned(),
+        });
+    }
+    Ok(Some(second))
+}
+
+fn parse_rule_state_entry(
+    config: &mut ProjectConfig,
+    rule_id: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), InitError> {
+    if rule_id.is_empty() || rule_id.contains('.') {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected rule id".to_owned(),
+        });
+    }
+    let state = parse_string(&format!("rules.{rule_id}"), value, line_no)?;
+    if config.rules.insert(rule_id.to_owned(), state).is_some() {
+        return Err(InitError::DuplicateKey {
+            key: format!("rules.{rule_id}"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_rule_table_entry(
+    config: &mut ProjectConfig,
+    rule_id: &str,
+    key: &str,
+    value: &str,
+    line_no: usize,
+) -> Result<(), InitError> {
+    if key.is_empty() || key.contains('.') {
+        return Err(InitError::Syntax {
+            line: line_no,
+            message: "expected rule setting key".to_owned(),
+        });
+    }
+    if key == "state" {
+        return parse_rule_state_entry(config, rule_id, value, line_no);
+    }
+    let setting = parse_string(&format!("rules.{rule_id}.{key}"), value, line_no)?;
+    if config
+        .rule_settings
+        .insert((rule_id.to_owned(), key.to_owned()), setting)
+        .is_some()
+    {
+        return Err(InitError::DuplicateKey {
+            key: format!("rules.{rule_id}.{key}"),
+        });
+    }
+    Ok(())
 }
 
 fn parse_version(raw: &str, line_no: usize) -> Result<u64, InitError> {
@@ -886,8 +1060,18 @@ mod tests {
             Err(InitError::UnknownSetting { key }) if key == "modules.lint"
         ));
         assert!(matches!(
-            ProjectConfig::parse("version = 1\n[rules]\ncheck = \"deny\"\n"),
-            Err(InitError::UnknownSetting { key }) if key == "rules"
+            ProjectConfig::parse("version = 1\n[unknown_section]\ncheck = \"deny\"\n"),
+            Err(InitError::UnknownSetting { key }) if key == "unknown_section"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse(
+                "version = 1\n[rules]\nfoo = \"off\"\nfoo = \"blocking\"\n"
+            ),
+            Err(InitError::DuplicateKey { key }) if key == "rules.foo"
+        ));
+        assert!(matches!(
+            ProjectConfig::parse("version = 1\nrules.foo = \"off\"\n[rules]\nbar = \"blocking\"\n"),
+            Err(InitError::DuplicateKey { key }) if key == "rules"
         ));
         assert!(matches!(
             ProjectConfig::parse("version = 1\nversion = 1\n"),

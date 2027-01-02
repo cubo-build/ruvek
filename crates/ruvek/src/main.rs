@@ -1,9 +1,8 @@
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ruvek::check::SCHEMA_VERSION;
 use ruvek::check::profiles::{
     InvocationOverrides as RuleInvocationOverrides, ProjectProfile, RuleState, check_project,
 };
@@ -162,24 +161,13 @@ fn run(args: &CheckArgs) -> ExitCode {
         );
     }
 
-    let result = if let Some(report) = outcome.report() {
-        match args.format {
-            Format::Summary => {
-                report.write_summary(root, &mut io::stdout().lock(), &mut io::stderr().lock())
-            }
-            Format::Text => report.write_text(&mut io::stdout().lock()),
-            Format::Json => report.write_json(&mut io::stdout().lock()),
+    let report = outcome.report();
+    let result = match args.format {
+        Format::Summary => {
+            report.write_summary(root, &mut io::stdout().lock(), &mut io::stderr().lock())
         }
-    } else {
-        let mut stdout = io::stdout().lock();
-        match args.format {
-            Format::Summary => writeln!(stdout, "passed [check] — all rules disabled"),
-            Format::Text => write!(stdout, "{}", outcome.plan().snapshot()),
-            Format::Json => writeln!(
-                stdout,
-                "{{\"schema_version\":{SCHEMA_VERSION},\"outcome\":\"passed\",\"complete\":true,\"coverage\":{{\"selected\":0,\"examined\":0,\"read_errors\":0,\"parse_errors\":0,\"discovery_errors\":0}},\"diagnostics\":[]}}"
-            ),
-        }
+        Format::Text => report.write_text(&mut io::stdout().lock()),
+        Format::Json => report.write_json(&mut io::stdout().lock()),
     };
 
     if let Err(error) = result {

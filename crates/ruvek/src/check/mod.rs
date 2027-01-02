@@ -15,7 +15,7 @@ mod sources;
 use report::Snapshot;
 pub use report::{
     CheckDiagnostic, CheckErrorKind, CheckOutcome, CheckReport, Coverage, Excerpt, Location,
-    SCHEMA_VERSION,
+    PolicySummary, SCHEMA_VERSION,
 };
 
 /// Scan a directory for supported test assertion bypasses.

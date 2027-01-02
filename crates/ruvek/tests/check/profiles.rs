@@ -8,12 +8,9 @@ use ruvek::check::profiles::{
     DuplicateRuleError, InvocationOverrides as RuleInvocationOverrides, PlanCache, Precedence,
     ProfileError, ProjectCheckError, ProjectProfile, RuleAlias, RuleDescriptor, RuleExamples,
     RuleModule, RuleRegistry, RuleState, SetupRequirement, TEST_CONDITIONAL_ASSERTION_ID,
-    check_project, load_and_resolve, resolve_and_run, resolve_with_config,
+    check_project, load_and_resolve, load_and_run, resolve_with_config,
 };
-use ruvek::sdk::init::{
-    InvocationOverrides as ConfigInvocationOverrides, Preset, ValueSource, load_project,
-    resolve_effective,
-};
+use ruvek::sdk::init::{InvocationOverrides as ConfigInvocationOverrides, Preset, ValueSource};
 
 use super::{BYPASS, Project, command, stderr, stdout};
 
@@ -44,7 +41,7 @@ struct StubLayersModule;
 impl RuleModule for StubLayersModule {
     fn register(&self, registry: &mut RuleRegistry) -> Result<(), DuplicateRuleError> {
         registry.register(STUB_LAYERS_RULE)?;
-        registry.register_alias(RuleAlias::new("layer-boundaries", STUB_LAYERS_RULE_ID));
+        registry.register_alias(RuleAlias::new("layer-boundaries", STUB_LAYERS_RULE_ID))?;
         Ok(())
     }
 }
@@ -105,7 +102,7 @@ fn shared_project_config_disables_check_without_reading_malformed_sources() {
     .unwrap();
     assert_eq!(outcome.exit_code(), 0);
     assert_eq!(outcome.outcome(), CheckOutcome::Passed);
-    assert!(outcome.report().is_none());
+    assert!(!outcome.scanned());
     assert!(!outcome.plan().check_module_enabled());
     assert!(
         outcome
@@ -115,11 +112,150 @@ fn shared_project_config_disables_check_without_reading_malformed_sources() {
             .is_off()
     );
 
-    // CLI path: same shared config yields exit 0 without touching broken.rs.
+    // Unified load_and_run and PlanCache::run_project also skip all callbacks when check = false.
+    let registry = RuleRegistry::builtin();
+    let mut callbacks = 0usize;
+    let (_, _, exec) = load_and_run(
+        &project.0,
+        &registry,
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+        |_| {
+            callbacks += 1;
+            CheckOutcome::Incomplete
+        },
+    )
+    .unwrap();
+    assert_eq!(exec.exit_code(), 0);
+    assert!(exec.executed_rules().is_empty());
+    assert_eq!(callbacks, 0);
+
+    let mut cache = PlanCache::new();
+    let (_, _, cached_exec, _) = cache
+        .run_project(
+            &project.0,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                callbacks += 1;
+                CheckOutcome::Incomplete
+            },
+        )
+        .unwrap();
+    assert_eq!(cached_exec.exit_code(), 0);
+    assert!(cached_exec.executed_rules().is_empty());
+    assert_eq!(callbacks, 0);
+
+    // CLI path: v1 renderer preserves scope, revision, tool, coverage, and policy in text and JSON.
     let output = project.check();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(stdout(&output).contains("all rules disabled"), "{output:?}");
     assert!(stderr(&output).is_empty(), "{output:?}");
+
+    let json_output = command()
+        .current_dir(&project.0)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(json_output.status.code(), Some(0), "{json_output:?}");
+    let json = stdout(&json_output);
+    for needle in [
+        r#""schema_version":1"#,
+        r#""scope":".""#,
+        r#""revision":"unavailable""#,
+        r#""tool":{"name":"ruvek""#,
+        r#""outcome":"passed","complete":true"#,
+        r#""selected":0,"examined":0"#,
+        r#""policy":{"preset":"recommended","check_module":false,"blocking":[],"off":["test-conditional-assertion"]}"#,
+    ] {
+        assert!(json.contains(needle), "missing `{needle}` in {json}");
+    }
+
+    let text_output = command()
+        .current_dir(&project.0)
+        .args(["--format", "text"])
+        .output()
+        .unwrap();
+    assert_eq!(text_output.status.code(), Some(0), "{text_output:?}");
+    let text = stdout(&text_output);
+    for needle in [
+        "Check report v1 — passed",
+        "Scope: .",
+        "Revision: unavailable",
+        "Tool: ruvek ",
+        "Policy: preset=recommended, check_module=disabled, blocking=[], off=[test-conditional-assertion]",
+    ] {
+        assert!(text.contains(needle), "missing `{needle}` in {text}");
+    }
+}
+
+#[test]
+fn persisted_rules_in_ruvek_toml_flow_through_shared_loader_into_sdk_and_cli() {
+    let project = Project::new();
+    project.write(
+        "ruvek.toml",
+        "version = 1\npreset = \"recommended\"\n\n[rules]\nconditional-only-assertion = \"off\"\n",
+    );
+    project.write("src/broken.rs", "fn broken(\n");
+
+    // Persisted [rules] disables the rule in both SDK and CLI without discovery.
+    let sdk = check_project(
+        &project.0,
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    assert!(!sdk.scanned());
+    assert_eq!(sdk.exit_code(), 0);
+    assert_eq!(
+        sdk.plan().used_aliases(),
+        &[RuleAlias::new(
+            "conditional-only-assertion",
+            TEST_CONDITIONAL_ASSERTION_ID
+        )]
+    );
+
+    let cli_off = project.check();
+    assert_eq!(cli_off.status.code(), Some(0), "{cli_off:?}");
+    assert!(
+        stdout(&cli_off).contains("all rules disabled"),
+        "{cli_off:?}"
+    );
+
+    // Invocation --rule override beats persisted [rules] in ruvek.toml.
+    project.write("src/broken.rs", BYPASS);
+    let cli_override = command()
+        .current_dir(&project.0)
+        .args(["--rule", "test-conditional-assertion=blocking"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_override.status.code(), Some(1), "{cli_override:?}");
+    assert!(
+        stderr(&cli_override).contains("violation [test-conditional-assertion]"),
+        "{cli_override:?}"
+    );
+
+    // Invalid persisted rule state (`warn`) stops with exit 2 before discovery.
+    project.write(
+        "ruvek.toml",
+        "version = 1\n\n[rules]\ntest-conditional-assertion = \"warn\"\n",
+    );
+    let cli_bad_state = project.check();
+    assert_eq!(cli_bad_state.status.code(), Some(2), "{cli_bad_state:?}");
+    assert!(stderr(&cli_bad_state).contains("invalid state"));
+
+    // Persisted same-layer conflict (alias + canonical) stops with exit 2 before discovery.
+    project.write(
+        "ruvek.toml",
+        "version = 1\n\n[rules]\nconditional-only-assertion = \"off\"\ntest-conditional-assertion = \"blocking\"\n",
+    );
+    let cli_conflict = project.check();
+    assert_eq!(cli_conflict.status.code(), Some(2), "{cli_conflict:?}");
+    assert!(stderr(&cli_conflict).contains("conflicting settings"));
 }
 
 #[test]
@@ -343,23 +479,12 @@ fn disabled_fake_sql_rule_reads_no_files_even_after_shared_project_load() {
     let mut registry = RuleRegistry::builtin();
     registry.register(FAKE_SQL_RULE).unwrap();
 
-    let loaded = load_project(&project.0).unwrap();
-    let config = resolve_effective(
-        loaded.exists().then_some(loaded.config()),
-        &ConfigInvocationOverrides::new(),
-    );
-    let plan = resolve_with_config(
-        &registry,
-        &config,
-        &ProjectProfile::new().with_rule(FAKE_SQL_ID, RuleState::Off),
-        &RuleInvocationOverrides::new(),
-    )
-    .unwrap();
-    assert!(plan.rule(FAKE_SQL_ID).unwrap().is_off());
-
+    // Unified load_and_run uses the loaded ruvek.toml EffectiveConfig and skips disabled rules.
     let mut sql_reads = 0usize;
-    let exec = resolve_and_run(
+    let (_, config, exec) = load_and_run(
+        &project.0,
         &registry,
+        &ConfigInvocationOverrides::new(),
         &ProjectProfile::new().with_rule(FAKE_SQL_ID, RuleState::Off),
         &RuleInvocationOverrides::new(),
         |rule| {
@@ -372,6 +497,8 @@ fn disabled_fake_sql_rule_reads_no_files_even_after_shared_project_load() {
         },
     )
     .unwrap();
+    assert_eq!(config.preset(), Preset::Strict);
+    assert!(exec.plan().rule(FAKE_SQL_ID).unwrap().is_off());
     assert_eq!(exec.exit_code(), 0);
     assert_eq!(sql_reads, 0);
     assert_eq!(exec.executed_rules(), &[TEST_CONDITIONAL_ASSERTION_ID]);

@@ -103,7 +103,9 @@ fn registry_with_fake_sql() -> RuleRegistry {
     registry.register(FAKE_SQL_RULE).unwrap();
     registry.register(FAKE_STYLE_RULE).unwrap();
     registry.register(FAKE_NEIGHBOR_RULE).unwrap();
-    registry.register_alias(RuleAlias::new("sql-migration-stub", FAKE_SQL_RULE_ID));
+    registry
+        .register_alias(RuleAlias::new("sql-migration-stub", FAKE_SQL_RULE_ID))
+        .unwrap();
     registry
 }
 
@@ -126,6 +128,50 @@ fn builtin_registry_exposes_only_admitted_framework_rules() {
     assert_eq!(
         registry.register(TEST_CONDITIONAL_ASSERTION),
         Err(DuplicateRuleError::new(TEST_CONDITIONAL_ASSERTION_ID))
+    );
+}
+
+#[test]
+fn registry_rejects_alias_and_canonical_id_collisions_in_both_orders_with_exit_2() {
+    let mut registry = RuleRegistry::builtin();
+
+    // Order 1: alias `conditional-only-assertion` exists, then a rule tries to claim it as canonical ID.
+    let colliding_rule = RuleDescriptor::new(
+        "conditional-only-assertion",
+        "Colliding rule attempting to hijack an existing alias.",
+        "Must be rejected before registration.",
+        "None.",
+        RuleExamples {
+            violating: "fn a() {}",
+            preserving: "fn b() {}",
+        },
+        RuleState::Off,
+        RuleState::Off,
+    );
+    let err_rule_after_alias = registry.register(colliding_rule).unwrap_err();
+    assert_eq!(err_rule_after_alias.exit_code(), 2);
+    assert!(err_rule_after_alias.is_alias_collision());
+    assert_eq!(
+        registry
+            .rule("conditional-only-assertion")
+            .map(RuleDescriptor::id),
+        Some(TEST_CONDITIONAL_ASSERTION_ID)
+    );
+
+    // Order 2: canonical rule `test-conditional-assertion` exists, then an alias tries to use it as former.
+    let err_alias_after_rule = registry
+        .register_alias(RuleAlias::new(
+            TEST_CONDITIONAL_ASSERTION_ID,
+            FAKE_STYLE_RULE_ID,
+        ))
+        .unwrap_err();
+    assert_eq!(err_alias_after_rule.exit_code(), 2);
+    assert!(err_alias_after_rule.is_alias_collision());
+    assert_eq!(
+        registry
+            .rule(TEST_CONDITIONAL_ASSERTION_ID)
+            .map(RuleDescriptor::id),
+        Some(TEST_CONDITIONAL_ASSERTION_ID)
     );
 }
 
@@ -176,44 +222,111 @@ fn blocking_violation_returns_exit_1_and_control_recovers_without_leaked_state()
     let project = ProjectProfile::new().with_preset(Preset::Framework);
     let invocation = InvocationOverrides::new();
 
-    let (plan_before, report_before) =
-        check_with_profile(&workspace.0, &project, &invocation).unwrap();
-    assert_eq!(report_before.unwrap().outcome(), CheckOutcome::Passed);
+    let before = check_with_profile(&workspace.0, &project, &invocation).unwrap();
+    assert_eq!(before.outcome(), CheckOutcome::Passed);
+    assert!(before.scanned());
 
     workspace.write("src/lib.rs", bypass);
-    let (plan_violation, report_violation) =
-        check_with_profile(&workspace.0, &project, &invocation).unwrap();
-    let violation_report = report_violation.unwrap();
-    assert_eq!(violation_report.outcome(), CheckOutcome::Violation);
-    assert_eq!(plan_before.snapshot(), plan_violation.snapshot());
+    let violation = check_with_profile(&workspace.0, &project, &invocation).unwrap();
+    assert_eq!(violation.outcome(), CheckOutcome::Violation);
+    assert_eq!(violation.exit_code(), 1);
+    assert_eq!(before.plan().snapshot(), violation.plan().snapshot());
 
     workspace.write("src/lib.rs", clean);
-    let (plan_after, report_after) =
-        check_with_profile(&workspace.0, &project, &invocation).unwrap();
-    assert_eq!(report_after.unwrap().outcome(), CheckOutcome::Passed);
-    assert_eq!(plan_before.snapshot(), plan_after.snapshot());
+    let after = check_with_profile(&workspace.0, &project, &invocation).unwrap();
+    assert_eq!(after.outcome(), CheckOutcome::Passed);
+    assert_eq!(before.plan().snapshot(), after.plan().snapshot());
 
+    // Turning the rule off skips discovery even when a malformed Rust file exists.
+    workspace.write("src/broken.rs", "fn broken(\n");
     let off = InvocationOverrides::new().with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off);
-    let missing_root = workspace.0.join("does-not-exist");
-    let (off_plan, off_report) = check_with_profile(&missing_root, &project, &off).unwrap();
-    assert!(off_report.is_none());
+    let off_outcome = check_with_profile(&workspace.0, &project, &off).unwrap();
+    assert!(!off_outcome.scanned());
+    assert_eq!(off_outcome.exit_code(), 0);
     assert!(
-        off_plan
+        off_outcome
+            .plan()
             .rule(TEST_CONDITIONAL_ASSERTION_ID)
             .unwrap()
             .is_off()
     );
+
+    // modules.check = false in ruvek.toml also skips discovery in check_with_profile.
+    workspace.write("ruvek.toml", "version = 1\n\n[modules]\ncheck = false\n");
+    let disabled_by_config = check_with_profile(&workspace.0, &project, &invocation).unwrap();
+    assert!(!disabled_by_config.scanned());
+    assert_eq!(disabled_by_config.exit_code(), 0);
+
+    // Missing root with rule off still stops with exit 2 for invalid scope.
+    let missing_root = workspace.0.join("does-not-exist");
+    let missing_err = check_with_profile(&missing_root, &project, &off).unwrap_err();
+    assert_eq!(missing_err.exit_code(), 2);
+}
+
+#[test]
+fn clean_builder_passes_without_triggering_assertion_rule_or_neighboring_restriction() {
+    let workspace = TempDir::new("clean-builder");
+    workspace.write(
+        "src/builder.rs",
+        r#"
+struct ClientBuilder {
+    retries: usize,
+}
+
+impl ClientBuilder {
+    fn new() -> Self {
+        Self { retries: 0 }
+    }
+
+    fn retries(mut self, retries: usize) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    fn on_ready(self, _: impl FnOnce()) -> Self {
+        self
+    }
+}
+
+#[test]
+fn clean_builder_usage_preserves_unconditional_assertion() {
+    let ready = std::env::var_os("READY").is_some();
+    let builder = ClientBuilder::new()
+        .retries(2)
+        .on_ready(|| {
+            if ready {
+                assert!(ready);
+            }
+        });
+    assert_eq!(builder.retries, 2);
+}
+"#,
+    );
+
+    let outcome = check_with_profile(
+        &workspace.0,
+        &ProjectProfile::new().with_preset(Preset::Framework),
+        &InvocationOverrides::new(),
+    )
+    .unwrap();
+    assert!(outcome.scanned());
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!(outcome.outcome(), CheckOutcome::Passed);
 }
 
 #[test]
 fn unknown_id_ambiguous_alias_missing_setting_and_unavailable_rule_stop_with_exit_2_before_execution()
  {
     let mut registry = registry_with_fake_sql();
-    registry.register_alias(RuleAlias::new(
-        "shared-alias",
-        TEST_CONDITIONAL_ASSERTION_ID,
-    ));
-    registry.register_alias(RuleAlias::new("shared-alias", FAKE_STYLE_RULE_ID));
+    registry
+        .register_alias(RuleAlias::new(
+            "shared-alias",
+            TEST_CONDITIONAL_ASSERTION_ID,
+        ))
+        .unwrap();
+    registry
+        .register_alias(RuleAlias::new("shared-alias", FAKE_STYLE_RULE_ID))
+        .unwrap();
 
     let unavailable = RuleDescriptor::new(
         "required-unavailable-check",
@@ -415,42 +528,99 @@ fn conflicting_overrides_return_exit_2_without_retaining_cached_pass_or_running_
 }
 
 #[test]
-fn cold_and_incremental_plans_match_and_single_override_recomputes_only_affected_rule() {
+fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_removed_rules() {
     let registry = registry_with_fake_sql();
     let base_project = ProjectProfile::new().with_rule(FAKE_SQL_RULE_ID, RuleState::Off);
-    let base_invocation = InvocationOverrides::new();
+    let base_invocation =
+        InvocationOverrides::new().with_rule(FAKE_STYLE_RULE_ID, RuleState::Blocking);
 
     let cold = resolve(&registry, &base_project, &base_invocation).unwrap();
     let mut cache = PlanCache::new();
-    let (incremental_first, _) = cache
-        .recompute(&registry, &base_project, &base_invocation)
+    let mut total_calls = 0usize;
+    let (first_run, _) = cache
+        .run(&registry, &base_project, &base_invocation, |rule| {
+            total_calls += 1;
+            if rule.id() == FAKE_STYLE_RULE_ID {
+                CheckOutcome::Violation
+            } else {
+                CheckOutcome::Passed
+            }
+        })
         .unwrap();
-    assert_eq!(&cold, incremental_first);
-    let first_snapshot = incremental_first.snapshot();
+    assert_eq!(&cold, first_run.plan());
+    assert_eq!(total_calls, 2);
+    assert_eq!(
+        first_run.executed_rules(),
+        &[FAKE_STYLE_RULE_ID, TEST_CONDITIONAL_ASSERTION_ID]
+    );
+    assert_eq!(first_run.outcome(), CheckOutcome::Violation);
+    let first_snapshot = first_run.plan().snapshot();
 
-    // Repeat run is idempotent and produces an empty diff.
-    let (incremental_repeat, repeat_diff) = cache
-        .recompute(&registry, &base_project, &base_invocation)
+    // Repeat run is idempotent, reuses cached outcomes, and executes 0 rules.
+    let (repeat_run, repeat_diff) = cache
+        .run(&registry, &base_project, &base_invocation, |_| {
+            total_calls += 1;
+            CheckOutcome::Incomplete
+        })
         .unwrap();
     assert!(repeat_diff.is_empty());
-    assert_eq!(incremental_repeat.snapshot(), first_snapshot);
+    assert_eq!(repeat_run.plan().snapshot(), first_snapshot);
+    assert!(repeat_run.executed_rules().is_empty());
+    assert_eq!(total_calls, 2);
+    assert_eq!(repeat_run.outcome(), CheckOutcome::Violation);
 
-    // Change just one override and verify only that rule is marked changed.
-    let changed_invocation =
-        InvocationOverrides::new().with_rule(FAKE_STYLE_RULE_ID, RuleState::Blocking);
-    let (incremental_changed, changed_diff) = cache
-        .recompute(&registry, &base_project, &changed_invocation)
+    // Turning FAKE_STYLE_RULE_ID off discards its stale Violation without re-running unchanged rules.
+    let off_invocation = InvocationOverrides::new().with_rule(FAKE_STYLE_RULE_ID, RuleState::Off);
+    let (off_run, off_diff) = cache
+        .run(&registry, &base_project, &off_invocation, |_| {
+            total_calls += 1;
+            CheckOutcome::Incomplete
+        })
         .unwrap();
-    let cold_changed = resolve(&registry, &base_project, &changed_invocation).unwrap();
-    assert_eq!(&cold_changed, incremental_changed);
-    assert!(!changed_diff.preset_changed());
-    assert_eq!(changed_diff.changed_rules(), &[FAKE_STYLE_RULE_ID]);
+    assert_eq!(off_diff.changed_rules(), &[FAKE_STYLE_RULE_ID]);
+    assert!(off_diff.removed_rules().is_empty());
     assert_eq!(
-        changed_diff.unchanged_rules(),
+        off_diff.unchanged_rules(),
         &[
             FAKE_NEIGHBOR_RULE_ID,
             FAKE_SQL_RULE_ID,
             TEST_CONDITIONAL_ASSERTION_ID,
         ]
     );
+    assert!(off_run.executed_rules().is_empty());
+    assert_eq!(total_calls, 2);
+    assert_eq!(off_run.outcome(), CheckOutcome::Passed);
+
+    // Re-enabling FAKE_STYLE_RULE_ID recomputes ONLY FAKE_STYLE_RULE_ID, not TEST_CONDITIONAL_ASSERTION_ID.
+    let (reenabled_run, _) = cache
+        .run(&registry, &base_project, &base_invocation, |rule| {
+            total_calls += 1;
+            assert_eq!(rule.id(), FAKE_STYLE_RULE_ID);
+            CheckOutcome::Violation
+        })
+        .unwrap();
+    assert_eq!(reenabled_run.executed_rules(), &[FAKE_STYLE_RULE_ID]);
+    assert_eq!(total_calls, 3);
+    assert_eq!(reenabled_run.outcome(), CheckOutcome::Violation);
+
+    // Removing FAKE_STYLE_RULE_ID from the registry is reported in diff.removed_rules() and
+    // discards its stale Violation without re-running TEST_CONDITIONAL_ASSERTION_ID.
+    let mut reduced_registry = RuleRegistry::builtin();
+    reduced_registry.register(FAKE_SQL_RULE).unwrap();
+    reduced_registry.register(FAKE_NEIGHBOR_RULE).unwrap();
+    let (removed_run, removed_diff) = cache
+        .run(
+            &reduced_registry,
+            &base_project,
+            &InvocationOverrides::new(),
+            |_| {
+                total_calls += 1;
+                CheckOutcome::Incomplete
+            },
+        )
+        .unwrap();
+    assert_eq!(removed_diff.removed_rules(), &[FAKE_STYLE_RULE_ID]);
+    assert!(removed_run.executed_rules().is_empty());
+    assert_eq!(total_calls, 3);
+    assert_eq!(removed_run.outcome(), CheckOutcome::Passed);
 }

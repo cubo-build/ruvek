@@ -3,27 +3,30 @@
 
 //! Rule registry, alias tracking, preset resolution, and precedence for `ruvek check`.
 //!
-//! This module resolves built-in defaults, presets, project-level values, and invocation
-//! overrides strictly in increasing precedence (`Default < Preset < Project < Invocation`).
-//! Project configuration parsing, reading, writing, and initialization live outside this
-//! module and pass parsed values via [`ProjectProfile`] and [`InvocationOverrides`].
+//! This module resolves built-in defaults, presets, persisted project configuration loaded
+//! through `crate::sdk::init`, and invocation overrides strictly in increasing precedence
+//! (`Default < Preset < Project < Invocation`).
 
 mod aliases;
+mod plan;
 mod registry;
 mod resolve;
+mod runner;
 
 pub use aliases::{RuleAlias, RuleAliases};
+pub use plan::{
+    EffectivePlan, EffectiveRule, EffectiveSetting, InvocationOverrides, PlanDiff, Precedence,
+    ProfileError, ProjectProfile, ResolutionError, RuleOverride, SettingOverride,
+};
 pub use registry::{
     BUILTIN_RULE_ALIASES, DuplicateRuleError, Preset, RuleAvailability, RuleDescriptor,
     RuleExamples, RuleModule, RuleRegistry, RuleState, SetupRequirement,
     TEST_CONDITIONAL_ASSERTION, TEST_CONDITIONAL_ASSERTION_ID, UnknownNameError,
 };
-pub use resolve::{
-    EffectivePlan, EffectiveRule, EffectiveSetting, ExecutionResult, InvocationOverrides,
-    PlanCache, PlanDiff, Precedence, ProfileError, ProjectCheckError, ProjectCheckOutcome,
-    ProjectProfile, ResolutionError, RuleOverride, SettingOverride, check_project,
-    check_with_profile, diff_plans, load_and_resolve, resolve, resolve_and_run,
-    resolve_with_config,
+pub use resolve::{diff_plans, load_and_resolve, resolve, resolve_with_config};
+pub use runner::{
+    ExecutionResult, PlanCache, ProjectCheckError, ProjectCheckOutcome, check_project,
+    check_with_profile, execute_plan, load_and_run, resolve_and_run, resolve_and_run_with_config,
 };
 
 #[cfg(test)]

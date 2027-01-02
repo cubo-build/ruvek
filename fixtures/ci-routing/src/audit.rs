@@ -818,7 +818,7 @@ impl<'a> ScriptScanner<'a> {
     fn match_declared_wrapper(&self, invoked: &[String]) -> Option<(String, WrapperKind)> {
         let program = invoked.first()?;
         let norm = normalize_rel_path(Path::new(program))?;
-        let key = norm.to_string_lossy().into_owned();
+        let key = norm.to_string_lossy().replace('\\', "/");
         self.input
             .policy
             .wrappers
@@ -869,7 +869,7 @@ impl<'a> ScriptScanner<'a> {
         };
         self.active_scripts.insert(norm.clone());
         self.cost.scripts_followed += 1;
-        let next_origin = format!("{origin} -> {}", norm.display());
+        let next_origin = format!("{origin} -> {}", norm.to_string_lossy().replace('\\', "/"));
         self.scan_script(body, &next_origin, depth);
         self.active_scripts.remove(&norm);
     }

@@ -357,64 +357,46 @@ pub(super) fn validate_provenance(
             ),
         ));
     }
-    if let (Some(rec_label), Some(snap_label)) =
-        (record.revision_label.as_deref(), revision.revision_label())
-        && rec_label != snap_label
-    {
+    if record.revision_label.as_deref() != revision.revision_label() {
         return Err(RejectedExternalRecord::new(
             &record.provider_id,
             &record.qualified_name,
             ExternalRejectionReason::RevisionMismatch,
             format!(
-                "record revision label '{rec_label}' does not match snapshot label '{snap_label}'"
+                "record revision label {:?} does not match snapshot label {:?}",
+                record.revision_label,
+                revision.revision_label()
             ),
         ));
     }
-    match &record.validity_scope {
-        ValidityScope::ExactRevisionAndFeatures => {
-            if &record.feature_config != revision.feature_config() {
-                return Err(RejectedExternalRecord::new(
-                    &record.provider_id,
-                    &record.qualified_name,
-                    ExternalRejectionReason::FeatureConfigMismatch,
-                    format!(
-                        "record feature config '{}' does not match snapshot '{}'",
-                        record.feature_config.canonical_label(),
-                        revision.feature_config().canonical_label()
-                    ),
-                ));
-            }
-        }
-        ValidityScope::RevisionOnly => {}
-        ValidityScope::ModulePrefix(prefix) => {
-            if &record.feature_config != revision.feature_config() {
-                return Err(RejectedExternalRecord::new(
-                    &record.provider_id,
-                    &record.qualified_name,
-                    ExternalRejectionReason::FeatureConfigMismatch,
-                    format!(
-                        "record feature config '{}' does not match snapshot '{}'",
-                        record.feature_config.canonical_label(),
-                        revision.feature_config().canonical_label()
-                    ),
-                ));
-            }
-            let in_scope = record.qualified_name == *prefix
-                || record
-                    .qualified_name
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest.starts_with("::"));
-            if !in_scope {
-                return Err(RejectedExternalRecord::new(
-                    &record.provider_id,
-                    &record.qualified_name,
-                    ExternalRejectionReason::ScopeMismatch,
-                    format!(
-                        "symbol '{}' is outside declared module scope '{prefix}'",
-                        record.qualified_name
-                    ),
-                ));
-            }
+    if &record.feature_config != revision.feature_config() {
+        return Err(RejectedExternalRecord::new(
+            &record.provider_id,
+            &record.qualified_name,
+            ExternalRejectionReason::FeatureConfigMismatch,
+            format!(
+                "record feature config '{}' does not match snapshot '{}'",
+                record.feature_config.canonical_label(),
+                revision.feature_config().canonical_label()
+            ),
+        ));
+    }
+    if let ValidityScope::ModulePrefix(prefix) = &record.validity_scope {
+        let in_scope = record.qualified_name == *prefix
+            || record
+                .qualified_name
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with("::"));
+        if !in_scope {
+            return Err(RejectedExternalRecord::new(
+                &record.provider_id,
+                &record.qualified_name,
+                ExternalRejectionReason::ScopeMismatch,
+                format!(
+                    "symbol '{}' is outside declared module scope '{prefix}'",
+                    record.qualified_name
+                ),
+            ));
         }
     }
     Ok(())

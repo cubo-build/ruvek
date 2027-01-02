@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 use syn::{Attribute, Fields, ImplItem, Item, TraitItem, Type, Visibility};
 
-use super::cfg::{CfgState, evaluate_attrs};
-use super::provenance::FeatureConfig;
+use super::cfg::{
+    AttrOutcome, CfgState, evaluate_attrs, is_builtin_attribute, is_builtin_derive, path_to_string,
+};
+use super::provenance::ResolvedFeatureConfig;
 use super::uses;
 
 /// Supported declaration kinds indexed by `project::symbols`.
@@ -269,18 +271,35 @@ impl CoverageGap {
     }
 }
 
+pub(super) struct OutOfLineMod {
+    pub(super) name: String,
+    pub(super) logical_module_path: String,
+    pub(super) path_attr: Option<String>,
+    pub(super) cfg_state: CfgState,
+    pub(super) cfg_predicates: Vec<String>,
+    pub(super) inline_parents: Vec<String>,
+    pub(super) line: usize,
+}
+
 pub(super) struct FileExtraction {
     pub(super) symbols: Vec<SymbolRecord>,
     pub(super) gaps: Vec<CoverageGap>,
+    pub(super) out_of_line_mods: Vec<OutOfLineMod>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal single-pass file extraction entry point"
+)]
 pub(super) fn extract_file(
     display_path: &Path,
     module_root: &str,
     text: &str,
     parsed: &syn::File,
-    feature_config: &FeatureConfig,
+    feature_config: &ResolvedFeatureConfig<'_>,
     package_deps: &BTreeSet<String>,
+    parent_cfg: CfgState,
+    parent_predicates: &[String],
 ) -> FileExtraction {
     let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bom_len = text.len() - without_bom.len();
@@ -288,13 +307,18 @@ pub(super) fn extract_file(
     let prefix = bom_len + shebang_len;
     let lines = LineStarts::new(text);
 
-    let (file_cfg, file_predicates) = evaluate_attrs(&parsed.attrs, feature_config);
+    let file_attr = evaluate_attrs(&parsed.attrs, feature_config);
+    let file_cfg = parent_cfg.combine(file_attr.state);
+    let mut file_predicates = parent_predicates.to_vec();
+    file_predicates.extend(file_attr.predicates);
+
     let mut out = FileExtraction {
         symbols: Vec::new(),
         gaps: Vec::new(),
+        out_of_line_mods: Vec::new(),
     };
 
-    if file_cfg == CfgState::Unknown {
+    if file_attr.state == CfgState::Unknown && parent_cfg != CfgState::Inactive {
         out.gaps.push(CoverageGap::new(
             display_path.to_path_buf(),
             CoverageGapKind::UnresolvedCfg,
@@ -304,6 +328,34 @@ pub(super) fn extract_file(
                 file_predicates.join(", ")
             ),
         ));
+    }
+    if file_cfg != CfgState::Inactive {
+        for (span, msg) in file_attr.cfg_attr_generated_gaps {
+            let line = span.map(|s| {
+                let raw = s.byte_range();
+                let start = prefix.saturating_add(raw.start).min(text.len());
+                lines.line_column(text, start).0
+            });
+            out.gaps.push(CoverageGap::new(
+                display_path.to_path_buf(),
+                CoverageGapKind::GeneratedDeclarations,
+                line,
+                msg,
+            ));
+        }
+        for (span, msg) in file_attr.cfg_attr_unresolved_gaps {
+            let line = span.map(|s| {
+                let raw = s.byte_range();
+                let start = prefix.saturating_add(raw.start).min(text.len());
+                lines.line_column(text, start).0
+            });
+            out.gaps.push(CoverageGap::new(
+                display_path.to_path_buf(),
+                CoverageGapKind::UnresolvedCfg,
+                line,
+                msg,
+            ));
+        }
     }
 
     let mut ctx = ExtractContext {
@@ -321,6 +373,7 @@ pub(super) fn extract_file(
         file_cfg,
         &file_predicates,
         &BTreeSet::new(),
+        &[],
     );
     out
 }
@@ -330,7 +383,7 @@ struct ExtractContext<'a> {
     text: &'a str,
     prefix: usize,
     lines: &'a LineStarts,
-    feature_config: &'a FeatureConfig,
+    feature_config: &'a ResolvedFeatureConfig<'a>,
     package_deps: &'a BTreeSet<String>,
     out: &'a mut FileExtraction,
 }
@@ -343,12 +396,13 @@ impl<'a> ExtractContext<'a> {
         inherited_cfg: CfgState,
         inherited_predicates: &[String],
         inherited_deps: &BTreeSet<String>,
+        inline_parents: &[String],
     ) {
         let mut scope_deps = inherited_deps.clone();
         for item in items {
             if let Item::Use(use_item) = item {
-                let (use_cfg, _) = evaluate_attrs(&use_item.attrs, self.feature_config);
-                if inherited_cfg.combine(use_cfg) != CfgState::Inactive {
+                let use_attr = evaluate_attrs(&use_item.attrs, self.feature_config);
+                if inherited_cfg.combine(use_attr.state) != CfgState::Inactive {
                     let mut leaves = Vec::new();
                     uses::leaves_of(&use_item.tree, &[], &mut leaves);
                     for (_, segments) in leaves {
@@ -368,6 +422,7 @@ impl<'a> ExtractContext<'a> {
                 inherited_cfg,
                 inherited_predicates,
                 &scope_deps,
+                inline_parents,
             );
         }
     }
@@ -383,6 +438,7 @@ impl<'a> ExtractContext<'a> {
         inherited_cfg: CfgState,
         inherited_predicates: &[String],
         scope_deps: &BTreeSet<String>,
+        inline_parents: &[String],
     ) {
         match item {
             Item::Fn(item_fn) => {
@@ -492,36 +548,72 @@ impl<'a> ExtractContext<'a> {
                     cfg_predicates.clone(),
                 );
                 for member in &item_trait.items {
-                    if let TraitItem::Fn(method) = member {
-                        let (m_cfg, m_preds) =
-                            self.combine_cfg(&method.attrs, cfg_state, &cfg_predicates);
-                        let m_name = method.sig.ident.to_string();
-                        let m_start = fn_sig_start(&method.sig)
-                            .unwrap_or_else(|| method.sig.ident.span().byte_range().start);
-                        let m_end = method
-                            .default
-                            .as_ref()
-                            .map(|b| b.brace_token.span.open().byte_range().start)
-                            .or_else(|| {
-                                method
-                                    .semi_token
-                                    .as_ref()
-                                    .map(|t| t.span.byte_range().start)
-                            })
-                            .unwrap_or_else(|| method.sig.ident.span().byte_range().end);
-                        let m_sig = self.slice_signature(m_start, m_end);
-                        let m_loc = self.location_of(method.sig.ident.span());
-                        self.push_symbol(
-                            &trait_qualified,
-                            &m_name,
-                            SymbolKind::Method,
-                            visibility_of(&item_trait.vis),
-                            m_sig,
-                            m_loc,
-                            scope_deps,
-                            m_cfg,
-                            m_preds,
-                        );
+                    match member {
+                        TraitItem::Fn(method) => {
+                            let (m_cfg, m_preds) =
+                                self.combine_cfg(&method.attrs, cfg_state, &cfg_predicates);
+                            self.check_macro_attrs(&method.attrs, m_cfg);
+                            let m_name = method.sig.ident.to_string();
+                            let m_start = fn_sig_start(&method.sig)
+                                .unwrap_or_else(|| method.sig.ident.span().byte_range().start);
+                            let m_end = method
+                                .default
+                                .as_ref()
+                                .map(|b| b.brace_token.span.open().byte_range().start)
+                                .or_else(|| {
+                                    method
+                                        .semi_token
+                                        .as_ref()
+                                        .map(|t| t.span.byte_range().start)
+                                })
+                                .unwrap_or_else(|| method.sig.ident.span().byte_range().end);
+                            let m_sig = self.slice_signature(m_start, m_end);
+                            let m_loc = self.location_of(method.sig.ident.span());
+                            self.push_symbol(
+                                &trait_qualified,
+                                &m_name,
+                                SymbolKind::Method,
+                                visibility_of(&item_trait.vis),
+                                m_sig,
+                                m_loc,
+                                scope_deps,
+                                m_cfg,
+                                m_preds,
+                            );
+                        }
+                        TraitItem::Macro(mac) => {
+                            let (m_cfg, _) =
+                                self.combine_cfg(&mac.attrs, cfg_state, &cfg_predicates);
+                            if m_cfg != CfgState::Inactive {
+                                let macro_path = path_to_string(&mac.mac.path);
+                                let span = mac
+                                    .mac
+                                    .path
+                                    .segments
+                                    .first()
+                                    .map_or(mac.mac.bang_token.span, |s| s.ident.span());
+                                let loc = self.location_of(span);
+                                self.out.gaps.push(CoverageGap::new(
+                                    self.display_path.to_path_buf(),
+                                    CoverageGapKind::GeneratedDeclarations,
+                                    Some(loc.line()),
+                                    format!(
+                                        "trait macro invocation '{macro_path}!' inside '{trait_qualified}' may generate declarations not visible to syntax-only indexing"
+                                    ),
+                                ));
+                            }
+                        }
+                        TraitItem::Const(item_const) => {
+                            let (m_cfg, _) =
+                                self.combine_cfg(&item_const.attrs, cfg_state, &cfg_predicates);
+                            self.check_macro_attrs(&item_const.attrs, m_cfg);
+                        }
+                        TraitItem::Type(item_type) => {
+                            let (m_cfg, _) =
+                                self.combine_cfg(&item_type.attrs, cfg_state, &cfg_predicates);
+                            self.check_macro_attrs(&item_type.attrs, m_cfg);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -592,8 +684,11 @@ impl<'a> ExtractContext<'a> {
                 );
             }
             Item::Mod(item_mod) => {
-                let (cfg_state, cfg_predicates) =
-                    self.combine_cfg(&item_mod.attrs, inherited_cfg, inherited_predicates);
+                let (cfg_state, cfg_predicates, path_attr) = self.combine_cfg_with_path(
+                    &item_mod.attrs,
+                    inherited_cfg,
+                    inherited_predicates,
+                );
                 self.check_macro_attrs(&item_mod.attrs, cfg_state);
                 let name = item_mod.ident.to_string();
                 let start = vis_start(&item_mod.vis)
@@ -608,6 +703,7 @@ impl<'a> ExtractContext<'a> {
                 let signature = self.slice_signature(start, end);
                 let location = self.location_of(item_mod.ident.span());
                 let child_module = join_qualified(module_path, &name);
+                let mod_line = location.line();
                 self.push_symbol(
                     module_path,
                     &name,
@@ -620,13 +716,26 @@ impl<'a> ExtractContext<'a> {
                     cfg_predicates.clone(),
                 );
                 if let Some((_, child_items)) = &item_mod.content {
+                    let mut child_inline = inline_parents.to_vec();
+                    child_inline.push(name);
                     self.visit_items(
                         child_items,
                         &child_module,
                         cfg_state,
                         &cfg_predicates,
                         scope_deps,
+                        &child_inline,
                     );
+                } else {
+                    self.out.out_of_line_mods.push(OutOfLineMod {
+                        name,
+                        logical_module_path: child_module,
+                        path_attr,
+                        cfg_state,
+                        cfg_predicates,
+                        inline_parents: inline_parents.to_vec(),
+                        line: mod_line,
+                    });
                 }
             }
             Item::Impl(item_impl) => {
@@ -636,28 +745,63 @@ impl<'a> ExtractContext<'a> {
                 let self_ty = impl_type_name(&item_impl.self_ty);
                 let container = join_qualified(module_path, &self_ty);
                 for member in &item_impl.items {
-                    if let ImplItem::Fn(method) = member {
-                        let (m_cfg, m_preds) =
-                            self.combine_cfg(&method.attrs, cfg_state, &cfg_predicates);
-                        self.check_macro_attrs(&method.attrs, m_cfg);
-                        let m_name = method.sig.ident.to_string();
-                        let m_start = vis_start(&method.vis)
-                            .or_else(|| fn_sig_start(&method.sig))
-                            .unwrap_or_else(|| method.sig.ident.span().byte_range().start);
-                        let m_end = method.block.brace_token.span.open().byte_range().start;
-                        let m_sig = self.slice_signature(m_start, m_end);
-                        let m_loc = self.location_of(method.sig.ident.span());
-                        self.push_symbol(
-                            &container,
-                            &m_name,
-                            SymbolKind::Method,
-                            visibility_of(&method.vis),
-                            m_sig,
-                            m_loc,
-                            scope_deps,
-                            m_cfg,
-                            m_preds,
-                        );
+                    match member {
+                        ImplItem::Fn(method) => {
+                            let (m_cfg, m_preds) =
+                                self.combine_cfg(&method.attrs, cfg_state, &cfg_predicates);
+                            self.check_macro_attrs(&method.attrs, m_cfg);
+                            let m_name = method.sig.ident.to_string();
+                            let m_start = vis_start(&method.vis)
+                                .or_else(|| fn_sig_start(&method.sig))
+                                .unwrap_or_else(|| method.sig.ident.span().byte_range().start);
+                            let m_end = method.block.brace_token.span.open().byte_range().start;
+                            let m_sig = self.slice_signature(m_start, m_end);
+                            let m_loc = self.location_of(method.sig.ident.span());
+                            self.push_symbol(
+                                &container,
+                                &m_name,
+                                SymbolKind::Method,
+                                visibility_of(&method.vis),
+                                m_sig,
+                                m_loc,
+                                scope_deps,
+                                m_cfg,
+                                m_preds,
+                            );
+                        }
+                        ImplItem::Macro(mac) => {
+                            let (m_cfg, _) =
+                                self.combine_cfg(&mac.attrs, cfg_state, &cfg_predicates);
+                            if m_cfg != CfgState::Inactive {
+                                let macro_path = path_to_string(&mac.mac.path);
+                                let span = mac
+                                    .mac
+                                    .path
+                                    .segments
+                                    .first()
+                                    .map_or(mac.mac.bang_token.span, |s| s.ident.span());
+                                let loc = self.location_of(span);
+                                self.out.gaps.push(CoverageGap::new(
+                                    self.display_path.to_path_buf(),
+                                    CoverageGapKind::GeneratedDeclarations,
+                                    Some(loc.line()),
+                                    format!(
+                                        "impl macro invocation '{macro_path}!' inside '{container}' may generate declarations not visible to syntax-only indexing"
+                                    ),
+                                ));
+                            }
+                        }
+                        ImplItem::Const(item_const) => {
+                            let (m_cfg, _) =
+                                self.combine_cfg(&item_const.attrs, cfg_state, &cfg_predicates);
+                            self.check_macro_attrs(&item_const.attrs, m_cfg);
+                        }
+                        ImplItem::Type(item_type) => {
+                            let (m_cfg, _) =
+                                self.combine_cfg(&item_type.attrs, cfg_state, &cfg_predicates);
+                            self.check_macro_attrs(&item_type.attrs, m_cfg);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -713,14 +857,31 @@ impl<'a> ExtractContext<'a> {
         inherited_cfg: CfgState,
         inherited_predicates: &[String],
     ) -> (CfgState, Vec<String>) {
-        let (own_cfg, own_preds) = evaluate_attrs(attrs, self.feature_config);
+        let (state, preds, _) =
+            self.combine_cfg_with_path(attrs, inherited_cfg, inherited_predicates);
+        (state, preds)
+    }
+
+    fn combine_cfg_with_path(
+        &mut self,
+        attrs: &[Attribute],
+        inherited_cfg: CfgState,
+        inherited_predicates: &[String],
+    ) -> (CfgState, Vec<String>, Option<String>) {
+        let AttrOutcome {
+            state: own_cfg,
+            predicates: own_preds,
+            path_attr,
+            cfg_attr_generated_gaps,
+            cfg_attr_unresolved_gaps,
+        } = evaluate_attrs(attrs, self.feature_config);
         let combined = inherited_cfg.combine(own_cfg);
         let mut preds = inherited_predicates.to_vec();
         preds.extend(own_preds);
         if own_cfg == CfgState::Unknown && inherited_cfg != CfgState::Inactive {
             let line = attrs
                 .iter()
-                .find(|a| a.path().is_ident("cfg"))
+                .find(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
                 .and_then(|a| a.path().segments.first())
                 .map(|s| self.location_of(s.ident.span()).line());
             self.out.gaps.push(CoverageGap::new(
@@ -733,7 +894,27 @@ impl<'a> ExtractContext<'a> {
                 ),
             ));
         }
-        (combined, preds)
+        if combined != CfgState::Inactive {
+            for (span, msg) in cfg_attr_generated_gaps {
+                let line = span.map(|s| self.location_of(s).line());
+                self.out.gaps.push(CoverageGap::new(
+                    self.display_path.to_path_buf(),
+                    CoverageGapKind::GeneratedDeclarations,
+                    line,
+                    msg,
+                ));
+            }
+            for (span, msg) in cfg_attr_unresolved_gaps {
+                let line = span.map(|s| self.location_of(s).line());
+                self.out.gaps.push(CoverageGap::new(
+                    self.display_path.to_path_buf(),
+                    CoverageGapKind::UnresolvedCfg,
+                    line,
+                    msg,
+                ));
+            }
+        }
+        (combined, preds, path_attr)
     }
 
     fn check_macro_attrs(&mut self, attrs: &[Attribute], cfg_state: CfgState) {
@@ -880,20 +1061,6 @@ fn impl_type_name(ty: &Type) -> String {
     }
 }
 
-fn path_to_string(path: &syn::Path) -> String {
-    let mut out = String::new();
-    if path.leading_colon.is_some() {
-        out.push_str("::");
-    }
-    for (idx, seg) in path.segments.iter().enumerate() {
-        if idx > 0 {
-            out.push_str("::");
-        }
-        out.push_str(&seg.ident.to_string());
-    }
-    out
-}
-
 fn join_qualified(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_owned()
@@ -917,72 +1084,6 @@ fn normalize_whitespace(raw: &str) -> String {
         }
     }
     out.trim_end().to_owned()
-}
-
-fn is_builtin_derive(name: &str) -> bool {
-    matches!(
-        name,
-        "Debug"
-            | "Clone"
-            | "Copy"
-            | "PartialEq"
-            | "Eq"
-            | "PartialOrd"
-            | "Ord"
-            | "Hash"
-            | "Default"
-            | "std::fmt::Debug"
-            | "core::fmt::Debug"
-            | "std::clone::Clone"
-            | "core::clone::Clone"
-            | "std::marker::Copy"
-            | "core::marker::Copy"
-            | "std::cmp::PartialEq"
-            | "core::cmp::PartialEq"
-            | "std::cmp::Eq"
-            | "core::cmp::Eq"
-            | "std::cmp::PartialOrd"
-            | "core::cmp::PartialOrd"
-            | "std::cmp::Ord"
-            | "core::cmp::Ord"
-            | "std::hash::Hash"
-            | "core::hash::Hash"
-            | "std::default::Default"
-            | "core::default::Default"
-    )
-}
-
-fn is_builtin_attribute(name: &str) -> bool {
-    matches!(
-        name,
-        "cfg"
-            | "cfg_attr"
-            | "doc"
-            | "allow"
-            | "warn"
-            | "deny"
-            | "forbid"
-            | "expect"
-            | "must_use"
-            | "non_exhaustive"
-            | "repr"
-            | "inline"
-            | "cold"
-            | "track_caller"
-            | "deprecated"
-            | "test"
-            | "ignore"
-            | "should_panic"
-            | "path"
-            | "no_mangle"
-            | "export_name"
-            | "link_section"
-            | "macro_export"
-            | "macro_use"
-            | "automatically_derived"
-            | "diagnostic::on_unimplemented"
-            | "unsafe"
-    )
 }
 
 struct LineStarts {

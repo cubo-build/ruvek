@@ -127,6 +127,65 @@ impl FeatureConfig {
         self.enabled_features.contains(feature)
     }
 
+    /// Resolves transitive Cargo features for one package using its declared `[features]` table.
+    pub(super) fn resolve_for_package<'a>(
+        &'a self,
+        declared: Option<&crate::project::manifests::DeclaredFeatures>,
+    ) -> ResolvedFeatureConfig<'a> {
+        let mut effective = BTreeSet::new();
+        if let Some(declared) = declared {
+            if self.all_features {
+                effective.insert("default".to_owned());
+                effective.extend(declared.explicit().keys().cloned());
+                effective.extend(declared.implicit_features().iter().cloned());
+                effective.extend(self.enabled_features.iter().cloned());
+            } else {
+                let mut queue: Vec<String> = Vec::new();
+                if !self.no_default_features {
+                    effective.insert("default".to_owned());
+                    queue.push("default".to_owned());
+                }
+                for feat in &self.enabled_features {
+                    if effective.insert(feat.clone()) {
+                        queue.push(feat.clone());
+                    }
+                }
+                while let Some(current) = queue.pop() {
+                    if let Some(deps) = declared.explicit().get(&current) {
+                        for dep in deps {
+                            if dep.starts_with("dep:") {
+                                continue;
+                            }
+                            if let Some((prefix, _)) = dep.split_once('/') {
+                                // `pkg/feat` enables implicit feature `pkg` if present, whereas
+                                // `pkg?/feat` is weak and does not activate `pkg`.
+                                if !prefix.ends_with('?')
+                                    && declared.implicit_features().contains(prefix)
+                                    && effective.insert(prefix.to_owned())
+                                {
+                                    queue.push(prefix.to_owned());
+                                }
+                                continue;
+                            }
+                            if effective.insert(dep.clone()) {
+                                queue.push(dep.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if !self.no_default_features {
+                effective.insert("default".to_owned());
+            }
+            effective.extend(self.enabled_features.iter().cloned());
+        }
+        ResolvedFeatureConfig {
+            base: self,
+            effective_features: effective,
+        }
+    }
+
     /// Deterministic canonical representation used for snapshot fingerprints and comparisons.
     #[must_use]
     pub fn canonical_label(&self) -> String {
@@ -180,6 +239,29 @@ impl FeatureConfig {
         hasher.update(b"feature-config-v1\0");
         hasher.update(self.canonical_label().as_bytes());
         hasher.update(b"\0");
+    }
+}
+
+/// Package-scoped feature configuration with transitive `[features]` closure resolved.
+pub(super) struct ResolvedFeatureConfig<'a> {
+    base: &'a FeatureConfig,
+    effective_features: BTreeSet<String>,
+}
+
+impl ResolvedFeatureConfig<'_> {
+    pub(super) fn is_feature_enabled(&self, feature: &str) -> bool {
+        if self.base.all_features {
+            return true;
+        }
+        self.effective_features.contains(feature)
+    }
+
+    pub(super) fn cfg_flags(&self) -> &BTreeSet<String> {
+        self.base.cfg_flags()
+    }
+
+    pub(super) fn cfg_values(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        self.base.cfg_values()
     }
 }
 

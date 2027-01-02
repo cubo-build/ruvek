@@ -168,6 +168,13 @@ fn negative_stale_snapshot_cannot_claim_removed_function_and_control_repeats_cle
     let ws = TempWorkspace::new("stale-removal");
     write_homonym_fixture(&ws);
     ws.write(
+        "src/lib.rs",
+        r#"pub mod alpha;
+pub mod beta;
+pub mod legacy;
+"#,
+    );
+    ws.write(
         "src/legacy.rs",
         r#"pub fn obsolete(id: u64) -> u64 {
     id
@@ -183,8 +190,14 @@ fn negative_stale_snapshot_cannot_claim_removed_function_and_control_repeats_cle
         LookupStatus::Found
     );
 
-    // Remove the file containing `obsolete` from disk.
+    // Remove `legacy` module from disk and from `src/lib.rs`.
     ws.remove("src/legacy.rs");
+    ws.write(
+        "src/lib.rs",
+        r#"pub mod alpha;
+pub mod beta;
+"#,
+    );
 
     // Stale snapshot MUST NOT claim `obsolete` still exists when verified against workspace.
     assert!(snap_v1.verify_against(ws.path()).is_err());
@@ -408,19 +421,31 @@ fn external_records_cannot_override_source_or_leak_across_revisions_and_features
         ValidityScope::ExactRevisionAndFeatures,
         "demo_app::alpha::compute",
     )
+    .with_revision_label("rev-a")
     .with_note("stale note must not leak");
 
-    // 4. Record for another feature set is rejected.
+    // 4. Record for another feature set is rejected even under RevisionOnly scope.
     let wrong_features = ExternalRecord::new(
         "feature-provider",
         snap_clean.revision().source_fingerprint(),
         extra_features,
+        ValidityScope::RevisionOnly,
+        "demo_app::alpha::compute",
+    )
+    .with_revision_label("rev-a")
+    .with_note("wrong feature note must not leak");
+
+    // 5. Record missing required revision label is rejected.
+    let missing_label = ExternalRecord::new(
+        "unlabeled-provider",
+        snap_clean.revision().source_fingerprint(),
+        default_features.clone(),
         ValidityScope::ExactRevisionAndFeatures,
         "demo_app::alpha::compute",
     )
-    .with_note("wrong feature note must not leak");
+    .with_note("unlabeled record must not leak");
 
-    // 5. Record claiming a conflicting signature cannot override source evidence.
+    // 6. Record claiming a conflicting signature cannot override source evidence.
     let conflicting_sig = ExternalRecord::new(
         "conflicting-provider",
         snap_clean.revision().source_fingerprint(),
@@ -428,10 +453,23 @@ fn external_records_cannot_override_source_or_leak_across_revisions_and_features
         ValidityScope::ExactRevisionAndFeatures,
         "demo_app::alpha::compute",
     )
+    .with_revision_label("rev-a")
     .with_signature_hint("pub fn compute(x: String) -> bool")
     .with_note("forged signature must not apply");
 
-    // 6. Record claiming a nonexistent symbol cannot invent a source match.
+    // 7. Record claiming a conflicting location_hint cannot attach.
+    let wrong_location = ExternalRecord::new(
+        "wrong-loc-provider",
+        snap_clean.revision().source_fingerprint(),
+        default_features.clone(),
+        ValidityScope::ExactRevisionAndFeatures,
+        "demo_app::alpha::compute",
+    )
+    .with_revision_label("rev-a")
+    .with_location_hint("src/beta.rs")
+    .with_note("wrong location must not apply");
+
+    // 8. Record claiming a nonexistent symbol cannot invent a source match.
     let phantom_symbol = ExternalRecord::new(
         "phantom-provider",
         snap_clean.revision().source_fingerprint(),
@@ -439,9 +477,10 @@ fn external_records_cannot_override_source_or_leak_across_revisions_and_features
         ValidityScope::ExactRevisionAndFeatures,
         "demo_app::alpha::deleted_fn",
     )
+    .with_revision_label("rev-a")
     .with_note("phantom symbol must not appear");
 
-    // 7. Record outside declared module scope is rejected.
+    // 9. Record outside declared module scope is rejected.
     let out_of_scope = ExternalRecord::new(
         "scoped-provider",
         snap_clean.revision().source_fingerprint(),
@@ -449,13 +488,16 @@ fn external_records_cannot_override_source_or_leak_across_revisions_and_features
         ValidityScope::ModulePrefix("demo_app::beta".to_owned()),
         "demo_app::alpha::compute",
     )
+    .with_revision_label("rev-a")
     .with_note("out-of-scope note must not leak");
 
     let with_records = snap_clean.query(&base_query.clone().with_external_records([
         valid_record,
         wrong_revision,
         wrong_features,
+        missing_label,
         conflicting_sig,
+        wrong_location,
         phantom_symbol,
         out_of_scope,
     ]));
@@ -491,7 +533,7 @@ fn external_records_cannot_override_source_or_leak_across_revisions_and_features
             assert_eq!(providers.len(), 1);
             assert!(providers.contains("consumer-indexer"));
             assert_eq!(*accepted_records, 1);
-            assert_eq!(*rejected_records, 5);
+            assert_eq!(*rejected_records, 7);
         }
         other => panic!("expected Available supplementary coverage, got {other:?}"),
     }
@@ -515,11 +557,278 @@ fn external_records_cannot_override_source_or_leak_across_revisions_and_features
             FeatureConfig::new(),
             ValidityScope::ExactRevisionAndFeatures,
             "demo_app::alpha::deleted_fn",
-        )]);
+        )
+        .with_revision_label("rev-a")]);
     let phantom_res = snap_clean.query(&phantom_query);
     assert_eq!(phantom_res.status(), LookupStatus::NotFound);
     assert!(phantom_res.matches().is_empty());
     assert!(phantom_res.supplementary_coverage().is_unknown());
+}
+
+#[test]
+fn module_graph_ignores_orphans_respects_mod_cfg_and_path_logical_names() {
+    let ws = TempWorkspace::new("module-graph");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "mod-demo"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+extra = []
+"#,
+    );
+    ws.write(
+        "src/lib.rs",
+        r#"#[cfg(feature = "extra")]
+pub mod gated;
+
+#[path = "impl_v2.rs"]
+pub mod engine;
+"#,
+    );
+    ws.write(
+        "src/orphan.rs",
+        r#"pub fn orphan_fn() -> i32 {
+    42
+}
+"#,
+    );
+    ws.write(
+        "src/gated.rs",
+        r#"pub fn gated_helper() -> bool {
+    true
+}
+"#,
+    );
+    ws.write(
+        "src/impl_v2.rs",
+        r#"pub fn run_engine(step: usize) -> usize {
+    step
+}
+"#,
+    );
+
+    let snap_default = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap_default.coverage().is_complete());
+
+    // Orphan file must NOT be treated as an active module.
+    let orphan_res = snap_default.query(&SymbolQuery::by_name("orphan_fn"));
+    assert_eq!(orphan_res.status(), LookupStatus::NotFound);
+    assert!(orphan_res.matches().is_empty());
+
+    // `#[cfg(feature = "extra")] mod gated;` makes items inside `src/gated.rs` inactive by default.
+    let gated_default = snap_default.query(&SymbolQuery::by_name("gated_helper"));
+    assert_eq!(gated_default.status(), LookupStatus::NotFound);
+    let gated_with_inactive =
+        snap_default.query(&SymbolQuery::by_name("gated_helper").include_inactive_cfg(true));
+    assert_eq!(gated_with_inactive.status(), LookupStatus::Found);
+    assert_eq!(
+        gated_with_inactive.matches()[0].symbol().cfg_state(),
+        CfgState::Inactive
+    );
+
+    // `#[path = "impl_v2.rs"] pub mod engine;` uses the logical module name `engine`, not `impl_v2`.
+    let engine_res = snap_default.query(&SymbolQuery::by_name("run_engine"));
+    assert_eq!(engine_res.status(), LookupStatus::Found);
+    assert_eq!(
+        engine_res.matches()[0].symbol().qualified_name(),
+        "mod_demo::engine::run_engine"
+    );
+    assert_eq!(
+        engine_res.matches()[0].symbol().location().path(),
+        Path::new("src/impl_v2.rs")
+    );
+
+    // Enabling `extra` makes `mod_demo::gated::gated_helper` active.
+    let snap_extra = SymbolSnapshot::build(
+        ws.path(),
+        &IndexOptions::new().with_feature_config(FeatureConfig::new().with_feature("extra")),
+    );
+    let gated_active = snap_extra.query(&SymbolQuery::by_name("gated_helper"));
+    assert_eq!(gated_active.status(), LookupStatus::Found);
+    assert_eq!(
+        gated_active.matches()[0].symbol().qualified_name(),
+        "mod_demo::gated::gated_helper"
+    );
+    assert_eq!(
+        gated_active.matches()[0].symbol().cfg_state(),
+        CfgState::Active
+    );
+}
+
+#[test]
+fn transitive_default_features_cfg_attr_and_impl_trait_macros_report_accurate_coverage() {
+    let ws = TempWorkspace::new("transitive-and-macros");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "feat-demo"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["tier1"]
+tier1 = ["tier2"]
+tier2 = []
+extra = []
+"#,
+    );
+    ws.write(
+        "src/lib.rs",
+        r#"#[cfg(feature = "tier2")]
+pub fn transitive_default_fn() -> usize {
+    1
+}
+
+#[cfg_attr(feature = "extra", custom_attr_macro)]
+pub fn conditional_attr_fn() {}
+
+pub struct Widget;
+
+impl Widget {
+    generate_impl_methods!(hidden_method);
+}
+
+pub trait Service {
+    generate_trait_methods!(hidden_trait_method);
+}
+"#,
+    );
+
+    // Default features transitively enable `tier1` -> `tier2`.
+    let snap_default = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    let transitive_res = snap_default.query(&SymbolQuery::by_name("transitive_default_fn"));
+    assert_eq!(transitive_res.status(), LookupStatus::Found);
+    assert_eq!(
+        transitive_res.matches()[0].symbol().cfg_state(),
+        CfgState::Active
+    );
+
+    // Macros inside `impl` and `trait` MUST mark coverage incomplete, never certified NotFound.
+    assert!(!snap_default.coverage().is_complete());
+    let gen_gaps: Vec<&str> = snap_default
+        .coverage()
+        .gaps()
+        .iter()
+        .filter(|g| g.kind() == CoverageGapKind::GeneratedDeclarations)
+        .map(|g| g.message())
+        .collect();
+    assert!(gen_gaps.iter().any(|m| m.contains("impl macro invocation")));
+    assert!(
+        gen_gaps
+            .iter()
+            .any(|m| m.contains("trait macro invocation"))
+    );
+    // `cfg_attr(feature = "extra", ...)` is inactive by default, so no cfg_attr gap yet.
+    assert!(!gen_gaps.iter().any(|m| m.contains("custom_attr_macro")));
+
+    let missing_method = snap_default.query(&SymbolQuery::by_name("hidden_method"));
+    assert_eq!(missing_method.status(), LookupStatus::NotFoundIncomplete);
+
+    // Disabling default features makes `transitive_default_fn` inactive.
+    let snap_no_default = SymbolSnapshot::build(
+        ws.path(),
+        &IndexOptions::new()
+            .with_feature_config(FeatureConfig::new().without_default_features(true)),
+    );
+    assert_eq!(
+        snap_no_default
+            .query(&SymbolQuery::by_name("transitive_default_fn"))
+            .status(),
+        LookupStatus::NotFoundIncomplete
+    );
+
+    // Enabling `extra` activates `#[cfg_attr(feature = "extra", custom_attr_macro)]` and flags it.
+    let snap_extra = SymbolSnapshot::build(
+        ws.path(),
+        &IndexOptions::new().with_feature_config(FeatureConfig::new().with_feature("extra")),
+    );
+    assert!(snap_extra.coverage().gaps().iter().any(|g| {
+        g.kind() == CoverageGapKind::GeneratedDeclarations
+            && g.message().contains("custom_attr_macro")
+    }));
+}
+
+#[test]
+fn external_location_hint_disambiguates_same_qualified_name_across_files() {
+    let ws = TempWorkspace::new("location-disambiguate");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "disambig"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+alt = []
+"#,
+    );
+    ws.write(
+        "src/lib.rs",
+        r#"#[cfg(not(feature = "alt"))]
+#[path = "backend_a.rs"]
+pub mod backend;
+
+#[cfg(feature = "alt")]
+#[path = "backend_b.rs"]
+pub mod backend;
+"#,
+    );
+    ws.write(
+        "src/backend_a.rs",
+        r#"pub fn run() -> &'static str {
+    "a"
+}
+"#,
+    );
+    ws.write(
+        "src/backend_b.rs",
+        r#"pub fn run() -> &'static str {
+    "b"
+}
+"#,
+    );
+
+    let snap = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    let record_for_a = ExternalRecord::new(
+        "loc-provider",
+        snap.revision().source_fingerprint(),
+        FeatureConfig::new(),
+        ValidityScope::ExactRevisionAndFeatures,
+        "disambig::backend::run",
+    )
+    .with_location_hint("src/backend_a.rs")
+    .with_note("fact for backend_a only");
+
+    let res = snap.query(
+        &SymbolQuery::by_qualified_name("disambig::backend::run")
+            .include_inactive_cfg(true)
+            .with_external_records([record_for_a]),
+    );
+    assert_eq!(res.status(), LookupStatus::Found);
+    assert_eq!(res.matches().len(), 2);
+
+    let match_a = res
+        .matches()
+        .iter()
+        .find(|m| m.symbol().location().path() == Path::new("src/backend_a.rs"))
+        .expect("backend_a match");
+    let match_b = res
+        .matches()
+        .iter()
+        .find(|m| m.symbol().location().path() == Path::new("src/backend_b.rs"))
+        .expect("backend_b match");
+
+    assert_eq!(match_a.supplementary().len(), 1);
+    assert_eq!(
+        match_a.supplementary()[0].notes(),
+        &["fact for backend_a only".to_owned()]
+    );
+    assert!(match_b.supplementary().is_empty());
 }
 
 #[test]

@@ -359,14 +359,14 @@ impl QueryResult {
                 rejected_external.push(rejection);
                 continue;
             }
-            let target_matches: Vec<usize> = matched
+            let name_matches: Vec<usize> = matched
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| m.symbol.qualified_name() == record.qualified_name())
                 .map(|(idx, _)| idx)
                 .collect();
 
-            if target_matches.is_empty() {
+            if name_matches.is_empty() {
                 // Source evidence is authoritative: an external record cannot invent
                 // a symbol that is absent from source.
                 let exists_anywhere = symbols.iter().any(|s| {
@@ -383,6 +383,31 @@ impl QueryResult {
                 }
                 continue;
             }
+
+            let target_matches: Vec<usize> = if let Some(loc_hint) = record.location_hint() {
+                let expected_path = wire_path(loc_hint);
+                let filtered: Vec<usize> = name_matches
+                    .into_iter()
+                    .filter(|&idx| {
+                        wire_path(matched[idx].symbol.location().path()) == expected_path
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    rejected_external.push(RejectedExternalRecord::new(
+                        record.provider_id(),
+                        record.qualified_name(),
+                        ExternalRejectionReason::SourceConflict,
+                        format!(
+                            "external location hint '{expected_path}' does not match any source location for '{}'",
+                            record.qualified_name()
+                        ),
+                    ));
+                    continue;
+                }
+                filtered
+            } else {
+                name_matches
+            };
 
             let mut attached_any = false;
             for idx in target_matches {

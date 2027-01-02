@@ -155,6 +155,7 @@ impl SymbolSnapshot {
         // Reuse `project::manifests` when a Cargo.toml exists at `root`.
         let mut package_roots: Vec<(PathBuf, String)> = Vec::new();
         let mut package_dependencies: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut package_features: BTreeMap<String, manifests::DeclaredFeatures> = BTreeMap::new();
         let manifest_fingerprint = if normalized_root.join("Cargo.toml").is_file() {
             let inventory = match options.revision_label() {
                 Some(label) => manifests::reconcile_at_revision(&normalized_root, label),
@@ -182,6 +183,7 @@ impl SymbolSnapshot {
                     member.package_dir().to_path_buf()
                 };
                 package_roots.push((pkg_dir, crate_ident.clone()));
+                package_features.insert(crate_ident.clone(), member.declared_features().clone());
                 let deps = package_dependencies.entry(crate_ident).or_default();
                 for opt_dep in member.declared_features().optional_dependencies() {
                     deps.insert(opt_dep.clone());
@@ -234,12 +236,14 @@ impl SymbolSnapshot {
 
         let discovered_files = discovery.files.len();
         let mut parsed_files = 0usize;
-        let mut symbols = Vec::new();
-        let empty_deps = BTreeSet::new();
+        let mut parsed_map: BTreeMap<PathBuf, ParsedSource> = BTreeMap::new();
+        let mut unparsed_files: BTreeSet<PathBuf> = BTreeSet::new();
 
         for file in discovery.files {
+            let norm_display =
+                normalize_rel_path(&file.display_path).unwrap_or_else(|| file.display_path.clone());
             hasher.update(b"file:");
-            hasher.update(file.display_path.to_string_lossy().as_bytes());
+            hasher.update(norm_display.to_string_lossy().as_bytes());
             hasher.update(b"\0");
 
             let text = match fs::read_to_string(&file.disk_path) {
@@ -249,11 +253,12 @@ impl SymbolSnapshot {
                     hasher.update(error.to_string().as_bytes());
                     hasher.update(b"\0");
                     gaps.push(CoverageGap::new(
-                        file.display_path.clone(),
+                        norm_display.clone(),
                         CoverageGapKind::Read,
                         None,
                         error.to_string(),
                     ));
+                    unparsed_files.insert(norm_display);
                     continue;
                 }
             };
@@ -264,33 +269,57 @@ impl SymbolSnapshot {
             match syn::parse_file(&text) {
                 Ok(parsed) => {
                     parsed_files += 1;
-                    let (crate_name, module_root) =
-                        resolve_module_root(&file.display_path, &package_roots);
-                    let pkg_deps = crate_name
-                        .as_deref()
-                        .and_then(|name| package_dependencies.get(name))
-                        .unwrap_or(&empty_deps);
-                    let extracted = extract::extract_file(
-                        &file.display_path,
-                        &module_root,
-                        &text,
-                        &parsed,
-                        options.feature_config(),
-                        pkg_deps,
-                    );
-                    symbols.extend(extracted.symbols);
-                    gaps.extend(extracted.gaps);
+                    parsed_map.insert(norm_display, ParsedSource { text, parsed });
                 }
                 Err(error) => {
                     let span = error.span().start();
                     gaps.push(CoverageGap::new(
-                        file.display_path.clone(),
+                        norm_display.clone(),
                         CoverageGapKind::Parse,
                         Some(span.line),
                         error.to_string(),
                     ));
+                    unparsed_files.insert(norm_display);
                 }
             }
+        }
+
+        // Walk only the real Rust module tree starting from crate roots.
+        // Orphan `.rs` files that are not attached via `mod` are never indexed as active modules.
+        let mut symbols = Vec::new();
+        let empty_deps = BTreeSet::new();
+        let crate_roots = discover_crate_roots(&package_roots, &parsed_map);
+        let mut walker = ModuleWalker {
+            parsed_map: &parsed_map,
+            unparsed_files: &unparsed_files,
+            symbols: &mut symbols,
+            gaps: &mut gaps,
+            visited: BTreeSet::new(),
+        };
+
+        for root_entry in crate_roots {
+            let pkg_deps = root_entry
+                .crate_name
+                .as_deref()
+                .and_then(|name| package_dependencies.get(name))
+                .unwrap_or(&empty_deps);
+            let declared_features = root_entry
+                .crate_name
+                .as_deref()
+                .and_then(|name| package_features.get(name));
+            let resolved_features = options
+                .feature_config()
+                .resolve_for_package(declared_features);
+            walker.walk_file(
+                &root_entry.file_path,
+                &root_entry.module_root,
+                &resolved_features,
+                pkg_deps,
+                CfgState::Active,
+                &[],
+                true,
+                0,
+            );
         }
 
         symbols.sort_by(|left, right| {
@@ -428,47 +457,250 @@ pub fn index_with_options(root: &Path, options: &IndexOptions) -> SymbolSnapshot
     SymbolSnapshot::build(root, options)
 }
 
-fn resolve_module_root(
-    display_path: &Path,
+struct ParsedSource {
+    text: String,
+    parsed: syn::File,
+}
+
+struct CrateRoot {
+    file_path: PathBuf,
+    crate_name: Option<String>,
+    module_root: String,
+}
+
+const MAX_MODULE_DEPTH: usize = 64;
+
+struct ModuleWalker<'a> {
+    parsed_map: &'a BTreeMap<PathBuf, ParsedSource>,
+    unparsed_files: &'a BTreeSet<PathBuf>,
+    symbols: &'a mut Vec<SymbolRecord>,
+    gaps: &'a mut Vec<CoverageGap>,
+    visited: BTreeSet<(PathBuf, String)>,
+}
+
+impl ModuleWalker<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive module-graph walker tracking file, logical path, cfg, and depth"
+    )]
+    fn walk_file(
+        &mut self,
+        file_path: &Path,
+        module_root: &str,
+        resolved_features: &provenance::ResolvedFeatureConfig<'_>,
+        pkg_deps: &BTreeSet<String>,
+        inherited_cfg: CfgState,
+        inherited_predicates: &[String],
+        is_mod_dir_root: bool,
+        depth: usize,
+    ) {
+        if depth > MAX_MODULE_DEPTH {
+            self.gaps.push(CoverageGap::new(
+                file_path.to_path_buf(),
+                CoverageGapKind::Discovery,
+                None,
+                format!("module graph exceeded maximum depth of {MAX_MODULE_DEPTH}"),
+            ));
+            return;
+        }
+        if !self
+            .visited
+            .insert((file_path.to_path_buf(), module_root.to_owned()))
+        {
+            return;
+        }
+        let Some(source) = self.parsed_map.get(file_path) else {
+            return;
+        };
+
+        let extracted = extract::extract_file(
+            file_path,
+            module_root,
+            &source.text,
+            &source.parsed,
+            resolved_features,
+            pkg_deps,
+            inherited_cfg,
+            inherited_predicates,
+        );
+        self.symbols.extend(extracted.symbols);
+        self.gaps.extend(extracted.gaps);
+
+        let file_parent = file_path.parent().unwrap_or_else(|| Path::new(""));
+        let base_search_dir = if is_mod_dir_root
+            || file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| matches!(n, "lib.rs" | "main.rs" | "mod.rs"))
+        {
+            file_parent.to_path_buf()
+        } else {
+            let stem = file_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            file_parent.join(stem)
+        };
+
+        for child in extracted.out_of_line_mods {
+            let (resolved, child_is_mod_dir_root) = if let Some(ref explicit_path) = child.path_attr
+            {
+                let mut base = if child.inline_parents.is_empty() {
+                    file_parent.to_path_buf()
+                } else {
+                    let mut dir = base_search_dir.clone();
+                    for parent in &child.inline_parents {
+                        dir.push(parent);
+                    }
+                    dir
+                };
+                base.push(explicit_path);
+                let candidate = normalize_rel_path(&base);
+                let found = candidate
+                    .filter(|p| self.parsed_map.contains_key(p) || self.unparsed_files.contains(p));
+                (found, true)
+            } else {
+                let mut dir = base_search_dir.clone();
+                for parent in &child.inline_parents {
+                    dir.push(parent);
+                }
+                let flat = normalize_rel_path(&dir.join(format!("{}.rs", child.name)));
+                let nested = normalize_rel_path(&dir.join(&child.name).join("mod.rs"));
+                if let Some(p) = flat
+                    .filter(|p| self.parsed_map.contains_key(p) || self.unparsed_files.contains(p))
+                {
+                    (Some(p), false)
+                } else if let Some(p) = nested
+                    .filter(|p| self.parsed_map.contains_key(p) || self.unparsed_files.contains(p))
+                {
+                    (Some(p), true)
+                } else {
+                    (None, false)
+                }
+            };
+
+            match resolved {
+                Some(target_path) if self.parsed_map.contains_key(&target_path) => {
+                    self.walk_file(
+                        &target_path,
+                        &child.logical_module_path,
+                        resolved_features,
+                        pkg_deps,
+                        child.cfg_state,
+                        &child.cfg_predicates,
+                        child_is_mod_dir_root,
+                        depth + 1,
+                    );
+                }
+                Some(_) => {
+                    // Already recorded as Read or Parse gap in `unparsed_files`.
+                }
+                None if child.cfg_state != CfgState::Inactive => {
+                    self.gaps.push(CoverageGap::new(
+                        file_path.to_path_buf(),
+                        CoverageGapKind::Discovery,
+                        Some(child.line),
+                        format!(
+                            "declared module '{}' could not be resolved to a discovered source file",
+                            child.name
+                        ),
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn discover_crate_roots(
     package_roots: &[(PathBuf, String)],
-) -> (Option<String>, String) {
-    let mut crate_name = None;
-    let mut rel_path = display_path;
+    parsed_map: &BTreeMap<PathBuf, ParsedSource>,
+) -> Vec<CrateRoot> {
+    let mut roots = Vec::new();
+    let mut seen = BTreeSet::new();
 
-    for (pkg_dir, name) in package_roots {
-        if pkg_dir.as_os_str().is_empty() {
-            crate_name = Some(name.clone());
-            rel_path = display_path;
-            break;
+    if !package_roots.is_empty() {
+        for (pkg_dir, crate_name) in package_roots {
+            let src_dir = if pkg_dir.as_os_str().is_empty() {
+                PathBuf::from("src")
+            } else {
+                pkg_dir.join("src")
+            };
+            for candidate in [src_dir.join("lib.rs"), src_dir.join("main.rs")] {
+                if let Some(norm) = normalize_rel_path(&candidate)
+                    && parsed_map.contains_key(&norm)
+                    && seen.insert(norm.clone())
+                {
+                    roots.push(CrateRoot {
+                        file_path: norm,
+                        crate_name: Some(crate_name.clone()),
+                        module_root: crate_name.clone(),
+                    });
+                }
+            }
+            let bin_dir = src_dir.join("bin");
+            for path in parsed_map.keys() {
+                if let Ok(rel) = path.strip_prefix(&bin_dir) {
+                    let comps: Vec<&str> = rel
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(p) => p.to_str(),
+                            _ => None,
+                        })
+                        .collect();
+                    let bin_name = match comps.as_slice() {
+                        [file] if file.ends_with(".rs") => file.strip_suffix(".rs"),
+                        [dir, "main.rs"] => Some(*dir),
+                        _ => None,
+                    };
+                    if let Some(bin_name) = bin_name
+                        && seen.insert(path.clone())
+                    {
+                        roots.push(CrateRoot {
+                            file_path: path.clone(),
+                            crate_name: Some(crate_name.clone()),
+                            module_root: bin_name.replace('-', "_"),
+                        });
+                    }
+                }
+            }
         }
-        if let Ok(stripped) = display_path.strip_prefix(pkg_dir) {
-            crate_name = Some(name.clone());
-            rel_path = stripped;
-            break;
+    } else {
+        for candidate in [
+            PathBuf::from("src/lib.rs"),
+            PathBuf::from("src/main.rs"),
+            PathBuf::from("lib.rs"),
+            PathBuf::from("main.rs"),
+        ] {
+            if let Some(norm) = normalize_rel_path(&candidate)
+                && parsed_map.contains_key(&norm)
+                && seen.insert(norm.clone())
+            {
+                roots.push(CrateRoot {
+                    file_path: norm,
+                    crate_name: None,
+                    module_root: String::new(),
+                });
+            }
         }
     }
 
-    let inner = rel_path.strip_prefix("src").unwrap_or(rel_path);
-    let mut segments: Vec<String> = Vec::new();
-    if let Some(ref name) = crate_name {
-        segments.push(name.clone());
-    }
+    roots
+}
 
-    let components: Vec<String> = inner
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(part) => part.to_str().map(ToOwned::to_owned),
-            _ => None,
-        })
-        .collect();
-
-    if let Some((last, parents)) = components.split_last() {
-        segments.extend(parents.iter().cloned());
-        let stem = last.strip_suffix(".rs").unwrap_or(last);
-        if !matches!(stem, "lib" | "main" | "mod") {
-            segments.push(stem.to_owned());
+fn normalize_rel_path(path: &Path) -> Option<PathBuf> {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => normal.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normal.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => return None,
         }
     }
-
-    (crate_name, segments.join("::"))
+    Some(normal)
 }

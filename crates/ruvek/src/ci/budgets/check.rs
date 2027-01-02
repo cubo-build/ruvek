@@ -135,7 +135,7 @@ impl BudgetChecker {
         let mut unmatched_decls = BTreeSet::new();
         unmatched_decls.extend(unmatched_base_by_decl.keys().cloned());
         unmatched_decls.extend(unmatched_head_by_decl.keys().cloned());
-        let mut consumed_swapped_base_decls: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+        let mut consumed_swapped_base_stages: BTreeSet<(PathBuf, String)> = BTreeSet::new();
 
         for decl in &unmatched_decls {
             if unmatched_base_by_decl.contains_key(decl)
@@ -186,11 +186,8 @@ impl BudgetChecker {
                 && let Some(head_entries) = unmatched_head_by_decl.get(decl)
             {
                 for next in head_entries {
-                    let stage_key = (
-                        next.stage.workflow_path().to_path_buf(),
-                        next.stage.job().to_owned(),
-                    );
-                    if let Some(prev) = swapped_key_prev.get(&stage_key) {
+                    let key = stage_key(&next.stage);
+                    if let Some(prev) = swapped_key_prev.get(&key) {
                         if unmatched_head_by_decl.contains_key(&prev.declaration) {
                             findings.push(BudgetFinding::incomplete(
                                 Some(next.stage.clone()),
@@ -208,7 +205,7 @@ impl BudgetChecker {
                                 ),
                             ));
                         } else {
-                            consumed_swapped_base_decls.insert(prev.declaration.clone());
+                            consumed_swapped_base_stages.insert(stage_key(&prev.stage));
                             self.compare_pair(
                                 prev.limit,
                                 next,
@@ -233,16 +230,17 @@ impl BudgetChecker {
 
         for decl in &unmatched_decls {
             if !unmatched_head_by_decl.contains_key(decl)
-                && !consumed_swapped_base_decls.contains(decl)
                 && let Some(base_entries) = unmatched_base_by_decl.get(decl)
             {
                 for prev in base_entries {
-                    changes.push(BudgetChange::new(
-                        prev.stage.clone(),
-                        Some(prev.limit),
-                        None,
-                        BudgetChangeKind::Removed,
-                    ));
+                    if !consumed_swapped_base_stages.contains(&stage_key(&prev.stage)) {
+                        changes.push(BudgetChange::new(
+                            prev.stage.clone(),
+                            Some(prev.limit),
+                            None,
+                            BudgetChangeKind::Removed,
+                        ));
+                    }
                 }
             }
         }
@@ -507,4 +505,8 @@ impl BudgetChecker {
             ));
         }
     }
+}
+
+fn stage_key(stage: &BudgetStage) -> (PathBuf, String) {
+    (stage.workflow_path().to_path_buf(), stage.job().to_owned())
 }

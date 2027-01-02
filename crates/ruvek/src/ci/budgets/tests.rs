@@ -1050,3 +1050,312 @@ jobs:
         ctrl_a_to_b
     );
 }
+
+#[test]
+fn simultaneous_target_swap_and_caller_removal_preserves_removed_stage_change() {
+    let wf_b_10 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let wf_a_10 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let wf_a_25 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+";
+    let wf_a_30 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+";
+    let base_push_verify_and_nightly = "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/b.yml
+  nightly:
+    uses: ./.github/workflows/b.yml
+";
+    let base_push_verify_only = "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/b.yml
+";
+    let base_separate_nightly = "\
+on: schedule
+jobs:
+  nightly:
+    uses: ./.github/workflows/b.yml
+";
+    let head_push_verify_calls_a = "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/a.yml
+";
+
+    let base_same_wf = WorkflowSnapshot::from_files(
+        "rev-base-same",
+        &[
+            (Path::new(".github/workflows/b.yml"), wf_b_10),
+            (
+                Path::new(".github/workflows/push.yml"),
+                base_push_verify_and_nightly,
+            ),
+        ],
+    );
+    let base_split_wf = WorkflowSnapshot::from_files(
+        "rev-base-split",
+        &[
+            (Path::new(".github/workflows/b.yml"), wf_b_10),
+            (
+                Path::new(".github/workflows/push.yml"),
+                base_push_verify_only,
+            ),
+            (
+                Path::new(".github/workflows/nightly.yml"),
+                base_separate_nightly,
+            ),
+        ],
+    );
+    let base_single_caller = WorkflowSnapshot::from_files(
+        "rev-base-single",
+        &[
+            (Path::new(".github/workflows/b.yml"), wf_b_10),
+            (
+                Path::new(".github/workflows/push.yml"),
+                base_push_verify_only,
+            ),
+        ],
+    );
+
+    // Proposed head excludes b.yml and nightly, and points verify to brand-new a.yml::suite.
+    let head_unchanged = WorkflowSnapshot::from_files(
+        "rev-head-ok",
+        &[
+            (Path::new(".github/workflows/a.yml"), wf_a_10),
+            (
+                Path::new(".github/workflows/push.yml"),
+                head_push_verify_calls_a,
+            ),
+        ],
+    );
+    let head_approved_inc = WorkflowSnapshot::from_files(
+        "rev-head-approved",
+        &[
+            (Path::new(".github/workflows/a.yml"), wf_a_25),
+            (
+                Path::new(".github/workflows/push.yml"),
+                head_push_verify_calls_a,
+            ),
+        ],
+    );
+    let head_unproven_inc = WorkflowSnapshot::from_files(
+        "rev-head-unproven",
+        &[
+            (Path::new(".github/workflows/a.yml"), wf_a_30),
+            (
+                Path::new(".github/workflows/push.yml"),
+                head_push_verify_calls_a,
+            ),
+        ],
+    );
+    let head_ambiguous_b_kept = WorkflowSnapshot::from_files(
+        "rev-head-ambiguous",
+        &[
+            (Path::new(".github/workflows/a.yml"), wf_a_10),
+            (Path::new(".github/workflows/b.yml"), wf_b_10),
+            (
+                Path::new(".github/workflows/push.yml"),
+                head_push_verify_calls_a,
+            ),
+        ],
+    );
+
+    let checker = BudgetChecker::default();
+
+    // 1. Control (same caller workflow): verify swaps B -> new A (10m -> 10m), B and nightly removed.
+    //    Must consume only verify/suite and preserve Removed for push.yml::nightly/suite.
+    let ctrl_same = checker.check(Some(&base_same_wf), &head_unchanged, &[], &[]);
+    assert_eq!(
+        ctrl_same.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        ctrl_same.findings()
+    );
+    assert_eq!(ctrl_same.changes().len(), 2, "{:?}", ctrl_same.changes());
+    assert_eq!(
+        ctrl_same.changes()[0].stage().workflow_path(),
+        Path::new(".github/workflows/push.yml")
+    );
+    assert_eq!(ctrl_same.changes()[0].stage().job(), "nightly/suite");
+    assert_eq!(ctrl_same.changes()[0].kind(), BudgetChangeKind::Removed);
+    assert_eq!(ctrl_same.changes()[0].previous_limit(), Some(mins(10)));
+    assert_eq!(ctrl_same.changes()[0].proposed_limit(), None);
+    assert_eq!(
+        ctrl_same.changes()[1].stage().workflow_path(),
+        Path::new(".github/workflows/push.yml")
+    );
+    assert_eq!(ctrl_same.changes()[1].stage().job(), "verify/suite");
+    assert_eq!(ctrl_same.changes()[1].kind(), BudgetChangeKind::Unchanged);
+    assert_eq!(ctrl_same.changes()[1].previous_limit(), Some(mins(10)));
+    assert_eq!(ctrl_same.changes()[1].proposed_limit(), Some(mins(10)));
+
+    // 2. Control (separate nightly.yml workflow): verify swaps B -> new A (10m -> 10m), B and nightly.yml removed.
+    let ctrl_split = checker.check(Some(&base_split_wf), &head_unchanged, &[], &[]);
+    assert_eq!(
+        ctrl_split.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        ctrl_split.findings()
+    );
+    assert_eq!(ctrl_split.changes().len(), 2, "{:?}", ctrl_split.changes());
+    assert_eq!(
+        ctrl_split.changes()[0].stage().workflow_path(),
+        Path::new(".github/workflows/nightly.yml")
+    );
+    assert_eq!(ctrl_split.changes()[0].stage().job(), "nightly/suite");
+    assert_eq!(ctrl_split.changes()[0].kind(), BudgetChangeKind::Removed);
+    assert_eq!(ctrl_split.changes()[0].previous_limit(), Some(mins(10)));
+    assert_eq!(ctrl_split.changes()[0].proposed_limit(), None);
+    assert_eq!(
+        ctrl_split.changes()[1].stage().workflow_path(),
+        Path::new(".github/workflows/push.yml")
+    );
+    assert_eq!(ctrl_split.changes()[1].stage().job(), "verify/suite");
+    assert_eq!(ctrl_split.changes()[1].kind(), BudgetChangeKind::Unchanged);
+
+    // 3. Control (previous single-caller swap + old target deleted): only verify/suite reported, no duplicate Removed.
+    let ctrl_single = checker.check(Some(&base_single_caller), &head_unchanged, &[], &[]);
+    assert_eq!(
+        ctrl_single.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        ctrl_single.findings()
+    );
+    assert_eq!(
+        ctrl_single.changes().len(),
+        1,
+        "{:?}",
+        ctrl_single.changes()
+    );
+    assert_eq!(ctrl_single.changes()[0].stage().job(), "verify/suite");
+    assert_eq!(ctrl_single.changes()[0].kind(), BudgetChangeKind::Unchanged);
+
+    // 4. Control (authorized increase 10m -> 25m on verify/suite + nightly/suite Removed).
+    let evidence = [TimingEvidence::new(
+        ".github/workflows/push.yml",
+        "verify/suite",
+        "rev-head-approved",
+        mins(20),
+        3,
+        "synthetic-p95",
+    )];
+    let approvals = [ApprovalRecord::new(
+        ".github/workflows/push.yml",
+        "verify/suite",
+        "rev-head-approved",
+        "maintainer-a",
+        mins(25),
+        "new suite target includes extra checks",
+    )];
+    let ctrl_approved = checker.check(
+        Some(&base_same_wf),
+        &head_approved_inc,
+        &evidence,
+        &approvals,
+    );
+    assert_eq!(
+        ctrl_approved.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        ctrl_approved.findings()
+    );
+    assert_eq!(ctrl_approved.changes().len(), 2);
+    assert_eq!(ctrl_approved.changes()[0].stage().job(), "nightly/suite");
+    assert_eq!(ctrl_approved.changes()[0].kind(), BudgetChangeKind::Removed);
+    assert_eq!(ctrl_approved.changes()[1].stage().job(), "verify/suite");
+    assert_eq!(
+        ctrl_approved.changes()[1].kind(),
+        BudgetChangeKind::Increased
+    );
+    assert_eq!(ctrl_approved.changes()[1].previous_limit(), Some(mins(10)));
+    assert_eq!(ctrl_approved.changes()[1].proposed_limit(), Some(mins(25)));
+
+    // 5. Negative: simultaneous swap to new A (10m -> 30m) without evidence while excluding B and nightly
+    //    must flag Violation on verify/suite AND still record Removed for nightly/suite.
+    let violation = checker.check(Some(&base_same_wf), &head_unproven_inc, &[], &[]);
+    assert_eq!(
+        violation.outcome(),
+        BudgetOutcome::Violation,
+        "{:?}",
+        violation.findings()
+    );
+    assert!(violation.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/push.yml"))
+            && f.stage().map(|s| s.job()) == Some("verify/suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+    assert_eq!(violation.changes().len(), 2, "{:?}", violation.changes());
+    assert_eq!(violation.changes()[0].stage().job(), "nightly/suite");
+    assert_eq!(violation.changes()[0].kind(), BudgetChangeKind::Removed);
+    assert_eq!(violation.changes()[0].previous_limit(), Some(mins(10)));
+    assert_eq!(violation.changes()[0].proposed_limit(), None);
+    assert_eq!(violation.changes()[1].stage().job(), "verify/suite");
+    assert_eq!(violation.changes()[1].kind(), BudgetChangeKind::Increased);
+
+    // 6. Ambiguous guard preserved when B remains present as uncalled while verify switches to new A.
+    let ambiguous = checker.check(Some(&base_same_wf), &head_ambiguous_b_kept, &[], &[]);
+    assert_eq!(
+        ambiguous.outcome(),
+        BudgetOutcome::Incomplete,
+        "{:?}",
+        ambiguous.findings()
+    );
+    assert!(ambiguous.findings().iter().any(|f| {
+        f.kind()
+            == &BudgetFindingKind::Incomplete(BudgetIncompleteKind::AmbiguousStageIdentity {
+                workflow: Path::new(".github/workflows/a.yml").to_path_buf(),
+                job: "suite".to_owned(),
+            })
+    }));
+
+    // 7. Post-failure control repeat confirms zero leaked state.
+    assert_eq!(
+        checker.check(Some(&base_same_wf), &head_unchanged, &[], &[]),
+        ctrl_same
+    );
+    assert_eq!(
+        checker.check(Some(&base_split_wf), &head_unchanged, &[], &[]),
+        ctrl_split
+    );
+    assert_eq!(
+        checker.check(Some(&base_single_caller), &head_unchanged, &[], &[]),
+        ctrl_single
+    );
+    assert_eq!(
+        checker.check(
+            Some(&base_same_wf),
+            &head_approved_inc,
+            &evidence,
+            &approvals
+        ),
+        ctrl_approved
+    );
+}

@@ -667,3 +667,150 @@ fn persistent_verify_stage_target_swap_between_two_reusable_workflows() {
         before_2
     );
 }
+
+#[test]
+fn simultaneous_target_swap_and_nightly_removal_retains_removed_stage() {
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+    let limits = checker.policy().limits();
+
+    // Base: push.yml::verify, push.yml::nightly, and nightly.yml::nightly call b.yml::suite (10m).
+    let base_repo = TempRepo::new("p4-base");
+    base_repo.write(
+        ".github/workflows/b.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+",
+    );
+    base_repo.write(
+        ".github/workflows/push.yml",
+        "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/b.yml
+  nightly:
+    uses: ./.github/workflows/b.yml
+",
+    );
+    base_repo.write(
+        ".github/workflows/nightly.yml",
+        "\
+on: schedule
+jobs:
+  nightly:
+    uses: ./.github/workflows/b.yml
+",
+    );
+
+    // Head control: excludes b.yml, nightly.yml, and push.yml::nightly; adds new a.yml::suite (10m) for verify.
+    let head_ctrl_repo = TempRepo::new("p4-head-ctrl");
+    head_ctrl_repo.write(
+        ".github/workflows/a.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+",
+    );
+    head_ctrl_repo.write(
+        ".github/workflows/push.yml",
+        "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/a.yml
+",
+    );
+
+    // Head negative: excludes b.yml, nightly.yml, and push.yml::nightly; adds new a.yml::suite (30m) for verify.
+    let head_inc_repo = TempRepo::new("p4-head-inc");
+    head_inc_repo.write(
+        ".github/workflows/a.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+",
+    );
+    head_inc_repo.write(
+        ".github/workflows/push.yml",
+        "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/a.yml
+",
+    );
+
+    let s_base = WorkflowSnapshot::from_repository("rev-p4-base", base_repo.path(), limits);
+    let s_ctrl = WorkflowSnapshot::from_repository("rev-p4-ctrl", head_ctrl_repo.path(), limits);
+    let s_inc = WorkflowSnapshot::from_repository("rev-p4-inc", head_inc_repo.path(), limits);
+
+    // 1. Control before failure: Passed, with Removed preserved for both nightly/suite stages
+    //    and Unchanged for push.yml::verify/suite.
+    let before = checker.check(Some(&s_base), &s_ctrl, &[], &[]);
+    assert_eq!(
+        before.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        before.findings()
+    );
+    assert_eq!(before.changes().len(), 3, "{:?}", before.changes());
+    assert_eq!(
+        before.changes()[0].stage().workflow_path(),
+        Path::new(".github/workflows/nightly.yml")
+    );
+    assert_eq!(before.changes()[0].stage().job(), "nightly/suite");
+    assert_eq!(before.changes()[0].kind(), BudgetChangeKind::Removed);
+    assert_eq!(before.changes()[0].previous_limit(), Some(mins(10)));
+    assert_eq!(before.changes()[0].proposed_limit(), None);
+
+    assert_eq!(
+        before.changes()[1].stage().workflow_path(),
+        Path::new(".github/workflows/push.yml")
+    );
+    assert_eq!(before.changes()[1].stage().job(), "nightly/suite");
+    assert_eq!(before.changes()[1].kind(), BudgetChangeKind::Removed);
+    assert_eq!(before.changes()[1].previous_limit(), Some(mins(10)));
+    assert_eq!(before.changes()[1].proposed_limit(), None);
+
+    assert_eq!(
+        before.changes()[2].stage().workflow_path(),
+        Path::new(".github/workflows/push.yml")
+    );
+    assert_eq!(before.changes()[2].stage().job(), "verify/suite");
+    assert_eq!(before.changes()[2].kind(), BudgetChangeKind::Unchanged);
+    assert_eq!(before.changes()[2].previous_limit(), Some(mins(10)));
+    assert_eq!(before.changes()[2].proposed_limit(), Some(mins(10)));
+
+    // 2. Negative: unproven 10m -> 30m increase on verify/suite flags Violation while preserving Removed entries.
+    let failed = checker.check(Some(&s_base), &s_inc, &[], &[]);
+    assert_eq!(
+        failed.outcome(),
+        BudgetOutcome::Violation,
+        "{:?}",
+        failed.findings()
+    );
+    assert!(failed.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/push.yml"))
+            && f.stage().map(|s| s.job()) == Some("verify/suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+    assert_eq!(failed.changes().len(), 3, "{:?}", failed.changes());
+    assert_eq!(failed.changes()[0].kind(), BudgetChangeKind::Removed);
+    assert_eq!(failed.changes()[1].kind(), BudgetChangeKind::Removed);
+    assert_eq!(failed.changes()[2].kind(), BudgetChangeKind::Increased);
+
+    // 3. Post-failure control repeat.
+    assert_eq!(checker.check(Some(&s_base), &s_ctrl, &[], &[]), before);
+}

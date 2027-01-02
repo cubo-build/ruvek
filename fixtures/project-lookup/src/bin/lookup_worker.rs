@@ -55,7 +55,7 @@ fn run() -> Result<(), String> {
     }
 
     match mode.as_deref() {
-        Some("fresh") => run_protocol_loop(true, |root, target| execute_fresh(root, target)),
+        Some("fresh") => run_protocol_loop(true, execute_fresh),
         Some("disk") => {
             let cache = cache_dir.ok_or_else(|| "missing --cache-dir for disk mode".to_owned())?;
             run_protocol_loop(true, |root, target| execute_disk(root, &cache, target))

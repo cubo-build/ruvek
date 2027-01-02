@@ -14,8 +14,16 @@ use super::{
     RuleLevel, RuleSelection, TargetIdentity, TargetRequest, ToolId, ToolStatus, ToolsConfig,
     check_tools_with_runner, normalize_path_with_roots, strip_windows_verbatim,
 };
-use crate::check::profiles::{Preset, RuleRegistry, TEST_CONDITIONAL_ASSERTION_ID};
-use crate::check::{CheckErrorKind, CheckOutcome, CheckReport, PolicySummary};
+use crate::check::layers::RULE_ID as ARCH_LAYER_DIRECTION_ID;
+use crate::check::profiles::{
+    InvocationOverrides, Preset, ProjectProfile, RuleRegistry, RuleState,
+    TEST_CONDITIONAL_ASSERTION_ID, resolve_with_config,
+};
+use crate::check::{CheckErrorKind, CheckOutcome, CheckReport};
+use crate::sdk::init::{
+    InvocationOverrides as ConfigInvocationOverrides, Module, Preset as FrameworkPreset,
+    resolve_effective,
+};
 
 const LIB_AND_EXAMPLE_METADATA: &str = r#"{
   "workspace_root": ".",
@@ -2958,10 +2966,13 @@ fn unprovable_required_rule_fails_explicitly_when_catalog_missing_or_rule_unknow
 
 #[test]
 fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_formats() {
-    // Built-in Issue #5 registry and presets remain untouched.
+    // Built-in registry exposes both admitted framework rules in canonical order.
     let registry = RuleRegistry::builtin();
     let rule_ids: Vec<&str> = registry.rules().map(|desc| desc.id()).collect();
-    assert_eq!(rule_ids, vec![TEST_CONDITIONAL_ASSERTION_ID]);
+    assert_eq!(
+        rule_ids,
+        vec![ARCH_LAYER_DIRECTION_ID, TEST_CONDITIONAL_ASSERTION_ID]
+    );
     assert_eq!(Preset::Framework.as_str(), "framework");
 
     // 1. Plain `CheckReport::new()` carries neither `policy` nor `tools`.
@@ -2972,12 +2983,27 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
     assert!(plain_parsed.get("policy").is_none());
     assert!(plain_parsed.get("tools").is_none());
 
-    // 2. `CheckReport::disabled(policy)` carries `policy` and no `tools`.
-    let disabled_policy = PolicySummary::new(
-        Preset::Framework.as_str(),
-        false,
-        Vec::new(),
-        vec![TEST_CONDITIONAL_ASSERTION_ID],
+    // 2. `CheckReport::disabled(policy)` carries both disabled rules in `policy.off` and no `tools`.
+    let disabled_config = resolve_effective(
+        None,
+        &ConfigInvocationOverrides::new()
+            .with_preset(FrameworkPreset::Strict)
+            .unwrap()
+            .with_module(Module::Check, false)
+            .unwrap(),
+    );
+    let disabled_policy = resolve_with_config(
+        &registry,
+        &disabled_config,
+        &ProjectProfile::new(),
+        &InvocationOverrides::new(),
+    )
+    .unwrap()
+    .policy_summary();
+    assert_eq!(disabled_policy.blocking_rules(), &[] as &[&str]);
+    assert_eq!(
+        disabled_policy.off_rules(),
+        &[ARCH_LAYER_DIRECTION_ID, TEST_CONDITIONAL_ASSERTION_ID]
     );
     let disabled_rep = CheckReport::disabled(disabled_policy);
     let mut dis_json = Vec::new();
@@ -2985,6 +3011,24 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
     let dis_parsed = Json::parse(&String::from_utf8(dis_json).unwrap()).unwrap();
     assert!(dis_parsed.get("policy").is_some());
     assert!(dis_parsed.get("tools").is_none());
+    let dis_off: Vec<&str> = dis_parsed
+        .at(&["policy", "off"])
+        .unwrap()
+        .items()
+        .iter()
+        .map(|item| item.text().unwrap())
+        .collect();
+    assert_eq!(
+        dis_off,
+        vec![ARCH_LAYER_DIRECTION_ID, TEST_CONDITIONAL_ASSERTION_ID]
+    );
+    let mut dis_text = Vec::new();
+    disabled_rep.write_text(&mut dis_text).unwrap();
+    assert!(
+        String::from_utf8(dis_text).unwrap().contains(
+            "Policy: preset=strict, check_module=disabled, blocking=[], off=[arch-layer-direction, test-conditional-assertion]\n"
+        )
+    );
     let mut dis_out = Vec::new();
     let mut dis_err = Vec::new();
     disabled_rep
@@ -2997,185 +3041,250 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
     );
 
     // 3. `CheckReport::new_tools()` combined via `with_policy(...)` preserves BOTH `PolicySummary`
-    // and `tool_evidence` across JSON, text, and summary on both Passed and Violation runs.
-    let active_policy = PolicySummary::new(
-        "strict",
-        true,
-        vec![TEST_CONDITIONAL_ASSERTION_ID],
-        Vec::new(),
+    // (derived from real profile resolution with both built-in rules) and `tool_evidence` across
+    // JSON, text, and summary on both Passed and Violation runs, with `arch-layer-direction`
+    // disabled (`off`) AND active (`blocking`).
+    let strict_config = resolve_effective(
+        None,
+        &ConfigInvocationOverrides::new()
+            .with_preset(FrameworkPreset::Strict)
+            .unwrap(),
     );
-
-    let clean_runner = FakeCommandRunner::new()
-        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
-        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
-        .respond("cargo fmt --all -- --check --color=never", 0, "");
-    let passed_coexist =
-        check_tools_with_runner(Path::new("."), &format_only_config(), &clean_runner)
-            .into_report()
-            .with_policy(active_policy.clone());
-    assert_eq!(passed_coexist.outcome(), CheckOutcome::Passed);
-
-    let mut pass_json_buf = Vec::new();
-    passed_coexist.write_json(&mut pass_json_buf).unwrap();
-    let pass_json = Json::parse(&String::from_utf8(pass_json_buf).unwrap()).unwrap();
+    let layers_off_policy = resolve_with_config(
+        &registry,
+        &strict_config,
+        &ProjectProfile::new(),
+        &InvocationOverrides::new(),
+    )
+    .unwrap()
+    .policy_summary();
     assert_eq!(
-        pass_json.at(&["policy", "preset"]).and_then(Json::text),
-        Some("strict")
+        layers_off_policy.blocking_rules(),
+        &[TEST_CONDITIONAL_ASSERTION_ID]
     );
-    assert_eq!(pass_json.get("tools").unwrap().items().len(), 2);
+    assert_eq!(layers_off_policy.off_rules(), &[ARCH_LAYER_DIRECTION_ID]);
 
-    let mut pass_text_buf = Vec::new();
-    passed_coexist.write_text(&mut pass_text_buf).unwrap();
-    let pass_text = String::from_utf8(pass_text_buf).unwrap();
-    assert!(
-        pass_text.contains(
-            "Policy: preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[]\n"
+    let layers_active_policy = resolve_with_config(
+        &registry,
+        &strict_config,
+        &ProjectProfile::new().with_rule(ARCH_LAYER_DIRECTION_ID, RuleState::Blocking),
+        &InvocationOverrides::new(),
+    )
+    .unwrap()
+    .policy_summary();
+    assert_eq!(
+        layers_active_policy.blocking_rules(),
+        &[ARCH_LAYER_DIRECTION_ID, TEST_CONDITIONAL_ASSERTION_ID]
+    );
+    assert_eq!(layers_active_policy.off_rules(), &[] as &[&str]);
+
+    for (policy, expected_blocking, expected_off, expected_policy_clause) in [
+        (
+            &layers_off_policy,
+            vec![TEST_CONDITIONAL_ASSERTION_ID],
+            vec![ARCH_LAYER_DIRECTION_ID],
+            "preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[arch-layer-direction]",
         ),
-        "{pass_text}"
-    );
-    assert!(
-        pass_text.contains("Tools:\n  rustfmt: passed"),
-        "{pass_text}"
-    );
-
-    let mut pass_sum_out = Vec::new();
-    let mut pass_sum_err = Vec::new();
-    passed_coexist
-        .write_summary(Path::new("."), &mut pass_sum_out, &mut pass_sum_err)
-        .unwrap();
-    assert!(pass_sum_err.is_empty());
-    let pass_sum_out = String::from_utf8(pass_sum_out).unwrap();
-    assert!(
-        pass_sum_out.contains("passed [check-tools] — checked 1 required target(s)\n"),
-        "{pass_sum_out}"
-    );
-    assert!(
-        pass_sum_out.contains("  tool rustfmt: passed"),
-        "{pass_sum_out}"
-    );
-    assert!(
-        pass_sum_out.contains(
-            "  policy: preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[]\n"
+        (
+            &layers_active_policy,
+            vec![ARCH_LAYER_DIRECTION_ID, TEST_CONDITIONAL_ASSERTION_ID],
+            Vec::new(),
+            "preset=strict, check_module=enabled, blocking=[arch-layer-direction, test-conditional-assertion], off=[]",
         ),
-        "{pass_sum_out}"
-    );
+    ] {
+        let expected_text_policy = format!("Policy: {expected_policy_clause}\n");
+        let expected_summary_policy = format!("  policy: {expected_policy_clause}\n");
 
-    let diff_runner = FakeCommandRunner::new()
-        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
-        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
-        .output(
-            "cargo fmt --all -- --check --color=never",
-            Some(1),
-            "Diff in /repo/src/lib.rs:1:\n-fn a(){}\n+fn a() {}\n",
-            "",
+        let clean_runner = FakeCommandRunner::new()
+            .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .respond("cargo fmt --all -- --check --color=never", 0, "");
+        let passed_coexist =
+            check_tools_with_runner(Path::new("."), &format_only_config(), &clean_runner)
+                .into_report()
+                .with_policy(policy.clone());
+        assert_eq!(passed_coexist.outcome(), CheckOutcome::Passed);
+
+        let mut pass_json_buf = Vec::new();
+        passed_coexist.write_json(&mut pass_json_buf).unwrap();
+        let pass_json = Json::parse(&String::from_utf8(pass_json_buf).unwrap()).unwrap();
+        assert_eq!(
+            pass_json.at(&["policy", "preset"]).and_then(Json::text),
+            Some("strict")
         );
-    let violation_coexist =
-        check_tools_with_runner(Path::new("/repo"), &format_only_config(), &diff_runner)
-            .into_report()
-            .with_policy(active_policy.clone());
-    assert_eq!(violation_coexist.outcome(), CheckOutcome::Violation);
-    let native_rel = Path::new("src").join("lib.rs");
-    assert_eq!(violation_coexist.diagnostics().len(), 1);
-    let viol_diag = &violation_coexist.diagnostics()[0];
-    assert_eq!(viol_diag.rule(), "rustfmt::format");
-    assert_eq!(viol_diag.location().path(), native_rel.as_path());
-    assert_eq!(viol_diag.location().position(), Some((1, 1)));
-    assert_eq!(viol_diag.tool(), Some("rustfmt"));
-    assert_eq!(viol_diag.invocation(), Some("rustfmt:0:all"));
+        let pass_blocking: Vec<&str> = pass_json
+            .at(&["policy", "blocking"])
+            .unwrap()
+            .items()
+            .iter()
+            .map(|item| item.text().unwrap())
+            .collect();
+        let pass_off: Vec<&str> = pass_json
+            .at(&["policy", "off"])
+            .unwrap()
+            .items()
+            .iter()
+            .map(|item| item.text().unwrap())
+            .collect();
+        assert_eq!(pass_blocking, expected_blocking);
+        assert_eq!(pass_off, expected_off);
+        assert_eq!(pass_json.get("tools").unwrap().items().len(), 2);
 
-    let mut viol_json_buf = Vec::new();
-    violation_coexist.write_json(&mut viol_json_buf).unwrap();
-    let viol_json_raw = String::from_utf8(viol_json_buf).unwrap();
-    assert!(
-        viol_json_raw.contains(
-            r#""location":{"path":"src/lib.rs","position":{"line":1,"column":1,"byte_start":null,"byte_end":null}}"#
-        ),
-        "{viol_json_raw}"
-    );
-    let viol_json = Json::parse(&viol_json_raw).unwrap();
-    assert_eq!(
-        viol_json.at(&["policy", "preset"]).and_then(Json::text),
-        Some("strict")
-    );
-    assert_eq!(viol_json.get("tools").unwrap().items().len(), 2);
-    let viol_json_diag = &viol_json.get("diagnostics").unwrap().items()[0];
-    let viol_loc = viol_json_diag.get("location").unwrap();
-    let viol_pos = viol_loc.get("position").unwrap();
-    let path_val = viol_loc.get("path").and_then(Json::text);
-    let line_val = viol_pos.get("line").and_then(Json::usize_number);
-    let col_val = viol_pos.get("column").and_then(Json::usize_number);
-    let tool_val = viol_json_diag.get("tool").and_then(Json::text);
-    let inv_val = viol_json_diag.get("invocation").and_then(Json::text);
-    assert_eq!(path_val, Some("src/lib.rs"));
-    assert_eq!(line_val, Some(1));
-    assert_eq!(col_val, Some(1));
-    assert_eq!(tool_val, Some("rustfmt"));
-    assert_eq!(inv_val, Some("rustfmt:0:all"));
+        let mut pass_text_buf = Vec::new();
+        passed_coexist.write_text(&mut pass_text_buf).unwrap();
+        let pass_text = String::from_utf8(pass_text_buf).unwrap();
+        assert!(pass_text.contains(&expected_text_policy), "{pass_text}");
+        assert!(
+            pass_text.contains("Tools:\n  rustfmt: passed"),
+            "{pass_text}"
+        );
 
-    let mut viol_text_buf = Vec::new();
-    violation_coexist.write_text(&mut viol_text_buf).unwrap();
-    let viol_text = String::from_utf8(viol_text_buf).unwrap();
-    assert!(
-        viol_text.contains(
-            "Policy: preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[]\n"
-        ),
-        "{viol_text}"
-    );
-    assert!(
-        viol_text.contains(
-            "Tools:\n  rustfmt: violation (invocations: 1, targets: 1/1 checked, 0 missing)\n"
-        ),
-        "{viol_text}"
-    );
-    assert!(
-        viol_text.contains(
-            r#"violation [rustfmt::format] "src/lib.rs":1:1 — "file is not formatted according to rustfmt""#
-        ),
-        "{viol_text}"
-    );
-    assert!(viol_text.contains("  tool: rustfmt\n"), "{viol_text}");
-    assert!(
-        viol_text.contains("  invocation: rustfmt:0:all\n"),
-        "{viol_text}"
-    );
+        let mut pass_sum_out = Vec::new();
+        let mut pass_sum_err = Vec::new();
+        passed_coexist
+            .write_summary(Path::new("."), &mut pass_sum_out, &mut pass_sum_err)
+            .unwrap();
+        assert!(pass_sum_err.is_empty());
+        let pass_sum_out = String::from_utf8(pass_sum_out).unwrap();
+        assert!(
+            pass_sum_out.contains("passed [check-tools] — checked 1 required target(s)\n"),
+            "{pass_sum_out}"
+        );
+        assert!(
+            pass_sum_out.contains("  tool rustfmt: passed"),
+            "{pass_sum_out}"
+        );
+        assert!(
+            pass_sum_out.contains(&expected_summary_policy),
+            "{pass_sum_out}"
+        );
 
-    let mut viol_sum_out = Vec::new();
-    let mut viol_sum_err = Vec::new();
-    violation_coexist
-        .write_summary(Path::new("/repo"), &mut viol_sum_out, &mut viol_sum_err)
-        .unwrap();
-    assert!(viol_sum_out.is_empty());
-    let viol_sum_err = String::from_utf8(viol_sum_err).unwrap();
-    let expected_sum_headline = format!(
-        "violation [rustfmt::format] {}:1:1 — file is not formatted according to rustfmt\n",
-        native_rel.display()
-    );
-    assert!(
-        viol_sum_err.contains(&expected_sum_headline),
-        "{viol_sum_err}"
-    );
-    assert!(
-        viol_sum_err.contains("  tool: rustfmt, invocation: rustfmt:0:all\n"),
-        "{viol_sum_err}"
-    );
-    assert!(
-        viol_sum_err.contains(
-            "  tool rustfmt: violation (invocations: 1, targets: 1/1 checked, 0 missing) — checked: demo:demo (lib)\n"
-        ),
-        "{viol_sum_err}"
-    );
-    assert!(
-        viol_sum_err.contains(
-            "  tool clippy: disabled (invocations: 0, targets: 0/0 checked, 0 missing)\n"
-        ),
-        "{viol_sum_err}"
-    );
-    assert!(
-        viol_sum_err.contains(
-            "  policy: preset=strict, check_module=enabled, blocking=[test-conditional-assertion], off=[]\n"
-        ),
-        "{viol_sum_err}"
-    );
+        let diff_runner = FakeCommandRunner::new()
+            .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+            .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+            .output(
+                "cargo fmt --all -- --check --color=never",
+                Some(1),
+                "Diff in /repo/src/lib.rs:1:\n-fn a(){}\n+fn a() {}\n",
+                "",
+            );
+        let violation_coexist =
+            check_tools_with_runner(Path::new("/repo"), &format_only_config(), &diff_runner)
+                .into_report()
+                .with_policy(policy.clone());
+        assert_eq!(violation_coexist.outcome(), CheckOutcome::Violation);
+        let native_rel = Path::new("src").join("lib.rs");
+        assert_eq!(violation_coexist.diagnostics().len(), 1);
+        let viol_diag = &violation_coexist.diagnostics()[0];
+        assert_eq!(viol_diag.rule(), "rustfmt::format");
+        assert_eq!(viol_diag.location().path(), native_rel.as_path());
+        assert_eq!(viol_diag.location().position(), Some((1, 1)));
+        assert_eq!(viol_diag.tool(), Some("rustfmt"));
+        assert_eq!(viol_diag.invocation(), Some("rustfmt:0:all"));
+
+        let mut viol_json_buf = Vec::new();
+        violation_coexist.write_json(&mut viol_json_buf).unwrap();
+        let viol_json_raw = String::from_utf8(viol_json_buf).unwrap();
+        assert!(
+            viol_json_raw.contains(
+                r#""location":{"path":"src/lib.rs","position":{"line":1,"column":1,"byte_start":null,"byte_end":null}}"#
+            ),
+            "{viol_json_raw}"
+        );
+        let viol_json = Json::parse(&viol_json_raw).unwrap();
+        assert_eq!(
+            viol_json.at(&["policy", "preset"]).and_then(Json::text),
+            Some("strict")
+        );
+        let viol_blocking: Vec<&str> = viol_json
+            .at(&["policy", "blocking"])
+            .unwrap()
+            .items()
+            .iter()
+            .map(|item| item.text().unwrap())
+            .collect();
+        let viol_off: Vec<&str> = viol_json
+            .at(&["policy", "off"])
+            .unwrap()
+            .items()
+            .iter()
+            .map(|item| item.text().unwrap())
+            .collect();
+        assert_eq!(viol_blocking, expected_blocking);
+        assert_eq!(viol_off, expected_off);
+        assert_eq!(viol_json.get("tools").unwrap().items().len(), 2);
+        let viol_json_diag = &viol_json.get("diagnostics").unwrap().items()[0];
+        let viol_loc = viol_json_diag.get("location").unwrap();
+        let viol_pos = viol_loc.get("position").unwrap();
+        let path_val = viol_loc.get("path").and_then(Json::text);
+        let line_val = viol_pos.get("line").and_then(Json::usize_number);
+        let col_val = viol_pos.get("column").and_then(Json::usize_number);
+        let tool_val = viol_json_diag.get("tool").and_then(Json::text);
+        let inv_val = viol_json_diag.get("invocation").and_then(Json::text);
+        assert_eq!(path_val, Some("src/lib.rs"));
+        assert_eq!(line_val, Some(1));
+        assert_eq!(col_val, Some(1));
+        assert_eq!(tool_val, Some("rustfmt"));
+        assert_eq!(inv_val, Some("rustfmt:0:all"));
+
+        let mut viol_text_buf = Vec::new();
+        violation_coexist.write_text(&mut viol_text_buf).unwrap();
+        let viol_text = String::from_utf8(viol_text_buf).unwrap();
+        assert!(viol_text.contains(&expected_text_policy), "{viol_text}");
+        assert!(
+            viol_text.contains(
+                "Tools:\n  rustfmt: violation (invocations: 1, targets: 1/1 checked, 0 missing)\n"
+            ),
+            "{viol_text}"
+        );
+        assert!(
+            viol_text.contains(
+                r#"violation [rustfmt::format] "src/lib.rs":1:1 — "file is not formatted according to rustfmt""#
+            ),
+            "{viol_text}"
+        );
+        assert!(viol_text.contains("  tool: rustfmt\n"), "{viol_text}");
+        assert!(
+            viol_text.contains("  invocation: rustfmt:0:all\n"),
+            "{viol_text}"
+        );
+
+        let mut viol_sum_out = Vec::new();
+        let mut viol_sum_err = Vec::new();
+        violation_coexist
+            .write_summary(Path::new("/repo"), &mut viol_sum_out, &mut viol_sum_err)
+            .unwrap();
+        assert!(viol_sum_out.is_empty());
+        let viol_sum_err = String::from_utf8(viol_sum_err).unwrap();
+        let expected_sum_headline = format!(
+            "violation [rustfmt::format] {}:1:1 — file is not formatted according to rustfmt\n",
+            native_rel.display()
+        );
+        assert!(
+            viol_sum_err.contains(&expected_sum_headline),
+            "{viol_sum_err}"
+        );
+        assert!(
+            viol_sum_err.contains("  tool: rustfmt, invocation: rustfmt:0:all\n"),
+            "{viol_sum_err}"
+        );
+        assert!(
+            viol_sum_err.contains(
+                "  tool rustfmt: violation (invocations: 1, targets: 1/1 checked, 0 missing) — checked: demo:demo (lib)\n"
+            ),
+            "{viol_sum_err}"
+        );
+        assert!(
+            viol_sum_err.contains(
+                "  tool clippy: disabled (invocations: 0, targets: 0/0 checked, 0 missing)\n"
+            ),
+            "{viol_sum_err}"
+        );
+        assert!(
+            viol_sum_err.contains(&expected_summary_policy),
+            "{viol_sum_err}"
+        );
+    }
 
     // 4. Unstripped backslash / UNC path preserves JSON escaping, wire quoting in text,
     // and native path display in summary alongside policy and tool evidence.
@@ -3191,7 +3300,7 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
     let unc_coexist =
         check_tools_with_runner(Path::new("/repo"), &format_only_config(), &unc_runner)
             .into_report()
-            .with_policy(active_policy);
+            .with_policy(layers_active_policy);
     assert_eq!(unc_coexist.outcome(), CheckOutcome::Violation);
     let unc_raw_path = r"\\server\share\outside.rs";
     let unc_diag = &unc_coexist.diagnostics()[0];

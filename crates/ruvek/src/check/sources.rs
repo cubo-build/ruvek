@@ -27,8 +27,9 @@ pub(crate) struct VerifiedRustSources {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Discovery {
-    pub(super) files: Vec<DiscoveredFile>,
+pub(crate) struct Discovery {
+    pub(super) canonical_roots: Vec<PathBuf>,
+    pub(crate) files: Vec<DiscoveredFile>,
     #[cfg(test)]
     pub(super) excluded_paths: Vec<PathBuf>,
     #[cfg(test)]
@@ -111,13 +112,19 @@ struct DirNode {
     child_dirs: Vec<PathBuf>,
 }
 
-pub(super) fn discover_single_root(root: &Path, report: &mut CheckReport) -> Discovery {
+pub(crate) fn discover_single_root(root: &Path, report: &mut CheckReport) -> Discovery {
     discover_roots_in_workspace(
         None,
         std::slice::from_ref(&root),
         ScopeMode::SingleRoot,
         report,
     )
+}
+
+pub(crate) fn discover_single_root_with_report(root: &Path) -> (Discovery, CheckReport) {
+    let mut report = CheckReport::new();
+    let discovery = discover_single_root(root, &mut report);
+    (discovery, report)
 }
 
 pub(super) fn discover_roots(roots: &[PathBuf], report: &mut CheckReport) -> Discovery {
@@ -184,6 +191,10 @@ fn discover_roots_in_workspace_with<P: AsRef<Path>, F: FsOps>(
         }
     }
 
+    discovery.canonical_roots = valid_roots
+        .iter()
+        .map(|root| root.canonical.clone())
+        .collect();
     let root_labels = build_root_labels(&valid_roots, mode);
     let display_base = common_ancestor(valid_roots.iter().map(|root| root.canonical.as_path()));
     let mut state = WalkState {

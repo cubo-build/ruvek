@@ -116,12 +116,15 @@ fn registry_with_fake_sql() -> RuleRegistry {
 fn builtin_registry_exposes_only_admitted_framework_rules() {
     let mut registry = RuleRegistry::builtin();
     let rules: Vec<_> = registry.rules().collect();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0], &TEST_CONDITIONAL_ASSERTION);
-    assert!(!rules[0].property().is_empty());
-    assert!(!rules[0].supported_scope().is_empty());
-    assert!(!rules[0].examples().violating.is_empty());
-    assert!(!rules[0].examples().preserving.is_empty());
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0], &crate::check::layers::RULE_DESCRIPTOR);
+    assert_eq!(rules[1], &TEST_CONDITIONAL_ASSERTION);
+    for rule in &rules {
+        assert!(!rule.property().is_empty());
+        assert!(!rule.supported_scope().is_empty());
+        assert!(!rule.examples().violating.is_empty());
+        assert!(!rule.examples().preserving.is_empty());
+    }
     assert_eq!(
         registry
             .rule("conditional-only-assertion")
@@ -670,6 +673,7 @@ fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_remove
     assert_eq!(
         off_diff.unchanged_rules(),
         &[
+            crate::check::layers::RULE_ID,
             FAKE_NEIGHBOR_RULE_ID,
             FAKE_SQL_RULE_ID,
             TEST_CONDITIONAL_ASSERTION_ID,

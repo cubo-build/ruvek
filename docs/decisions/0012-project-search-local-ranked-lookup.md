@@ -1,7 +1,7 @@
 # ADR 0012: Local Ranked Lookup vs. Exact Source Search Evaluation
 
 - **Issue**: `cubo-build/ruvek#49`
-- **Status**: **Deferred** (paired control vs. candidate correctness and raw local measurements verified across `13/13` local synthetic fixture tests (`5` unit + `8` integration) and `clippy --all-targets -- -D warnings` (`0` warnings) on macOS `26.6.2` `arm64` with `rustc 1.100.1`; adoption into `crates/ruvek/src/project/search` remains deferred until real-workspace scale measurements, per-file incremental index updates, and Linux/Windows CI coverage are verified)
+- **Status**: **Deferred** (paired control vs. candidate correctness and raw local measurements were verified on prior commit `c0e981c2` across `13/13` fixture tests and `clippy --all-targets -- -D warnings` on macOS `26.6.2` `arm64` with `rustc 1.100.1`; Round 3 adds out-of-timer `LossyExactDrop` per-pair validation (`0/30` exact `None`, `30/30` intent `Some(1)`) and negative tests for partial hits, lower rank, and missed intents, formatted with `rustfmt --check` only under the 2027-01-02 remote-CI-only policy; adoption into `crates/ruvek/src/project/search` remains deferred)
 - **Scope**: Reproducible isolated offline fixture and decision record only; production code under `crates/ruvek/src/`, CLI commands, public API, root workspace dependencies, presets, and CI workflows are unchanged.
 - **Dependencies**: `cubo-build/ruvek#47` (`ruvek::project::symbols`)
 - **Proposed integration point**: `crates/ruvek/src/project/search`
@@ -54,7 +54,7 @@ Single-factor scenarios verified in [`fixtures/project-search/tests/search_inves
 4. **Negative — symbol removal (`negative_removed_symbol_counts_stale_hits_as_errors_and_recovers_control`)**: Removed `compute_snapshot_digest`, confirmed issue #47 `query_fresh` returns `LookupStatus::Stale` and fresh oracle returns `NotFound`, confirmed stateless exact search produces `0` stale hits, counted the unchecked ranked index hit as `stale_hit_errors = 1` (`RejectStaleHits`), confirmed `RevisionChecked` withholds stale hits (`StaleIndex`) until updated, and restored clean control (`rank 1` at `src/revision.rs:25`).
 5. **Regression — post-edit update (`regression_post_edit_update_cost_and_fresh_locations`)**: Shifted `verify_revision_freshness` (`10 -> 13`) and `compute_snapshot_digest` (`25 -> 28`), confirmed all 12 frozen queries against the fresh #47 symbol index, counted stale line-`10` and line-`25` hits as errors, cold-reopened (`open_cold`) the pre-edit persisted index and confirmed `RevisionChecked` refuses stale hits (`StaleIndex`) before update, repeated all 12 controls (exact + intent) after update at rank `1`, and restored all 12 clean baseline controls after `restore_clean()`.
 6. **Regression — cold start (`regression_cold_start_reproduces_identical_results_and_measures_cost`)**: Dropped the in-memory index, reloaded from disk (`open_cold`), confirmed identical query summaries (`6/6` exact, `6/6` intent), and measured cold-start heap/latency cost.
-7. **Regression — lossy exact-match rejection (`regression_rejects_faster_method_that_loses_required_exact_matches`)**: Confirmed `RankingVariant::LossyExactDrop` runs faster in memory (`68 µs` vs. `85 µs` median) yet drops `6/6` required exact matches and is rejected (`AdoptionDecision::RejectLostExactMatches`).
+7. **Regression — lossy exact-match rejection (`regression_rejects_faster_method_that_loses_required_exact_matches` + `validate_lossy_pair_runs`)**: Confirmed `RankingVariant::LossyExactDrop` runs faster in memory (`68 µs` vs. `85 µs` median) yet drops `6/6` required exact matches (`0/30` across 5 pairs, every exact query `None` and every intent query `Some(1)` for `30/30` validated strictly outside the timer) and is rejected (`AdoptionDecision::RejectLostExactMatches`); negative tests reject partial exact hits, lower ranks (`Some(2)` on exact or intent), and missed intents (`29/30`).
 
 ## Raw Local Measurements (Measured Only)
 
@@ -73,13 +73,13 @@ Executed locally on macOS `26.6.2` (`Build 25G83`, `arm64`, `12` logical CPUs) w
 
 ### Paired Alternating Query Latency & Heap Peak (12 Frozen Queries per Run, 5 Alternating Pairs)
 
-Every query on both sides of all 5 alternating pairs was validated strictly outside the timer (`60/60` queries executed per side, `30/30` exact hits on both sides for `FullLocalBm25`, `0/30` control intent hits vs. `30/30` candidate intent hits, `0` stale rejections):
+Every query on both sides of all 5 alternating pairs is validated strictly outside the timer (`60/60` queries executed per side; for `FullLocalBm25`: `30/30` exact hits on both sides, `0/30` control intent vs. `30/30` candidate intent, `0` stale rejections; for `LossyExactDrop`: control `30/30` exact / `0/30` intent vs. candidate `0/30` exact (`None`) / `30/30` intent (`Some(1)`)):
 
 | Paired Comparison (12 Queries) | Control Median (`µs`) | Candidate Median (`µs`) | Over Budget (`>5%`) | Raw Pairs `(pair, control_us, candidate_us)` | Control Peak Heap (`bytes`) | Candidate Peak Heap (`bytes`) | Verdict |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
 | Exact disk-scan vs. `FullLocalBm25` (`RevisionChecked`) | `1,807` | `1,587` | `0/5` | `(1, 1946, 1742), (2, 1957, 1753), (3, 1807, 1587), (4, 1659, 1578), (5, 1634, 1408)` | `5,488` | `5,488` | `DeferInsufficientEvidence` |
 | Exact in-memory vs. `FullLocalBm25` (warm in-memory) | `494` | `85` | `0/5` | `(1, 494, 85), (2, 493, 84), (3, 491, 86), (4, 495, 83), (5, 496, 91)` | `920` | `1,674` | `DeferInsufficientEvidence` |
-| Exact in-memory vs. `LossyExactDrop` (warm in-memory) | `485` | `68` | `0/5` | `(1, 518, 81), (2, 485, 75), (3, 494, 68), (4, 479, 65), (5, 466, 66)` | `920` | `1,342` | **`RejectLostExactMatches`** (`0/6` exact hits) |
+| Exact in-memory vs. `LossyExactDrop` (warm in-memory) | `485` | `68` | `0/5` | `(1, 518, 81), (2, 485, 75), (3, 494, 68), (4, 479, 65), (5, 466, 66)` | `920` | `1,342` | **`RejectLostExactMatches`** (`0/30` exact `None`, `30/30` intent `Some(1)`) |
 
 ### Key Measured Observations
 
@@ -92,10 +92,15 @@ Every query on both sides of all 5 alternating pairs was validated strictly outs
 
 - **Platform**: macOS `26.6.2` (`Build 25G83`, `arm64`, `12` logical CPUs)
 - **Toolchain**: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `rustfmt 1.11.0-stable (20ddd01716 2026-11-25)`, `clippy 0.1.100 (20ddd01716 2026-11-25)`
-- **Local commands executed** (under `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0`, isolated disposable `CARGO_TARGET_DIR`, `--offline`):
+- **Local commands executed on prior commit `c0e981c2`** (prior to the 2027-01-02 remote-CI-only policy, under `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0`, isolated disposable `CARGO_TARGET_DIR`, `--offline`):
   - `rustfmt +stable --edition 2024 --check $(find fixtures/project-search/src fixtures/project-search/tests -name '*.rs' | sort)` — **passed** (`0` diffs).
   - `cargo +stable test --manifest-path fixtures/project-search/Cargo.toml --offline -- --nocapture --test-threads=1` — **passed** (`5` unit + `8` integration = `13 passed; 0 failed`).
   - `cargo +stable clippy --manifest-path fixtures/project-search/Cargo.toml --all-targets --offline -- -D warnings` — **passed** (`0` warnings).
+- **Round 3 HEAD local check** (remote-CI-only policy active; zero local Cargo builds/tests/clippy executed):
+  - `rustfmt +stable --edition 2024 --check $(find fixtures/project-search/src fixtures/project-search/tests -name '*.rs' | sort)` — **passed** (`0` diffs).
+  - **Required CI commands for excluded fixture proof** (not yet run on Round 3 HEAD because root CI excludes `fixtures/project-search/` and local Cargo execution is disabled):
+    - `cargo +stable test --manifest-path fixtures/project-search/Cargo.toml --locked --offline -- --nocapture --test-threads=1`
+    - `cargo +stable clippy --manifest-path fixtures/project-search/Cargo.toml --all-targets --locked --offline -- -D warnings`
 
 ### Separation Between Root CI and Excluded Fixture Proof
 

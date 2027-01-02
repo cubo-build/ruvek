@@ -11,10 +11,10 @@ use ruvek_project_search_fixture::corpus::{
 };
 use ruvek_project_search_fixture::eval::{
     AdoptionDecision, count_stale_hits_for_edited_line, count_stale_hits_for_removed_symbol,
-    decide, first_relevant_rank, summarize_queries,
+    decide, first_relevant_rank, summarize_queries, validate_lossy_pair_runs,
 };
 use ruvek_project_search_fixture::exact::{
-    discover_rust_sources, exact_search, exact_search_in_sources, wire_rel_path,
+    SearchHit, discover_rust_sources, exact_search, exact_search_in_sources, wire_rel_path,
 };
 use ruvek_project_search_fixture::paired::{
     DEFAULT_PAIRS, run_paired_us, verify_observed_pair_counters,
@@ -763,59 +763,17 @@ fn observed_paired_comparison_summary() {
             cand_lossy_runs.push(batch);
         },
     );
-    assert_eq!(ctrl_lossy_runs.len(), usize::from(DEFAULT_PAIRS));
-    assert_eq!(cand_lossy_runs.len(), usize::from(DEFAULT_PAIRS));
-    let mut ctrl_lossy_queries: u64 = 0;
-    let mut ctrl_lossy_exact_found: u64 = 0;
-    let mut ctrl_lossy_intent_found: u64 = 0;
-    let mut cand_lossy_queries: u64 = 0;
-    let mut cand_lossy_exact_found: u64 = 0;
-    for (pair_idx, (ctrl_batch, cand_batch)) in ctrl_lossy_runs
-        .iter()
-        .zip(cand_lossy_runs.iter())
-        .enumerate()
-    {
-        assert_eq!(ctrl_batch.len(), FROZEN_QUERIES.len());
-        assert_eq!(cand_batch.len(), FROZEN_QUERIES.len());
-        for (q, (ctrl_hits, cand_hits)) in FROZEN_QUERIES
-            .iter()
-            .zip(ctrl_batch.iter().zip(cand_batch.iter()))
-        {
-            ctrl_lossy_queries += 1;
-            let ctrl_rank = first_relevant_rank(ctrl_hits, q.expected_path, q.expected_line);
-            match q.kind {
-                QueryKind::ExactSymbol => {
-                    assert_eq!(
-                        ctrl_rank,
-                        Some(1),
-                        "pair {pair_idx} control lossy-baseline exact query {} failed",
-                        q.id
-                    );
-                    ctrl_lossy_exact_found += 1;
-                }
-                QueryKind::Intent => {
-                    assert_eq!(ctrl_rank, None);
-                    if ctrl_rank.is_some() {
-                        ctrl_lossy_intent_found += 1;
-                    }
-                }
-            }
-            cand_lossy_queries += 1;
-            if q.kind == QueryKind::ExactSymbol
-                && first_relevant_rank(cand_hits, q.expected_path, q.expected_line) == Some(1)
-            {
-                cand_lossy_exact_found += 1;
-            }
-        }
-    }
-    assert_eq!(ctrl_lossy_queries, expected_total_queries);
-    assert_eq!(cand_lossy_queries, expected_total_queries);
-    assert_eq!(ctrl_lossy_exact_found, expected_exact_total);
-    assert_eq!(ctrl_lossy_intent_found, 0);
-    assert!(
-        cand_lossy_exact_found < ctrl_lossy_exact_found,
-        "lossy variant must observe fewer exact hits across paired runs"
-    );
+    let lossy_counters = validate_lossy_pair_runs(
+        FROZEN_QUERIES,
+        &ctrl_lossy_runs,
+        &cand_lossy_runs,
+        usize::from(DEFAULT_PAIRS),
+    )
+    .expect("observed lossy pair validation (0/30 exact, 30/30 intent)");
+    assert_eq!(lossy_counters.control.get("exact_hits_found"), Some(&30));
+    assert_eq!(lossy_counters.control.get("intent_hits_found"), Some(&0));
+    assert_eq!(lossy_counters.candidate.get("exact_hits_found"), Some(&0));
+    assert_eq!(lossy_counters.candidate.get("intent_hits_found"), Some(&30));
 
     // 5. Single-factor update costs: each mutation starts strictly from the clean baseline.
     //    (a) UPDATE_EDIT from clean baseline (verify_revision_freshness 10->13, digest 25->28).
@@ -1030,4 +988,80 @@ fn observed_paired_comparison_summary() {
         decide(&lossy_summary),
         AdoptionDecision::RejectLostExactMatches
     );
+}
+
+#[test]
+fn negative_lossy_pair_validation_rejects_partial_lower_rank_and_missed_intent() {
+    let pairs = usize::from(DEFAULT_PAIRS);
+    let make_hit = |path: &str, line: usize, score_milli: u64| SearchHit {
+        path: path.to_owned(),
+        line,
+        symbol_name: "sym".to_owned(),
+        score_milli,
+    };
+    let build_valid = || {
+        let mut ctrl_runs = Vec::with_capacity(pairs);
+        let mut cand_runs = Vec::with_capacity(pairs);
+        for _ in 0..pairs {
+            let mut ctrl_batch = Vec::with_capacity(FROZEN_QUERIES.len());
+            let mut cand_batch = Vec::with_capacity(FROZEN_QUERIES.len());
+            for q in FROZEN_QUERIES {
+                match q.kind {
+                    QueryKind::ExactSymbol => {
+                        ctrl_batch.push(vec![make_hit(q.expected_path, q.expected_line, 2_000)]);
+                        cand_batch.push(Vec::new());
+                    }
+                    QueryKind::Intent => {
+                        ctrl_batch.push(Vec::new());
+                        cand_batch.push(vec![make_hit(q.expected_path, q.expected_line, 1_500)]);
+                    }
+                }
+            }
+            ctrl_runs.push(ctrl_batch);
+            cand_runs.push(cand_batch);
+        }
+        (ctrl_runs, cand_runs)
+    };
+
+    // 1. Partial exact hit (1/30 instead of 0/30) must be rejected.
+    let (ctrl, mut cand_partial) = build_valid();
+    let q0 = &FROZEN_QUERIES[0];
+    cand_partial[0][0] = vec![make_hit(q0.expected_path, q0.expected_line, 1_000)];
+    let err = validate_lossy_pair_runs(FROZEN_QUERIES, &ctrl, &cand_partial, pairs)
+        .expect_err("partial exact hit must be rejected");
+    assert!(err.contains("partial exact hit"), "unexpected error: {err}");
+
+    // 2. Lower-ranked exact hit (Some(2) instead of None) must be rejected.
+    let (ctrl, mut cand_lower_exact) = build_valid();
+    cand_lower_exact[1][0] = vec![
+        make_hit("src/lib.rs", 1, 2_000),
+        make_hit(q0.expected_path, q0.expected_line, 1_000),
+    ];
+    let err = validate_lossy_pair_runs(FROZEN_QUERIES, &ctrl, &cand_lower_exact, pairs)
+        .expect_err("lower-ranked exact hit must be rejected");
+    assert!(
+        err.contains("lower-ranked exact hit"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Lower-ranked intent hit (Some(2) instead of Some(1)) must be rejected.
+    let (ctrl, mut cand_lower_intent) = build_valid();
+    let qi = &FROZEN_QUERIES[6];
+    cand_lower_intent[2][6] = vec![
+        make_hit("src/lib.rs", 1, 2_000),
+        make_hit(qi.expected_path, qi.expected_line, 1_000),
+    ];
+    let err = validate_lossy_pair_runs(FROZEN_QUERIES, &ctrl, &cand_lower_intent, pairs)
+        .expect_err("lower-ranked intent hit must be rejected");
+    assert!(
+        err.contains("lower-ranked intent hit"),
+        "unexpected error: {err}"
+    );
+
+    // 4. Missed intent query (29/30 instead of 30/30) must be rejected.
+    let (ctrl, mut cand_missed_intent) = build_valid();
+    cand_missed_intent[3][6].clear();
+    let err = validate_lossy_pair_runs(FROZEN_QUERIES, &ctrl, &cand_missed_intent, pairs)
+        .expect_err("missed intent query must be rejected");
+    assert!(err.contains("missed intent"), "unexpected error: {err}");
 }

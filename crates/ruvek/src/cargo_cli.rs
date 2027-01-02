@@ -36,6 +36,13 @@ pub(super) fn run(command: ParsedCargoCommand) -> ExitCode {
             .code()
             .and_then(|code| u8::try_from(code).ok())
             .map_or(ExitCode::FAILURE, ExitCode::from),
+        Err(ruvek::build::cargo::Error::Supervision(outcome)) => {
+            let _ = io::stdout().lock().write_all(outcome.stdout().bytes());
+            let _ = io::stderr().lock().write_all(outcome.stderr().bytes());
+            let error = ruvek::build::cargo::Error::Supervision(outcome);
+            eprintln!("Cargo build incomplete: {error}");
+            ExitCode::from(2)
+        }
         Err(error) => {
             eprintln!("Cargo build incomplete: {error}");
             ExitCode::from(2)

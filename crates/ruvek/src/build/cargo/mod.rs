@@ -26,11 +26,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use crate::build::process::{
+    CancellationToken, ProcessOutcome, ProcessPolicy, TerminalRecord, Transition, run_supervised,
+};
 use config::{Environment, Settings, executable};
 use directories::{Workspace, check_target_overrides, locate_manifest};
 use options::CargoOptions;
 
 const ACTIVE: &str = "RUVEK_CARGO_ACTIVE";
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const TOOLCHAIN: &str = "stable";
 
 /// A build operation supported by the planner.
@@ -267,8 +271,21 @@ impl Plan {
         &self.arguments
     }
 
-    /// Executes Cargo and captures its process result, including failed builds.
+    /// Executes Cargo under default supervision and captures its complete process result.
     pub fn execute(&self) -> Result<Outcome, Error> {
+        let policy = ProcessPolicy::new().with_max_output_bytes(DEFAULT_MAX_OUTPUT_BYTES);
+        self.execute_supervised(&policy, &CancellationToken::new())
+    }
+
+    /// Executes Cargo under an explicit supervision policy and cancellation token.
+    ///
+    /// Returns [`Error::Supervision`] when the run is cancelled, hits a deadline or output
+    /// limit, or finishes without complete descendant cleanup proof.
+    pub fn execute_supervised(
+        &self,
+        policy: &ProcessPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, Error> {
         // Recheck the relevant settings and target identity before launching Cargo.
         if self.directory.canonicalize()? != self.directory {
             return Err(Error::Configuration(
@@ -304,18 +321,23 @@ impl Plan {
                 "Cargo target directory changed; resolve a new plan".into(),
             ));
         }
-        let output = cargo_command(&self.launcher, &self.directory, &self.environment)
-            .args(&self.arguments)
-            .output()?;
-        Ok(Outcome {
-            status: output.status,
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
+        let mut command = cargo_command(&self.launcher, &self.directory, &self.environment);
+        command.args(&self.arguments);
+        let supervised = run_supervised(command, policy, cancel)?;
+        match supervised.into_complete_exit() {
+            Ok(complete) => Ok(Outcome {
+                status: complete.status,
+                stdout: complete.stdout,
+                stderr: complete.stderr,
+                terminal: complete.terminal,
+                transitions: complete.transitions,
+            }),
+            Err(incomplete) => Err(Error::Supervision(incomplete)),
+        }
     }
 }
 
-/// The completed Cargo process.
+/// The completed Cargo process with verified supervisor terminal proof.
 #[derive(Debug)]
 pub struct Outcome {
     /// Exit status from Cargo.
@@ -324,9 +346,23 @@ pub struct Outcome {
     pub stdout: Vec<u8>,
     /// Bytes written to stderr.
     pub stderr: Vec<u8>,
+    terminal: TerminalRecord,
+    transitions: Vec<Transition>,
 }
 
-/// A request, discovery, or launch failure.
+impl Outcome {
+    /// Compact terminal proof record produced by the process supervisor.
+    pub fn terminal_record(&self) -> TerminalRecord {
+        self.terminal
+    }
+
+    /// Ordered lifecycle transitions recorded by the process supervisor.
+    pub fn transitions(&self) -> &[Transition] {
+        &self.transitions
+    }
+}
+
+/// A request, discovery, launch, or supervision failure.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -340,6 +376,7 @@ pub enum Error {
         stderr: Vec<u8>,
     },
     InvalidMetadata,
+    Supervision(Box<ProcessOutcome>),
     Io(io::Error),
 }
 
@@ -363,6 +400,17 @@ impl fmt::Display for Error {
                 String::from_utf8_lossy(stderr).trim()
             ),
             Self::InvalidMetadata => formatter.write_str("Cargo returned invalid project metadata"),
+            Self::Supervision(outcome) => write!(
+                formatter,
+                "supervised Cargo process did not complete cleanly (reason={:?}, stdout_truncated={}, stderr_truncated={}, stdout_eof={}, stderr_eof={}, descendants={:?}, proof={:?})",
+                outcome.reason(),
+                outcome.stdout().truncated(),
+                outcome.stderr().truncated(),
+                outcome.stdout().eof_reached(),
+                outcome.stderr().eof_reached(),
+                outcome.descendant_state(),
+                outcome.proof()
+            ),
             Self::Io(error) => error.fmt(formatter),
         }
     }

@@ -1474,7 +1474,7 @@ fn parse_discovered_files_does_not_recanonicalize_roots_when_layers_off_and_asse
         TEST_CONDITIONAL_ASSERTION_ID,
         true,
         false,
-        |_| Ok("#[test] fn bypass() { if true { assert!(true); } }\n".to_owned()),
+        |_| Ok("#[test] fn bypass() { if ready() { assert!(ready()); } }\n".to_owned()),
         syn::parse_file,
     );
     assert!(parsed.is_empty());

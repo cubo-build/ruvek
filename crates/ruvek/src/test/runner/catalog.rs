@@ -194,11 +194,35 @@ impl CatalogBuilder {
         target: &TargetId,
         listing: &str,
     ) -> Result<&mut Self, IdentityError> {
-        for raw_line in listing.lines() {
+        self.add_libtest_listing_with_ignored(target, listing, "")
+    }
+
+    /// Parses `libtest --list --format terse` output alongside `--list --format terse --ignored`
+    /// so `#[ignore]` tests are distinguished accurately during catalog discovery.
+    pub fn add_libtest_listing_with_ignored(
+        &mut self,
+        target: &TargetId,
+        all_listing: &str,
+        ignored_listing: &str,
+    ) -> Result<&mut Self, IdentityError> {
+        let mut ignored_names = BTreeSet::new();
+        for raw_line in ignored_listing.lines() {
             let line = raw_line.trim();
             if let Some(name) = line.strip_suffix(": test") {
-                let id = TestId::new(target.clone(), name.trim())?;
-                self.add(id);
+                ignored_names.insert(name.trim());
+            }
+        }
+        for raw_line in all_listing.lines() {
+            let line = raw_line.trim();
+            if let Some(name) = line.strip_suffix(": test") {
+                let test_name = name.trim();
+                let id = TestId::new(target.clone(), test_name)?;
+                let entry = if ignored_names.contains(test_name) {
+                    CatalogEntry::ignored(id)
+                } else {
+                    CatalogEntry::new(id)
+                };
+                self.add_entry(entry);
             }
         }
         Ok(self)

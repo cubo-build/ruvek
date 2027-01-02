@@ -3,4 +3,5 @@
 
 //! Test execution, catalog discovery, and target-bound reconciliation.
 
+#[cfg(feature = "cache")]
 pub mod runner;

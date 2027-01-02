@@ -185,9 +185,19 @@ pub fn discover_catalog(
             policy,
             cancel,
         )?;
+        let mut ignored_cmd = Command::new(exe);
+        ignored_cmd
+            .current_dir(manifest_dir)
+            .args(["--list", "--format", "terse", "--ignored"]);
+        let ignored_listing = run_checked(
+            ignored_cmd,
+            &format!("{} --list --format terse --ignored", exe.display()),
+            policy,
+            cancel,
+        )?;
         let target_id = discovered.target().clone();
         builder.register_target(discovered);
-        builder.add_libtest_listing(&target_id, &listing)?;
+        builder.add_libtest_listing_with_ignored(&target_id, &listing, &ignored_listing)?;
     }
 
     for package in &workspace.doctest_packages {
@@ -216,6 +226,32 @@ pub fn discover_catalog(
             policy,
             cancel,
         )?;
+        let mut doc_ignored_cmd = Command::new(cargo);
+        doc_ignored_cmd
+            .current_dir(manifest_dir)
+            .args([
+                "test",
+                "--doc",
+                "-p",
+                package,
+                "--color=never",
+                "--offline",
+                "--",
+                "--list",
+                "--format",
+                "terse",
+                "--ignored",
+            ])
+            .env("CARGO_TERM_PROGRESS_WHEN", "never");
+        if let Some(dir) = target_dir {
+            doc_ignored_cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        let ignored_listing = run_checked(
+            doc_ignored_cmd,
+            &format!("cargo test --doc -p {package} -- --list --format terse --ignored"),
+            policy,
+            cancel,
+        )?;
         let doctest_target = TargetId::doctest(package)?;
         builder.register_target(DiscoveredTarget::new(
             doctest_target.clone(),
@@ -223,7 +259,7 @@ pub fn discover_catalog(
             false,
             true,
         ));
-        builder.add_libtest_listing(&doctest_target, &listing)?;
+        builder.add_libtest_listing_with_ignored(&doctest_target, &listing, &ignored_listing)?;
     }
 
     Ok(builder.build())

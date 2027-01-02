@@ -13,7 +13,8 @@ use std::process::Command;
 use crate::build::process::{CancellationToken, DescendantState, ProcessPolicy, TerminationProof};
 use crate::cache::completion::{
     BoundProcessOutcome, CompletionReceipt, CompletionRejection, CompletionTracker, ExpectedTarget,
-    HarnessSignal, InvocationId, RejectionReason, TargetId as CompletionTargetId, run_bound_target,
+    HarnessSignal, InvocationId, RejectionReason, Tally, TargetId as CompletionTargetId,
+    run_bound_target,
 };
 
 use super::identity::{TargetId, TargetKind, TestId};
@@ -120,10 +121,21 @@ impl ExecutionReport {
 struct TargetExecutionState {
     target: TargetId,
     runner: RunnerKind,
+    executable: Option<PathBuf>,
     exit_code: Option<i32>,
     clean_termination: bool,
     harness_corroborated: bool,
+    certified_tests: BTreeSet<String>,
     detail: Option<String>,
+}
+
+struct ExecutionContext<'a> {
+    plan: &'a SelectedPlan,
+    options: &'a ExecutionOptions,
+    cancel: &'a CancellationToken,
+    tracker: Option<CompletionTracker>,
+    target_states: BTreeMap<TargetId, TargetExecutionState>,
+    observations: Vec<ObservedTest>,
 }
 
 /// Executes `plan` using [`crate::build::process`] supervision and [`crate::cache::completion`]
@@ -154,6 +166,9 @@ pub fn execute_plan(
                 .with_require_artifact(false)
                 .with_expected_tests(names)
         } else if options.runner == RunnerKind::Nextest {
+            // Nextest supervisor exit is tracked here; non-zero execution, binary identity,
+            // summary counts, and expected test coverage are enforced strictly below before
+            // allowing any CompletionReceipt to be published.
             ExpectedTarget::supervisor_only(ct).with_require_artifact(false)
         } else {
             ExpectedTarget::test(ct).with_expected_tests(names)
@@ -161,9 +176,14 @@ pub fn execute_plan(
         expected_targets.push(expected);
     }
 
-    let mut tracker = CompletionTracker::new(options.invocation_id.clone(), expected_targets).ok();
-    let mut target_states: BTreeMap<TargetId, TargetExecutionState> = BTreeMap::new();
-    let mut observations: Vec<ObservedTest> = Vec::new();
+    let mut ctx = ExecutionContext {
+        plan,
+        options,
+        cancel,
+        tracker: CompletionTracker::new(options.invocation_id.clone(), expected_targets).ok(),
+        target_states: BTreeMap::new(),
+        observations: Vec::new(),
+    };
 
     for phase in routing.phases() {
         match phase {
@@ -173,15 +193,11 @@ pub fn execute_plan(
                 ..
             } => {
                 for target in targets {
-                    run_cargo_libtest_target(
-                        plan,
-                        target,
-                        options,
-                        cancel,
-                        tracker.as_mut(),
-                        &mut target_states,
-                        &mut observations,
-                    )?;
+                    let selected_names: Vec<String> = expected_by_target
+                        .get(target)
+                        .map(|set| set.iter().cloned().collect())
+                        .unwrap_or_default();
+                    run_cargo_libtest_target(&mut ctx, target, &selected_names)?;
                 }
             }
             Phase::Harness {
@@ -190,32 +206,26 @@ pub fn execute_plan(
                 ..
             } => {
                 for target in targets {
-                    run_nextest_target(
-                        target,
-                        options,
-                        cancel,
-                        tracker.as_mut(),
-                        &mut target_states,
-                        &mut observations,
-                    )?;
+                    let selected_names: Vec<String> = expected_by_target
+                        .get(target)
+                        .map(|set| set.iter().cloned().collect())
+                        .unwrap_or_default();
+                    run_nextest_target(&mut ctx, target, &selected_names)?;
                 }
             }
             Phase::Doctest { targets, .. } => {
                 for target in targets {
-                    run_doctest_target(
-                        target,
-                        options,
-                        cancel,
-                        tracker.as_mut(),
-                        &mut target_states,
-                        &mut observations,
-                    )?;
+                    let selected_names: Vec<String> = expected_by_target
+                        .get(target)
+                        .map(|set| set.iter().cloned().collect())
+                        .unwrap_or_default();
+                    run_doctest_target(&mut ctx, target, &selected_names)?;
                 }
             }
         }
     }
 
-    let (completion_receipt, completion_rejection) = match tracker {
+    let (mut completion_receipt, completion_rejection) = match ctx.tracker {
         Some(tracker) => match tracker.finalize() {
             Ok(receipt) => (Some(receipt), None),
             Err(rejection) => (None, Some(rejection)),
@@ -224,36 +234,47 @@ pub fn execute_plan(
     };
 
     let mut receipts = Vec::new();
-    for state in target_states.into_values() {
+    let mut any_incomplete_target = false;
+    for state in ctx.target_states.into_values() {
         let ct = state.target.to_completion_target();
         let completion = if let Some(detail) = state.detail {
-            CompletionProof::Missing { reason: detail }
+            any_incomplete_target = true;
+            CompletionProof::missing(detail)
         } else if !state.clean_termination {
-            CompletionProof::Missing {
-                reason: "supervisor termination proof was incomplete or output was truncated"
-                    .to_owned(),
-            }
+            any_incomplete_target = true;
+            CompletionProof::missing(
+                "supervisor termination proof was incomplete or output was truncated",
+            )
         } else if !state.harness_corroborated {
-            CompletionProof::Missing {
-                reason: "independent harness completion sentinel was not observed".to_owned(),
-            }
+            any_incomplete_target = true;
+            CompletionProof::missing("independent harness completion sentinel was not observed")
         } else if completion_receipt.is_some() {
-            CompletionProof::Verified {
-                receipt_id: options.invocation_id.to_string(),
-            }
+            CompletionProof::verified_execution(
+                options.invocation_id.to_string(),
+                state.target.clone(),
+                state.runner,
+                state.executable.clone(),
+                state.certified_tests,
+                true,
+            )
         } else if let Some(rejection) = &completion_rejection {
             match non_failure_rejection_for_target(rejection, &ct) {
-                Some(reason) => CompletionProof::Missing {
-                    reason: reason.to_string(),
-                },
-                None => CompletionProof::Verified {
-                    receipt_id: options.invocation_id.to_string(),
-                },
+                Some(reason) => {
+                    any_incomplete_target = true;
+                    CompletionProof::missing(reason.to_string())
+                }
+                None => CompletionProof::verified_execution(
+                    options.invocation_id.to_string(),
+                    state.target.clone(),
+                    state.runner,
+                    state.executable.clone(),
+                    state.certified_tests,
+                    true,
+                ),
             }
         } else {
-            CompletionProof::Missing {
-                reason: "completion tracker did not produce a receipt".to_owned(),
-            }
+            any_incomplete_target = true;
+            CompletionProof::missing("completion tracker did not produce a receipt")
         };
 
         receipts.push(TargetReceipt {
@@ -268,9 +289,15 @@ pub fn execute_plan(
         plan,
         &routing,
         &receipts,
-        &observations,
+        &ctx.observations,
         options.reconciliation_policy,
     );
+
+    // Never publish a cacheable CompletionReceipt if any target or reconciliation check
+    // found incomplete evidence, zero executed tests, or missing selected tests.
+    if any_incomplete_target || !summary.issues().is_empty() || summary.counts().failed > 0 {
+        completion_receipt = None;
+    }
 
     Ok(ExecutionReport {
         routing,
@@ -281,60 +308,61 @@ pub fn execute_plan(
 }
 
 fn run_cargo_libtest_target(
-    plan: &SelectedPlan,
+    ctx: &mut ExecutionContext<'_>,
     target: &TargetId,
-    options: &ExecutionOptions,
-    cancel: &CancellationToken,
-    mut tracker: Option<&mut CompletionTracker>,
-    target_states: &mut BTreeMap<TargetId, TargetExecutionState>,
-    observations: &mut Vec<ObservedTest>,
+    selected_names: &[String],
 ) -> Result<(), ExecutionError> {
     let ct = target.to_completion_target();
-    let Some(meta) = plan.target_metadata(target) else {
-        target_states.insert(
+    let Some(meta) = ctx.plan.target_metadata(target) else {
+        ctx.target_states.insert(
             target.clone(),
             TargetExecutionState {
                 target: target.clone(),
                 runner: RunnerKind::Cargo,
+                executable: None,
                 exit_code: None,
                 clean_termination: false,
                 harness_corroborated: false,
+                certified_tests: BTreeSet::new(),
                 detail: Some("missing discovered test executable metadata".to_owned()),
             },
         );
         return Ok(());
     };
     let Some(exe) = meta.executable() else {
-        target_states.insert(
+        ctx.target_states.insert(
             target.clone(),
             TargetExecutionState {
                 target: target.clone(),
                 runner: RunnerKind::Cargo,
+                executable: None,
                 exit_code: None,
                 clean_termination: false,
                 harness_corroborated: false,
+                certified_tests: BTreeSet::new(),
                 detail: Some("discovered target has no compiled executable path".to_owned()),
             },
         );
         return Ok(());
     };
 
-    if let Some(tracker) = tracker.as_deref_mut() {
-        let _ = tracker.record_artifact(&options.invocation_id, meta.to_artifact_record());
-        let _ = tracker.record_supervisor_start(&options.invocation_id, &ct);
+    if let Some(tracker) = ctx.tracker.as_mut() {
+        let _ = tracker.record_artifact(&ctx.options.invocation_id, meta.to_artifact_record());
+        let _ = tracker.record_supervisor_start(&ctx.options.invocation_id, &ct);
     }
 
     let mut cmd = Command::new(exe);
-    cmd.current_dir(&options.manifest_dir)
-        .args(["--test-threads=1"])
-        .args(&options.extra_harness_args);
+    cmd.current_dir(&ctx.options.manifest_dir)
+        .args(["--test-threads=1", "--exact"])
+        .args(selected_names)
+        .args(&ctx.options.extra_harness_args);
 
     let bound = run_bound_target(
-        options.invocation_id.clone(),
+        ctx.options.invocation_id.clone(),
         ct.clone(),
         cmd,
-        &options.process_policy,
-        cancel,
+        &ctx.options.process_policy,
+        ctx.cancel,
     )
     .map_err(|source| ExecutionError::Io {
         target: target.clone(),
@@ -342,32 +370,28 @@ fn run_cargo_libtest_target(
     })?;
 
     record_libtest_bound(
+        ctx,
         target,
         &ct,
         RunnerKind::Cargo,
+        Some(exe.to_path_buf()),
         &bound,
-        tracker,
-        target_states,
-        observations,
     );
     Ok(())
 }
 
 fn run_doctest_target(
+    ctx: &mut ExecutionContext<'_>,
     target: &TargetId,
-    options: &ExecutionOptions,
-    cancel: &CancellationToken,
-    mut tracker: Option<&mut CompletionTracker>,
-    target_states: &mut BTreeMap<TargetId, TargetExecutionState>,
-    observations: &mut Vec<ObservedTest>,
+    selected_names: &[String],
 ) -> Result<(), ExecutionError> {
     let ct = target.to_completion_target();
-    if let Some(tracker) = tracker.as_deref_mut() {
-        let _ = tracker.record_supervisor_start(&options.invocation_id, &ct);
+    if let Some(tracker) = ctx.tracker.as_mut() {
+        let _ = tracker.record_supervisor_start(&ctx.options.invocation_id, &ct);
     }
 
-    let mut cmd = Command::new(&options.cargo);
-    cmd.current_dir(&options.manifest_dir)
+    let mut cmd = Command::new(&ctx.options.cargo);
+    cmd.current_dir(&ctx.options.manifest_dir)
         .args([
             "test",
             "--doc",
@@ -377,45 +401,38 @@ fn run_doctest_target(
             "--offline",
             "--",
             "--test-threads=1",
+            "--exact",
         ])
-        .args(&options.extra_harness_args)
+        .args(selected_names)
+        .args(&ctx.options.extra_harness_args)
         .env("CARGO_TERM_PROGRESS_WHEN", "never");
-    if let Some(dir) = &options.target_dir {
+    if let Some(dir) = &ctx.options.target_dir {
         cmd.env("CARGO_TARGET_DIR", dir);
     }
 
     let bound = run_bound_target(
-        options.invocation_id.clone(),
+        ctx.options.invocation_id.clone(),
         ct.clone(),
         cmd,
-        &options.process_policy,
-        cancel,
+        &ctx.options.process_policy,
+        ctx.cancel,
     )
     .map_err(|source| ExecutionError::Io {
         target: target.clone(),
         source,
     })?;
 
-    record_libtest_bound(
-        target,
-        &ct,
-        RunnerKind::Cargo,
-        &bound,
-        tracker,
-        target_states,
-        observations,
-    );
+    record_libtest_bound(ctx, target, &ct, RunnerKind::Cargo, None, &bound);
     Ok(())
 }
 
 fn record_libtest_bound(
+    ctx: &mut ExecutionContext<'_>,
     target: &TargetId,
     ct: &CompletionTargetId,
     runner: RunnerKind,
+    executable: Option<PathBuf>,
     bound: &BoundProcessOutcome,
-    mut tracker: Option<&mut CompletionTracker>,
-    target_states: &mut BTreeMap<TargetId, TargetExecutionState>,
-    observations: &mut Vec<ObservedTest>,
 ) {
     let record = bound.outcome().terminal_record();
     let clean_termination = record.proof() == TerminationProof::Complete
@@ -434,14 +451,16 @@ fn record_libtest_bound(
     let harness_corroborated =
         final_sentinel_seen && signal.libtest_completion().is_complete() && !signal.is_truncated();
 
-    if let Some(tracker) = tracker.as_deref_mut() {
+    if let Some(tracker) = ctx.tracker.as_mut() {
         let _ = tracker.record_supervisor_outcome(ct, bound);
         let _ = tracker.record_harness_signal(signal.clone());
     }
 
+    let mut certified_tests = BTreeSet::new();
     for case in signal.completed_cases() {
         if let Ok(id) = TestId::new(target.clone(), case.name.clone()) {
-            observations.push(ObservedTest {
+            certified_tests.insert(case.name.clone());
+            ctx.observations.push(ObservedTest {
                 id,
                 outcome: ObservedOutcome::Completed,
             });
@@ -449,7 +468,8 @@ fn record_libtest_bound(
     }
     for case in signal.failed_cases() {
         if let Ok(id) = TestId::new(target.clone(), case.name.clone()) {
-            observations.push(ObservedTest {
+            certified_tests.insert(case.name.clone());
+            ctx.observations.push(ObservedTest {
                 id,
                 outcome: ObservedOutcome::Failed { message: None },
             });
@@ -457,41 +477,42 @@ fn record_libtest_bound(
     }
     for case in signal.ignored_cases() {
         if let Ok(id) = TestId::new(target.clone(), case.name.clone()) {
-            observations.push(ObservedTest {
+            certified_tests.insert(case.name.clone());
+            ctx.observations.push(ObservedTest {
                 id,
                 outcome: ObservedOutcome::Ignored,
             });
         }
     }
 
-    target_states.insert(
+    ctx.target_states.insert(
         target.clone(),
         TargetExecutionState {
             target: target.clone(),
             runner,
+            executable,
             exit_code: record.exit_code(),
             clean_termination,
             harness_corroborated,
+            certified_tests,
             detail: None,
         },
     );
 }
 
 fn run_nextest_target(
+    ctx: &mut ExecutionContext<'_>,
     target: &TargetId,
-    options: &ExecutionOptions,
-    cancel: &CancellationToken,
-    mut tracker: Option<&mut CompletionTracker>,
-    target_states: &mut BTreeMap<TargetId, TargetExecutionState>,
-    observations: &mut Vec<ObservedTest>,
+    selected_names: &[String],
 ) -> Result<(), ExecutionError> {
     let ct = target.to_completion_target();
-    if let Some(tracker) = tracker.as_deref_mut() {
-        let _ = tracker.record_supervisor_start(&options.invocation_id, &ct);
+    if let Some(tracker) = ctx.tracker.as_mut() {
+        let _ = tracker.record_supervisor_start(&ctx.options.invocation_id, &ct);
     }
 
-    let mut cmd = Command::new(&options.cargo);
-    cmd.current_dir(&options.manifest_dir).args([
+    let filter_expr = nextest_filter_expr(selected_names);
+    let mut cmd = Command::new(&ctx.options.cargo);
+    cmd.current_dir(&ctx.options.manifest_dir).args([
         "nextest",
         "run",
         "-p",
@@ -500,6 +521,8 @@ fn run_nextest_target(
         "--color=never",
         "--offline",
         "--test-threads=1",
+        "-E",
+        &filter_expr,
     ]);
     match target.kind() {
         TargetKind::Lib => {
@@ -519,26 +542,24 @@ fn run_nextest_target(
         }
         TargetKind::Doctest => {}
     }
-    if !options.extra_harness_args.is_empty() {
-        cmd.arg("--").args(&options.extra_harness_args);
-    }
-    if let Some(dir) = &options.target_dir {
+    cmd.args(&ctx.options.extra_harness_args);
+    if let Some(dir) = &ctx.options.target_dir {
         cmd.env("CARGO_TARGET_DIR", dir);
     }
 
     let bound = run_bound_target(
-        options.invocation_id.clone(),
+        ctx.options.invocation_id.clone(),
         ct.clone(),
         cmd,
-        &options.process_policy,
-        cancel,
+        &ctx.options.process_policy,
+        ctx.cancel,
     )
     .map_err(|source| ExecutionError::Io {
         target: target.clone(),
         source,
     })?;
 
-    if let Some(tracker) = tracker.as_deref_mut() {
+    if let Some(tracker) = ctx.tracker.as_mut() {
         let _ = tracker.record_supervisor_outcome(&ct, &bound);
     }
 
@@ -551,21 +572,43 @@ fn run_nextest_target(
         && record.stderr_eof_reached();
 
     let stderr = String::from_utf8_lossy(bound.outcome().stderr().bytes());
-    let (parsed, summary_seen) = parse_nextest_observations(target, &stderr);
-    observations.extend(parsed);
+    let parsed = parse_nextest_output(target, &stderr);
+    let executable = ctx
+        .plan
+        .target_metadata(target)
+        .and_then(|meta| meta.executable().map(std::path::Path::to_path_buf));
 
-    target_states.insert(
+    let mut certified_tests = BTreeSet::new();
+    for obs in &parsed.observations {
+        certified_tests.insert(obs.id.name().to_owned());
+    }
+    ctx.observations.extend(parsed.observations);
+
+    let detail = parsed.validation_error(selected_names.len());
+    let harness_corroborated = clean_termination && parsed.summary_seen && detail.is_none();
+
+    ctx.target_states.insert(
         target.clone(),
         TargetExecutionState {
             target: target.clone(),
             runner: RunnerKind::Nextest,
+            executable,
             exit_code: record.exit_code(),
             clean_termination,
-            harness_corroborated: clean_termination && summary_seen,
-            detail: None,
+            harness_corroborated,
+            certified_tests,
+            detail,
         },
     );
     Ok(())
+}
+
+fn nextest_filter_expr(selected_names: &[String]) -> String {
+    selected_names
+        .iter()
+        .map(|name| format!("test(={name})"))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 const NEXTEST_FAILURE_STATUSES: [&str; 9] = [
@@ -580,47 +623,135 @@ const NEXTEST_FAILURE_STATUSES: [&str; 9] = [
     "LEAK-FAIL",
 ];
 
-fn parse_nextest_observations(target: &TargetId, stderr: &str) -> (Vec<ObservedTest>, bool) {
+pub(super) struct ParsedNextest {
+    pub(super) observations: Vec<ObservedTest>,
+    pub(super) summary_seen: bool,
+    pub(super) executed: u64,
+    pub(super) passed: u64,
+    pub(super) failed: u64,
+    pub(super) skipped: u64,
+    pub(super) observed_passed: u64,
+    pub(super) observed_failed: u64,
+    pub(super) observed_skipped: u64,
+    pub(super) binary_mismatch: Option<String>,
+}
+
+impl ParsedNextest {
+    pub(super) fn validation_error(&self, expected_count: usize) -> Option<String> {
+        if let Some(mismatch) = &self.binary_mismatch {
+            return Some(mismatch.clone());
+        }
+        if !self.summary_seen {
+            return Some("nextest output ended without a Summary line".to_owned());
+        }
+        if expected_count > 0 && self.executed == 0 && self.observed_skipped == 0 {
+            return Some(format!(
+                "nextest executed 0 tests for target expecting {expected_count} test(s)"
+            ));
+        }
+        if self.observed_passed != self.passed
+            || self.observed_failed != self.failed
+            || self.observed_skipped != self.skipped
+            || self.observed_passed.saturating_add(self.observed_failed) != self.executed
+        {
+            return Some(format!(
+                "nextest summary (executed={}, passed={}, failed={}, skipped={}) disagreed with observed lines (passed={}, failed={}, skipped={})",
+                self.executed,
+                self.passed,
+                self.failed,
+                self.skipped,
+                self.observed_passed,
+                self.observed_failed,
+                self.observed_skipped
+            ));
+        }
+        None
+    }
+}
+
+pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNextest {
+    let mut tally = Tally::default();
     let mut observations = Vec::new();
     let mut summary_seen = false;
+    let mut observed_passed = 0u64;
+    let mut observed_failed = 0u64;
+    let mut observed_skipped = 0u64;
+    let mut binary_mismatch = None;
+
     for raw_line in stderr.lines() {
         let line = raw_line.trim_start();
         if line.starts_with("Summary [") {
             summary_seen = true;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("SKIP [") {
-            if let Some(name) = rest.rsplit(' ').next().filter(|w| !w.is_empty())
-                && let Ok(id) = TestId::new(target.clone(), name)
-            {
-                observations.push(ObservedTest {
-                    id,
-                    outcome: ObservedOutcome::Ignored,
-                });
-            }
+            tally.nextest_line(line);
             continue;
         }
         let Some((status, rest)) = line.split_once(" [") else {
             continue;
         };
-        if !rest.contains(']') {
-            continue;
-        }
-        let Some(name) = rest.rsplit(' ').next().filter(|w| !w.is_empty()) else {
+        let Some((_, after_bracket)) = rest.split_once(']') else {
             continue;
         };
         let outcome = if status == "PASS" || status == "LEAK" {
             ObservedOutcome::Completed
+        } else if status == "SKIP" {
+            ObservedOutcome::Ignored
         } else if NEXTEST_FAILURE_STATUSES.contains(&status) {
             ObservedOutcome::Failed { message: None }
         } else {
             continue;
         };
-        if let Ok(id) = TestId::new(target.clone(), name) {
+
+        let mut tokens = after_bracket.split_whitespace().peekable();
+        // Skip optional `(n/m)` progress token.
+        if tokens
+            .peek()
+            .is_some_and(|tok| tok.starts_with('(') && tok.ends_with(')'))
+        {
+            tokens.next();
+        }
+        let Some(binary_label) = tokens.next() else {
+            binary_mismatch
+                .get_or_insert_with(|| format!("nextest line missing binary identifier: {line:?}"));
+            continue;
+        };
+        let Some(test_name) = tokens.next() else {
+            binary_mismatch.get_or_insert_with(|| {
+                format!("nextest line missing test name after binary '{binary_label}': {line:?}")
+            });
+            continue;
+        };
+        if !target.matches_nextest_binary(binary_label) {
+            binary_mismatch.get_or_insert_with(|| {
+                format!(
+                    "nextest reported binary '{binary_label}' for test '{test_name}', expected target '{target}'"
+                )
+            });
+            continue;
+        }
+
+        if let Ok(id) = TestId::new(target.clone(), test_name) {
+            match outcome {
+                ObservedOutcome::Completed => observed_passed += 1,
+                ObservedOutcome::Failed { .. } => observed_failed += 1,
+                ObservedOutcome::Ignored => observed_skipped += 1,
+            }
             observations.push(ObservedTest { id, outcome });
         }
     }
-    (observations, summary_seen)
+
+    let receipt = tally.receipt();
+    ParsedNextest {
+        observations,
+        summary_seen,
+        executed: receipt.executed,
+        passed: receipt.passed,
+        failed: receipt.failed,
+        skipped: receipt.skipped,
+        observed_passed,
+        observed_failed,
+        observed_skipped,
+        binary_mismatch,
+    }
 }
 
 fn non_failure_rejection_for_target<'a>(

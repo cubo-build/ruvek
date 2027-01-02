@@ -187,6 +187,24 @@ impl TargetId {
         self.to_string()
     }
 
+    /// Returns `true` when `binary_label` emitted by `cargo-nextest` matches this target.
+    #[must_use]
+    pub fn matches_nextest_binary(&self, binary_label: &str) -> bool {
+        match &self.kind {
+            TargetKind::Lib => binary_label == self.package,
+            TargetKind::Bin(name) => binary_label == format!("{}::bin/{name}", self.package),
+            TargetKind::Integration(name) => {
+                binary_label == format!("{}::{name}", self.package)
+                    || binary_label == format!("{}::test/{name}", self.package)
+            }
+            TargetKind::Example(name) => {
+                binary_label == format!("{}::example/{name}", self.package)
+            }
+            TargetKind::Bench(name) => binary_label == format!("{}::bench/{name}", self.package),
+            TargetKind::Doctest => false,
+        }
+    }
+
     /// Converts this target identity into the completion-proof [`CompletionTargetId`].
     #[must_use]
     pub fn to_completion_target(&self) -> CompletionTargetId {

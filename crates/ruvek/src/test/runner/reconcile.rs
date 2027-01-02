@@ -2,23 +2,142 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::build::process::{DescendantState, TerminationProof};
+use crate::cache::completion::CompletionReceipt;
 
 use super::identity::{TargetId, TestId};
 use super::routing::{RoutingPlan, RunnerKind};
 use super::selection::SelectedPlan;
 
-/// Independent target-completion evidence supplied by the completion-proof subsystem.
+/// Opaque, execution-bound completion evidence for a single target.
 ///
-/// This module never synthesizes completion proof on its own: when proof is absent or
-/// unverified, reconciliation marks the run [`RunStatus::Incomplete`].
+/// Verified proofs can only be minted by supervised execution in this module or
+/// extracted from an immutable [`CompletionReceipt`]. External callers cannot
+/// construct an arbitrary verified proof without bound execution evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CompletionProof {
-    Verified { receipt_id: String },
+pub struct CompletionProof {
+    inner: CompletionProofInner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompletionProofInner {
+    Verified(VerifiedProof),
     Missing { reason: String },
 }
 
-/// Receipt binding a target execution to its runner, exit status, and completion proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedProof {
+    receipt_id: String,
+    target: TargetId,
+    runner: RunnerKind,
+    executable: Option<PathBuf>,
+    certified_tests: BTreeSet<String>,
+    supervisor_complete: bool,
+}
+
+impl CompletionProof {
+    /// Records that independent completion evidence was absent or rejected.
+    #[must_use]
+    pub fn missing(reason: impl Into<String>) -> Self {
+        Self {
+            inner: CompletionProofInner::Missing {
+                reason: reason.into(),
+            },
+        }
+    }
+
+    /// Extracts an execution-bound proof for `target` from an immutable [`CompletionReceipt`].
+    #[must_use]
+    pub fn from_completion_receipt(
+        receipt: &CompletionReceipt,
+        target: &TargetId,
+        runner: RunnerKind,
+    ) -> Self {
+        let ct = target.to_completion_target();
+        let Some(target_receipt) = receipt.targets().get(&ct) else {
+            return Self::missing(format!(
+                "target '{target}' was not present in completion receipt '{}'",
+                receipt.invocation()
+            ));
+        };
+        let supervisor_complete = target_receipt.proof() == TerminationProof::Complete
+            && target_receipt.descendant_state() == DescendantState::AccountedFor;
+        if !supervisor_complete {
+            return Self::missing(format!(
+                "target '{target}' lacked complete supervisor termination proof"
+            ));
+        }
+        let certified_tests: BTreeSet<String> = target_receipt
+            .completed_tests()
+            .iter()
+            .chain(target_receipt.ignored_tests())
+            .chain(target_receipt.failed_tests())
+            .cloned()
+            .collect();
+        let executable = target_receipt
+            .artifact()
+            .and_then(|artifact| artifact.executable().map(Path::to_path_buf));
+        Self::verified_execution(
+            receipt.invocation().to_string(),
+            target.clone(),
+            runner,
+            executable,
+            certified_tests,
+            true,
+        )
+    }
+
+    pub(super) fn verified_execution(
+        receipt_id: String,
+        target: TargetId,
+        runner: RunnerKind,
+        executable: Option<PathBuf>,
+        certified_tests: BTreeSet<String>,
+        supervisor_complete: bool,
+    ) -> Self {
+        if !supervisor_complete {
+            return Self::missing("supervisor termination proof was incomplete");
+        }
+        Self {
+            inner: CompletionProofInner::Verified(VerifiedProof {
+                receipt_id,
+                target,
+                runner,
+                executable,
+                certified_tests,
+                supervisor_complete,
+            }),
+        }
+    }
+
+    /// Returns `true` when this proof carries verified, execution-bound evidence.
+    #[must_use]
+    pub fn is_verified(&self) -> bool {
+        matches!(self.inner, CompletionProofInner::Verified(_))
+    }
+
+    /// Receipt or invocation identifier bound to a verified proof.
+    #[must_use]
+    pub fn receipt_id(&self) -> Option<&str> {
+        match &self.inner {
+            CompletionProofInner::Verified(proof) => Some(proof.receipt_id.as_str()),
+            CompletionProofInner::Missing { .. } => None,
+        }
+    }
+
+    /// Reason why completion proof is missing, if unverified.
+    #[must_use]
+    pub fn missing_reason(&self) -> Option<&str> {
+        match &self.inner {
+            CompletionProofInner::Missing { reason } => Some(reason.as_str()),
+            CompletionProofInner::Verified(_) => None,
+        }
+    }
+}
+
+/// Receipt binding a target execution to its runner, exit status, and opaque completion proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetReceipt {
     pub target: TargetId,
@@ -219,26 +338,10 @@ pub fn reconcile(
         target_receipts.insert(receipt.target.clone(), receipt.clone());
     }
 
-    for target in &selected_targets {
-        match target_receipts.get(target) {
-            None => issues.push(ReconciliationIssue::MissingTargetReceipt {
-                target: target.clone(),
-            }),
-            Some(receipt) => match &receipt.completion {
-                CompletionProof::Verified { .. } => {}
-                CompletionProof::Missing { reason } => {
-                    issues.push(ReconciliationIssue::MissingCompletionProof {
-                        target: target.clone(),
-                        reason: reason.clone(),
-                    });
-                }
-            },
-        }
-    }
-
     let selected_set: BTreeSet<&TestId> = plan.selected().iter().collect();
     let mut seen_observations = BTreeSet::new();
     let mut failures_by_target: BTreeMap<&TargetId, usize> = BTreeMap::new();
+    let mut observed_names_by_target: BTreeMap<&TargetId, BTreeSet<&str>> = BTreeMap::new();
 
     for observation in observations {
         if !seen_observations.insert(&observation.id) {
@@ -253,6 +356,11 @@ pub fn reconcile(
             });
             continue;
         }
+
+        observed_names_by_target
+            .entry(observation.id.target())
+            .or_default()
+            .insert(observation.id.name());
 
         let normalized = match &observation.outcome {
             ObservedOutcome::Completed => NormalizedOutcome::Completed,
@@ -272,6 +380,21 @@ pub fn reconcile(
             }
         };
         outcomes.insert(observation.id.clone(), normalized);
+    }
+
+    for target in &selected_targets {
+        match target_receipts.get(target) {
+            None => issues.push(ReconciliationIssue::MissingTargetReceipt {
+                target: target.clone(),
+            }),
+            Some(receipt) => validate_target_proof(
+                plan,
+                target,
+                receipt,
+                observed_names_by_target.get(target),
+                &mut issues,
+            ),
+        }
     }
 
     for id in plan.selected() {
@@ -330,5 +453,80 @@ pub fn reconcile(
         outcomes,
         target_receipts,
         issues,
+    }
+}
+
+fn validate_target_proof(
+    plan: &SelectedPlan,
+    target: &TargetId,
+    receipt: &TargetReceipt,
+    observed_names: Option<&BTreeSet<&str>>,
+    issues: &mut Vec<ReconciliationIssue>,
+) {
+    match &receipt.completion.inner {
+        CompletionProofInner::Missing { reason } => {
+            issues.push(ReconciliationIssue::MissingCompletionProof {
+                target: target.clone(),
+                reason: reason.clone(),
+            });
+        }
+        CompletionProofInner::Verified(proof) => {
+            if !proof.supervisor_complete {
+                issues.push(ReconciliationIssue::MissingCompletionProof {
+                    target: target.clone(),
+                    reason: "supervisor termination proof was incomplete".to_owned(),
+                });
+                return;
+            }
+            if &proof.target != target {
+                issues.push(ReconciliationIssue::MissingCompletionProof {
+                    target: target.clone(),
+                    reason: format!(
+                        "completion proof bound to target '{}' cannot certify '{}'",
+                        proof.target, target
+                    ),
+                });
+                return;
+            }
+            if proof.runner != receipt.runner {
+                issues.push(ReconciliationIssue::MissingCompletionProof {
+                    target: target.clone(),
+                    reason: format!(
+                        "completion proof bound to runner '{}' cannot certify '{}'",
+                        proof.runner, receipt.runner
+                    ),
+                });
+                return;
+            }
+            if let Some(expected_exe) = plan
+                .target_metadata(target)
+                .and_then(|meta| meta.executable())
+                && let Some(proof_exe) = proof.executable.as_deref()
+                && proof_exe != expected_exe
+            {
+                issues.push(ReconciliationIssue::MissingCompletionProof {
+                    target: target.clone(),
+                    reason: format!(
+                        "completion proof executable '{}' did not match discovered binary '{}'",
+                        proof_exe.display(),
+                        expected_exe.display()
+                    ),
+                });
+                return;
+            }
+            if let Some(observed) = observed_names {
+                for name in observed {
+                    if !proof.certified_tests.contains(*name) {
+                        issues.push(ReconciliationIssue::MissingCompletionProof {
+                            target: target.clone(),
+                            reason: format!(
+                                "observed test '{name}' was not certified by the bound execution proof"
+                            ),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
     }
 }

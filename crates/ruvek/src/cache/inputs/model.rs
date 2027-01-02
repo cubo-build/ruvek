@@ -659,6 +659,14 @@ pub struct ExecutionBinding {
 }
 
 impl ExecutionBinding {
+    pub(crate) fn from_bound(bound: &BoundProcessOutcome) -> Self {
+        Self {
+            invocation: bound.invocation().clone(),
+            run_id: bound.run_id(),
+            succeeded: bound.outcome().is_success(),
+        }
+    }
+
     /// Invocation identity bound at execution time.
     #[must_use]
     pub fn invocation(&self) -> &InvocationId {
@@ -681,19 +689,23 @@ impl ExecutionBinding {
 /// Immutable per-process input capture produced atomically by
 /// [`super::run_tracked_target`].
 ///
-/// Exposes no public mutators, ensuring inputs cannot be altered or populated
-/// retroactively after a process has already passed.
+/// Holds the private [`ExecutionBinding`] separately from the read-only
+/// [`ProcessInputRecord`] view and exposes no public mutators, so cloning
+/// [`Self::record`] yields an unbound lookup record that can never be mutated
+/// and reinserted for certification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapturedProcessInputs {
+    binding: ExecutionBinding,
     record: ProcessInputRecord,
 }
 
 impl CapturedProcessInputs {
-    pub(crate) fn new(record: ProcessInputRecord) -> Self {
-        Self { record }
+    pub(crate) fn new(binding: ExecutionBinding, record: ProcessInputRecord) -> Self {
+        Self { binding, record }
     }
 
-    /// Underlying read-only [`ProcessInputRecord`].
+    /// Underlying read-only [`ProcessInputRecord`] (unbound; cloning it never
+    /// carries an [`ExecutionBinding`]).
     #[must_use]
     pub fn record(&self) -> &ProcessInputRecord {
         &self.record
@@ -702,22 +714,19 @@ impl CapturedProcessInputs {
     /// Execution binding captured at run time.
     #[must_use]
     pub fn binding(&self) -> &ExecutionBinding {
-        self.record
-            .binding()
-            .expect("CapturedProcessInputs is always bound to an execution")
+        &self.binding
     }
 
-    pub(crate) fn into_record(self) -> ProcessInputRecord {
-        self.record
+    pub(crate) fn into_parts(self) -> (ExecutionBinding, ProcessInputRecord) {
+        (self.binding, self.record)
     }
 }
 
 /// Per-process separation of declared and observed path/environment reads and
-/// observed effects.
+/// observed effects (unbound lookup / inspection record).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProcessInputRecord {
     process: TargetId,
-    binding: Option<ExecutionBinding>,
     declared_paths: BTreeMap<RelativePath, TrackedPath>,
     observed_paths: BTreeMap<RelativePath, TrackedPath>,
     declared_env: BTreeMap<String, EnvValueFingerprint>,
@@ -729,7 +738,6 @@ impl fmt::Debug for ProcessInputRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProcessInputRecord")
             .field("process", &self.process)
-            .field("bound", &self.binding.is_some())
             .field("declared_paths", &self.declared_paths.len())
             .field("observed_paths", &self.observed_paths.len())
             .field("declared_env", &self.declared_env)
@@ -740,25 +748,6 @@ impl fmt::Debug for ProcessInputRecord {
 }
 
 impl ProcessInputRecord {
-    /// Creates an execution-bound input record internally during
-    /// [`super::run_tracked_target`].
-    #[must_use]
-    pub(crate) fn from_bound(bound: &BoundProcessOutcome) -> Self {
-        Self {
-            process: bound.target().clone(),
-            binding: Some(ExecutionBinding {
-                invocation: bound.invocation().clone(),
-                run_id: bound.run_id(),
-                succeeded: bound.outcome().is_success(),
-            }),
-            declared_paths: BTreeMap::new(),
-            observed_paths: BTreeMap::new(),
-            declared_env: BTreeMap::new(),
-            observed_env: BTreeMap::new(),
-            effects: Vec::new(),
-        }
-    }
-
     /// Creates an unbound input record for cache lookup comparisons
     /// ([`super::evaluate_cache`]).
     ///
@@ -767,7 +756,6 @@ impl ProcessInputRecord {
     pub fn for_lookup(process: TargetId) -> Self {
         Self {
             process,
-            binding: None,
             declared_paths: BTreeMap::new(),
             observed_paths: BTreeMap::new(),
             declared_env: BTreeMap::new(),
@@ -780,12 +768,6 @@ impl ProcessInputRecord {
     #[must_use]
     pub fn process(&self) -> &TargetId {
         &self.process
-    }
-
-    /// Execution binding, if this record was captured during a supervised run.
-    #[must_use]
-    pub fn binding(&self) -> Option<&ExecutionBinding> {
-        self.binding.as_ref()
     }
 
     /// Records a declared workspace path read (present or absent).

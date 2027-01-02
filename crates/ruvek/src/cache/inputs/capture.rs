@@ -17,8 +17,9 @@ use crate::cache::completion::{BoundProcessOutcome, InvocationId, TargetId, run_
 
 use super::digest::{Framer, InputDigest, digest_reader};
 use super::model::{
-    CapturedProcessInputs, ColorMode, EffectKind, EnvValueFingerprint, LocalFileMeta,
-    ObservedEffect, PathKind, PathPresence, ProcessInputRecord, RelativePath, TrackedPath,
+    CapturedProcessInputs, ColorMode, EffectKind, EnvValueFingerprint, ExecutionBinding,
+    LocalFileMeta, ObservedEffect, PathKind, PathPresence, ProcessInputRecord, RelativePath,
+    TrackedPath, normalize_env_name,
 };
 use super::settled_stat::{Scan, Settle, mode_of, stat_of};
 
@@ -42,6 +43,11 @@ pub enum InputError {
     ConflictingEnvRecord { name: String },
     /// Duplicate process record with conflicting contents or effects.
     DuplicateProcessRecord { target: TargetId },
+    /// Attempted to mutate a sealed, execution-bound input snapshot.
+    SealedSnapshot,
+    /// A tracked declared or observed path changed while the child process was
+    /// running (including a previously absent file created during execution).
+    InputMutatedDuringRun { path: RelativePath },
     /// Filesystem I/O failure while reading or inspecting a tracked path.
     Io {
         path: RelativePath,
@@ -85,6 +91,15 @@ impl fmt::Display for InputError {
                     "duplicate conflicting input record for process '{target}'"
                 )
             }
+            Self::SealedSnapshot => {
+                f.write_str("cannot insert unbound process records into a sealed captured snapshot")
+            }
+            Self::InputMutatedDuringRun { path } => {
+                write!(
+                    f,
+                    "tracked input path '{path}' changed during process execution"
+                )
+            }
             Self::Io { path, source } => {
                 write!(f, "I/O error while reading input path '{path}': {source}")
             }
@@ -104,7 +119,9 @@ impl std::error::Error for InputError {
             | Self::UnsupportedFileType { .. }
             | Self::ConflictingPathRecord { .. }
             | Self::ConflictingEnvRecord { .. }
-            | Self::DuplicateProcessRecord { .. } => None,
+            | Self::DuplicateProcessRecord { .. }
+            | Self::SealedSnapshot
+            | Self::InputMutatedDuringRun { .. } => None,
         }
     }
 }
@@ -133,7 +150,7 @@ pub struct TrackedRunSpec {
     declared_env: BTreeMap<String, Option<OsString>>,
     observed_env: BTreeMap<String, Option<OsString>>,
     color_mode: ColorMode,
-    no_color: Option<OsString>,
+    no_color: Option<Option<OsString>>,
     scan: Option<Scan>,
     extra_effects: Vec<ObservedEffect>,
 }
@@ -215,7 +232,7 @@ impl TrackedRunSpec {
     /// according to `color_mode` without manual omission.
     #[must_use]
     pub fn with_no_color(mut self, value: Option<impl Into<OsString>>) -> Self {
-        self.no_color = value.map(Into::into);
+        self.no_color = Some(value.map(Into::into));
         self
     }
 
@@ -252,14 +269,61 @@ pub fn run_tracked_target(
     cancel: &CancellationToken,
 ) -> Result<(BoundProcessOutcome, CapturedProcessInputs), InputError> {
     let scan = spec.scan.as_ref();
-    // 1. Capture declared paths before spawning the child.
+
+    // 1. Unify effective environment before spawn and reject conflicting definitions
+    //    without overwriting a generic NO_COLOR declared/observed entry.
+    let mut effective_env: BTreeMap<String, Option<OsString>> = BTreeMap::new();
+    for (name, val) in &spec.declared_env {
+        let key = normalize_env_name(name);
+        match effective_env.get(&key) {
+            None => {
+                effective_env.insert(key, val.clone());
+            }
+            Some(existing) if existing == val => {}
+            Some(_) => return Err(InputError::ConflictingEnvRecord { name: key }),
+        }
+    }
+    for (name, val) in &spec.observed_env {
+        let key = normalize_env_name(name);
+        match effective_env.get(&key) {
+            None => {
+                effective_env.insert(key, val.clone());
+            }
+            Some(existing) if existing == val => {}
+            Some(_) => return Err(InputError::ConflictingEnvRecord { name: key }),
+        }
+    }
+
+    let no_color_key = normalize_env_name("NO_COLOR");
+    let effective_no_color = match (effective_env.get(&no_color_key), &spec.no_color) {
+        (Some(existing), Some(explicit)) if existing != explicit => {
+            return Err(InputError::ConflictingEnvRecord { name: no_color_key });
+        }
+        (Some(existing), _) => existing.clone(),
+        (None, Some(explicit)) => {
+            effective_env.insert(no_color_key, explicit.clone());
+            explicit.clone()
+        }
+        (None, None) => {
+            let current = std::env::var_os("NO_COLOR");
+            effective_env.insert(no_color_key, current.clone());
+            current
+        }
+    };
+
+    // 2. Capture BOTH declared and observed paths BEFORE spawning so any mutation
+    //    during execution (including creating a previously absent file) is detected.
     let mut pre_declared = Vec::with_capacity(spec.declared_paths.len());
     for (rel, kind) in &spec.declared_paths {
         pre_declared.push(capture_path(checkout_root, rel.clone(), *kind, scan)?);
     }
+    let mut pre_observed = Vec::with_capacity(spec.observed_paths.len());
+    for (rel, kind) in &spec.observed_paths {
+        pre_observed.push(capture_path(checkout_root, rel.clone(), *kind, scan)?);
+    }
 
-    // 2. Apply exact tracked environment variables onto the child Command.
-    for (name, val) in &spec.declared_env {
+    // 3. Apply the single unified effective environment onto the child Command.
+    for (name, val) in &effective_env {
         match val {
             Some(v) => {
                 command.env(name, v);
@@ -269,38 +333,39 @@ pub fn run_tracked_target(
             }
         }
     }
-    for (name, val) in &spec.observed_env {
-        match val {
-            Some(v) => {
-                command.env(name, v);
-            }
-            None => {
-                command.env_remove(name);
-            }
-        }
-    }
-    match &spec.no_color {
-        Some(v) => {
-            command.env("NO_COLOR", v);
-        }
-        None => {
-            command.env_remove("NO_COLOR");
-        }
-    }
 
-    // 3. Execute under issue-25 process supervision.
+    // 4. Execute under issue-25 process supervision.
     let bound = run_bound_target(invocation, target, command, policy, cancel)
         .map_err(|source| InputError::ProcessIo { source })?;
 
-    // 4. Construct immutable execution-bound ProcessInputRecord.
-    let mut record = ProcessInputRecord::from_bound(&bound);
+    // 5. Re-capture declared and observed paths after execution and fail closed
+    //    if any tracked path changed during the run.
+    for pre in &pre_declared {
+        let post = capture_path(checkout_root, pre.path().clone(), pre.kind(), None)?;
+        if post.presence() != pre.presence() {
+            return Err(InputError::InputMutatedDuringRun {
+                path: pre.path().clone(),
+            });
+        }
+    }
+    for pre in &pre_observed {
+        let post = capture_path(checkout_root, pre.path().clone(), pre.kind(), None)?;
+        if post.presence() != pre.presence() {
+            return Err(InputError::InputMutatedDuringRun {
+                path: pre.path().clone(),
+            });
+        }
+    }
+
+    // 6. Construct immutable execution-bound CapturedProcessInputs.
+    let binding = ExecutionBinding::from_bound(&bound);
+    let mut record = ProcessInputRecord::for_lookup(bound.target().clone());
     for tracked in pre_declared {
         let rel_str = tracked.path().as_str().to_owned();
         record.record_declared_path(tracked)?;
         record.record_effect(ObservedEffect::new(EffectKind::DeclaredRead, rel_str));
     }
-    for (rel, kind) in &spec.observed_paths {
-        let tracked = capture_path(checkout_root, rel.clone(), *kind, scan)?;
+    for tracked in pre_observed {
         let rel_str = tracked.path().as_str().to_owned();
         record.record_observed_path(tracked)?;
         record.record_effect(ObservedEffect::new(EffectKind::ObservedRead, rel_str));
@@ -314,13 +379,13 @@ pub fn run_tracked_target(
     }
     record.record_terminal_color_env(
         spec.color_mode,
-        EnvValueFingerprint::from_os("NO_COLOR", spec.no_color.as_deref()),
+        EnvValueFingerprint::from_os("NO_COLOR", effective_no_color.as_deref()),
     )?;
     for effect in &spec.extra_effects {
         record.record_effect(effect.clone());
     }
 
-    Ok((bound, CapturedProcessInputs::new(record)))
+    Ok((bound, CapturedProcessInputs::new(binding, record)))
 }
 
 /// Result of revalidating one recorded [`TrackedPath`] against a checkout root.
@@ -711,4 +776,66 @@ fn collect_tree(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{PathValidation, ValidationMode, capture_path, revalidate_path};
+    use crate::cache::inputs::digest::Sha256;
+    use crate::cache::inputs::model::{LocalFileMeta, PathKind, PathPresence, RelativePath};
+    use crate::cache::inputs::settled_stat::{Settle, boot_id, stat_of};
+
+    static UNIT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn stale_boot_id_forces_content_rehash_even_when_file_stat_matches_identically() {
+        let seq = UNIT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ruvek-stale-boot-unit-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("data.bin");
+        fs::write(&file_path, b"BRAVO-02").unwrap();
+
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let rel = RelativePath::new("data.bin").unwrap();
+        let current_stat = stat_of(&fs::metadata(&file_path).unwrap());
+
+        // Record a different content digest ("ALPHA-01") alongside the EXACT current FileStat,
+        // paired with a stale boot ID (current boot ^ 1, or synthetic 0xDEAD_BEEF on Windows).
+        let stale_boot = boot_id().map_or(0xDEAD_BEEF_u128, |id| id ^ 1);
+        let stale_record = capture_path(&canonical_root, rel.clone(), PathKind::File, None)
+            .unwrap()
+            .with_local_meta(Some(LocalFileMeta::new(
+                current_stat,
+                Settle::Settled(stale_boot),
+            )));
+        let mismatched_content_record = crate::cache::inputs::model::TrackedPath::new(
+            rel,
+            PathKind::File,
+            PathPresence::Present {
+                content_digest: Sha256::digest(b"ALPHA-01"),
+                mode: current_stat.mode(),
+                size: current_stat.size(),
+            },
+            stale_record.local_meta(),
+        );
+
+        let validation = revalidate_path(
+            &canonical_root,
+            &mismatched_content_record,
+            ValidationMode::SettledStatAccelerated,
+        );
+        assert_eq!(
+            validation,
+            PathValidation::Changed("content digest changed"),
+            "stale boot ID must force content rehash even when FileStat matches identically"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

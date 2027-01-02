@@ -29,6 +29,7 @@ use ruvek::cache::inputs::{
 const WORKSPACE_ENV: &str = "RUVEK_INPUTS_FIXTURE_WS";
 const SENTINEL_ENV: &str = "RUVEK_INPUTS_FIXTURE_SENTINEL";
 const COLOR_MODE_ENV: &str = "RUVEK_INPUTS_COLOR_MODE";
+const CREATE_OVERRIDE_ENV: &str = "RUVEK_INPUTS_CREATE_OVERRIDE";
 const MODE_ENV: &str = "MODE";
 const NO_COLOR_ENV: &str = "NO_COLOR";
 
@@ -141,6 +142,11 @@ fn synthetic_input_probe() {
         String::from_utf8_lossy(&payload)
     );
     let _ = out.flush();
+
+    if env::var(CREATE_OVERRIDE_ENV).ok().as_deref() == Some("1") {
+        fs::write(ws.join("fixtures/override.txt"), b"created-by-child")
+            .expect("child creates override.txt");
+    }
 
     if mode_state == "b" {
         panic!("{DELIBERATE_FAILURE_MARKER}");
@@ -392,7 +398,7 @@ fn certify_single_run(outcome: &TrackedRunOutcome, tool: ToolSettings) -> InputR
         [outcome.captured.clone()],
     )
     .expect("captured snapshot builds");
-    InputReceipt::certify(completion, snapshot, &[&outcome.bound]).expect("certifies")
+    InputReceipt::certify(completion, snapshot).expect("certifies")
 }
 
 fn extract_status_line(stdout: &[u8]) -> Vec<u8> {
@@ -501,13 +507,22 @@ fn control_equivalent_checkouts_yield_matching_portable_identity() {
     assert_eq!(id_a.observed_digest(), id_b.observed_digest());
 
     let decision = evaluate_cache(&certified, &snap_b);
+    let rendered_decision = format!("{decision:?}");
     assert!(
         matches!(decision, CacheDecision::Hit { identity, receipt } if identity == id_b && receipt == *certified.completion())
     );
 
-    let rendered = format!("{id_a} {id_a:?} {certified:?}");
+    let exe_str = env::current_exe()
+        .expect("current exe")
+        .display()
+        .to_string();
+    let rendered = format!("{id_a} {id_a:?} {certified:?} {rendered_decision}");
     assert!(!rendered.contains("checkout-alpha"));
     assert!(!rendered.contains("checkout-beta"));
+    assert!(
+        !rendered_decision.contains(&exe_str),
+        "CacheDecision::Hit Debug must not expose executable path"
+    );
 }
 
 #[test]
@@ -595,11 +610,7 @@ fn negative_mode_transitions_reproduce_deliberate_failure_and_preserve_clean_con
                             )
                             .unwrap();
                             assert!(matches!(
-                                InputReceipt::certify(
-                                    receipt.completion().clone(),
-                                    failed_snap,
-                                    &[&rerun.bound],
-                                ),
+                                InputReceipt::certify(receipt.completion().clone(), failed_snap),
                                 Err(UncacheableReason::ExecutionBindingMismatch { .. })
                             ));
                         }
@@ -868,6 +879,20 @@ fn regression_absent_file_creation_removal_and_same_size_preserved_timestamp_wit
     assert_eq!(report.first_class(), InputClass::DeclaredPath);
     assert_eq!(report.first_mismatch().subject(), "fixtures/payload.bin");
     assert!(report.explain().contains("content digest changed"));
+
+    let inc_atomic = run_tracked_and_commit(
+        ws.path(),
+        &store,
+        fixture_target(),
+        ColorMode::Conditional,
+        &spec_settled(),
+    );
+    let ref_atomic = run_clean_comparator(ws.path(), Some("a"), None, ColorMode::Conditional);
+    assert!(inc_atomic.passed && ref_atomic.passed);
+    assert_eq!(inc_atomic.exit_code, ref_atomic.exit_code);
+    assert_eq!(inc_atomic.probe_line, ref_atomic.probe_line);
+    assert_eq!(inc_atomic.status_line, ref_atomic.status_line);
+    assert!(inc_atomic.probe_line.contains("payload=DELTA-03"));
 }
 
 #[test]
@@ -1026,11 +1051,75 @@ fn refuses_cross_execution_duplicates_unfingerprinted_effects_and_supports_per_t
     // 1. Unbound lookup snapshot cannot be certified.
     let unbound = build_lookup_snapshot(ws.path(), Some("a"), None, ColorMode::Conditional, None);
     assert!(matches!(
-        InputReceipt::certify(completion_a.clone(), unbound, &[&run_a.bound]),
+        InputReceipt::certify(completion_a.clone(), unbound),
         Err(UncacheableReason::ExecutionBindingMismatch { .. })
     ));
 
-    // 2. MODE=a pass cannot certify MODE=b's captured inputs (even if caller passes run_a or run_b).
+    // 2. Even under the EXACT SAME InvocationId, a second passing run (MODE=c) cannot certify
+    //    receipt A because CompletionReceipt carries tracker-proven run_id of run A!
+    let same_inv = completion_a.invocation().clone();
+    let sentinel_dir_same = TempDir::new("same-inv-sentinel");
+    let s_same = sentinel_dir_same.path().join("same.sentinel");
+    let (_exe_same, cmd_same) = build_probe_command(ws.path(), &s_same, ColorMode::Conditional);
+    let (_bound_same, captured_same) = run_tracked_target(
+        same_inv.clone(),
+        fixture_target(),
+        ws.path(),
+        &build_run_spec(Some("c"), None, ColorMode::Conditional, Vec::new()),
+        cmd_same,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let snap_same_inv_diff_run = InputSnapshot::from_captured(
+        same_inv,
+        default_tool_settings(ColorMode::Conditional),
+        [captured_same],
+    )
+    .unwrap();
+    assert!(matches!(
+        InputReceipt::certify(completion_a.clone(), snap_same_inv_diff_run),
+        Err(UncacheableReason::ExecutionBindingMismatch { .. })
+    ));
+
+    // 2b. Mutating a cloned record() from a passing capture cannot be reinserted into a sealed
+    //     snapshot or certified through a lookup snapshot.
+    let mut sealed_snap = InputSnapshot::from_captured(
+        completion_a.invocation().clone(),
+        default_tool_settings(ColorMode::Conditional),
+        [run_a.captured.clone()],
+    )
+    .unwrap();
+    let mut cloned_record = run_a.captured.record().clone();
+    cloned_record
+        .record_declared_env(
+            "TAMPERED",
+            EnvValueFingerprint::from_str_opt("TAMPERED", Some("b")),
+        )
+        .unwrap();
+    assert!(matches!(
+        sealed_snap.insert_process(cloned_record.clone()),
+        Err(InputError::SealedSnapshot)
+    ));
+    let mut forged_lookup =
+        InputSnapshot::for_lookup(default_tool_settings(ColorMode::Conditional));
+    forged_lookup.insert_process(cloned_record).unwrap();
+    assert!(matches!(
+        InputReceipt::certify(completion_a.clone(), forged_lookup),
+        Err(UncacheableReason::ExecutionBindingMismatch { .. })
+    ));
+
+    // 2c. A CompletionReceipt loaded from disk (lacking live tracker run_id) fails closed.
+    let disk_loaded = store
+        .read(completion_a.invocation())
+        .unwrap()
+        .expect("persisted completion receipt");
+    assert!(matches!(
+        InputReceipt::certify(disk_loaded, sealed_snap),
+        Err(UncacheableReason::ExecutionBindingMismatch { .. })
+    ));
+
+    // 2d. MODE=a pass cannot certify MODE=b's captured inputs.
     let spec_b = build_run_spec(Some("b"), None, ColorMode::Conditional, Vec::new());
     let run_b = run_tracked_and_commit(
         ws.path(),
@@ -1047,11 +1136,7 @@ fn refuses_cross_execution_duplicates_unfingerprinted_effects_and_supports_per_t
     )
     .unwrap();
     assert!(matches!(
-        InputReceipt::certify(completion_a.clone(), snap_b.clone(), &[&run_a.bound]),
-        Err(UncacheableReason::ExecutionBindingMismatch { .. })
-    ));
-    assert!(matches!(
-        InputReceipt::certify(completion_a.clone(), snap_b, &[&run_b.bound]),
+        InputReceipt::certify(completion_a.clone(), snap_b),
         Err(UncacheableReason::ExecutionBindingMismatch { .. })
     ));
 
@@ -1184,7 +1269,7 @@ fn refuses_cross_execution_duplicates_unfingerprinted_effects_and_supports_per_t
         [c1, c2],
     )
     .unwrap();
-    let multi_cert = InputReceipt::certify(multi_comp, multi_snap, &[&b1, &b2]).unwrap();
+    let multi_cert = InputReceipt::certify(multi_comp, multi_snap).unwrap();
 
     // Matching per-target env hits; changing only t2's MODE invalidates specifically t2.
     let hit = revalidate_against_workspace(
@@ -1295,7 +1380,7 @@ fn refuses_unknown_effects_and_redacts_all_synthetic_markers_in_debug_and_errors
         [run_unknown.captured.clone()],
     )
     .unwrap();
-    let err = InputReceipt::certify(comp_unknown, snap_unknown.clone(), &[&run_unknown.bound])
+    let err = InputReceipt::certify(comp_unknown, snap_unknown.clone())
         .expect_err("unknown effect must fail closed");
     assert!(matches!(
         err,
@@ -1434,4 +1519,79 @@ fn symlink_escaping_checkout_root_fails_closed_without_exposing_external_path() 
     assert!(rendered.contains("fixtures/escape.txt"));
     assert!(!rendered.contains("symlink-secret-outside"));
     assert!(!rendered.contains("private.txt"));
+}
+
+#[test]
+fn run_tracked_target_unifies_env_preserves_generic_no_color_and_rejects_mid_run_mutation() {
+    let ws = TempDir::new("mid-run-mutation");
+    ws.write("fixtures/payload.bin", b"MIDRUN01");
+
+    // 1. Generic NO_COLOR=1 in observed_env without calling with_no_color() is preserved on child.
+    let sentinel_dir = TempDir::new("generic-nocolor-sentinel");
+    let sentinel = sentinel_dir.path().join("done.sentinel");
+    let (_exe, cmd) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    let spec_generic_nc = TrackedRunSpec::new(ColorMode::Conditional)
+        .with_declared_path(
+            RelativePath::new("fixtures/payload.bin").unwrap(),
+            PathKind::File,
+        )
+        .with_observed_path(
+            RelativePath::new("fixtures/override.txt").unwrap(),
+            PathKind::File,
+        )
+        .with_observed_env(MODE_ENV, Some("a"))
+        .with_observed_env(NO_COLOR_ENV, Some("1"));
+    let (bound, _captured) = run_tracked_target(
+        next_invocation("generic-nc"),
+        fixture_target(),
+        ws.path(),
+        &spec_generic_nc,
+        cmd,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect("generic NO_COLOR succeeds");
+    assert!(bound.outcome().is_success());
+    assert_eq!(
+        extract_status_line(bound.outcome().stdout().bytes()),
+        PLAIN_STATUS_OK,
+        "generic NO_COLOR=1 in observed_env must not be overwritten before spawn"
+    );
+
+    // 2. Conflicting env value between observed_env and with_no_color fails closed before spawn.
+    let (_exe2, cmd2) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    let spec_conflict = TrackedRunSpec::new(ColorMode::Conditional)
+        .with_observed_env(NO_COLOR_ENV, Some("1"))
+        .with_no_color(None::<&str>);
+    assert!(matches!(
+        run_tracked_target(
+            next_invocation("conflict-nc"),
+            fixture_target(),
+            ws.path(),
+            &spec_conflict,
+            cmd2,
+            &ProcessPolicy::new(),
+            &CancellationToken::new(),
+        ),
+        Err(InputError::ConflictingEnvRecord { ref name }) if name == NO_COLOR_ENV
+    ));
+
+    // 3. Child creating a previously absent tracked file during execution fails closed.
+    let (_exe3, mut cmd3) = build_probe_command(ws.path(), &sentinel, ColorMode::Conditional);
+    cmd3.env(CREATE_OVERRIDE_ENV, "1");
+    let spec_absent = build_run_spec(Some("a"), None, ColorMode::Conditional, Vec::new());
+    let err = run_tracked_target(
+        next_invocation("child-creates-absent"),
+        fixture_target(),
+        ws.path(),
+        &spec_absent,
+        cmd3,
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+    )
+    .expect_err("child creating previously absent tracked file must fail closed");
+    assert!(matches!(
+        err,
+        InputError::InputMutatedDuringRun { ref path } if path.as_str() == "fixtures/override.txt"
+    ));
 }

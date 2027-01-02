@@ -10,13 +10,13 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use crate::cache::completion::{BoundProcessOutcome, CompletionReceipt, InvocationId, TargetId};
+use crate::cache::completion::{CompletionReceipt, InvocationId, TargetId};
 
 use super::capture::{InputError, PathValidation, ValidationMode, revalidate_path};
 use super::digest::{Framer, InputDigest};
 use super::model::{
-    CapturedProcessInputs, EffectKind, EnvValueFingerprint, ObservedEffect, PathPresence,
-    ProcessInputRecord, RelativePath, ToolSettings, TrackedPath, UnknownEffectKind,
+    CapturedProcessInputs, EffectKind, EnvValueFingerprint, ExecutionBinding, ObservedEffect,
+    PathPresence, ProcessInputRecord, RelativePath, ToolSettings, TrackedPath, UnknownEffectKind,
     normalize_env_name,
 };
 
@@ -314,11 +314,17 @@ impl fmt::Display for PortableIdentity {
 
 /// Complete tracked input snapshot for an invocation across one or more
 /// processes.
+///
+/// Snapshots built via [`Self::from_captured`] are sealed with per-target
+/// [`ExecutionBinding`]s and cannot be mutated via [`Self::insert_process`].
+/// Snapshots built via [`Self::for_lookup`] are mutable for cache lookup
+/// comparisons only and can never be certified into an [`InputReceipt`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct InputSnapshot {
     invocation: Option<InvocationId>,
     tool: ToolSettings,
     processes: BTreeMap<TargetId, ProcessInputRecord>,
+    bindings: BTreeMap<TargetId, ExecutionBinding>,
 }
 
 impl fmt::Debug for InputSnapshot {
@@ -327,17 +333,19 @@ impl fmt::Debug for InputSnapshot {
             .field("invocation", &self.invocation)
             .field("tool", &self.tool)
             .field("process_count", &self.processes.len())
+            .field("sealed", &self.invocation.is_some())
             .finish()
     }
 }
 
 impl InputSnapshot {
-    /// Creates an invocation-bound input snapshot exclusively from immutable
-    /// [`CapturedProcessInputs`] produced by [`super::run_tracked_target`].
+    /// Creates a sealed, invocation-bound input snapshot exclusively from
+    /// immutable [`CapturedProcessInputs`] produced by
+    /// [`super::run_tracked_target`].
     ///
     /// # Errors
     /// Returns [`InputError::DuplicateProcessRecord`] if the same target
-    /// appears more than once with conflicting contents.
+    /// appears more than once with conflicting contents or bindings.
     pub fn from_captured<I>(
         invocation: InvocationId,
         tool: ToolSettings,
@@ -346,15 +354,27 @@ impl InputSnapshot {
     where
         I: IntoIterator<Item = CapturedProcessInputs>,
     {
-        let mut snapshot = Self {
+        let mut processes = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        for item in captured {
+            let (binding, record) = item.into_parts();
+            let key = record.process().clone();
+            match (processes.get(&key), bindings.get(&key)) {
+                (None, None) => {
+                    processes.insert(key.clone(), record);
+                    bindings.insert(key, binding);
+                }
+                (Some(existing_rec), Some(existing_bind))
+                    if existing_rec == &record && existing_bind == &binding => {}
+                _ => return Err(InputError::DuplicateProcessRecord { target: key }),
+            }
+        }
+        Ok(Self {
             invocation: Some(invocation),
             tool,
-            processes: BTreeMap::new(),
-        };
-        for item in captured {
-            snapshot.insert_process(item.into_record())?;
-        }
-        Ok(snapshot)
+            processes,
+            bindings,
+        })
     }
 
     /// Creates an unbound input snapshot for cache lookup comparisons
@@ -365,16 +385,25 @@ impl InputSnapshot {
             invocation: None,
             tool,
             processes: BTreeMap::new(),
+            bindings: BTreeMap::new(),
         }
     }
 
-    /// Inserts a per-process input record without overwriting an existing
-    /// conflicting record (including any recorded unknown effects).
+    /// Inserts an unbound per-process input record into a lookup snapshot
+    /// without overwriting an existing conflicting record (including any
+    /// recorded unknown effects).
+    ///
+    /// Refuses insertion into a sealed snapshot created by
+    /// [`Self::from_captured`].
     ///
     /// # Errors
-    /// Returns [`InputError::DuplicateProcessRecord`] if the target already
-    /// exists in this snapshot with different inputs or effects.
+    /// Returns [`InputError::SealedSnapshot`] if called on a captured snapshot,
+    /// or [`InputError::DuplicateProcessRecord`] if the target already exists
+    /// with different inputs or effects.
     pub fn insert_process(&mut self, record: ProcessInputRecord) -> Result<(), InputError> {
+        if self.invocation.is_some() {
+            return Err(InputError::SealedSnapshot);
+        }
         let key = record.process().clone();
         match self.processes.get(&key) {
             None => {
@@ -581,24 +610,26 @@ impl fmt::Debug for InputReceipt {
 }
 
 impl InputReceipt {
-    /// Certifies a cacheable receipt from a verified [`CompletionReceipt`],
-    /// its immutable execution-bound [`InputSnapshot`], and the approved
-    /// [`BoundProcessOutcome`] runs that produced the completion.
+    /// Certifies a cacheable receipt from a tracker-verified
+    /// [`CompletionReceipt`] and its sealed execution-bound [`InputSnapshot`].
     ///
-    /// Fails closed if:
+    /// Binds every target directly to the tracker-proven
+    /// [`crate::cache::completion::TargetReceipt::run_id`] carried by
+    /// `completion`, failing closed if:
     /// - any process recorded an unknown or unfingerprinted effect;
-    /// - `snapshot` is not bound to `completion.invocation()`;
-    /// - any target lacks a matching `approved_runs` entry with the exact
-    ///   `run_id`, `invocation`, `target`, and passing outcome;
-    /// - `completion.targets()`, `snapshot.processes()`, and `approved_runs`
-    ///   do not match one-to-one.
+    /// - `snapshot` is not sealed via [`InputSnapshot::from_captured`] for
+    ///   `completion.invocation()`;
+    /// - `completion` lacks a tracker-proven `run_id` (e.g. decoded from disk);
+    /// - any target's captured `run_id` or `invocation` does not match the
+    ///   receipt's own tracker-proven `run_id`;
+    /// - `completion.targets()` and `snapshot.processes()` do not match
+    ///   one-to-one.
     ///
     /// # Errors
     /// Returns [`UncacheableReason`] explaining why the run cannot be cached.
     pub fn certify(
         completion: CompletionReceipt,
         snapshot: InputSnapshot,
-        approved_runs: &[&BoundProcessOutcome],
     ) -> Result<Self, UncacheableReason> {
         let identity = snapshot.portable_identity()?;
 
@@ -626,33 +657,6 @@ impl InputReceipt {
             });
         }
 
-        let mut runs_by_target: BTreeMap<&TargetId, &BoundProcessOutcome> = BTreeMap::new();
-        for run in approved_runs {
-            if run.invocation() != completion.invocation() {
-                return Err(UncacheableReason::ExecutionBindingMismatch {
-                    detail: format!(
-                        "approved run for target '{}' belongs to invocation '{}', expected '{}'",
-                        run.target(),
-                        run.invocation(),
-                        completion.invocation()
-                    ),
-                });
-            }
-            if !run.outcome().is_success() {
-                return Err(UncacheableReason::ExecutionBindingMismatch {
-                    detail: format!("approved run for target '{}' did not succeed", run.target()),
-                });
-            }
-            if runs_by_target.insert(run.target(), *run).is_some() {
-                return Err(UncacheableReason::ExecutionBindingMismatch {
-                    detail: format!(
-                        "duplicate approved run supplied for target '{}'",
-                        run.target()
-                    ),
-                });
-            }
-        }
-
         for (target_id, target_receipt) in completion.targets() {
             if target_receipt.exit_code() != 0 || !target_receipt.receipt().is_cacheable_pass() {
                 return Err(UncacheableReason::NonPassingReceipt {
@@ -661,31 +665,31 @@ impl InputReceipt {
                     failed: target_receipt.receipt().failed,
                 });
             }
-            let Some(proc_rec) = snapshot.processes().get(target_id) else {
+            let Some(proven_run_id) = target_receipt.run_id() else {
+                return Err(UncacheableReason::ExecutionBindingMismatch {
+                    detail: format!(
+                        "completion receipt for target '{target_id}' lacks tracker-proven run_id"
+                    ),
+                });
+            };
+            if !snapshot.processes().contains_key(target_id) {
                 return Err(UncacheableReason::IncompleteCompletionReceipt {
                     detail: format!("completion target '{target_id}' has no tracked input record"),
                 });
-            };
-            let Some(binding) = proc_rec.binding() else {
+            }
+            let Some(binding) = snapshot.bindings.get(target_id) else {
                 return Err(UncacheableReason::ExecutionBindingMismatch {
                     detail: format!(
                         "input record for target '{target_id}' is not bound to a supervised execution"
                     ),
                 });
             };
-            let Some(approved_run) = runs_by_target.get(target_id) else {
-                return Err(UncacheableReason::ExecutionBindingMismatch {
-                    detail: format!("missing approved supervised run for target '{target_id}'"),
-                });
-            };
-            if binding.invocation() != completion.invocation()
-                || binding.run_id() != approved_run.run_id()
+            if binding.invocation() != completion.invocation() || binding.run_id() != proven_run_id
             {
                 return Err(UncacheableReason::ExecutionBindingMismatch {
                     detail: format!(
-                        "input record for target '{target_id}' run_id {} does not match approved run_id {}",
-                        binding.run_id(),
-                        approved_run.run_id()
+                        "input record for target '{target_id}' run_id {} does not match receipt tracker-proven run_id {proven_run_id}",
+                        binding.run_id()
                     ),
                 });
             }
@@ -703,15 +707,6 @@ impl InputReceipt {
                 return Err(UncacheableReason::IncompleteCompletionReceipt {
                     detail: format!(
                         "input snapshot target '{target_id}' is not covered by the completion receipt"
-                    ),
-                });
-            }
-        }
-        for target_id in runs_by_target.keys() {
-            if !completion.targets().contains_key(*target_id) {
-                return Err(UncacheableReason::IncompleteCompletionReceipt {
-                    detail: format!(
-                        "approved run target '{target_id}' is not covered by the completion receipt"
                     ),
                 });
             }
@@ -744,7 +739,10 @@ impl InputReceipt {
 }
 
 /// Result of checking a cached [`InputReceipt`] against current inputs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// [`fmt::Debug`] redacts [`Self::Hit`] so compiled executable paths inside
+/// `CompletionReceipt` artifacts never leak through debug formatting.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CacheDecision {
     /// All tracked inputs and tool settings match; the completion receipt can
@@ -759,6 +757,25 @@ pub enum CacheDecision {
     /// An unknown or unfingerprinted effect was observed; caching is refused
     /// fail-closed.
     Uncacheable { reason: UncacheableReason },
+}
+
+impl fmt::Debug for CacheDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hit { identity, receipt } => f
+                .debug_struct("Hit")
+                .field("identity", identity)
+                .field("invocation", receipt.invocation())
+                .field("target_count", &receipt.targets().len())
+                .field("summary", &receipt.summary())
+                .finish(),
+            Self::Miss { report } => f.debug_struct("Miss").field("report", report).finish(),
+            Self::Uncacheable { reason } => f
+                .debug_struct("Uncacheable")
+                .field("reason", reason)
+                .finish(),
+        }
+    }
 }
 
 /// Compares a cached [`InputReceipt`] against a newly captured

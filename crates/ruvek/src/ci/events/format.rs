@@ -21,13 +21,7 @@ pub(crate) fn render_text(outcome: &EventOutcome) -> String {
     write_counts_text(&mut out, counts);
 
     for item in items {
-        let _ = write!(
-            out,
-            "item: kind={} path={} requires_blob_scan={}",
-            item.kind().as_str(),
-            item.path_hash(),
-            item.requires_blob_scan()
-        );
+        let _ = write!(out, "item: path={}", item.path_hash());
         if let Some(prev) = item.previous_path_hash() {
             let _ = write!(out, " previous_path={prev}");
         }
@@ -195,12 +189,8 @@ fn write_counts_json(out: &mut String, c: EventCounts) {
 fn write_item_json(out: &mut String, item: &ClassifiedItem) {
     let _ = write!(
         out,
-        "{{\"path_sha256\":\"{}\",\"kind\":\"{}\",\"requires_blob_scan\":{},\"suppressed_at_base\":{},\"required_for_coverage\":{}",
-        item.path_hash().sha256_hex(),
-        item.kind().as_str(),
-        item.requires_blob_scan(),
-        item.suppressed_at_base(),
-        item.required_for_coverage()
+        "{{\"path_sha256\":\"{}\"",
+        item.path_hash().sha256_hex()
     );
     if let Some(prev) = item.previous_path_hash() {
         let _ = write!(out, ",\"previous_path_sha256\":\"{}\"", prev.sha256_hex());

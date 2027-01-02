@@ -283,6 +283,7 @@ fn pinned_policy(
 }
 
 fn assert_marker_absent_everywhere(outcome: &EventOutcome, marker: &str) {
+    assert_rendered_outputs_follow_allowlist(outcome);
     let text = outcome.render_text();
     let structured = outcome.render_structured();
     let debug = format!("{outcome:?}");
@@ -310,7 +311,228 @@ fn assert_marker_absent_everywhere(outcome: &EventOutcome, marker: &str) {
     assert!(!debug.contains(marker), "marker leaked into Debug output");
 }
 
+fn is_sha256_ref(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn assert_allowed_error_tokens(rest: &str) {
+    const ALLOWED_ERROR_CODES: &[&str] = &[
+        "base_revision_mismatch",
+        "head_revision_mismatch",
+        "policy_identity_mismatch",
+        "policy_digest_missing",
+        "policy_content_mismatch",
+        "finding_binding_mismatch",
+        "inventory_diff_mismatch",
+        "missing_scanned_blob",
+        "blob_oid_mismatch",
+        "unexpected_scanned_blob",
+        "duplicate_scanned_blob",
+        "head_only_suppression_rejected",
+        "forbidden_ignore_file_at_head",
+        "classifier_failure",
+    ];
+    let mut tokens = rest.split_whitespace();
+    let code = tokens.next().expect("error code present");
+    assert!(
+        ALLOWED_ERROR_CODES.contains(&code),
+        "unexpected error code `{code}`"
+    );
+    for token in tokens {
+        let (k, v) = token.split_once('=').expect("key=value error field");
+        match k {
+            "path" => assert!(is_sha256_ref(v), "unredacted error path `{v}`"),
+            "missing_from_diff" | "extra_in_diff" => {
+                assert!(v.parse::<usize>().is_ok(), "non-numeric count `{v}`");
+            }
+            "code" => assert!(
+                !v.is_empty() && v.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "invalid classifier error code `{v}`"
+            ),
+            other => panic!("disallowed error field `{other}`"),
+        }
+    }
+}
+
+fn assert_rendered_outputs_follow_allowlist(outcome: &EventOutcome) {
+    const ALLOWED_TEXT_COUNT_KEYS: &[&str] = &[
+        "inventory_files",
+        "classified_items",
+        "regular_blobs_expected",
+        "regular_blobs_scanned",
+        "missing_blobs",
+        "unexpected_blobs",
+        "deletions",
+        "renames",
+        "gitlinks",
+        "symlinks",
+        "base_suppressions_applied",
+        "suppressed_required_counted",
+        "rejected_head_suppressions",
+        "findings",
+    ];
+    const ALLOWED_JSON_KEYS: &[&str] = &[
+        "status",
+        "counts",
+        "inventory_files",
+        "classified_items",
+        "regular_blobs_expected",
+        "regular_blobs_scanned",
+        "missing_blobs",
+        "unexpected_blobs",
+        "deletions",
+        "renames",
+        "gitlinks",
+        "symlinks",
+        "base_suppressions_applied",
+        "suppressed_required_counted",
+        "rejected_head_suppressions",
+        "findings",
+        "items",
+        "path_sha256",
+        "previous_path_sha256",
+        "errors",
+        "code",
+        "error_code",
+        "missing_from_diff",
+        "extra_in_diff",
+    ];
+    const ALLOWED_STDERR_SUMMARY_KEYS: &[&str] = &[
+        "status",
+        "expected_blobs",
+        "scanned_blobs",
+        "missing_blobs",
+        "deletions",
+        "renames",
+        "gitlinks",
+        "suppressed_required",
+        "rejected_head_suppressions",
+        "findings",
+    ];
+    const FORBIDDEN_ITEM_FIELDS: &[&str] = &[
+        "kind",
+        "requires_blob_scan",
+        "suppressed_at_base",
+        "required_for_coverage",
+    ];
+
+    let text = outcome.render_text();
+    let structured = outcome.render_structured();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    outcome
+        .emit_streams(&mut stdout, &mut stderr)
+        .expect("emit both streams");
+    let stdout_str = String::from_utf8(stdout).expect("utf-8 stdout");
+    let stderr_str = String::from_utf8(stderr).expect("utf-8 stderr");
+
+    assert_eq!(stdout_str.trim_end(), structured);
+
+    for forbidden in FORBIDDEN_ITEM_FIELDS {
+        assert!(
+            !text.contains(forbidden),
+            "forbidden field `{forbidden}` in text"
+        );
+        assert!(
+            !structured.contains(forbidden),
+            "forbidden field `{forbidden}` in JSON"
+        );
+        assert!(
+            !stdout_str.contains(forbidden),
+            "forbidden field `{forbidden}` in stdout"
+        );
+        assert!(
+            !stderr_str.contains(forbidden),
+            "forbidden field `{forbidden}` in stderr"
+        );
+    }
+
+    // Verify exact allowlist of text lines and fields.
+    for line in text.lines() {
+        let (key, rest) = line.split_once(": ").expect("key: value text line");
+        match key {
+            "status" => assert!(matches!(rest, "complete" | "incomplete")),
+            k if ALLOWED_TEXT_COUNT_KEYS.contains(&k) => {
+                assert!(rest.parse::<usize>().is_ok(), "non-numeric count `{line}`");
+            }
+            "item" => {
+                let mut seen_path = false;
+                for token in rest.split_whitespace() {
+                    let (field, val) = token.split_once('=').expect("item key=value");
+                    match field {
+                        "path" => {
+                            assert!(is_sha256_ref(val));
+                            seen_path = true;
+                        }
+                        "previous_path" => assert!(is_sha256_ref(val)),
+                        other => panic!("disallowed item field `{other}`"),
+                    }
+                }
+                assert!(seen_path, "item missing redacted path");
+            }
+            "finding" => {
+                let (field, val) = rest.split_once('=').expect("finding key=value");
+                assert_eq!(field, "path");
+                assert!(is_sha256_ref(val));
+            }
+            "error" => assert_allowed_error_tokens(rest),
+            other => panic!("disallowed text line key `{other}`"),
+        }
+    }
+
+    // Verify exact allowlist of JSON keys.
+    let bytes = structured.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += 1;
+            }
+            if end + 1 < bytes.len() && bytes[end + 1] == b':' {
+                let key = &structured[start..end];
+                assert!(
+                    ALLOWED_JSON_KEYS.contains(&key),
+                    "disallowed JSON key `{key}`"
+                );
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    // Verify exact allowlist of stderr lines and fields.
+    let mut stderr_lines = stderr_str.lines();
+    let summary = stderr_lines.next().expect("stderr summary line");
+    let summary_body = summary
+        .strip_prefix("ci-events: ")
+        .expect("ci-events stderr prefix");
+    for token in summary_body.split_whitespace() {
+        let (k, v) = token.split_once('=').expect("stderr key=value");
+        assert!(
+            ALLOWED_STDERR_SUMMARY_KEYS.contains(&k),
+            "disallowed stderr summary key `{k}`"
+        );
+        if k == "status" {
+            assert!(matches!(v, "complete" | "incomplete"));
+        } else {
+            assert!(v.parse::<usize>().is_ok(), "non-numeric stderr count `{v}`");
+        }
+    }
+    for err_line in stderr_lines {
+        let rest = err_line
+            .strip_prefix("ci-events: error ")
+            .expect("ci-events error prefix");
+        assert_allowed_error_tokens(rest);
+    }
+}
+
 fn assert_rendered_outputs_exclude_tokens(outcome: &EventOutcome, forbidden: &[&str]) {
+    assert_rendered_outputs_follow_allowlist(outcome);
     let text = outcome.render_text();
     let structured = outcome.render_structured();
     let mut stdout = Vec::new();

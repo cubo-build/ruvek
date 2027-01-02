@@ -77,13 +77,16 @@ impl StreamMonitor {
     }
 }
 
+#[cfg(windows)]
+pub(super) use platform::CancelHandle;
+
 /// OS pipe source whose blocking read can be cancelled when post-exit drain expires.
 pub(super) trait PipeSource: Read + Send + 'static {
     #[cfg(unix)]
     fn raw_fd(&self) -> std::os::fd::RawFd;
 
     #[cfg(windows)]
-    fn cancel_handle(&self) -> platform::CancelHandle;
+    fn cancel_handle(&self) -> CancelHandle;
 }
 
 impl PipeSource for ChildStdout {
@@ -94,9 +97,8 @@ impl PipeSource for ChildStdout {
     }
 
     #[cfg(windows)]
-    fn cancel_handle(&self) -> platform::CancelHandle {
-        use std::os::windows::io::AsRawHandle as _;
-        platform::CancelHandle(self.as_raw_handle())
+    fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle::from_raw_handle(self)
     }
 }
 
@@ -108,9 +110,8 @@ impl PipeSource for ChildStderr {
     }
 
     #[cfg(windows)]
-    fn cancel_handle(&self) -> platform::CancelHandle {
-        use std::os::windows::io::AsRawHandle as _;
-        platform::CancelHandle(self.as_raw_handle())
+    fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle::from_raw_handle(self)
     }
 }
 
@@ -123,9 +124,8 @@ impl PipeSource for io::PipeReader {
     }
 
     #[cfg(windows)]
-    fn cancel_handle(&self) -> platform::CancelHandle {
-        use std::os::windows::io::AsRawHandle as _;
-        platform::CancelHandle(self.as_raw_handle())
+    fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle::from_raw_handle(self)
     }
 }
 
@@ -489,7 +489,7 @@ mod platform {
 mod platform {
     use std::ffi::c_void;
     use std::io;
-    use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::io::AsRawHandle;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
@@ -500,7 +500,13 @@ mod platform {
     type RawHandle = *mut c_void;
 
     #[derive(Clone, Copy)]
-    pub(super) struct CancelHandle(pub(super) RawHandle);
+    pub(in super::super) struct CancelHandle(RawHandle);
+
+    impl CancelHandle {
+        pub(super) fn from_raw_handle(source: &(impl AsRawHandle + ?Sized)) -> Self {
+            Self(source.as_raw_handle())
+        }
+    }
 
     // SAFETY: Windows kernel `HANDLE` tokens are process-wide descriptors safe to pass to
     // `CancelIoEx` from another thread while `slot` keeps the handle alive until cleared.

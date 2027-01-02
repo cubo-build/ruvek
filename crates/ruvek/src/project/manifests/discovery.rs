@@ -145,22 +145,38 @@ pub(super) fn discover_workspace_members(
         if is_glob(&pattern) {
             if let Some(symlinks) = walked_symlinks.as_deref() {
                 for sym_str in symlinks {
-                    if !matches_member_pattern(&pattern, sym_str) {
-                        continue;
-                    }
                     let rel_sym = PathBuf::from(sym_str);
-                    if is_excluded(sym_str, &normalized_excludes) {
-                        excluded_set.insert(rel_sym);
-                        continue;
-                    }
-                    if reported_symlink_candidates.insert(rel_sym.clone()) {
-                        result.issues.push(ManifestIssue::new(
-                            rel_sym,
-                            ManifestIssueKind::Boundary,
-                            format!(
-                                "workspace glob '{raw_pattern}' matched symbolic link '{sym_str}'; refusing to follow symbolic links"
-                            ),
-                        ));
+                    match classify_glob_symlink(&pattern, sym_str, &normalized_excludes) {
+                        GlobSymlinkMatch::NoMatch => {}
+                        GlobSymlinkMatch::Excluded => {
+                            if !reported_symlink_candidates.contains(&rel_sym) {
+                                excluded_set.insert(rel_sym);
+                            }
+                        }
+                        GlobSymlinkMatch::UnexcludedTerminal => {
+                            excluded_set.remove(&rel_sym);
+                            if reported_symlink_candidates.insert(rel_sym.clone()) {
+                                result.issues.push(ManifestIssue::new(
+                                    rel_sym,
+                                    ManifestIssueKind::Boundary,
+                                    format!(
+                                        "workspace glob '{raw_pattern}' matched symbolic link '{sym_str}'; refusing to follow symbolic links"
+                                    ),
+                                ));
+                            }
+                        }
+                        GlobSymlinkMatch::UnexcludedPrefix => {
+                            excluded_set.remove(&rel_sym);
+                            if reported_symlink_candidates.insert(rel_sym.clone()) {
+                                result.issues.push(ManifestIssue::new(
+                                    rel_sym,
+                                    ManifestIssueKind::Boundary,
+                                    format!(
+                                        "workspace glob '{raw_pattern}' has viable prefix blocked by symbolic link '{sym_str}'; refusing to follow symbolic links"
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -504,7 +520,33 @@ fn normalize_pattern(raw: &str) -> String {
 }
 
 fn is_glob(pattern: &str) -> bool {
-    pattern.contains(['*', '?', '['])
+    path_glob::is_glob(pattern)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobSymlinkMatch {
+    NoMatch,
+    Excluded,
+    UnexcludedTerminal,
+    UnexcludedPrefix,
+}
+
+fn classify_glob_symlink(pattern: &str, sym_str: &str, excludes: &[String]) -> GlobSymlinkMatch {
+    let terminal_matches = matches_member_pattern(pattern, sym_str);
+    if terminal_matches && !is_excluded(sym_str, excludes) {
+        return GlobSymlinkMatch::UnexcludedTerminal;
+    }
+    match path_glob::match_viable_prefix(pattern, sym_str, excludes) {
+        path_glob::PrefixMatch::HasUnexcluded => GlobSymlinkMatch::UnexcludedPrefix,
+        path_glob::PrefixMatch::AllExcluded => GlobSymlinkMatch::Excluded,
+        path_glob::PrefixMatch::NoMatch => {
+            if terminal_matches {
+                GlobSymlinkMatch::Excluded
+            } else {
+                GlobSymlinkMatch::NoMatch
+            }
+        }
+    }
 }
 
 fn matches_member_pattern(pattern: &str, dir: &str) -> bool {

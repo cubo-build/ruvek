@@ -874,6 +874,196 @@ exclude = ["crates/linked"]
     assert_ne!(included.revision(), excluded.revision());
 }
 
+#[cfg(unix)]
+#[test]
+fn regression_glob_prefix_symlink_reports_boundary_respects_excludes_and_ignores_non_matching() {
+    use std::os::unix::fs::symlink;
+
+    let outside_crates = TempWorkspace::new("glob-prefix-outside");
+    outside_crates.write(
+        "beta/Cargo.toml",
+        r#"[package]
+name = "beta-behind-link"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+
+    // 1. Baseline without `crates` symlink vs included prefix symlink `crates -> outside_crates`.
+    let ws = TempWorkspace::new("glob-prefix-symlink");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+
+    let before_link = reconcile(ws.path());
+    assert_eq!(before_link.outcome(), ManifestOutcome::Complete);
+    assert!(before_link.members().is_empty());
+    assert!(before_link.issues().is_empty());
+
+    symlink(outside_crates.path(), ws.path().join("crates")).unwrap();
+
+    let included = reconcile(ws.path());
+    assert_eq!(included.outcome(), ManifestOutcome::Incomplete);
+    assert!(included.members().is_empty());
+    assert!(included.member_by_name("beta-behind-link").is_none());
+    assert!(included.excluded_members().is_empty());
+    assert_eq!(included.coverage().read_count(), 1);
+    assert_ne!(before_link.revision(), included.revision());
+    assert!(included.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::Boundary && issue.path() == Path::new("crates")
+    }));
+
+    // Mutating the target behind the symlink must not alter the revision or read count,
+    // proving discovery never follows the symbolic link target.
+    outside_crates.write(
+        "beta/Cargo.toml",
+        r#"[package]
+name = "beta-behind-link-mutated"
+version = "9.9.9"
+edition = "2024"
+"#,
+    );
+    let after_target_edit = reconcile(ws.path());
+    assert_eq!(after_target_edit.outcome(), ManifestOutcome::Incomplete);
+    assert_eq!(included.revision(), after_target_edit.revision());
+    assert_eq!(after_target_edit.coverage().read_count(), 1);
+
+    // Partial child exclusion (`exclude = ["crates/other"]`) must NOT mask the blocked prefix
+    // because unexcluded siblings such as `crates/beta` remain viable under `crates/*`.
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+exclude = ["crates/other"]
+"#,
+    );
+    let partially_excluded = reconcile(ws.path());
+    assert_eq!(partially_excluded.outcome(), ManifestOutcome::Incomplete);
+    assert!(partially_excluded.excluded_members().is_empty());
+    assert!(partially_excluded.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::Boundary && issue.path() == Path::new("crates")
+    }));
+
+    // 2. Excluded prefix symlink (`exclude = ["crates"]` and `exclude = ["crates/*"]`).
+    let ws_excl = TempWorkspace::new("glob-prefix-excluded");
+    ws_excl.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+exclude = ["crates"]
+"#,
+    );
+    let excl_before_link = reconcile(ws_excl.path());
+    assert_eq!(excl_before_link.outcome(), ManifestOutcome::Complete);
+    assert!(excl_before_link.excluded_members().is_empty());
+
+    symlink(outside_crates.path(), ws_excl.path().join("crates")).unwrap();
+
+    let excl_literal = reconcile(ws_excl.path());
+    assert_eq!(excl_literal.outcome(), ManifestOutcome::Complete);
+    assert!(excl_literal.issues().is_empty());
+    assert!(excl_literal.members().is_empty());
+    assert_eq!(excl_literal.coverage().read_count(), 1);
+    assert_eq!(excl_literal.excluded_members(), &[PathBuf::from("crates")]);
+    assert_ne!(excl_before_link.revision(), excl_literal.revision());
+    assert_ne!(included.revision(), excl_literal.revision());
+
+    ws_excl.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+exclude = ["crates/*"]
+"#,
+    );
+    let excl_glob = reconcile(ws_excl.path());
+    assert_eq!(excl_glob.outcome(), ManifestOutcome::Complete);
+    assert!(excl_glob.issues().is_empty());
+    assert_eq!(excl_glob.coverage().read_count(), 1);
+    assert_eq!(excl_glob.excluded_members(), &[PathBuf::from("crates")]);
+
+    // 3. Non-matching symlink prefixes ("nao correspondente") must be ignored without error
+    // and without following their targets while preserving real members.
+    let ws_nonmatch = TempWorkspace::new("glob-prefix-nonmatching");
+    ws_nonmatch.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+    ws_nonmatch.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    fs::create_dir_all(ws_nonmatch.path().join("tools")).unwrap();
+    symlink(outside_crates.path(), ws_nonmatch.path().join("docs")).unwrap();
+    symlink(
+        outside_crates.path(),
+        ws_nonmatch.path().join("tools/linked"),
+    )
+    .unwrap();
+
+    let nonmatch = reconcile(ws_nonmatch.path());
+    assert_eq!(nonmatch.outcome(), ManifestOutcome::Complete);
+    assert!(nonmatch.issues().is_empty());
+    assert!(nonmatch.excluded_members().is_empty());
+    assert_eq!(nonmatch.members().len(), 1);
+    assert!(nonmatch.member_by_name("alpha").is_some());
+    assert!(
+        nonmatch
+            .member_by_name("beta-behind-link-mutated")
+            .is_none()
+    );
+    assert_eq!(nonmatch.coverage().read_count(), 2);
+
+    // 4. Nested and recursive glob prefixes (`packages/*/crates/*` and `plugins/**/sub`).
+    let ws_nested = TempWorkspace::new("glob-prefix-nested");
+    ws_nested.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["packages/*/crates/*", "plugins/**/sub"]
+"#,
+    );
+    fs::create_dir_all(ws_nested.path().join("packages")).unwrap();
+    fs::create_dir_all(ws_nested.path().join("plugins")).unwrap();
+    symlink(
+        outside_crates.path(),
+        ws_nested.path().join("packages/core"),
+    )
+    .unwrap();
+    symlink(outside_crates.path(), ws_nested.path().join("plugins/ext")).unwrap();
+
+    let nested_included = reconcile(ws_nested.path());
+    assert_eq!(nested_included.outcome(), ManifestOutcome::Incomplete);
+    assert!(nested_included.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::Boundary && issue.path() == Path::new("packages/core")
+    }));
+    assert!(nested_included.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::Boundary && issue.path() == Path::new("plugins/ext")
+    }));
+
+    ws_nested.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["packages/*/crates/*", "plugins/**/sub"]
+exclude = ["packages/core", "plugins/ext/**"]
+"#,
+    );
+    let nested_excluded = reconcile(ws_nested.path());
+    assert_eq!(nested_excluded.outcome(), ManifestOutcome::Complete);
+    assert!(nested_excluded.issues().is_empty());
+    assert_eq!(
+        nested_excluded.excluded_members(),
+        &[PathBuf::from("packages/core"), PathBuf::from("plugins/ext")]
+    );
+}
+
 #[test]
 fn regression_duplicate_sign_scalars_are_rejected_while_valid_signed_scalars_pass() {
     for bad in [

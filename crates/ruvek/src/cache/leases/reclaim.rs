@@ -14,8 +14,10 @@ use crate::build::process::CancellationToken;
 
 use super::error::{LeaseError, is_no_space};
 use super::fs_safe::{
-    DirIdentity, ObjectIdentity, inspect_object_identity, measure_tree_bytes,
-    paths_overlap_or_alias, resolve_contained_path,
+    DirIdentity, LEASE_MARKER_NAME, ObjectIdentity, create_new_file_nofollow,
+    entry_same_target_alias, entry_strictly_encloses, has_nested_ownership_marker,
+    inspect_object_identity, measure_tree_bytes, measure_tree_bytes_excluding,
+    paths_overlap_or_alias, relative_subpath_for_exclusion, resolve_contained_path,
 };
 use super::store::{
     EntryPath, LeaseRecord, OwnerId, PRIVATE_STORE_DIR, PrivateStoreLayout, TrashOrigin,
@@ -489,6 +491,14 @@ pub trait ReclaimHooks {
     fn before_purge_leftover_trash(&mut self, _trash_name: &str) -> io::Result<()> {
         Ok(())
     }
+
+    /// Invoked under the store lock immediately before unlinking each relative
+    /// path inside a stashed entry's proven payload during purge. Returning an
+    /// error aborts the purge partway through while keeping ownership proof
+    /// intact until all non-marker entries have been removed.
+    fn before_purge_entry(&mut self, _relative_payload_path: &Path) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -567,15 +577,21 @@ pub(crate) fn build_plan(
             continue;
         }
         // Protect expired parents/ancestors/aliases whenever any overlapping
-        // active lease exists.
+        // active lease exists, and skip stale alias records superseded by a
+        // newer generation targeting the same directory.
         if has_overlapping_active_record(&layout.root.path, record.entry(), &active_records)? {
             continue;
         }
+        if has_newer_same_target_alias(&layout.root.path, record, &records)? {
+            continue;
+        }
 
+        let excluded_descendant_rels =
+            collect_strict_descendant_rel_paths(&layout.root.path, record.entry(), &records)?;
         let live_path = resolve_contained_path(&layout.root, record.entry().as_path(), true)?;
         let object_identity = inspect_object_identity(&live_path)?;
         let disk_bytes = if object_identity.is_some() {
-            measure_tree_bytes(&live_path)
+            measure_tree_bytes_excluding(&live_path, &excluded_descendant_rels)
                 .map_err(|error| LeaseError::io("measure leased entry", error))?
         } else {
             0
@@ -591,11 +607,7 @@ pub(crate) fn build_plan(
         });
     }
 
-    eligible.sort_by(|a, b| {
-        a.expires_at
-            .cmp(&b.expires_at)
-            .then_with(|| a.entry.cmp(&b.entry))
-    });
+    let eligible = order_candidates_descendants_first(&layout.root.path, eligible)?;
 
     let mut selected = Vec::new();
     let mut planned_bytes = 0u64;
@@ -710,7 +722,7 @@ pub(crate) fn execute_plan(
 
         let stashed = {
             let _guard = layout.lock_exclusive()?;
-            revalidate_and_stash(layout, candidate, now, hooks, &mut report)?
+            revalidate_and_stash(layout, plan, candidate, now, hooks, &mut report)?
         };
 
         if report.stopped_on_uncertainty {
@@ -753,7 +765,7 @@ pub(crate) fn execute_plan(
             break;
         }
 
-        match purge_proven_payload_under_lock(layout, &stashed.trash_path, &stashed.origin) {
+        match purge_proven_payload_under_lock(layout, &stashed.trash_path, &stashed.origin, hooks) {
             Ok(PurgeOutcome::Complete) => {
                 if let Err(err) = layout.remove_trash_origin(&stashed.trash_name) {
                     report.failures.push(classify_lease_failure(
@@ -829,6 +841,7 @@ pub(crate) fn execute_plan(
 
 fn revalidate_and_stash(
     layout: &PrivateStoreLayout,
+    plan: &ReclaimPlan,
     candidate: &ReclaimCandidate,
     now: SystemTime,
     hooks: &mut impl ReclaimHooks,
@@ -882,15 +895,50 @@ fn revalidate_and_stash(
         .filter(|other| other.entry() != &candidate.entry && other.is_active_at(now))
         .collect();
     if has_overlapping_active_record(&layout.root.path, &candidate.entry, &other_active)? {
-        report.revalidation_skipped_bytes = report
-            .revalidation_skipped_bytes
-            .saturating_add(candidate.size_bytes);
+        let descendant_rels =
+            collect_strict_descendant_rel_paths(&layout.root.path, &candidate.entry, &all_records)?;
+        let own_bytes = measure_own_candidate_bytes(layout, candidate, &descendant_rels);
+        report.revalidation_skipped_bytes =
+            report.revalidation_skipped_bytes.saturating_add(own_bytes);
         report.skipped.push(SkippedEntry {
             entry: candidate.entry.clone(),
-            size_bytes: candidate.size_bytes,
+            size_bytes: own_bytes,
             reason: SkipReason::ActiveLease,
         });
         return Ok(None);
+    }
+
+    // Never allow an expired parent or older alias to collect an overlapping
+    // registered descendant or newer alias record (even when expired!) that
+    // has not been validly reclaimed first (e.g. failed identity/ownership
+    // marker proof, changed generation after preview, or excluded by budget).
+    let descendant_rels =
+        collect_strict_descendant_rel_paths(&layout.root.path, &candidate.entry, &all_records)?;
+    for other in &all_records {
+        if other.entry() == &candidate.entry {
+            continue;
+        }
+        let blocks_candidate = entry_strictly_encloses(
+            &layout.root.path,
+            candidate.entry.as_path(),
+            other.entry().as_path(),
+        )? || (entry_same_target_alias(
+            &layout.root.path,
+            candidate.entry.as_path(),
+            other.entry().as_path(),
+        )? && other.generation() > current.generation());
+        if blocks_candidate {
+            let own_bytes = measure_own_candidate_bytes(layout, candidate, &descendant_rels);
+            let reason = classify_blocking_descendant_skip(layout, plan, other, report)?;
+            report.revalidation_skipped_bytes =
+                report.revalidation_skipped_bytes.saturating_add(own_bytes);
+            report.skipped.push(SkippedEntry {
+                entry: candidate.entry.clone(),
+                size_bytes: own_bytes,
+                reason,
+            });
+            return Ok(None);
+        }
     }
 
     let live_path = match resolve_contained_path(&layout.root, candidate.entry.as_path(), true) {
@@ -977,9 +1025,13 @@ fn revalidate_and_stash(
     // 1) live entry must be a real directory matching both plan and stored
     //    metadata identity;
     // 2) non-reusable ownership marker inside the directory must exist and
-    //    match store_id, entry, generation, and marker_token.
+    //    match store_id, entry, generation, and marker_token;
+    // 3) no nested subdirectory inside `live_path` may carry its own
+    //    `.ruvek-lease-marker`.
+    let has_nested_marker = has_nested_ownership_marker(&live_path)
+        .map_err(|error| LeaseError::io("inspect nested ownership markers", error))?;
     let proven_token = match (
-        live_id.is_dir,
+        !has_nested_marker && live_id.is_dir,
         candidate.object_identity,
         current.object_identity,
         candidate.marker_token.as_deref(),
@@ -1244,7 +1296,7 @@ fn recover_leftover_trash(
             break;
         }
 
-        match purge_proven_payload_under_lock(layout, &item.trash_path, &current_origin) {
+        match purge_proven_payload_under_lock(layout, &item.trash_path, &current_origin, hooks) {
             Ok(PurgeOutcome::Complete) => {
                 // Propagate live-record cleanup failure (e.g. recovering from a
                 // post-rename failure); never ignore cleanup errors.
@@ -1354,6 +1406,7 @@ fn purge_proven_payload_under_lock(
     layout: &PrivateStoreLayout,
     trash_path: &Path,
     origin: &TrashOrigin,
+    hooks: &mut impl ReclaimHooks,
 ) -> io::Result<PurgeOutcome> {
     layout
         .verify_store_state()
@@ -1393,6 +1446,10 @@ fn purge_proven_payload_under_lock(
     }
 
     if !saw_payload {
+        if unknown_siblings.is_empty() {
+            fs::remove_dir(trash_path)?;
+            return Ok(PurgeOutcome::Complete);
+        }
         return Ok(PurgeOutcome::Untrusted(
             "trash container is missing proven payload directory".to_owned(),
         ));
@@ -1416,10 +1473,16 @@ fn purge_proven_payload_under_lock(
             "trash payload failed ownership marker or identity proof".to_owned(),
         ));
     }
+    if has_nested_ownership_marker(&payload_path)? {
+        return Ok(PurgeOutcome::Untrusted(
+            "trash payload contains nested ownership marker".to_owned(),
+        ));
+    }
 
-    // Remove ONLY the proven `payload` subtree; never remove `trash_path`
-    // recursively so unknown siblings can never be deleted.
-    fs::remove_dir_all(&payload_path)?;
+    // Remove ONLY the proven `payload` subtree while keeping
+    // `payload/.ruvek-lease-marker` and `payload` intact until all non-marker
+    // children have been removed so partial purge failures remain recoverable.
+    purge_payload_preserving_proof(&payload_path, hooks)?;
 
     if !unknown_siblings.is_empty() {
         return Ok(PurgeOutcome::PreservedUnknownSiblings {
@@ -1430,6 +1493,107 @@ fn purge_proven_payload_under_lock(
     // `fs::remove_dir` removes only an empty directory.
     fs::remove_dir(trash_path)?;
     Ok(PurgeOutcome::Complete)
+}
+
+enum PurgeFrame {
+    Enter { abs: PathBuf, rel: PathBuf },
+    RemoveEmptyDir { abs: PathBuf, rel: PathBuf },
+}
+
+fn purge_payload_preserving_proof(
+    payload_path: &Path,
+    hooks: &mut impl ReclaimHooks,
+) -> io::Result<()> {
+    let mut top_children = Vec::new();
+    for entry in fs::read_dir(payload_path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == LEASE_MARKER_NAME {
+            continue;
+        }
+        top_children.push((name, entry.path()));
+    }
+    top_children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, child_path) in top_children {
+        remove_subtree_nofollow(&child_path, Path::new(&name), hooks)?;
+    }
+
+    let marker_path = payload_path.join(LEASE_MARKER_NAME);
+    hooks.before_purge_entry(Path::new(LEASE_MARKER_NAME))?;
+    let marker_backup = fs::read(&marker_path)?;
+    fs::remove_file(&marker_path)?;
+    if let Err(error) = fs::remove_dir(payload_path) {
+        if let Ok(mut restored) = create_new_file_nofollow(&marker_path) {
+            let _ = io::Write::write_all(&mut restored, &marker_backup);
+            let _ = restored.sync_all();
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn remove_subtree_nofollow(
+    root_target: &Path,
+    root_rel: &Path,
+    hooks: &mut impl ReclaimHooks,
+) -> io::Result<()> {
+    let mut stack = vec![PurgeFrame::Enter {
+        abs: root_target.to_path_buf(),
+        rel: root_rel.to_path_buf(),
+    }];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            PurgeFrame::Enter { abs, rel } => {
+                let meta = match fs::symlink_metadata(&abs) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    hooks.before_purge_entry(&rel)?;
+                    remove_symlink_nofollow(&abs)?;
+                } else if ft.is_dir() {
+                    let mut children = Vec::new();
+                    for entry in fs::read_dir(&abs)? {
+                        let entry = entry?;
+                        let name = entry.file_name();
+                        let child_abs = entry.path();
+                        let child_rel = rel.join(&name);
+                        children.push((name, child_abs, child_rel));
+                    }
+                    children.sort_by(|a, b| a.0.cmp(&b.0));
+                    stack.push(PurgeFrame::RemoveEmptyDir { abs, rel });
+                    for (_, child_abs, child_rel) in children.into_iter().rev() {
+                        stack.push(PurgeFrame::Enter {
+                            abs: child_abs,
+                            rel: child_rel,
+                        });
+                    }
+                } else {
+                    hooks.before_purge_entry(&rel)?;
+                    fs::remove_file(&abs)?;
+                }
+            }
+            PurgeFrame::RemoveEmptyDir { abs, rel } => {
+                hooks.before_purge_entry(&rel)?;
+                fs::remove_dir(&abs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_symlink_nofollow(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
 }
 
 fn record_unknown_trash_siblings(
@@ -1560,6 +1724,187 @@ fn has_overlapping_active_record(
         }
     }
     Ok(false)
+}
+
+fn has_newer_same_target_alias(
+    root: &Path,
+    record: &LeaseRecord,
+    all_records: &[LeaseRecord],
+) -> Result<bool, LeaseError> {
+    for other in all_records {
+        if other.entry() != record.entry()
+            && other.generation() > record.generation()
+            && entry_same_target_alias(root, record.entry().as_path(), other.entry().as_path())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_strict_descendant_rel_paths(
+    root: &Path,
+    ancestor: &EntryPath,
+    all_records: &[LeaseRecord],
+) -> Result<Vec<PathBuf>, LeaseError> {
+    let mut rels = Vec::new();
+    for other in all_records {
+        if other.entry() != ancestor
+            && entry_strictly_encloses(root, ancestor.as_path(), other.entry().as_path())?
+            && let Some(rel) =
+                relative_subpath_for_exclusion(ancestor.as_path(), other.entry().as_path())
+        {
+            rels.push(rel);
+        }
+    }
+    Ok(rels)
+}
+
+/// Orders eligible candidates so every strict descendant is always evaluated
+/// and reclaimed before any enclosing ancestor, breaking ties among currently
+/// unblocked candidates by `(expires_at, entry)`.
+fn order_candidates_descendants_first(
+    root: &Path,
+    mut eligible: Vec<ReclaimCandidate>,
+) -> Result<Vec<ReclaimCandidate>, LeaseError> {
+    eligible.sort_by(|a, b| {
+        a.expires_at
+            .cmp(&b.expires_at)
+            .then_with(|| a.entry.cmp(&b.entry))
+    });
+    let len = eligible.len();
+    if len <= 1 {
+        return Ok(eligible);
+    }
+
+    let mut remaining_deps = vec![0usize; len];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); len];
+    for (anc, anc_cand) in eligible.iter().enumerate() {
+        for (desc, desc_cand) in eligible.iter().enumerate() {
+            if anc != desc
+                && entry_strictly_encloses(
+                    root,
+                    anc_cand.entry.as_path(),
+                    desc_cand.entry.as_path(),
+                )?
+            {
+                remaining_deps[anc] += 1;
+                dependents[desc].push(anc);
+            }
+        }
+    }
+
+    let mut ready = BTreeSet::new();
+    for (idx, &deps) in remaining_deps.iter().enumerate() {
+        if deps == 0 {
+            ready.insert(idx);
+        }
+    }
+
+    let mut ordered_indices = Vec::with_capacity(len);
+    while let Some(idx) = ready.pop_first() {
+        ordered_indices.push(idx);
+        for &anc in &dependents[idx] {
+            remaining_deps[anc] -= 1;
+            if remaining_deps[anc] == 0 {
+                ready.insert(anc);
+            }
+        }
+    }
+    if ordered_indices.len() < len {
+        for (idx, &deps) in remaining_deps.iter().enumerate() {
+            if deps > 0 {
+                ordered_indices.push(idx);
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<ReclaimCandidate>> = eligible.into_iter().map(Some).collect();
+    let mut ordered = Vec::with_capacity(len);
+    for idx in ordered_indices {
+        if let Some(candidate) = slots[idx].take() {
+            ordered.push(candidate);
+        }
+    }
+    Ok(ordered)
+}
+
+fn measure_own_candidate_bytes(
+    layout: &PrivateStoreLayout,
+    candidate: &ReclaimCandidate,
+    descendant_rels: &[PathBuf],
+) -> u64 {
+    let Ok(live_path) = resolve_contained_path(&layout.root, candidate.entry.as_path(), true)
+    else {
+        return candidate.size_bytes;
+    };
+    measure_tree_bytes_excluding(&live_path, descendant_rels).unwrap_or(candidate.size_bytes)
+}
+
+fn classify_blocking_descendant_skip(
+    layout: &PrivateStoreLayout,
+    plan: &ReclaimPlan,
+    other: &LeaseRecord,
+    report: &mut ReclaimReport,
+) -> Result<SkipReason, LeaseError> {
+    let other_path = match resolve_contained_path(&layout.root, other.entry().as_path(), true) {
+        Ok(path) => path,
+        Err(LeaseError::PathEscape { path, reason }) => {
+            if !report.failures.iter().any(|f| f.path == path) {
+                report.failures.push(ReclaimFailure {
+                    path,
+                    size_bytes: other.size_bytes(),
+                    kind: FailureKind::PathEscape,
+                    detail: reason,
+                });
+            }
+            return Ok(SkipReason::PathEscape);
+        }
+        Err(err) => return Err(err),
+    };
+    let other_id = match inspect_object_identity(&other_path) {
+        Ok(id) => id,
+        Err(LeaseError::PathEscape { path, reason }) => {
+            if !report.failures.iter().any(|f| f.path == path) {
+                report.failures.push(ReclaimFailure {
+                    path,
+                    size_bytes: other.size_bytes(),
+                    kind: FailureKind::PathEscape,
+                    detail: reason,
+                });
+            }
+            return Ok(SkipReason::PathEscape);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let planned_other = plan
+        .candidates
+        .iter()
+        .find(|cand| &cand.entry == other.entry());
+    if planned_other.is_some_and(|cand| cand.generation != other.generation()) {
+        return Ok(SkipReason::GenerationChanged);
+    }
+
+    let other_proven = match (
+        other_id,
+        other.object_identity,
+        other.marker_token.as_deref(),
+    ) {
+        (Some(live_id), Some(rec_id), Some(rec_tok)) if live_id.is_dir && live_id == rec_id => {
+            layout.verify_ownership_marker(
+                &other_path,
+                other.entry(),
+                other.generation(),
+                rec_tok,
+            )?
+        }
+        _ => false,
+    };
+    if !other_proven {
+        return Ok(SkipReason::IdentityChanged);
+    }
+    Ok(SkipReason::GenerationChanged)
 }
 
 fn create_trash_dir(layout: &PrivateStoreLayout) -> io::Result<(String, PathBuf)> {

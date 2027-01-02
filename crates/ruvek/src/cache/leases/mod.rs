@@ -188,6 +188,8 @@ impl LeaseStore {
 
         let generation = self.layout.allocate_generation()?;
         let object_identity = inspect_object_identity(&contained)?;
+        let had_preexisting_marker = object_identity.is_some_and(|id| id.is_dir)
+            && std::fs::symlink_metadata(contained.join(fs_safe::LEASE_MARKER_NAME)).is_ok();
         let marker_token = if object_identity.is_some_and(|id| id.is_dir) {
             Some(self.layout.write_ownership_marker(
                 &contained,
@@ -208,17 +210,28 @@ impl LeaseStore {
             object_identity,
             marker_token,
         };
-        self.layout.write_record(&record)?;
+        if let Err(err) = self.layout.write_record(&record) {
+            if record.marker_token.is_some() && !had_preexisting_marker {
+                let _ = std::fs::remove_file(contained.join(fs_safe::LEASE_MARKER_NAME));
+            }
+            return Err(err);
+        }
         Ok(record)
     }
 
     /// Renews an existing lease matching `owner` and `expected_generation`,
     /// advancing its generation, ownership marker, and expiry timestamp.
     ///
+    /// If writing the updated lease record fails (for example due to `ENOSPC`)
+    /// after updating the directory ownership marker, the marker retains
+    /// provenance from `expected_generation` so a retry with
+    /// `expected_generation` recovers cleanly once space is available.
+    ///
     /// # Errors
     /// Returns [`LeaseError::UnknownEntry`], [`LeaseError::OwnerMismatch`],
-    /// [`LeaseError::GenerationMismatch`], or [`LeaseError::ActiveLease`] if
-    /// the stored lease does not match or overlaps another active lease.
+    /// [`LeaseError::GenerationMismatch`], [`LeaseError::ActiveLease`],
+    /// [`LeaseError::PathEscape`], [`LeaseError::NoSpace`], or
+    /// [`LeaseError::Io`] if validation or persistence fails.
     pub fn renew_at(
         &self,
         entry: &EntryPath,
@@ -687,5 +700,122 @@ mod tests {
             store.preview_at(t0 + Duration::from_secs(100), ReclaimBudget::unbounded()),
             Err(LeaseError::CorruptRecord { .. })
         ));
+    }
+
+    #[test]
+    fn renew_recovers_after_simulated_enospc_between_marker_and_record() {
+        let dir = SyntheticRoot::new("renew-enospc");
+        let store = LeaseStore::open(&dir.path).unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(2_000);
+
+        let entry_dir = dir.path.join("wt-renew-enospc");
+        fs::create_dir_all(&entry_dir).unwrap();
+        fs::write(entry_dir.join("artifact.bin"), vec![b'a'; 512]).unwrap();
+
+        let entry = EntryPath::new("wt-renew-enospc").unwrap();
+        let owner = OwnerId::new("checkout-renew").unwrap();
+        let acquired = store
+            .acquire_at(
+                &LeaseRequest::new(entry.clone(), owner.clone(), Duration::from_secs(30), 512),
+                t0,
+            )
+            .unwrap();
+        assert_eq!(acquired.generation(), 1);
+
+        // Simulate two consecutive ENOSPC failures while writing the updated
+        // `.lease` record AFTER `.ruvek-lease-marker` has already been updated.
+        for step in [5_u64, 8_u64] {
+            super::store::fail_next_atomic_write_with_no_space("write lease record");
+            assert!(matches!(
+                store.renew_at(
+                    &entry,
+                    &owner,
+                    1,
+                    Duration::from_secs(60),
+                    512,
+                    t0 + Duration::from_secs(step),
+                ),
+                Err(LeaseError::NoSpace { .. })
+            ));
+            assert_eq!(store.get(&entry).unwrap().unwrap().generation(), 1);
+        }
+
+        let marker_raw = fs::read_to_string(entry_dir.join(".ruvek-lease-marker")).unwrap();
+        assert!(marker_raw.contains("generation=3\n"));
+        assert!(marker_raw.contains("prev_generation=1\n"));
+
+        // Once space is available, retrying `renew_at` with expected_generation = 1 recovers.
+        let recovered = store
+            .renew_at(
+                &entry,
+                &owner,
+                1,
+                Duration::from_secs(60),
+                640,
+                t0 + Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(recovered.generation(), 4);
+        assert_eq!(recovered.size_bytes(), 640);
+
+        let follow_up = store
+            .renew_at(
+                &entry,
+                &owner,
+                4,
+                Duration::from_secs(60),
+                640,
+                t0 + Duration::from_secs(15),
+            )
+            .unwrap();
+        assert_eq!(follow_up.generation(), 5);
+
+        // Also verify that if a renewal fails with ENOSPC after marker write
+        // and is never retried before expiry, reclamation still verifies
+        // ownership provenance and collects the expired directory cleanly.
+        let unretried_dir = dir.path.join("wt-unretried-enospc");
+        fs::create_dir_all(&unretried_dir).unwrap();
+        fs::write(unretried_dir.join("artifact.bin"), vec![b'b'; 256]).unwrap();
+        let unretried_entry = EntryPath::new("wt-unretried-enospc").unwrap();
+        let unretried_owner = OwnerId::new("checkout-unretried").unwrap();
+        let unretried = store
+            .acquire_at(
+                &LeaseRequest::new(
+                    unretried_entry.clone(),
+                    unretried_owner.clone(),
+                    Duration::from_secs(20),
+                    256,
+                ),
+                t0,
+            )
+            .unwrap();
+
+        super::store::fail_next_atomic_write_with_no_space("write lease record");
+        assert!(matches!(
+            store.renew_at(
+                &unretried_entry,
+                &unretried_owner,
+                unretried.generation(),
+                Duration::from_secs(120),
+                256,
+                t0 + Duration::from_secs(5),
+            ),
+            Err(LeaseError::NoSpace { .. })
+        ));
+
+        let reclaim_report = store
+            .reclaim_at(
+                t0 + Duration::from_secs(25),
+                ReclaimBudget::unbounded(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            reclaim_report.reclaimed_entries(),
+            std::slice::from_ref(&unretried_entry)
+        );
+        assert_eq!(reclaim_report.reclaimed_bytes(), 256);
+        assert!(!unretried_dir.exists());
+        assert!(entry_dir.join("artifact.bin").is_file());
     }
 }

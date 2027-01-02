@@ -242,6 +242,30 @@ pub(crate) struct OwnershipMarker {
     pub(crate) entry: EntryPath,
     pub(crate) generation: u64,
     pub(crate) token: String,
+    pub(crate) prev_generation: Option<u64>,
+    pub(crate) prev_token: Option<String>,
+}
+
+impl OwnershipMarker {
+    fn matches_expected(
+        &self,
+        store_id: &str,
+        entry: &EntryPath,
+        expected_generation: u64,
+        expected_token: &str,
+        next_generation: Option<u64>,
+    ) -> bool {
+        if self.store_id != store_id || &self.entry != entry {
+            return false;
+        }
+        if self.generation == expected_generation && self.token == expected_token {
+            return true;
+        }
+        self.generation > expected_generation
+            && next_generation.is_none_or(|next| self.generation < next)
+            && self.prev_generation == Some(expected_generation)
+            && self.prev_token.as_deref() == Some(expected_token)
+    }
 }
 
 /// Persistent provenance receipt written alongside a stashed trash directory.
@@ -388,13 +412,15 @@ impl PrivateStoreLayout {
                         "refusing to overwrite preexisting foreign ownership marker",
                     )
                 })?;
+                let next_generation = self.read_state()?.next_generation;
                 let allowed = match expected_prior {
-                    Some((prev_gen, prev_tok)) => {
-                        existing.store_id == self.store_id
-                            && &existing.entry == entry
-                            && existing.generation == prev_gen
-                            && existing.token == prev_tok
-                    }
+                    Some((prev_gen, prev_tok)) => existing.matches_expected(
+                        &self.store_id,
+                        entry,
+                        prev_gen,
+                        prev_tok,
+                        Some(next_generation),
+                    ),
                     None => existing.store_id == self.store_id && &existing.entry == entry,
                 };
                 if !allowed {
@@ -414,18 +440,26 @@ impl PrivateStoreLayout {
         }
 
         let token = generate_marker_token(&self.store_id, generation);
-        let encoded = format!(
-            "{MARKER_HEADER}\nstore_id={}\nentry={}\ngeneration={generation}\ntoken={token}\n{FORMAT_END}\n",
+        let mut encoded = format!(
+            "{MARKER_HEADER}\nstore_id={}\nentry={}\ngeneration={generation}\ntoken={token}\n",
             self.store_id,
             entry.canonical_key(),
         );
+        if let Some((prev_gen, prev_tok)) = expected_prior {
+            encoded.push_str(&format!(
+                "prev_generation={prev_gen}\nprev_token={prev_tok}\n"
+            ));
+        }
+        encoded.push_str(FORMAT_END);
+        encoded.push('\n');
         atomic_write_file(dir_path, &marker_path, &encoded, "write ownership marker")?;
         Ok(token)
     }
 
     /// Reads and validates the ownership marker inside `dir_path` without
-    /// following symlinks. Returns `Ok(None)` if the marker is missing or does
-    /// not match the expected store, entry, generation, and token.
+    /// following symlinks. Returns `Ok(false)` if the marker is missing or does
+    /// not match the expected store, entry, generation, and token (including an
+    /// uncommitted marker transition from `(generation, expected_token)`).
     pub(crate) fn verify_ownership_marker(
         &self,
         dir_path: &Path,
@@ -451,10 +485,21 @@ impl PrivateStoreLayout {
         let Ok(marker) = decode_ownership_marker(&marker_path, &raw) else {
             return Ok(false);
         };
-        Ok(marker.store_id == self.store_id
+        if marker.store_id == self.store_id
             && &marker.entry == entry
             && marker.generation == generation
-            && marker.token == expected_token)
+            && marker.token == expected_token
+        {
+            return Ok(true);
+        }
+        let next_generation = self.read_state()?.next_generation;
+        Ok(marker.matches_expected(
+            &self.store_id,
+            entry,
+            generation,
+            expected_token,
+            Some(next_generation),
+        ))
     }
 
     fn state_path(&self) -> PathBuf {
@@ -616,12 +661,38 @@ impl PrivateStoreLayout {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_NEXT_ATOMIC_WRITE_OP: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_atomic_write_with_no_space(operation: &'static str) {
+    FAIL_NEXT_ATOMIC_WRITE_OP.with(|slot| slot.set(Some(operation)));
+}
+
 fn atomic_write_file(
     parent_dir: &Path,
     final_path: &Path,
     contents: &str,
     operation: &'static str,
 ) -> Result<(), LeaseError> {
+    #[cfg(test)]
+    if FAIL_NEXT_ATOMIC_WRITE_OP.with(|slot| {
+        if slot.get() == Some(operation) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(LeaseError::NoSpace {
+            path: final_path.to_path_buf(),
+            detail: format!("simulated ENOSPC during {operation}"),
+        });
+    }
+
     let mut created_temp: Option<(PathBuf, File)> = None;
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -713,6 +784,8 @@ fn decode_ownership_marker(path: &Path, raw: &str) -> Result<OwnershipMarker, Le
     let mut entry: Option<EntryPath> = None;
     let mut generation: Option<u64> = None;
     let mut token: Option<String> = None;
+    let mut prev_generation: Option<u64> = None;
+    let mut prev_token: Option<String> = None;
     let mut saw_end = false;
     for line in lines {
         if line == FORMAT_END {
@@ -755,6 +828,26 @@ fn decode_ownership_marker(path: &Path, raw: &str) -> Result<OwnershipMarker, Le
                 }
                 token = Some(value.to_owned());
             }
+            "prev_generation" => {
+                prev_generation =
+                    Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|err| LeaseError::CorruptRecord {
+                                path: path.to_path_buf(),
+                                detail: format!("invalid marker prev_generation: {err}"),
+                            })?,
+                    );
+            }
+            "prev_token" => {
+                if value.trim().is_empty() || value.chars().any(char::is_control) {
+                    return Err(LeaseError::CorruptRecord {
+                        path: path.to_path_buf(),
+                        detail: "invalid marker prev_token".to_owned(),
+                    });
+                }
+                prev_token = Some(value.to_owned());
+            }
             other => {
                 return Err(LeaseError::CorruptRecord {
                     path: path.to_path_buf(),
@@ -769,18 +862,32 @@ fn decode_ownership_marker(path: &Path, raw: &str) -> Result<OwnershipMarker, Le
             detail: "missing END marker in ownership marker".to_owned(),
         });
     }
-    match (store_id, entry, generation, token) {
-        (Some(store_id), Some(entry), Some(generation), Some(token)) => Ok(OwnershipMarker {
-            store_id,
-            entry,
-            generation,
-            token,
-        }),
-        _ => Err(LeaseError::CorruptRecord {
+    let (Some(store_id), Some(entry), Some(generation), Some(token)) =
+        (store_id, entry, generation, token)
+    else {
+        return Err(LeaseError::CorruptRecord {
             path: path.to_path_buf(),
             detail: "missing required ownership marker fields".to_owned(),
-        }),
+        });
+    };
+    match (&prev_generation, &prev_token) {
+        (None, None) => {}
+        (Some(pg), Some(_)) if *pg < generation => {}
+        _ => {
+            return Err(LeaseError::CorruptRecord {
+                path: path.to_path_buf(),
+                detail: "inconsistent prior ownership marker fields".to_owned(),
+            });
+        }
     }
+    Ok(OwnershipMarker {
+        store_id,
+        entry,
+        generation,
+        token,
+        prev_generation,
+        prev_token,
+    })
 }
 
 fn decode_store_state(path: &Path, raw: &str) -> Result<StoreState, LeaseError> {

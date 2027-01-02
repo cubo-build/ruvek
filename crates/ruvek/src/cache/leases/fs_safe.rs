@@ -371,14 +371,16 @@ pub(crate) fn paths_overlap_or_alias(root: &Path, a: &Path, b: &Path) -> Result<
 
     #[cfg(unix)]
     {
-        let a_ids = collect_prefix_identities(root, a)?;
-        let b_ids = collect_prefix_identities(root, b)?;
-        if let Some(a_leaf) = a_ids.last()
+        let (a_ids, a_complete) = collect_prefix_identities(root, a)?;
+        let (b_ids, b_complete) = collect_prefix_identities(root, b)?;
+        if a_complete
+            && let Some(a_leaf) = a_ids.last()
             && b_ids.contains(a_leaf)
         {
             return Ok(true);
         }
-        if let Some(b_leaf) = b_ids.last()
+        if b_complete
+            && let Some(b_leaf) = b_ids.last()
             && a_ids.contains(b_leaf)
         {
             return Ok(true);
@@ -389,6 +391,114 @@ pub(crate) fn paths_overlap_or_alias(root: &Path, a: &Path, b: &Path) -> Result<
     let _ = root;
 
     Ok(false)
+}
+
+/// Returns `true` when `ancestor` strictly encloses `descendant` on disk or by
+/// relative path (including case-insensitive prefixes on macOS/Windows and
+/// directory prefix identities on Unix), meaning removing `ancestor` would also
+/// remove `descendant`.
+pub(crate) fn entry_strictly_encloses(
+    root: &Path,
+    ancestor: &Path,
+    descendant: &Path,
+) -> Result<bool, LeaseError> {
+    if descendant != ancestor && descendant.starts_with(ancestor) {
+        return Ok(true);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let a_fold = fold_relative_path(ancestor);
+        let d_fold = fold_relative_path(descendant);
+        if d_fold != a_fold && d_fold.starts_with(&a_fold) {
+            return Ok(true);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let (a_ids, a_complete) = collect_prefix_identities(root, ancestor)?;
+        let (d_ids, _) = collect_prefix_identities(root, descendant)?;
+        if a_complete
+            && d_ids.len() > a_ids.len()
+            && let Some(a_leaf) = a_ids.last()
+            && d_ids[..d_ids.len() - 1].contains(a_leaf)
+        {
+            return Ok(true);
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = root;
+
+    Ok(false)
+}
+
+/// Returns `true` when two distinct relative entry paths refer to the exact
+/// same target location (case-folded path equality on macOS/Windows or
+/// identical leaf `(dev, ino)` on Unix).
+pub(crate) fn entry_same_target_alias(root: &Path, a: &Path, b: &Path) -> Result<bool, LeaseError> {
+    if a == b {
+        return Ok(false);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if fold_relative_path(a) == fold_relative_path(b) {
+            return Ok(true);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let (a_ids, a_complete) = collect_prefix_identities(root, a)?;
+        let (b_ids, b_complete) = collect_prefix_identities(root, b)?;
+        if a_complete
+            && b_complete
+            && let (Some(a_leaf), Some(b_leaf)) = (a_ids.last(), b_ids.last())
+            && a_leaf == b_leaf
+        {
+            return Ok(true);
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = root;
+
+    Ok(false)
+}
+
+/// Computes the relative subpath of `descendant` inside `ancestor` when
+/// `descendant` is strictly inside `ancestor` (including case-folded prefixes
+/// on macOS/Windows).
+pub(crate) fn relative_subpath_for_exclusion(
+    ancestor: &Path,
+    descendant: &Path,
+) -> Option<PathBuf> {
+    if descendant != ancestor
+        && let Ok(rel) = descendant.strip_prefix(ancestor)
+        && !rel.as_os_str().is_empty()
+    {
+        return Some(rel.to_path_buf());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let a_fold = fold_relative_path(ancestor);
+        let d_fold = fold_relative_path(descendant);
+        if d_fold != a_fold && d_fold.starts_with(&a_fold) {
+            let skip_count = ancestor.components().count();
+            let mut rel = PathBuf::new();
+            for comp in descendant.components().skip(skip_count) {
+                rel.push(comp.as_os_str());
+            }
+            if !rel.as_os_str().is_empty() {
+                return Some(rel);
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -403,7 +513,10 @@ fn fold_relative_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn collect_prefix_identities(root: &Path, rel: &Path) -> Result<Vec<(u64, u64)>, LeaseError> {
+fn collect_prefix_identities(
+    root: &Path,
+    rel: &Path,
+) -> Result<(Vec<(u64, u64)>, bool), LeaseError> {
     use std::os::unix::fs::MetadataExt;
 
     let mut ids = Vec::new();
@@ -421,12 +534,12 @@ fn collect_prefix_identities(root: &Path, rel: &Path) -> Result<Vec<(u64, u64)>,
                     }
                     ids.push((meta.dev(), meta.ino()));
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((ids, false)),
                 Err(error) => return Err(LeaseError::io("inspect prefix identity", error)),
             }
         }
     }
-    Ok(ids)
+    Ok((ids, !ids.is_empty()))
 }
 
 /// Opens or atomically creates a single-link regular lockfile inside `dir`
@@ -560,6 +673,17 @@ pub(crate) fn verify_single_link(path: &Path, file: &File) -> Result<(), LeaseEr
 /// symlinks, excluding the internal lease ownership marker file so reported
 /// payload sizes match build artifact contents exactly.
 pub(crate) fn measure_tree_bytes(path: &Path) -> io::Result<u64> {
+    measure_tree_bytes_excluding(path, &[])
+}
+
+/// Recursively sums the size of regular files under `path` without following
+/// symlinks, excluding `.ruvek-lease-marker` and any relative subpaths listed
+/// in `excluded_rel_subtrees` (such as separately registered descendant lease
+/// directories).
+pub(crate) fn measure_tree_bytes_excluding(
+    path: &Path,
+    excluded_rel_subtrees: &[PathBuf],
+) -> io::Result<u64> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -579,26 +703,83 @@ pub(crate) fn measure_tree_bytes(path: &Path) -> io::Result<u64> {
     }
 
     let mut total: u64 = 0;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(path.to_path_buf(), PathBuf::new())];
+    while let Some((dir, rel_dir)) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
+            let file_name = entry.file_name();
+            let child_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&file_name)
+            } else {
+                rel_dir.join(&file_name)
+            };
+            if is_excluded_rel_subtree(&child_rel, excluded_rel_subtrees) {
+                continue;
+            }
             let child_path = entry.path();
             let child_meta = fs::symlink_metadata(&child_path)?;
             if child_meta.file_type().is_symlink() {
                 continue;
             }
             if child_meta.file_type().is_file() {
-                if entry.file_name() == LEASE_MARKER_NAME {
+                if file_name == LEASE_MARKER_NAME {
                     continue;
                 }
                 total = total.saturating_add(child_meta.len());
             } else if child_meta.file_type().is_dir() {
-                stack.push(child_path);
+                stack.push((child_path, child_rel));
             }
         }
     }
     Ok(total)
+}
+
+fn is_excluded_rel_subtree(candidate_rel: &Path, excluded_rel_subtrees: &[PathBuf]) -> bool {
+    if excluded_rel_subtrees.is_empty() {
+        return false;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let candidate_folded = fold_relative_path(candidate_rel);
+
+    for excluded in excluded_rel_subtrees {
+        if excluded == candidate_rel {
+            return true;
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if fold_relative_path(excluded) == candidate_folded {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if any nested subdirectory inside `dir_path` (at depth >= 1)
+/// contains its own `.ruvek-lease-marker` entry.
+pub(crate) fn has_nested_ownership_marker(dir_path: &Path) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(dir_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok(false);
+    }
+
+    let mut stack = vec![(dir_path.to_path_buf(), false)];
+    while let Some((dir, is_nested)) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if is_nested && entry.file_name() == LEASE_MARKER_NAME {
+                return Ok(true);
+            }
+            let child_path = entry.path();
+            let child_meta = fs::symlink_metadata(&child_path)?;
+            if !child_meta.file_type().is_symlink() && child_meta.file_type().is_dir() {
+                stack.push((child_path, true));
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(unix)]

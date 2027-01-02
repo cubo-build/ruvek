@@ -1233,3 +1233,438 @@ fn path_escape_via_symlink_swap_is_rejected_under_lock_without_deleting_outside_
         Err(LeaseError::PathEscape { .. })
     ));
 }
+
+#[test]
+fn negative_expired_parent_preserves_substituted_or_re_leased_expired_registered_child() {
+    let sandbox = SyntheticSandbox::new("expired-parent-child");
+    let store = LeaseStore::open(sandbox.path()).unwrap();
+    let now = base_time();
+
+    // 1) Expired parent + expired registered child whose directory is
+    // substituted (failing identity/ownership marker proof): parent MUST NOT
+    // delete the substituted child on either `reclaim_plan_at` or `reclaim_at`.
+    let parent_dir = write_payload(sandbox.path(), "ws/parent", 1_000);
+    let child_dir = write_payload(sandbox.path(), "ws/parent/child", 500);
+    let parent_entry = EntryPath::new("ws/parent").unwrap();
+    let child_entry = EntryPath::new("ws/parent/child").unwrap();
+
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                parent_entry.clone(),
+                OwnerId::new("owner-parent-1").unwrap(),
+                Duration::from_secs(10),
+                1_000,
+            ),
+            now - Duration::from_secs(180),
+        )
+        .unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                child_entry.clone(),
+                OwnerId::new("owner-child-1").unwrap(),
+                Duration::from_secs(10),
+                500,
+            ),
+            now - Duration::from_secs(120),
+        )
+        .unwrap();
+
+    let plan_before_sub = store.preview_at(now, ReclaimBudget::unbounded()).unwrap();
+    assert_eq!(plan_before_sub.candidates().len(), 2);
+    assert_eq!(plan_before_sub.candidates()[0].entry(), &child_entry);
+    assert_eq!(plan_before_sub.candidates()[1].entry(), &parent_entry);
+    assert_eq!(plan_before_sub.planned_bytes(), 1_500);
+
+    // Replace registered expired child with an unleased substitute directory.
+    fs::remove_dir_all(&child_dir).unwrap();
+    let substituted_child = write_payload(sandbox.path(), "ws/parent/child", 500);
+    fs::write(substituted_child.join("keep-child.txt"), b"preserve-me").unwrap();
+
+    let sub_plan_report = store
+        .reclaim_plan_at(&plan_before_sub, now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(sub_plan_report.reclaimed_entries().is_empty());
+    assert_eq!(sub_plan_report.reclaimed_bytes(), 0);
+    assert_eq!(sub_plan_report.unreclaimed_bytes(), 1_511);
+    assert!(
+        sub_plan_report
+            .skipped()
+            .iter()
+            .any(|s| s.entry() == &child_entry && s.reason() == SkipReason::IdentityChanged)
+    );
+    assert!(
+        sub_plan_report
+            .skipped()
+            .iter()
+            .any(|s| s.entry() == &parent_entry && s.reason() == SkipReason::IdentityChanged)
+    );
+    assert!(parent_dir.join("artifact.bin").is_file());
+    assert!(substituted_child.join("keep-child.txt").is_file());
+
+    // Fresh `reclaim_at` when child is already substituted before enumeration
+    // must also preserve both the substituted child and its expired parent.
+    let sub_fresh_report = store
+        .reclaim_at(now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(sub_fresh_report.reclaimed_entries().is_empty());
+    assert_eq!(sub_fresh_report.reclaimed_bytes(), 0);
+    assert_eq!(sub_fresh_report.unreclaimed_bytes(), 1_511);
+    assert!(parent_dir.join("artifact.bin").is_file());
+    assert!(substituted_child.join("keep-child.txt").is_file());
+
+    // 2) Expired parent + expired registered child failing generation proof
+    // against an enumerated plan (both when child existed in plan and changed
+    // generation before expiring again, and when a new child was registered and
+    // expired after `preview_at`).
+    let p2_dir = write_payload(sandbox.path(), "ws2/parent", 900);
+    let c2_dir = write_payload(sandbox.path(), "ws2/parent/child", 400);
+    let p2_entry = EntryPath::new("ws2/parent").unwrap();
+    let c2_entry = EntryPath::new("ws2/parent/child").unwrap();
+
+    let p3_dir = write_payload(sandbox.path(), "ws3/parent", 800);
+    let p3_entry = EntryPath::new("ws3/parent").unwrap();
+    let c3_entry = EntryPath::new("ws3/parent/late-child").unwrap();
+
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                p2_entry.clone(),
+                OwnerId::new("owner-p2").unwrap(),
+                Duration::from_secs(10),
+                900,
+            ),
+            now - Duration::from_secs(180),
+        )
+        .unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                c2_entry.clone(),
+                OwnerId::new("owner-c2-old").unwrap(),
+                Duration::from_secs(10),
+                400,
+            ),
+            now - Duration::from_secs(120),
+        )
+        .unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                p3_entry.clone(),
+                OwnerId::new("owner-p3").unwrap(),
+                Duration::from_secs(10),
+                800,
+            ),
+            now - Duration::from_secs(180),
+        )
+        .unwrap();
+
+    let plan_gen = store.preview_at(now, ReclaimBudget::unbounded()).unwrap();
+
+    // Re-lease `ws2/parent/child` (bumping generation) AND newly register
+    // `ws3/parent/late-child` with short TTLs that both expire before `later`.
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                c2_entry.clone(),
+                OwnerId::new("owner-c2-new").unwrap(),
+                Duration::from_secs(5),
+                400,
+            ),
+            now,
+        )
+        .unwrap();
+    let c3_dir = write_payload(sandbox.path(), "ws3/parent/late-child", 300);
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                c3_entry.clone(),
+                OwnerId::new("owner-c3-late").unwrap(),
+                Duration::from_secs(5),
+                300,
+            ),
+            now,
+        )
+        .unwrap();
+
+    let later = now + Duration::from_secs(20);
+    let gen_report = store
+        .reclaim_plan_at(&plan_gen, later, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(gen_report.reclaimed_entries().is_empty());
+    assert_eq!(gen_report.reclaimed_bytes(), 0);
+    assert!(
+        gen_report
+            .skipped()
+            .iter()
+            .any(|s| s.entry() == &c2_entry && s.reason() == SkipReason::GenerationChanged)
+    );
+    assert!(
+        gen_report
+            .skipped()
+            .iter()
+            .any(|s| s.entry() == &p2_entry && s.reason() == SkipReason::GenerationChanged)
+    );
+    assert!(
+        gen_report
+            .skipped()
+            .iter()
+            .any(|s| s.entry() == &p3_entry && s.reason() == SkipReason::GenerationChanged)
+    );
+    assert!(p2_dir.join("artifact.bin").is_file());
+    assert!(c2_dir.join("artifact.bin").is_file());
+    assert!(p3_dir.join("artifact.bin").is_file());
+    assert!(c3_dir.join("artifact.bin").is_file());
+
+    // Fresh `reclaim_at` at `later` reclaims `ws2/*` and `ws3/*` child-first
+    // while STILL preserving `ws/parent` and its substituted `ws/parent/child`.
+    let fresh_later = store
+        .reclaim_at(later, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert_eq!(fresh_later.reclaimed_bytes(), 400 + 900 + 300 + 800);
+    assert!(!c2_dir.exists());
+    assert!(!p2_dir.exists());
+    assert!(!c3_dir.exists());
+    assert!(!p3_dir.exists());
+    assert!(parent_dir.join("artifact.bin").is_file());
+    assert!(substituted_child.join("keep-child.txt").is_file());
+
+    // Clean up `ws` and run post-regression control check.
+    fs::remove_dir_all(&parent_dir).unwrap();
+    let _ = store.reclaim_at(later, ReclaimBudget::unbounded(), None);
+    assert_control_expired_reclaimed_while_active_protected(
+        &store,
+        sandbox.path(),
+        "parent-child-ok",
+        later + Duration::from_secs(10),
+        0,
+        0,
+    );
+}
+
+#[test]
+fn regression_partial_purge_preserves_proof_and_resumes_cleanly_and_renew_recovers_after_enospc() {
+    let sandbox = SyntheticSandbox::new("partial-purge-and-renew");
+    let store = LeaseStore::open(sandbox.path()).unwrap();
+    let now = base_time();
+
+    // 1) Partial purge mid-payload: first file is deleted, second file fails
+    // with simulated ENOSPC; `.ruvek-lease-marker` inside `trash-.../payload`
+    // MUST survive until every non-marker file/subdir is removed so subsequent
+    // recovery does not fail with `UntrustedTrash`.
+    let partial_dir = sandbox.path().join("wt-partial");
+    fs::create_dir_all(partial_dir.join("b-sub")).unwrap();
+    fs::write(partial_dir.join("a-first.bin"), vec![b'a'; 400]).unwrap();
+    fs::write(
+        partial_dir.join("b-sub").join("second.bin"),
+        vec![b'b'; 500],
+    )
+    .unwrap();
+    let after_dir = write_payload(sandbox.path(), "wt-after-partial", 600);
+
+    let partial_entry = EntryPath::new("wt-partial").unwrap();
+    let after_entry = EntryPath::new("wt-after-partial").unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                partial_entry,
+                OwnerId::new("owner-partial").unwrap(),
+                Duration::from_secs(5),
+                900,
+            ),
+            now - Duration::from_secs(120),
+        )
+        .unwrap();
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                after_entry.clone(),
+                OwnerId::new("owner-after-partial").unwrap(),
+                Duration::from_secs(5),
+                600,
+            ),
+            now - Duration::from_secs(60),
+        )
+        .unwrap();
+
+    struct FailOnSecondPayloadFile;
+    impl ReclaimHooks for FailOnSecondPayloadFile {
+        fn before_purge_entry(&mut self, relative_payload_path: &Path) -> io::Result<()> {
+            if relative_payload_path == Path::new("b-sub").join("second.bin") {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "simulated ENOSPC mid-purge",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let r1 = store
+        .reclaim_with_hooks_at(
+            now,
+            ReclaimBudget::unbounded(),
+            None,
+            &mut FailOnSecondPayloadFile,
+        )
+        .unwrap();
+    assert!(r1.stopped_on_uncertainty());
+    assert!(r1.disk_exhausted());
+    assert_eq!(r1.reclaimed_bytes(), 0);
+    assert_eq!(r1.stranded_bytes(), 500);
+    assert!(!partial_dir.exists());
+    assert!(after_dir.join("artifact.bin").is_file());
+
+    let trash_root = sandbox.path().join(".ruvek-leases/trash");
+    let stashed_container = fs::read_dir(&trash_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("partially purged trash directory must remain");
+    let payload_path = stashed_container.join("payload");
+    assert!(
+        !payload_path.join("a-first.bin").exists(),
+        "first file was already purged before mid-purge failure"
+    );
+    assert!(
+        payload_path.join("b-sub").join("second.bin").is_file(),
+        "remaining file stays in trash after mid-purge failure"
+    );
+    assert!(
+        payload_path.join(".ruvek-lease-marker").is_file(),
+        "ownership marker proof must be preserved across partial purge"
+    );
+
+    // Second intermediate failure right before final marker removal during
+    // leftover trash recovery: all user payload files are now gone, while
+    // `.ruvek-lease-marker` is still preserved for the final retry.
+    struct FailBeforeFinalMarkerRemoval;
+    impl ReclaimHooks for FailBeforeFinalMarkerRemoval {
+        fn before_purge_entry(&mut self, relative_payload_path: &Path) -> io::Result<()> {
+            if relative_payload_path == Path::new(".ruvek-lease-marker") {
+                return Err(io::Error::other("simulated error before marker unlink"));
+            }
+            Ok(())
+        }
+    }
+
+    let r2 = store
+        .reclaim_with_hooks_at(
+            now,
+            ReclaimBudget::unbounded(),
+            None,
+            &mut FailBeforeFinalMarkerRemoval,
+        )
+        .unwrap();
+    assert!(r2.stopped_on_uncertainty());
+    assert_eq!(r2.reclaimed_bytes(), 0);
+    assert!(!payload_path.join("b-sub").exists());
+    assert!(
+        payload_path.join(".ruvek-lease-marker").is_file(),
+        "ownership marker must remain intact when final marker unlink is aborted"
+    );
+    assert!(after_dir.join("artifact.bin").is_file());
+
+    // Final resume completes trash cleanup without `UntrustedTrash` and
+    // proceeds to reclaim `wt-after-partial`.
+    let r3 = store
+        .reclaim_at(now, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(!r3.stopped_on_uncertainty());
+    assert!(r3.failures().is_empty());
+    assert_eq!(r3.reclaimed_trash_entries(), 1);
+    assert_eq!(r3.reclaimed_entries(), std::slice::from_ref(&after_entry));
+    assert_eq!(r3.reclaimed_bytes(), 600);
+    assert_eq!(r3.stranded_bytes(), 0);
+    assert!(!stashed_container.exists());
+    assert!(!after_dir.exists());
+
+    // 2) Renewal recovery when `write_record` fails (e.g. ENOSPC / crash)
+    // after `.ruvek-lease-marker` was already updated on disk.
+    let renew_dir = write_payload(sandbox.path(), "wt-renew-crash", 700);
+    let renew_entry = EntryPath::new("wt-renew-crash").unwrap();
+    let renew_owner = OwnerId::new("owner-renew-crash").unwrap();
+    let initial = store
+        .acquire_at(
+            &LeaseRequest::new(
+                renew_entry.clone(),
+                renew_owner.clone(),
+                Duration::from_secs(60),
+                700,
+            ),
+            now,
+        )
+        .unwrap();
+    let entries_dir = sandbox.path().join(".ruvek-leases/entries");
+    let record_file = fs::read_dir(&entries_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension().is_some_and(|ext| ext == "lease")
+                && fs::read_to_string(p).is_ok_and(|raw| raw.contains("entry=wt-renew-crash\n"))
+        })
+        .expect("lease record file for wt-renew-crash");
+    let gen1_record_snapshot = fs::read_to_string(&record_file).unwrap();
+
+    // Advance on-disk marker via `renew_at`, then restore `<entry>.lease` to
+    // its pre-write `initial.generation()` snapshot, reproducing an aborted
+    // `write_record` right after `write_ownership_marker` succeeded.
+    let transient = store
+        .renew_at(
+            &renew_entry,
+            &renew_owner,
+            initial.generation(),
+            Duration::from_secs(90),
+            700,
+            now + Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(transient.generation() > initial.generation());
+    fs::write(&record_file, &gen1_record_snapshot).unwrap();
+    assert_eq!(
+        store.get(&renew_entry).unwrap().unwrap().generation(),
+        initial.generation()
+    );
+
+    // Retrying `renew_at` with `initial.generation()` must recover cleanly.
+    let recovered_renew = store
+        .renew_at(
+            &renew_entry,
+            &renew_owner,
+            initial.generation(),
+            Duration::from_secs(120),
+            750,
+            now + Duration::from_secs(10),
+        )
+        .unwrap();
+    assert!(recovered_renew.generation() > transient.generation());
+    assert_eq!(recovered_renew.size_bytes(), 750);
+
+    // After the recovered renewal expires, reclamation must collect it cleanly.
+    let post_renew_reclaim = store
+        .reclaim_at(
+            now + Duration::from_secs(200),
+            ReclaimBudget::unbounded(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        post_renew_reclaim.reclaimed_entries(),
+        std::slice::from_ref(&renew_entry)
+    );
+    assert_eq!(post_renew_reclaim.reclaimed_bytes(), 700);
+    assert!(!renew_dir.exists());
+
+    assert_control_expired_reclaimed_while_active_protected(
+        &store,
+        sandbox.path(),
+        "partial-renew-ok",
+        now + Duration::from_secs(210),
+        0,
+        0,
+    );
+}

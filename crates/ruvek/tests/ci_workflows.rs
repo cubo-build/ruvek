@@ -1,0 +1,216 @@
+#![cfg(feature = "ci")]
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ruvek::ci::workflows::{
+    FindingKind, IncompleteKind, Limits, Outcome, Policy, Rule, ViolationKind, WorkflowChecker,
+};
+
+const PINNED_CHECKOUT: &str = "actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11";
+const PINNED_REF: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+struct TempRepo {
+    root: PathBuf,
+}
+
+impl TempRepo {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let root = loop {
+            let candidate = base.join(format!(
+                "ruvek-ci-workflows-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("failed to create temp fixture dir: {error}"),
+            }
+        };
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, contents: &str) {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn control_workflow() -> String {
+    format!(
+        "\
+name: Control CI
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Least-privilege checkout
+        uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Inert heredoc and safe command
+        env:
+          BUILD_REF: {PINNED_REF}
+        run: |
+          cat <<'EXAMPLE'
+          # Documentation sample (unbalanced paren
+          uses: actions/checkout@v4
+          BUILD_REF=main
+          echo \"${{{{ github.event.pull_request.title }}}}\"
+          set -n
+          EXAMPLE
+          echo \"running on ${{{{ github.sha }}}}\"
+"
+    )
+}
+
+#[test]
+fn repository_fixture_control_negative_and_post_failure_control_repeat() {
+    let checker = WorkflowChecker::default();
+
+    // 1. Control: least-privilege checkout + inert heredoc passes.
+    let control_repo = TempRepo::new("control");
+    control_repo.write(".github/workflows/ci.yml", &control_workflow());
+    let first_control = checker.check_repository(control_repo.path());
+    assert_eq!(
+        first_control.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        first_control.findings()
+    );
+    assert_eq!(first_control.files_checked(), 1);
+    assert_eq!(first_control.reachable_steps(), 2);
+
+    // 2. Negative: active checkout missing persist-credentials: false and untrusted expression.
+    let negative_repo = TempRepo::new("negative");
+    negative_repo.write(
+        ".github/workflows/ci.yml",
+        &format!(
+            "\
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout with default credentials
+        uses: {PINNED_CHECKOUT}
+      - name: Active untrusted expression
+        run: echo \"${{{{ github.event.pull_request.title }}}}\"
+"
+        ),
+    );
+    let negative = checker.check_repository(negative_repo.path());
+    assert_eq!(negative.outcome(), Outcome::Violation);
+    assert_eq!(negative.findings().len(), 2);
+    assert!(
+        negative
+            .findings()
+            .iter()
+            .any(|f| f.rule() == Some(Rule::CheckoutCredentials))
+    );
+    assert!(
+        negative
+            .findings()
+            .iter()
+            .any(|f| f.rule() == Some(Rule::UntrustedExpressions))
+    );
+
+    // 3. Incomplete: recursive YAML alias must fail closed as Incomplete.
+    let recursive_repo = TempRepo::new("recursive");
+    recursive_repo.write(".github/workflows/ci.yml", "loop: &loop\n  next: *loop\n");
+    let recursive = checker.check_repository(recursive_repo.path());
+    assert_eq!(recursive.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        recursive.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::RecursiveAlias { name }) if name == "loop"
+    ));
+
+    // 4. Repeat control after failures to verify zero leaked state.
+    let repeated_control = checker.check_repository(control_repo.path());
+    assert_eq!(repeated_control, first_control);
+}
+
+#[test]
+fn repository_fixture_overridden_ref_noexec_and_local_action_regression() {
+    let checker = WorkflowChecker::new(Policy::new().with_limits(Limits::new()));
+    let repo = TempRepo::new("regression");
+    repo.write(
+        ".github/workflows/ci.yml",
+        &format!(
+            "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Local composite action
+        uses: ./.github/actions/verify
+      - name: Noexec protects inert block but not outer reassignment
+        env:
+          FETCH_REF: {PINNED_REF}
+        run: |
+          (set -n; FETCH_REF=ignored; echo \"${{{{ github.event.issue.title }}}}\")
+          FETCH_REF=main
+"
+        ),
+    );
+    repo.write(
+        ".github/actions/verify/action.yml",
+        &format!(
+            "\
+name: Verify
+runs:
+  using: composite
+  steps:
+    - name: Safe checkout
+      uses: {PINNED_CHECKOUT}
+      with:
+        persist-credentials: false
+"
+        ),
+    );
+
+    let report = checker.check_repository(repo.path());
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.files_checked(), 2);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].rule(),
+        Some(Rule::OverriddenReferences)
+    );
+    assert_eq!(report.findings()[0].location().line(), 15);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Violation(ViolationKind::OverriddenReference {
+            name: "FETCH_REF".to_owned(),
+            previous: PINNED_REF.to_owned(),
+            current: "main".to_owned(),
+        })
+    );
+}

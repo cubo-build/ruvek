@@ -1,0 +1,521 @@
+use std::path::Path;
+
+use super::{
+    FindingKind, IncompleteKind, Limits, Outcome, Policy, Rule, ViolationKind, WorkflowChecker,
+};
+
+const PINNED_CHECKOUT: &str = "actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11";
+const PINNED_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+const CONTROL_WORKFLOW: &str = "\
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+        with:
+          persist-credentials: false
+      - name: Inert heredoc sample
+        env:
+          TOOL_REF: 0123456789abcdef0123456789abcdef01234567
+        run: |
+          cat <<'NOTE'
+          example (unbalanced paren
+          TOOL_REF=main
+          echo \"${{ github.event.issue.title }}\"
+          set -n
+          NOTE
+          # comment mentioning ${{ github.event.pull_request.body }}
+          echo \"safe ${{ github.sha }}\"
+";
+
+#[test]
+fn control_least_privilege_checkout_and_inert_heredoc_pass() {
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/ci.yml", CONTROL_WORKFLOW);
+    assert_eq!(report.outcome(), Outcome::Passed, "{:?}", report.findings());
+    assert!(report.is_passed());
+    assert_eq!(report.files_checked(), 1);
+    assert_eq!(report.reachable_steps(), 2);
+    assert_eq!(report.skipped_steps(), 0);
+    assert!(report.findings().is_empty());
+}
+
+#[test]
+fn active_checkout_without_persist_credentials_false_blocks() {
+    let workflow = format!(
+        "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Default checkout
+        uses: {PINNED_CHECKOUT}
+      - name: Explicit true checkout
+        uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: true
+"
+    );
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/ci.yml", &workflow);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 2);
+
+    let first = &report.findings()[0];
+    assert_eq!(first.rule(), Some(Rule::CheckoutCredentials));
+    assert_eq!(first.location().line(), 9);
+    assert_eq!(first.location().job(), Some("build"));
+    assert_eq!(first.location().step(), Some("Default checkout"));
+    assert_eq!(
+        first.kind(),
+        &FindingKind::Violation(ViolationKind::DisallowedCheckoutCredentials {
+            action: PINNED_CHECKOUT.to_owned(),
+            persist_credentials: None,
+        })
+    );
+
+    let second = &report.findings()[1];
+    assert_eq!(second.rule(), Some(Rule::CheckoutCredentials));
+    assert_eq!(second.location().line(), 13);
+    assert_eq!(second.location().step(), Some("Explicit true checkout"));
+    assert_eq!(
+        second.kind(),
+        &FindingKind::Violation(ViolationKind::DisallowedCheckoutCredentials {
+            action: PINNED_CHECKOUT.to_owned(),
+            persist_credentials: Some("true".to_owned()),
+        })
+    );
+}
+
+#[test]
+fn untrusted_expression_in_active_command_blocks() {
+    let workflow = "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print title
+        run: |
+          echo \"safe\"
+          echo \"${{ github.event.issue.title }}\"
+          bash -ec 'echo \"${{ github.head_ref }}\"'
+";
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/triage.yml", workflow);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert!(report.findings().iter().any(|f| {
+        f.rule() == Some(Rule::UntrustedExpressions)
+            && f.location().line() == 11
+            && matches!(
+                f.kind(),
+                FindingKind::Violation(ViolationKind::UntrustedExpression { expression })
+                    if expression == "github.event.issue.title"
+            )
+    }));
+    assert!(report.findings().iter().any(|f| {
+        f.rule() == Some(Rule::UntrustedExpressions)
+            && f.location().line() == 12
+            && matches!(
+                f.kind(),
+                FindingKind::Violation(ViolationKind::UntrustedExpression { expression })
+                    if expression == "github.head_ref"
+            )
+    }));
+}
+
+#[test]
+fn permissions_inheritance_and_override_are_resolved() {
+    let missing = "\
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+";
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/missing.yml", missing);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Violation(ViolationKind::MissingPermissions)
+    );
+    assert_eq!(report.findings()[0].location().job(), Some("build"));
+
+    let overridden_write_all = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  safe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo safe
+  broad:
+    runs-on: ubuntu-latest
+    permissions: write-all
+    steps:
+      - run: echo broad
+";
+    let report = checker.check_str(".github/workflows/override.yml", overridden_write_all);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(report.findings()[0].location().job(), Some("broad"));
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Violation(ViolationKind::ExcessivePermissions {
+            value: "write-all".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn overridden_shell_reference_blocks_only_when_executable() {
+    let workflow = format!(
+        "\
+on: push
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    env:
+      TOOL_REF: {PINNED_SHA}
+    steps:
+      - name: Reassign after subshell noexec
+        run: |
+          (set -n; TOOL_REF=ignored)
+          TOOL_REF=main
+          echo \"$TOOL_REF\"
+"
+    );
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/fetch.yml", &workflow);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    let finding = &report.findings()[0];
+    assert_eq!(finding.rule(), Some(Rule::OverriddenReferences));
+    assert_eq!(finding.location().line(), 13);
+    assert_eq!(
+        finding.kind(),
+        &FindingKind::Violation(ViolationKind::OverriddenReference {
+            name: "TOOL_REF".to_owned(),
+            previous: PINNED_SHA.to_owned(),
+            current: "main".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn yaml_alias_merge_override_is_enforced() {
+    let workflow = format!(
+        "\
+on: push
+permissions:
+  contents: read
+x-defaults: &checkout_defaults
+  persist-credentials: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Safe alias checkout
+        uses: {PINNED_CHECKOUT}
+        with: *checkout_defaults
+      - name: Overridden alias checkout
+        uses: {PINNED_CHECKOUT}
+        with:
+          <<: *checkout_defaults
+          persist-credentials: true
+"
+    );
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/alias.yml", &workflow);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].location().step(),
+        Some("Overridden alias checkout")
+    );
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Violation(ViolationKind::DisallowedCheckoutCredentials {
+            action: PINNED_CHECKOUT.to_owned(),
+            persist_credentials: Some("true".to_owned()),
+        })
+    );
+}
+
+#[test]
+fn shell_noexec_mode_is_scoped_to_its_shell() {
+    let inert = "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Syntax check only
+        run: |
+          bash -n -c 'echo \"${{ github.event.issue.title }}\"'
+          sh -o noexec -c 'echo \"${{ github.head_ref }}\"'
+          set -n
+          echo \"${{ github.event.issue.body }}\"
+";
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/noexec.yml", inert);
+    assert_eq!(report.outcome(), Outcome::Passed, "{:?}", report.findings());
+
+    let escaped_subshell = "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Subshell noexec then active command
+        run: |
+          (set -o noexec; echo \"${{ github.event.issue.body }}\")
+          echo \"${{ github.event.issue.title }}\"
+";
+    let report = checker.check_str(".github/workflows/subshell.yml", escaped_subshell);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(report.findings()[0].location().line(), 11);
+}
+
+#[test]
+fn recursive_aliases_and_alias_bombs_are_incomplete() {
+    let checker = WorkflowChecker::default();
+
+    let direct = "\
+on: push
+a: &a
+  self: *a
+";
+    let report = checker.check_str(".github/workflows/direct.yml", direct);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::RecursiveAlias { name }) if name == "a"
+    ));
+
+    let flow_recursive = "a: &a [*a]\n";
+    let report = checker.check_str(".github/workflows/flow.yml", flow_recursive);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::RecursiveAlias { name }) if name == "a"
+    ));
+
+    let mutual = "\
+a: &a
+  b: *b
+b: &b
+  a: *a
+";
+    let report = checker.check_str(".github/workflows/mutual.yml", mutual);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::RecursiveAlias { .. })
+    ));
+
+    let bomb = "\
+a: &a [x, x]
+b: &b [*a, *a]
+c: &c [*b, *b]
+d: &d [*c, *c]
+e: &e [*d, *d]
+f: &f [*e, *e]
+g: &g [*f, *f]
+";
+    let tight = WorkflowChecker::new(Policy::new().with_limits(Limits::new().with_max_aliases(10)));
+    let report = tight.check_str(".github/workflows/bomb.yml", bomb);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        report.findings()[0].kind(),
+        FindingKind::Incomplete(
+            IncompleteKind::AliasLimit { .. } | IncompleteKind::AliasDepthLimit { .. }
+        )
+    ));
+}
+
+#[test]
+fn size_and_depth_limits_fail_closed_as_incomplete() {
+    let small_limit = WorkflowChecker::new(
+        Policy::new().with_limits(Limits::new().with_max_file_bytes(64).with_max_depth(4)),
+    );
+    let report = small_limit.check_str(".github/workflows/big.yml", CONTROL_WORKFLOW);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Incomplete(IncompleteKind::FileSizeLimit { max_bytes: 64 })
+    );
+
+    let deep = "a: [[[[[1]]]]]\n";
+    let report = small_limit.check_str(".github/workflows/deep.yml", deep);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Incomplete(IncompleteKind::DepthLimit { max_depth: 4 })
+    );
+}
+
+#[test]
+fn unreachable_steps_jobs_and_callable_workflows_are_skipped() {
+    let workflow = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  disabled:
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo \"${{ github.event.issue.title }}\"
+  downstream:
+    needs: disabled
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+  active:
+    runs-on: ubuntu-latest
+    steps:
+      - if: ${{ false }}
+        uses: actions/checkout@v4
+      - run: echo ok
+";
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/reach.yml", workflow);
+    assert_eq!(report.outcome(), Outcome::Passed, "{:?}", report.findings());
+    assert_eq!(report.reachable_steps(), 1);
+    assert_eq!(report.skipped_steps(), 4);
+}
+
+#[test]
+fn unresolved_local_reference_is_incomplete() {
+    let workflow = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/missing
+";
+    let checker = WorkflowChecker::default();
+    let report = checker.check_str(".github/workflows/local.yml", workflow);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert!(matches!(
+        report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::UnresolvedLocalReference { reference })
+            if reference == "./.github/actions/missing"
+    ));
+}
+
+#[test]
+fn declared_policy_rules_only_enforce_selected_rules() {
+    let workflow = "\
+on: issues
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo \"${{ github.event.issue.title }}\"
+";
+    let checker = WorkflowChecker::new(Policy::empty().with_rule(Rule::UntrustedExpressions));
+    let report = checker.check_str(".github/workflows/selective.yml", workflow);
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].rule(),
+        Some(Rule::UntrustedExpressions)
+    );
+}
+
+#[test]
+fn repeat_control_after_violation_and_incomplete_detects_no_leaked_state() {
+    let checker = WorkflowChecker::default();
+
+    let first_control = checker.check_str(".github/workflows/ci.yml", CONTROL_WORKFLOW);
+    assert_eq!(first_control.outcome(), Outcome::Passed);
+
+    let violation = checker.check_str(
+        ".github/workflows/bad.yml",
+        "on: issues\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo \"${{ github.event.issue.title }}\"\n",
+    );
+    assert_eq!(violation.outcome(), Outcome::Violation);
+
+    let incomplete = checker.check_str(".github/workflows/cycle.yml", "a: &a [*a]\n");
+    assert_eq!(incomplete.outcome(), Outcome::Incomplete);
+
+    let second_control = checker.check_str(".github/workflows/ci.yml", CONTROL_WORKFLOW);
+    assert_eq!(second_control, first_control);
+}
+
+#[test]
+fn in_memory_multi_file_callable_workflow_and_local_action_resolution() {
+    let caller = Path::new(".github/workflows/caller.yml");
+    let callee = Path::new(".github/workflows/reusable.yml");
+    let action = Path::new(".github/actions/prep/action.yml");
+
+    let caller_text = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: ./.github/workflows/reusable.yml
+";
+    let callee_text = "\
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/prep
+";
+    let action_text = format!(
+        "\
+name: Prep
+runs:
+  using: composite
+  steps:
+    - name: Checkout
+      uses: {PINNED_CHECKOUT}
+      with:
+        persist-credentials: false
+"
+    );
+
+    let checker = WorkflowChecker::default();
+    let report = checker.check_files(&[
+        (caller, caller_text),
+        (callee, callee_text),
+        (action, &action_text),
+    ]);
+    assert_eq!(report.outcome(), Outcome::Passed, "{:?}", report.findings());
+    assert_eq!(report.files_checked(), 3);
+    assert_eq!(report.reachable_steps(), 2);
+}

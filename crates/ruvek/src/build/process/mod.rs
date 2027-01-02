@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+pub(crate) mod handle;
 mod state;
 mod stream;
 #[cfg(unix)]

@@ -145,7 +145,9 @@ pub fn evaluate_recorded_pairs(recorded: &[(u64, u64)], budget_percent: u8) -> P
     }
 }
 
-/// Verifies that control and candidate report identical named work-counter sets.
+/// Verifies that control and candidate report identical named work-counter sets
+/// and that every required parity counter is positive (except explicitly allowed
+/// zero-error counters) and matches across both sides of the paired run.
 pub fn verify_counter_sets(
     control: &BTreeMap<String, u64>,
     candidate: &BTreeMap<String, u64>,
@@ -155,6 +157,53 @@ pub fn verify_counter_sets(
     }
     if control.len() != candidate.len() || !control.keys().eq(candidate.keys()) {
         return Err("work counter sets differ".to_owned());
+    }
+    Ok(())
+}
+
+/// Verifies observed paired work counters collected during execution:
+/// - Both sides must share the exact same non-empty counter key set.
+/// - Every counter in `positive_parity_keys` must be `> 0` and equal on both sides
+///   (rejecting incomplete samples or silent skips).
+/// - Every counter in `zero_error_keys` must be `0` on both sides
+///   (rejecting discarded `StaleIndex` or error outcomes).
+pub fn verify_observed_pair_counters(
+    control: &BTreeMap<String, u64>,
+    candidate: &BTreeMap<String, u64>,
+    positive_parity_keys: &[&str],
+    zero_error_keys: &[&str],
+) -> Result<(), String> {
+    verify_counter_sets(control, candidate)?;
+    for &key in positive_parity_keys {
+        let Some(&c_val) = control.get(key) else {
+            return Err(format!("missing required counter '{key}' in control"));
+        };
+        let Some(&k_val) = candidate.get(key) else {
+            return Err(format!("missing required counter '{key}' in candidate"));
+        };
+        if c_val == 0 || k_val == 0 {
+            return Err(format!(
+                "incomplete sample: counter '{key}' observed zero (control={c_val}, candidate={k_val})"
+            ));
+        }
+        if c_val != k_val {
+            return Err(format!(
+                "observed parity mismatch for '{key}': control={c_val}, candidate={k_val}"
+            ));
+        }
+    }
+    for &key in zero_error_keys {
+        let Some(&c_val) = control.get(key) else {
+            return Err(format!("missing error counter '{key}' in control"));
+        };
+        let Some(&k_val) = candidate.get(key) else {
+            return Err(format!("missing error counter '{key}' in candidate"));
+        };
+        if c_val != 0 || k_val != 0 {
+            return Err(format!(
+                "non-zero error counter '{key}': control={c_val}, candidate={k_val}"
+            ));
+        }
     }
     Ok(())
 }
@@ -174,7 +223,7 @@ mod tests {
 
     use super::{
         DEFAULT_PAIRS, PairOrder, evaluate_recorded_pairs, exceeds, run_paired_us,
-        verify_counter_sets,
+        verify_counter_sets, verify_observed_pair_counters,
     };
 
     #[test]
@@ -223,10 +272,52 @@ mod tests {
     }
 
     #[test]
-    fn counter_set_mismatch_fails_closed() {
-        let base = BTreeMap::from([("files".to_owned(), 5)]);
-        let mismatch = BTreeMap::from([("queries".to_owned(), 5)]);
-        assert!(verify_counter_sets(&base, &mismatch).is_err());
-        assert!(verify_counter_sets(&base, &base).is_ok());
+    fn counter_set_mismatch_and_incomplete_samples_fail_closed() {
+        let base = BTreeMap::from([
+            ("queries_executed".to_owned(), 60),
+            ("exact_hits_found".to_owned(), 30),
+            ("stale_rejections".to_owned(), 0),
+        ]);
+        let mismatch_key = BTreeMap::from([("other".to_owned(), 60)]);
+        assert!(verify_counter_sets(&base, &mismatch_key).is_err());
+        assert!(
+            verify_observed_pair_counters(
+                &base,
+                &base,
+                &["queries_executed", "exact_hits_found"],
+                &["stale_rejections"],
+            )
+            .is_ok()
+        );
+
+        let incomplete = BTreeMap::from([
+            ("queries_executed".to_owned(), 0),
+            ("exact_hits_found".to_owned(), 30),
+            ("stale_rejections".to_owned(), 0),
+        ]);
+        assert!(
+            verify_observed_pair_counters(
+                &base,
+                &incomplete,
+                &["queries_executed", "exact_hits_found"],
+                &["stale_rejections"],
+            )
+            .is_err()
+        );
+
+        let stale = BTreeMap::from([
+            ("queries_executed".to_owned(), 60),
+            ("exact_hits_found".to_owned(), 30),
+            ("stale_rejections".to_owned(), 1),
+        ]);
+        assert!(
+            verify_observed_pair_counters(
+                &base,
+                &stale,
+                &["queries_executed", "exact_hits_found"],
+                &["stale_rejections"],
+            )
+            .is_err()
+        );
     }
 }

@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use ruvek::project::symbols::{LookupStatus, SymbolQuery, index as index_symbols};
 use ruvek_project_search_fixture::alloc_tracker::TrackingAllocator;
-use ruvek_project_search_fixture::corpus::{FROZEN_QUERIES, QueryKind, SyntheticWorkspace};
+use ruvek_project_search_fixture::corpus::{
+    FROZEN_QUERIES, QueryKind, SyntheticWorkspace, expected_line_after_edit,
+};
 use ruvek_project_search_fixture::eval::{
     AdoptionDecision, count_stale_hits_for_edited_line, count_stale_hits_for_removed_symbol,
     decide, first_relevant_rank, summarize_queries,
@@ -14,7 +16,9 @@ use ruvek_project_search_fixture::eval::{
 use ruvek_project_search_fixture::exact::{
     discover_rust_sources, exact_search, exact_search_in_sources, wire_rel_path,
 };
-use ruvek_project_search_fixture::paired::{DEFAULT_PAIRS, run_paired_us, verify_counter_sets};
+use ruvek_project_search_fixture::paired::{
+    DEFAULT_PAIRS, run_paired_us, verify_observed_pair_counters,
+};
 use ruvek_project_search_fixture::ranked::{
     RankedIndex, RankedLookup, RankingVariant, StalenessMode,
 };
@@ -241,24 +245,52 @@ fn regression_post_edit_update_cost_and_fresh_locations() {
         RankedIndex::build_and_persist(ws.root(), &ws.index_file(), RankingVariant::FullLocalBm25)
             .expect("build ranked index");
 
-    // Single-factor edit: shift `verify_revision_freshness` from line 10 to line 13.
+    // Single-factor edit: shift `verify_revision_freshness` (10 -> 13) and
+    // `compute_snapshot_digest` (25 -> 28) in `src/revision.rs`.
     ws.edit_verify_revision_freshness()
         .expect("edit revision.rs");
 
-    // Issue #47 fresh symbol index confirms the new declaration line is 13.
+    // Issue #47 fresh symbol index confirms all 12 frozen queries, including both shifted lines.
     let fresh_oracle = index_symbols(ws.root());
-    let oracle_res = fresh_oracle.query(&SymbolQuery::by_qualified_name(
-        "synth_nav::revision::verify_revision_freshness",
-    ));
-    assert_eq!(oracle_res.status(), LookupStatus::Found);
-    assert_eq!(oracle_res.matches()[0].symbol().location().line(), 13);
+    assert!(fresh_oracle.coverage().is_complete());
+    for frozen in FROZEN_QUERIES {
+        let expected_line = expected_line_after_edit(frozen);
+        let oracle_res = fresh_oracle.query(&SymbolQuery::by_qualified_name(
+            frozen.expected_qualified_name,
+        ));
+        assert_eq!(oracle_res.status(), LookupStatus::Found);
+        assert_eq!(
+            oracle_res.matches()[0].symbol().location().line(),
+            expected_line,
+            "oracle post-edit line mismatch for {}",
+            frozen.id
+        );
+    }
 
-    // Unchecked stale index still reports old line 10 -> counted as a stale-hit error.
-    let stale_hits = ranked.search_in_memory("verify_revision_freshness");
+    // Unchecked stale index still reports old lines (10 and 25) -> counted as stale-hit errors.
+    let stale_freshness_hits = ranked.search_in_memory("verify_revision_freshness");
+    let stale_digest_hits = ranked.search_in_memory("compute_snapshot_digest");
     assert_eq!(
-        count_stale_hits_for_edited_line(&stale_hits, "src/revision.rs", 10),
+        count_stale_hits_for_edited_line(&stale_freshness_hits, "src/revision.rs", 10),
         1
     );
+    assert_eq!(
+        count_stale_hits_for_edited_line(&stale_digest_hits, "src/revision.rs", 25),
+        1
+    );
+
+    // Cold-reopen the pre-edit persisted index BEFORE updating: RevisionChecked must refuse
+    // to serve stale hits for both shifted symbols.
+    let reopened_pre_update = RankedIndex::open_cold(&ws.index_file()).expect("cold reopen");
+    for query in ["verify_revision_freshness", "compute_snapshot_digest"] {
+        let checked = reopened_pre_update
+            .query(ws.root(), query, StalenessMode::RevisionChecked)
+            .expect("revision-checked query on reopened stale index");
+        assert!(
+            matches!(checked, RankedLookup::StaleIndex { .. }),
+            "reopened pre-edit index must refuse stale query '{query}' before update"
+        );
+    }
 
     // Measure update cost (latency + heap peak + disk bytes).
     let ((update_res, update_us), update_alloc) = ALLOC.measure(|| {
@@ -271,45 +303,82 @@ fn regression_post_edit_update_cost_and_fresh_locations() {
     assert!(update_alloc.peak_live_bytes > 0);
     let _ = update_us;
 
-    // Both control and updated candidate now resolve to line 13 at rank 1 with 0 stale line-10 hits.
-    let exact_hits = exact_search(ws.root(), "verify_revision_freshness").expect("exact");
-    let ranked_hits = match ranked
-        .query(
-            ws.root(),
-            "verify_revision_freshness",
-            StalenessMode::RevisionChecked,
-        )
-        .expect("ranked")
-    {
-        RankedLookup::Hits(hits) => hits,
-        RankedLookup::StaleIndex { .. } => panic!("updated index must be fresh"),
-    };
+    // Repeat ALL controls (exact + intent, including 10->13 and 25->28) after edit.
+    for frozen in FROZEN_QUERIES {
+        let expected_line = expected_line_after_edit(frozen);
+        let exact_hits = exact_search(ws.root(), frozen.query).expect("exact");
+        let ranked_hits = match ranked
+            .query(ws.root(), frozen.query, StalenessMode::RevisionChecked)
+            .expect("ranked")
+        {
+            RankedLookup::Hits(hits) => hits,
+            RankedLookup::StaleIndex { .. } => panic!("updated index must be fresh"),
+        };
+        assert_eq!(
+            first_relevant_rank(&ranked_hits, frozen.expected_path, expected_line),
+            Some(1),
+            "post-edit ranked query {} should resolve at rank 1 on line {}",
+            frozen.id,
+            expected_line
+        );
+        if frozen.kind == QueryKind::ExactSymbol {
+            assert_eq!(
+                first_relevant_rank(&exact_hits, frozen.expected_path, expected_line),
+                Some(1),
+                "post-edit exact query {} should resolve at rank 1 on line {}",
+                frozen.id,
+                expected_line
+            );
+        }
+    }
     assert_eq!(
-        first_relevant_rank(&exact_hits, "src/revision.rs", 13),
-        Some(1)
-    );
-    assert_eq!(
-        first_relevant_rank(&ranked_hits, "src/revision.rs", 13),
-        Some(1)
-    );
-    assert_eq!(
-        count_stale_hits_for_edited_line(&ranked_hits, "src/revision.rs", 10),
-        0
-    );
-
-    // Recover clean control.
-    ws.restore_clean().expect("restore clean");
-    ranked
-        .update_from_workspace(ws.root(), &ws.index_file())
-        .expect("restore index");
-    assert_eq!(
-        first_relevant_rank(
+        count_stale_hits_for_edited_line(
             &ranked.search_in_memory("verify_revision_freshness"),
             "src/revision.rs",
             10
         ),
-        Some(1)
+        0
     );
+    assert_eq!(
+        count_stale_hits_for_edited_line(
+            &ranked.search_in_memory("compute_snapshot_digest"),
+            "src/revision.rs",
+            25
+        ),
+        0
+    );
+
+    // Recover clean control and verify all 12 frozen queries return to baseline lines.
+    ws.restore_clean().expect("restore clean");
+    ranked
+        .update_from_workspace(ws.root(), &ws.index_file())
+        .expect("restore index");
+    for frozen in FROZEN_QUERIES {
+        let exact_hits = exact_search(ws.root(), frozen.query).expect("exact restore");
+        let ranked_hits = match ranked
+            .query(ws.root(), frozen.query, StalenessMode::RevisionChecked)
+            .expect("ranked restore")
+        {
+            RankedLookup::Hits(hits) => hits,
+            RankedLookup::StaleIndex { .. } => panic!("restored index must be fresh"),
+        };
+        assert_eq!(
+            first_relevant_rank(&ranked_hits, frozen.expected_path, frozen.expected_line),
+            Some(1),
+            "restored ranked query {} should return to baseline line {}",
+            frozen.id,
+            frozen.expected_line
+        );
+        if frozen.kind == QueryKind::ExactSymbol {
+            assert_eq!(
+                first_relevant_rank(&exact_hits, frozen.expected_path, frozen.expected_line),
+                Some(1),
+                "restored exact query {} should return to baseline line {}",
+                frozen.id,
+                frozen.expected_line
+            );
+        }
+    }
 }
 
 #[test]
@@ -427,7 +496,9 @@ fn observed_paired_comparison_summary() {
                 .expect("checked")
             {
                 RankedLookup::Hits(hits) => hits,
-                RankedLookup::StaleIndex { .. } => Vec::new(),
+                RankedLookup::StaleIndex { .. } => {
+                    panic!("cold-opened index must not be stale on clean workspace")
+                }
             },
             0,
         )
@@ -435,67 +506,183 @@ fn observed_paired_comparison_summary() {
     let (lossy_summary, lossy_query_alloc) =
         ALLOC.measure(|| summarize_queries(FROZEN_QUERIES, |q| lossy.search_in_memory(q.query), 0));
 
-    // 4. Balanced alternating paired latency (R11 discipline):
+    // 4. Balanced alternating paired latency (R11 discipline) with observed result & counter checks:
     //    (a) Exact disk-scan vs Ranked revision-checked across all 12 frozen queries.
+    let mut ctrl_checked_queries: u64 = 0;
+    let mut ctrl_checked_exact_found: u64 = 0;
+    let ctrl_checked_stale: u64 = 0;
+    let mut cand_checked_queries: u64 = 0;
+    let mut cand_checked_exact_found: u64 = 0;
+    let mut cand_checked_intent_found: u64 = 0;
+    let mut cand_checked_stale: u64 = 0;
+
     let paired_checked = run_paired_us(
         DEFAULT_PAIRS,
         5,
         || {
             for q in FROZEN_QUERIES {
-                let _ = exact_search(ws.root(), q.query).expect("exact");
+                let hits = exact_search(ws.root(), q.query).expect("exact");
+                ctrl_checked_queries += 1;
+                if q.kind == QueryKind::ExactSymbol
+                    && first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1)
+                {
+                    ctrl_checked_exact_found += 1;
+                }
             }
         },
         || {
             for q in FROZEN_QUERIES {
-                let _ = cold_ranked
+                cand_checked_queries += 1;
+                match cold_ranked
                     .query(ws.root(), q.query, StalenessMode::RevisionChecked)
-                    .expect("checked");
+                    .expect("checked")
+                {
+                    RankedLookup::Hits(hits) => {
+                        if first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1) {
+                            match q.kind {
+                                QueryKind::ExactSymbol => cand_checked_exact_found += 1,
+                                QueryKind::Intent => cand_checked_intent_found += 1,
+                            }
+                        }
+                    }
+                    RankedLookup::StaleIndex { .. } => {
+                        cand_checked_stale += 1;
+                    }
+                }
             }
         },
     );
+    let expected_total_queries = u64::from(DEFAULT_PAIRS) * (FROZEN_QUERIES.len() as u64);
+    let expected_exact_total = u64::from(DEFAULT_PAIRS) * 6;
+    assert_eq!(ctrl_checked_queries, expected_total_queries);
+    assert_eq!(cand_checked_queries, expected_total_queries);
+    assert_eq!(ctrl_checked_exact_found, expected_exact_total);
+    assert_eq!(cand_checked_exact_found, expected_exact_total);
+    assert_eq!(cand_checked_intent_found, expected_exact_total);
+    assert_eq!(
+        cand_checked_stale, 0,
+        "fresh paired run must not return StaleIndex"
+    );
+
+    let control_checked_counters = BTreeMap::from([
+        ("queries_executed".to_owned(), ctrl_checked_queries),
+        ("exact_hits_found".to_owned(), ctrl_checked_exact_found),
+        ("stale_rejections".to_owned(), ctrl_checked_stale),
+    ]);
+    let candidate_checked_counters = BTreeMap::from([
+        ("queries_executed".to_owned(), cand_checked_queries),
+        ("exact_hits_found".to_owned(), cand_checked_exact_found),
+        ("stale_rejections".to_owned(), cand_checked_stale),
+    ]);
+    verify_observed_pair_counters(
+        &control_checked_counters,
+        &candidate_checked_counters,
+        &["queries_executed", "exact_hits_found"],
+        &["stale_rejections"],
+    )
+    .expect("observed checked pair counter parity");
+
     //    (b) Exact in-memory scan vs Ranked warm in-memory across all 12 frozen queries.
+    let mut ctrl_warm_queries: u64 = 0;
+    let mut ctrl_warm_exact_found: u64 = 0;
+    let mut cand_warm_queries: u64 = 0;
+    let mut cand_warm_exact_found: u64 = 0;
+    let mut cand_warm_intent_found: u64 = 0;
     let paired_warm = run_paired_us(
         DEFAULT_PAIRS,
         5,
         || {
             for q in FROZEN_QUERIES {
-                let _ = exact_search_in_sources(&preloaded_sources, q.query);
+                let hits = exact_search_in_sources(&preloaded_sources, q.query);
+                ctrl_warm_queries += 1;
+                if q.kind == QueryKind::ExactSymbol
+                    && first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1)
+                {
+                    ctrl_warm_exact_found += 1;
+                }
             }
         },
         || {
             for q in FROZEN_QUERIES {
-                let _ = ranked.search_in_memory(q.query);
+                let hits = ranked.search_in_memory(q.query);
+                cand_warm_queries += 1;
+                if first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1) {
+                    match q.kind {
+                        QueryKind::ExactSymbol => cand_warm_exact_found += 1,
+                        QueryKind::Intent => cand_warm_intent_found += 1,
+                    }
+                }
             }
         },
     );
+    assert_eq!(cand_warm_intent_found, expected_exact_total);
+    verify_observed_pair_counters(
+        &BTreeMap::from([
+            ("queries_executed".to_owned(), ctrl_warm_queries),
+            ("exact_hits_found".to_owned(), ctrl_warm_exact_found),
+        ]),
+        &BTreeMap::from([
+            ("queries_executed".to_owned(), cand_warm_queries),
+            ("exact_hits_found".to_owned(), cand_warm_exact_found),
+        ]),
+        &["queries_executed", "exact_hits_found"],
+        &[],
+    )
+    .expect("observed warm pair counter parity");
+
     //    (c) Exact in-memory scan vs LossyExactDrop across all 12 frozen queries.
+    let mut ctrl_lossy_queries: u64 = 0;
+    let mut ctrl_lossy_exact_found: u64 = 0;
+    let mut cand_lossy_queries: u64 = 0;
+    let mut cand_lossy_exact_found: u64 = 0;
     let paired_lossy = run_paired_us(
         DEFAULT_PAIRS,
         5,
         || {
             for q in FROZEN_QUERIES {
-                let _ = exact_search_in_sources(&preloaded_sources, q.query);
+                let hits = exact_search_in_sources(&preloaded_sources, q.query);
+                ctrl_lossy_queries += 1;
+                if q.kind == QueryKind::ExactSymbol
+                    && first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1)
+                {
+                    ctrl_lossy_exact_found += 1;
+                }
             }
         },
         || {
             for q in FROZEN_QUERIES {
-                let _ = lossy.search_in_memory(q.query);
+                let hits = lossy.search_in_memory(q.query);
+                cand_lossy_queries += 1;
+                if q.kind == QueryKind::ExactSymbol
+                    && first_relevant_rank(&hits, q.expected_path, q.expected_line) == Some(1)
+                {
+                    cand_lossy_exact_found += 1;
+                }
             }
         },
     );
+    assert_eq!(ctrl_lossy_queries, expected_total_queries);
+    assert_eq!(cand_lossy_queries, expected_total_queries);
+    assert_eq!(ctrl_lossy_exact_found, expected_exact_total);
+    assert!(
+        cand_lossy_exact_found < ctrl_lossy_exact_found,
+        "lossy variant must observe fewer exact hits across paired runs"
+    );
 
-    // Work-counter set parity check (R11).
-    let control_counters = BTreeMap::from([
-        ("files".to_owned(), preloaded_sources.len() as u64),
-        ("queries".to_owned(), FROZEN_QUERIES.len() as u64),
-    ]);
-    let candidate_counters = BTreeMap::from([
-        ("files".to_owned(), preloaded_sources.len() as u64),
-        ("queries".to_owned(), FROZEN_QUERIES.len() as u64),
-    ]);
-    verify_counter_sets(&control_counters, &candidate_counters).expect("counter parity");
-
-    // 5. Update cost after edit and after removal.
+    // 5. Single-factor update costs: each mutation starts strictly from the clean baseline.
+    //    (a) UPDATE_EDIT from clean baseline (verify_revision_freshness 10->13, digest 25->28).
+    ws.restore_clean().expect("clean before edit");
+    ranked
+        .update_from_workspace(ws.root(), &ws.index_file())
+        .expect("baseline index before edit");
+    assert_eq!(
+        first_relevant_rank(
+            &ranked.search_in_memory("verify_revision_freshness"),
+            "src/revision.rs",
+            10
+        ),
+        Some(1)
+    );
     ws.edit_verify_revision_freshness().expect("edit");
     let ((edit_upd, edit_upd_us), edit_upd_alloc) = ALLOC.measure(|| {
         let start = Instant::now();
@@ -503,7 +690,37 @@ fn observed_paired_comparison_summary() {
         (res, start.elapsed().as_micros())
     });
     let edit_disk_bytes = edit_upd.expect("edit update");
+    assert_eq!(
+        first_relevant_rank(
+            &ranked.search_in_memory("verify_revision_freshness"),
+            "src/revision.rs",
+            13
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        first_relevant_rank(
+            &ranked.search_in_memory("compute_snapshot_digest"),
+            "src/revision.rs",
+            28
+        ),
+        Some(1)
+    );
 
+    //    (b) UPDATE_REMOVE from a fresh clean baseline (verify_revision_freshness stays at line 10;
+    //        only compute_snapshot_digest is removed).
+    ws.restore_clean().expect("clean before remove");
+    ranked
+        .update_from_workspace(ws.root(), &ws.index_file())
+        .expect("baseline index before remove");
+    assert_eq!(
+        first_relevant_rank(
+            &ranked.search_in_memory("verify_revision_freshness"),
+            "src/revision.rs",
+            10
+        ),
+        Some(1)
+    );
     ws.remove_compute_snapshot_digest().expect("remove");
     let stale_hits_before_update = count_stale_hits_for_removed_symbol(
         &ranked.search_in_memory("compute_snapshot_digest"),
@@ -515,6 +732,15 @@ fn observed_paired_comparison_summary() {
         (res, start.elapsed().as_micros())
     });
     let rm_disk_bytes = rm_upd.expect("remove update");
+    assert_eq!(
+        first_relevant_rank(
+            &ranked.search_in_memory("verify_revision_freshness"),
+            "src/revision.rs",
+            10
+        ),
+        Some(1),
+        "UPDATE_REMOVE must preserve verify_revision_freshness at clean line 10"
+    );
 
     // Print raw observations for ADR 0012 transcription.
     println!("=== ISSUE #49 RAW OBSERVATIONS ===");

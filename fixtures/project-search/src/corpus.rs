@@ -265,8 +265,9 @@ pub fn verify_revision_freshness(
 }
 "#;
 
-/// Single-factor mutation: inserts 4 comment lines before `verify_revision_freshness`
-/// so its declaration line shifts from 10 -> 14 (wait: let's verify exact line numbers!).
+/// Single-factor mutation: inserts 3 doc lines before `verify_revision_freshness`
+/// so `verify_revision_freshness` shifts from line 10 to 13 and
+/// `compute_snapshot_digest` shifts from line 25 to 28.
 const REVISION_RS_EDITED_FRESHNESS: &str = r#"//! Snapshot revision fingerprints and staleness detection.
 
 /// Describes a mismatch between a cached snapshot and current sources.
@@ -435,9 +436,10 @@ impl SyntheticWorkspace {
         Ok(())
     }
 
-    /// Single-factor negative mutation: removes `compute_snapshot_digest` from `src/revision.rs`
-    /// and updates `src/lib.rs` so the crate still compiles/parses cleanly.
+    /// Single-factor negative mutation from clean baseline: removes `compute_snapshot_digest`
+    /// from `src/revision.rs` and updates `src/lib.rs` so the crate still parses cleanly.
     pub fn remove_compute_snapshot_digest(&self) -> io::Result<()> {
+        self.restore_clean()?;
         let src = self.root.join("src");
         fs::write(src.join("revision.rs"), REVISION_RS_REMOVED_DIGEST)?;
         let lib_without_digest = r#"//! Synthetic workspace fixture for local search evaluation.
@@ -457,11 +459,24 @@ pub fn summarize_workspace(root: &str) -> String {
         Ok(())
     }
 
-    /// Single-factor edit mutation: adds 3 doc lines above `verify_revision_freshness` in `src/revision.rs`,
-    /// shifting its declaration line from 10 to 13 and `compute_snapshot_digest` from 25 to 28.
+    /// Single-factor edit mutation from clean baseline: adds 3 doc lines above
+    /// `verify_revision_freshness` in `src/revision.rs`, shifting its declaration line
+    /// from 10 to 13 and `compute_snapshot_digest` from 25 to 28.
     pub fn edit_verify_revision_freshness(&self) -> io::Result<()> {
+        self.restore_clean()?;
         let src = self.root.join("src");
         fs::write(src.join("revision.rs"), REVISION_RS_EDITED_FRESHNESS)?;
         Ok(())
+    }
+}
+
+/// Returns the expected declaration line for `query` after
+/// [`SyntheticWorkspace::edit_verify_revision_freshness`].
+#[must_use]
+pub fn expected_line_after_edit(query: &FrozenQuery) -> usize {
+    match query.expected_qualified_name {
+        "synth_nav::revision::verify_revision_freshness" => 13,
+        "synth_nav::revision::compute_snapshot_digest" => 28,
+        _ => query.expected_line,
     }
 }

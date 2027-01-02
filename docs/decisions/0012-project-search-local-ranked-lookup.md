@@ -20,7 +20,7 @@ Production code under `crates/ruvek/src/` is untouched. The comparison lives in 
   - `StalenessMode::Unchecked`: serves persisted/in-memory postings without re-checking disk state, reproducing stale-hit errors after symbol removal or edits.
   - `StalenessMode::RevisionChecked`: recomputes the workspace content fingerprint and returns `RankedLookup::StaleIndex` instead of serving stale hits.
   - `RankingVariant::LossyExactDrop`: a controlled faster/smaller ablation that drops long exact snake_case identifiers and truncates postings, exercising the mandatory rejection rule for faster methods that lose required exact matches.
-- **Balanced Alternating Paired Timing (`src/paired.rs`)**: Runs `DEFAULT_PAIRS = 5` alternating pairs (`ControlFirst` on odd pairs, `CandidateFirst` on even pairs) with overflow-safe percentage budget checks (`exceeds`) and counter-set parity validation (`verify_counter_sets`), plus 3 inline unit tests (`pairs_alternate_and_report_a_regression`, `exceeds_is_inclusive_at_exact_budget`, `counter_set_mismatch_fails_closed`).
+- **Balanced Alternating Paired Timing (`src/paired.rs`)**: Runs `DEFAULT_PAIRS = 5` alternating pairs (`ControlFirst` on odd pairs, `CandidateFirst` on even pairs) with overflow-safe percentage budget checks (`exceeds`), counter-set parity validation (`verify_counter_sets`), and observed paired counter verification (`verify_observed_pair_counters`, rejecting incomplete zero-count runs, parity mismatches, and non-zero stale rejections), plus 3 inline unit tests (`pairs_alternate_and_report_a_regression`, `exceeds_is_inclusive_at_exact_budget`, `counter_set_mismatch_and_incomplete_samples_fail_closed`).
 - **Heap Peak Allocator (`src/alloc_tracker.rs`)**: `TrackingAllocator` wrapping `std::alloc::System` to record `alloc_count`, `alloc_bytes`, and `peak_live_bytes` under `--test-threads=1`.
 - **Decision Gate (`src/eval.rs`)**: Computes 1-indexed `first_relevant_rank`, counts stale hits for removed symbols and outdated declaration lines as errors, and enforces:
   1. `AdoptionDecision::RejectLostExactMatches` if any required exact match is lost (regardless of speed).
@@ -52,10 +52,10 @@ Single-factor scenarios encoded in [`fixtures/project-search/tests/search_invest
 2. **Exact-name control (`control_exact_names_resolve_under_both_methods`)**: Verifies all 6 exact-name queries resolve at rank `1` under both `exact_search` and `FullLocalBm25`.
 3. **Intent-query rank comparison (`single_factor_intent_queries_compare_first_relevant_rank`)**: Compares first relevant rank across all 6 intent queries while holding the snapshot constant.
 4. **Negative — symbol removal (`negative_removed_symbol_counts_stale_hits_as_errors_and_recovers_control`)**: Removes `compute_snapshot_digest`, verifies issue #47 `query_fresh` returns `LookupStatus::Stale`, confirms stateless exact search produces `0` stale hits, counts the unchecked ranked index hit as `stale_hit_errors = 1` (`RejectStaleHits`), verifies `RevisionChecked` withholds stale hits until updated, and restores clean control.
-5. **Regression — post-edit update (`regression_post_edit_update_cost_and_fresh_locations`)**: Shifts `verify_revision_freshness` from line `10` to line `13`, counts stale line-`10` hits as errors, measures update latency/memory/disk, verifies rank `1` at line `13` after update, and restores clean control.
+5. **Regression — post-edit update (`regression_post_edit_update_cost_and_fresh_locations`)**: Shifts `verify_revision_freshness` from line `10` to line `13` and `compute_snapshot_digest` from line `25` to line `28`, confirms all 12 frozen queries against the fresh issue #47 symbol index, counts stale line-`10` and line-`25` hits as errors, cold-reopens the pre-edit persisted index and verifies `RevisionChecked` refuses stale hits (`StaleIndex`) before update, measures update latency/memory/disk, repeats all 12 controls (exact + intent) after update, and restores clean control across all 12 queries.
 6. **Regression — cold start (`regression_cold_start_reproduces_identical_results_and_measures_cost`)**: Drops the in-memory index, reloads from disk (`open_cold`), verifies identical query summaries, and measures cold-start heap/latency cost.
 7. **Regression — lossy exact-match rejection (`regression_rejects_faster_method_that_loses_required_exact_matches`)**: Exercises `RankingVariant::LossyExactDrop` and asserts `AdoptionDecision::RejectLostExactMatches`.
-8. **Raw paired summary (`observed_paired_comparison_summary`)**: Emits raw build, cold-open, edit-update, removal-update, per-query rank, heap peak, disk byte, and 5-pair alternating latency tables.
+8. **Raw paired summary (`observed_paired_comparison_summary`)**: Verifies observed results and counters on both sides of every pair without discarding `StaleIndex` or accepting incomplete samples, resets to a clean baseline before each single-factor update (`UPDATE_EDIT` and `UPDATE_REMOVE`), and emits raw build, cold-open, edit-update, removal-update, per-query rank, heap peak, disk byte, and 5-pair alternating latency tables.
 
 ## Verification Environment, Observed Checks, and Omissions
 
@@ -68,16 +68,23 @@ Single-factor scenarios encoded in [`fixtures/project-search/tests/search_invest
 
 ### Observed Host Headroom Prechecks (Reason for Deferred Local Cargo Validation)
 
-Four consecutive prechecks under the local Cargo lock failed the mandatory resource gate (`>= 8 GiB` free on `/System/Volumes/Data`, `kern.memorystatus_vm_pressure_level == 1`, `load1 < 12` logical CPUs, no active measurement window):
+All prechecks under the local Cargo lock failed the mandatory resource gate (`>= 8 GiB` free on `/System/Volumes/Data`, `kern.memorystatus_vm_pressure_level == 1`, `load1 < 12` logical CPUs, no active measurement window) while the host Cargo pause was active:
 
-| Precheck | Free Disk (`/System/Volumes/Data`) | Memory Pressure | 1-min Load (`NCPU=12`) | Window Lock | Action |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 1 | `7,572,892 KiB` (`~7.22 GiB`) | `2` | `20.87` | absent | Cargo deferred |
-| 2 | `8,452,488 KiB` (`~8.06 GiB`) | `2` | `12.83` | absent | Cargo deferred |
-| 3 | `7,569,600 KiB` (`~7.22 GiB`) | `2` | `17.05` | absent | Cargo deferred |
-| 4 | `4,196,264 KiB` (`~4.00 GiB`) | `1` | `12.20` | absent | Cargo deferred |
+| Precheck | Round | Free Disk (`/System/Volumes/Data`) | Memory Pressure | 1-min Load (`NCPU=12`) | Window Lock | Action |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 1 | Initial | `7,572,892 KiB` (`~7.22 GiB`) | `2` | `20.87` | absent | Cargo deferred |
+| 2 | Initial | `8,452,488 KiB` (`~8.06 GiB`) | `2` | `12.83` | absent | Cargo deferred |
+| 3 | Initial | `7,569,600 KiB` (`~7.22 GiB`) | `2` | `17.05` | absent | Cargo deferred |
+| 4 | Initial | `4,196,264 KiB` (`~4.00 GiB`) | `1` | `12.20` | absent | Cargo deferred |
+| 5 | Round 1 | `17,678,604 KiB` (`~16.86 GiB`) | `2` | `18.02` | absent | Cargo deferred |
+| 6 | Round 1 | `15,324,304 KiB` (`~14.61 GiB`) | `2` | `19.53` | absent | Cargo deferred |
+| 7 | Round 1 | `11,951,096 KiB` (`~11.40 GiB`) | `2` | `18.92` | absent | Cargo deferred |
 
 Because no Cargo build was started, raw runtime metrics (per-query latency, heap peak bytes, persisted disk bytes, and update/cold-start timings) are intentionally omitted rather than estimated.
+
+### Separation Between Root CI and Excluded Fixture Proof
+
+Repository CI runs only against root `[workspace].members` (`crates/ruvek`). Because `fixtures/project-search/` is an isolated standalone `[workspace]` crate outside root `[workspace].members`, green root CI proves only that production code, CLI, public API, and root workspace checks remain unaffected; it does **not** execute `fixtures/project-search/` tests or Clippy. Fixture execution proof depends strictly on the local `cargo +stable test` and `cargo +stable clippy` commands listed above.
 
 ### Explicit Limits and Skipped Coverage
 

@@ -10,6 +10,7 @@ mod line_index;
 mod render;
 mod snapshot;
 
+pub(crate) use render::wire_path;
 pub(super) use snapshot::Snapshot;
 
 pub(super) const RULE_ID: &str = "test-conditional-assertion";
@@ -260,13 +261,13 @@ pub(in crate::check) struct ToolDiagnosticRecord {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::check) struct ToolEvidenceEntry {
-    pub(in crate::check) name: &'static str,
-    pub(in crate::check) status: &'static str,
-    pub(in crate::check) invocations: Vec<String>,
-    pub(in crate::check) required_targets: Vec<String>,
-    pub(in crate::check) checked_targets: Vec<String>,
-    pub(in crate::check) missing_targets: Vec<String>,
+pub(crate) struct ToolEvidenceEntry {
+    pub(crate) name: &'static str,
+    pub(crate) status: &'static str,
+    pub(crate) invocations: Vec<String>,
+    pub(crate) required_targets: Vec<String>,
+    pub(crate) checked_targets: Vec<String>,
+    pub(crate) missing_targets: Vec<String>,
 }
 
 /// Optional effective policy metadata attached to a [`CheckReport`].
@@ -279,7 +280,7 @@ pub struct PolicySummary {
 }
 
 impl PolicySummary {
-    pub(in crate::check) fn new(
+    pub(crate) fn new(
         preset: &'static str,
         check_module_enabled: bool,
         blocking_rules: Vec<&'static str>,
@@ -347,7 +348,7 @@ impl CheckReport {
         self.default_rule
     }
 
-    pub(in crate::check) fn with_policy(mut self, policy: PolicySummary) -> Self {
+    pub(crate) fn with_policy(mut self, policy: PolicySummary) -> Self {
         self.policy = Some(policy);
         self
     }
@@ -372,7 +373,7 @@ impl CheckReport {
         }
     }
 
-    pub(super) fn tool_evidence(&self) -> Option<&[ToolEvidenceEntry]> {
+    pub(crate) fn tool_evidence(&self) -> Option<&[ToolEvidenceEntry]> {
         self.tool_evidence.as_deref()
     }
 

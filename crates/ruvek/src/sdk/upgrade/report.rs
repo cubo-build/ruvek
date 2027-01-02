@@ -76,16 +76,23 @@ impl ReportCoverage {
     }
 }
 
-/// Source position preserved for a migrated diagnostic.
+/// Source position preserved for a migrated or parsed diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReportPosition {
     line: u64,
     column: u64,
-    byte_start: u64,
-    byte_end: u64,
+    byte_range: Option<(u64, u64)>,
 }
 
 impl ReportPosition {
+    pub(crate) const fn new(line: u64, column: u64, byte_range: Option<(u64, u64)>) -> Self {
+        Self {
+            line,
+            column,
+            byte_range,
+        }
+    }
+
     /// One-based line number.
     #[must_use]
     pub const fn line(&self) -> u64 {
@@ -98,20 +105,26 @@ impl ReportPosition {
         self.column
     }
 
-    /// Zero-based UTF-8 byte start offset.
+    /// Zero-based UTF-8 byte start offset, or `None` when byte offsets were `null`.
     #[must_use]
-    pub const fn byte_start(&self) -> u64 {
-        self.byte_start
+    pub const fn byte_start(&self) -> Option<u64> {
+        match self.byte_range {
+            Some((start, _)) => Some(start),
+            None => None,
+        }
     }
 
-    /// Zero-based exclusive UTF-8 byte end offset.
+    /// Zero-based exclusive UTF-8 byte end offset, or `None` when byte offsets were `null`.
     #[must_use]
-    pub const fn byte_end(&self) -> u64 {
-        self.byte_end
+    pub const fn byte_end(&self) -> Option<u64> {
+        match self.byte_range {
+            Some((_, end)) => Some(end),
+            None => None,
+        }
     }
 }
 
-/// Bounded source excerpt preserved for a migrated diagnostic.
+/// Bounded source excerpt preserved for a migrated or parsed diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportExcerpt {
     text: String,
@@ -120,6 +133,14 @@ pub struct ReportExcerpt {
 }
 
 impl ReportExcerpt {
+    pub(crate) const fn new(text: String, column: u64, truncated: bool) -> Self {
+        Self {
+            text,
+            column,
+            truncated,
+        }
+    }
+
     /// Excerpt line text.
     #[must_use]
     pub fn text(&self) -> &str {
@@ -151,6 +172,9 @@ pub struct ReportFinding {
     path: String,
     position: Option<ReportPosition>,
     excerpt: Option<ReportExcerpt>,
+    tool: Option<String>,
+    invocation: Option<String>,
+    target: Option<String>,
 }
 
 impl ReportFinding {
@@ -184,7 +208,8 @@ impl ReportFinding {
         &self.action
     }
 
-    /// Optional error category (`discovery`, `read`, `parse`, or `empty`).
+    /// Optional error category (`discovery`, `read`, `parse`, `empty`, `tool_missing`,
+    /// `tool_execution`, `tool_malformed`, or `tool_coverage`).
     #[must_use]
     pub fn error_category(&self) -> Option<&str> {
         self.error_category.as_deref()
@@ -207,6 +232,24 @@ impl ReportFinding {
     pub fn excerpt(&self) -> Option<&ReportExcerpt> {
         self.excerpt.as_ref()
     }
+
+    /// Optional Cargo quality tool name that produced this diagnostic.
+    #[must_use]
+    pub fn tool(&self) -> Option<&str> {
+        self.tool.as_deref()
+    }
+
+    /// Optional invocation identifier that produced this diagnostic.
+    #[must_use]
+    pub fn invocation(&self) -> Option<&str> {
+        self.invocation.as_deref()
+    }
+
+    /// Optional target label (`package:target (kinds)`) that produced this diagnostic.
+    #[must_use]
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
 }
 
 /// Effective policy metadata preserved across report schema versions.
@@ -219,6 +262,20 @@ pub struct ReportPolicy {
 }
 
 impl ReportPolicy {
+    pub(crate) const fn new(
+        preset: String,
+        check_module: bool,
+        blocking: Vec<String>,
+        off: Vec<String>,
+    ) -> Self {
+        Self {
+            preset,
+            check_module,
+            blocking,
+            off,
+        }
+    }
+
     /// Effective preset name.
     #[must_use]
     pub fn preset(&self) -> &str {
@@ -244,6 +301,95 @@ impl ReportPolicy {
     }
 }
 
+/// Reconciled required/checked/missing Cargo target coverage for one quality tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportToolCoverage {
+    required: Vec<String>,
+    checked: Vec<String>,
+    missing: Vec<String>,
+}
+
+impl ReportToolCoverage {
+    pub(crate) const fn new(
+        required: Vec<String>,
+        checked: Vec<String>,
+        missing: Vec<String>,
+    ) -> Self {
+        Self {
+            required,
+            checked,
+            missing,
+        }
+    }
+
+    /// Required target labels in report order.
+    #[must_use]
+    pub fn required_targets(&self) -> &[String] {
+        &self.required
+    }
+
+    /// Checked target labels in report order.
+    #[must_use]
+    pub fn checked_targets(&self) -> &[String] {
+        &self.checked
+    }
+
+    /// Missing target labels in report order.
+    #[must_use]
+    pub fn missing_targets(&self) -> &[String] {
+        &self.missing
+    }
+}
+
+/// Execution and target-coverage evidence for one Cargo quality tool (`tools[]` in schema v1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportToolSummary {
+    name: String,
+    status: String,
+    invocations: Vec<String>,
+    coverage: ReportToolCoverage,
+}
+
+impl ReportToolSummary {
+    pub(crate) const fn new(
+        name: String,
+        status: String,
+        invocations: Vec<String>,
+        coverage: ReportToolCoverage,
+    ) -> Self {
+        Self {
+            name,
+            status,
+            invocations,
+            coverage,
+        }
+    }
+
+    /// Stable quality tool wire name (`rustfmt` or `clippy`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Normalized tool status (`disabled`, `passed`, `violation`, or `incomplete`).
+    #[must_use]
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    /// Invocation identifiers recorded for this tool run.
+    #[must_use]
+    pub fn invocations(&self) -> &[String] {
+        &self.invocations
+    }
+
+    /// Reconciled Cargo target coverage for this tool run.
+    #[must_use]
+    pub const fn coverage(&self) -> &ReportToolCoverage {
+        &self.coverage
+    }
+}
+
 /// Normalized, schema-v1 summary of a check report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportSummary {
@@ -257,6 +403,7 @@ pub struct ReportSummary {
     coverage: ReportCoverage,
     findings: Vec<ReportFinding>,
     policy: Option<ReportPolicy>,
+    tools: Option<Vec<ReportToolSummary>>,
 }
 
 impl ReportSummary {
@@ -318,6 +465,12 @@ impl ReportSummary {
     #[must_use]
     pub fn policy(&self) -> Option<&ReportPolicy> {
         self.policy.as_ref()
+    }
+
+    /// Optional per-tool execution and target coverage summaries (`tools` in schema v1).
+    #[must_use]
+    pub fn tools(&self) -> Option<&[ReportToolSummary]> {
+        self.tools.as_deref()
     }
 }
 
@@ -574,6 +727,7 @@ fn parse_v0_report(entries: &[(String, JsonValue)]) -> Result<ReportSummary, Upg
         coverage,
         findings,
         policy,
+        tools: None,
     })
 }
 
@@ -662,12 +816,12 @@ fn parse_v0_finding(value: &JsonValue, index: usize) -> Result<ReportFinding, Up
             let sp = format!("{prefix}span.");
             ensure_unique_keys(span, &format!("{prefix}span"))?;
             reject_unknown_keys(span, &["line", "column", "start", "end"], &sp)?;
-            Some(ReportPosition {
-                line: req_u64_in(span, "line", &format!("{sp}line"))?,
-                column: req_u64_in(span, "column", &format!("{sp}column"))?,
-                byte_start: req_u64_in(span, "start", &format!("{sp}start"))?,
-                byte_end: req_u64_in(span, "end", &format!("{sp}end"))?,
-            })
+            let byte_range = parse_nullable_byte_pair(span, "start", "end", &sp)?;
+            Some(ReportPosition::new(
+                req_u64_in(span, "line", &format!("{sp}line"))?,
+                req_u64_in(span, "column", &format!("{sp}column"))?,
+                byte_range,
+            ))
         }
     };
     let excerpt = match req_field_in(obj, "snippet", &format!("{prefix}snippet"))? {
@@ -683,11 +837,11 @@ fn parse_v0_finding(value: &JsonValue, index: usize) -> Result<ReportFinding, Up
             let sn = format!("{prefix}snippet.");
             ensure_unique_keys(snip, &format!("{prefix}snippet"))?;
             reject_unknown_keys(snip, &["line_text", "start_col", "clipped"], &sn)?;
-            Some(ReportExcerpt {
-                text: req_str_in(snip, "line_text", &format!("{sn}line_text"))?.to_owned(),
-                column: req_u64_in(snip, "start_col", &format!("{sn}start_col"))?,
-                truncated: req_bool_in(snip, "clipped", &format!("{sn}clipped"))?,
-            })
+            Some(ReportExcerpt::new(
+                req_str_in(snip, "line_text", &format!("{sn}line_text"))?.to_owned(),
+                req_u64_in(snip, "start_col", &format!("{sn}start_col"))?,
+                req_bool_in(snip, "clipped", &format!("{sn}clipped"))?,
+            ))
         }
     };
 
@@ -701,6 +855,9 @@ fn parse_v0_finding(value: &JsonValue, index: usize) -> Result<ReportFinding, Up
         path,
         position,
         excerpt,
+        tool: None,
+        invocation: None,
+        target: None,
     })
 }
 
@@ -739,6 +896,7 @@ fn parse_v1_report(entries: &[(String, JsonValue)]) -> Result<ReportSummary, Upg
             "coverage",
             "diagnostics",
             "policy",
+            "tools",
         ],
         "",
     )?;
@@ -796,6 +954,10 @@ fn parse_v1_report(entries: &[(String, JsonValue)]) -> Result<ReportSummary, Upg
         None => None,
         Some(val) => Some(parse_v1_policy(val)?),
     };
+    let tools = match lookup(entries, "tools") {
+        None => None,
+        Some(val) => Some(parse_v1_tools(val)?),
+    };
 
     Ok(ReportSummary {
         schema_version: CURRENT_REPORT_VERSION,
@@ -808,6 +970,7 @@ fn parse_v1_report(entries: &[(String, JsonValue)]) -> Result<ReportSummary, Upg
         coverage,
         findings,
         policy,
+        tools,
     })
 }
 
@@ -832,6 +995,9 @@ fn parse_v1_finding(value: &JsonValue, index: usize) -> Result<ReportFinding, Up
             "error_category",
             "location",
             "excerpt",
+            "tool",
+            "invocation",
+            "target",
         ],
         &prefix,
     )?;
@@ -872,12 +1038,12 @@ fn parse_v1_finding(value: &JsonValue, index: usize) -> Result<ReportFinding, Up
             let pp = format!("{lp}position.");
             ensure_unique_keys(pos, &format!("{lp}position"))?;
             reject_unknown_keys(pos, &["line", "column", "byte_start", "byte_end"], &pp)?;
-            Some(ReportPosition {
-                line: req_u64_in(pos, "line", &format!("{pp}line"))?,
-                column: req_u64_in(pos, "column", &format!("{pp}column"))?,
-                byte_start: req_u64_in(pos, "byte_start", &format!("{pp}byte_start"))?,
-                byte_end: req_u64_in(pos, "byte_end", &format!("{pp}byte_end"))?,
-            })
+            let byte_range = parse_nullable_byte_pair(pos, "byte_start", "byte_end", &pp)?;
+            Some(ReportPosition::new(
+                req_u64_in(pos, "line", &format!("{pp}line"))?,
+                req_u64_in(pos, "column", &format!("{pp}column"))?,
+                byte_range,
+            ))
         }
     };
 
@@ -894,13 +1060,17 @@ fn parse_v1_finding(value: &JsonValue, index: usize) -> Result<ReportFinding, Up
             let ep = format!("{prefix}excerpt.");
             ensure_unique_keys(exc, &format!("{prefix}excerpt"))?;
             reject_unknown_keys(exc, &["text", "column", "truncated"], &ep)?;
-            Some(ReportExcerpt {
-                text: req_str_in(exc, "text", &format!("{ep}text"))?.to_owned(),
-                column: req_u64_in(exc, "column", &format!("{ep}column"))?,
-                truncated: req_bool_in(exc, "truncated", &format!("{ep}truncated"))?,
-            })
+            Some(ReportExcerpt::new(
+                req_str_in(exc, "text", &format!("{ep}text"))?.to_owned(),
+                req_u64_in(exc, "column", &format!("{ep}column"))?,
+                req_bool_in(exc, "truncated", &format!("{ep}truncated"))?,
+            ))
         }
     };
+
+    let tool = opt_str_in(obj, "tool", &format!("{prefix}tool"))?;
+    let invocation = opt_str_in(obj, "invocation", &format!("{prefix}invocation"))?;
+    let target = opt_str_in(obj, "target", &format!("{prefix}target"))?;
 
     Ok(ReportFinding {
         id,
@@ -912,6 +1082,9 @@ fn parse_v1_finding(value: &JsonValue, index: usize) -> Result<ReportFinding, Up
         path,
         position,
         excerpt,
+        tool,
+        invocation,
+        target,
     })
 }
 
@@ -929,26 +1102,127 @@ fn parse_v1_policy(value: &JsonValue) -> Result<ReportPolicy, UpgradeError> {
         &["preset", "check_module", "blocking", "off"],
         "policy.",
     )?;
-    Ok(ReportPolicy {
-        preset: req_str_in(obj, "preset", "policy.preset")?.to_owned(),
-        check_module: req_bool_in(obj, "check_module", "policy.check_module")?,
-        blocking: req_str_array(obj, "blocking", "policy.blocking")?,
-        off: req_str_array(obj, "off", "policy.off")?,
-    })
+    Ok(ReportPolicy::new(
+        req_str_in(obj, "preset", "policy.preset")?.to_owned(),
+        req_bool_in(obj, "check_module", "policy.check_module")?,
+        req_str_array(obj, "blocking", "policy.blocking")?,
+        req_str_array(obj, "off", "policy.off")?,
+    ))
+}
+
+fn parse_v1_tools(value: &JsonValue) -> Result<Vec<ReportToolSummary>, UpgradeError> {
+    let items = value.as_array().ok_or_else(|| UpgradeError::InvalidValue {
+        artifact: "report",
+        field: "tools".to_owned(),
+        expected: "a JSON array",
+    })?;
+    let mut tools = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let context = format!("tools[{index}]");
+        let prefix = format!("{context}.");
+        let obj = item.as_object().ok_or_else(|| UpgradeError::InvalidValue {
+            artifact: "report",
+            field: context.clone(),
+            expected: "a JSON object",
+        })?;
+        ensure_unique_keys(obj, &context)?;
+        reject_unknown_keys(obj, &["name", "status", "invocations", "coverage"], &prefix)?;
+        let name = req_str_in(obj, "name", &format!("{prefix}name"))?.to_owned();
+        let status = req_str_in(obj, "status", &format!("{prefix}status"))?;
+        if !is_known_tool_status(status) {
+            return Err(UpgradeError::InvalidValue {
+                artifact: "report",
+                field: format!("{prefix}status"),
+                expected: "one of `disabled`, `passed`, `violation`, or `incomplete`",
+            });
+        }
+        let invocations = req_str_array(obj, "invocations", &format!("{prefix}invocations"))?;
+        let cov_ctx = format!("{prefix}coverage");
+        let cov_prefix = format!("{cov_ctx}.");
+        let cov_obj = req_obj_in(obj, "coverage", &cov_ctx)?;
+        ensure_unique_keys(cov_obj, &cov_ctx)?;
+        reject_unknown_keys(cov_obj, &["required", "checked", "missing"], &cov_prefix)?;
+        let coverage = ReportToolCoverage::new(
+            req_str_array(cov_obj, "required", &format!("{cov_prefix}required"))?,
+            req_str_array(cov_obj, "checked", &format!("{cov_prefix}checked"))?,
+            req_str_array(cov_obj, "missing", &format!("{cov_prefix}missing"))?,
+        );
+        tools.push(ReportToolSummary::new(
+            name,
+            status.to_owned(),
+            invocations,
+            coverage,
+        ));
+    }
+    Ok(tools)
+}
+
+pub(crate) fn is_known_error_category(cat: &str) -> bool {
+    matches!(
+        cat,
+        "discovery"
+            | "read"
+            | "parse"
+            | "empty"
+            | "tool_missing"
+            | "tool_execution"
+            | "tool_malformed"
+            | "tool_coverage"
+    )
+}
+
+pub(crate) fn is_known_tool_status(status: &str) -> bool {
+    matches!(status, "disabled" | "passed" | "violation" | "incomplete")
+}
+
+fn parse_nullable_byte_pair(
+    obj: &[(String, JsonValue)],
+    start_key: &str,
+    end_key: &str,
+    prefix: &str,
+) -> Result<Option<(u64, u64)>, UpgradeError> {
+    let start_field = format!("{prefix}{start_key}");
+    let end_field = format!("{prefix}{end_key}");
+    let start_val = req_field_in(obj, start_key, &start_field)?;
+    let end_val = req_field_in(obj, end_key, &end_field)?;
+    match (start_val, end_val) {
+        (JsonValue::Null, JsonValue::Null) => Ok(None),
+        (JsonValue::Uint(start), JsonValue::Uint(end)) => Ok(Some((*start, *end))),
+        _ => Err(UpgradeError::InvalidValue {
+            artifact: "report",
+            field: start_field,
+            expected: "both byte offsets to be non-negative integers or both null",
+        }),
+    }
+}
+
+fn opt_str_in(
+    entries: &[(String, JsonValue)],
+    key: &str,
+    field: &str,
+) -> Result<Option<String>, UpgradeError> {
+    match lookup(entries, key) {
+        None => Ok(None),
+        Some(val) => {
+            val.as_str()
+                .map(|s| Some(s.to_owned()))
+                .ok_or_else(|| UpgradeError::InvalidValue {
+                    artifact: "report",
+                    field: field.to_owned(),
+                    expected: "a string",
+                })
+        }
+    }
 }
 
 fn parse_error_category(value: &JsonValue, field: &str) -> Result<Option<String>, UpgradeError> {
     match value {
         JsonValue::Null => Ok(None),
-        JsonValue::String(cat)
-            if matches!(cat.as_str(), "discovery" | "read" | "parse" | "empty") =>
-        {
-            Ok(Some(cat.clone()))
-        }
+        JsonValue::String(cat) if is_known_error_category(cat) => Ok(Some(cat.clone())),
         _ => Err(UpgradeError::InvalidValue {
             artifact: "report",
             field: field.to_owned(),
-            expected: "null or one of `discovery`, `read`, `parse`, `empty`",
+            expected: "null or one of `discovery`, `read`, `parse`, `empty`, `tool_missing`, `tool_execution`, `tool_malformed`, `tool_coverage`",
         }),
     }
 }
@@ -1108,16 +1382,24 @@ fn render_v1_json(summary: &ReportSummary) -> String {
             Quoted(item.path())
         );
         match item.position() {
-            Some(pos) => {
-                let _ = write!(
-                    out,
-                    "{{\"line\":{},\"column\":{},\"byte_start\":{},\"byte_end\":{}}}",
-                    pos.line(),
-                    pos.column(),
-                    pos.byte_start(),
-                    pos.byte_end()
-                );
-            }
+            Some(pos) => match (pos.byte_start(), pos.byte_end()) {
+                (Some(start), Some(end)) => {
+                    let _ = write!(
+                        out,
+                        "{{\"line\":{},\"column\":{},\"byte_start\":{start},\"byte_end\":{end}}}",
+                        pos.line(),
+                        pos.column(),
+                    );
+                }
+                _ => {
+                    let _ = write!(
+                        out,
+                        "{{\"line\":{},\"column\":{},\"byte_start\":null,\"byte_end\":null}}",
+                        pos.line(),
+                        pos.column(),
+                    );
+                }
+            },
             None => out.push_str("null"),
         }
         out.push_str("},\"excerpt\":");
@@ -1133,33 +1415,66 @@ fn render_v1_json(summary: &ReportSummary) -> String {
             }
             None => out.push_str("null"),
         }
+        if let Some(tool) = item.tool() {
+            let _ = write!(out, ",\"tool\":{}", Quoted(tool));
+        }
+        if let Some(invocation) = item.invocation() {
+            let _ = write!(out, ",\"invocation\":{}", Quoted(invocation));
+        }
+        if let Some(target) = item.target() {
+            let _ = write!(out, ",\"target\":{}", Quoted(target));
+        }
         out.push('}');
     }
     out.push(']');
     if let Some(policy) = summary.policy() {
         let _ = write!(
             out,
-            ",\"policy\":{{\"preset\":{},\"check_module\":{},\"blocking\":[",
+            ",\"policy\":{{\"preset\":{},\"check_module\":{},\"blocking\":",
             Quoted(policy.preset()),
             policy.check_module_enabled(),
         );
-        for (idx, rule) in policy.blocking_rules().iter().enumerate() {
+        write_str_array(&mut out, policy.blocking_rules());
+        out.push_str(",\"off\":");
+        write_str_array(&mut out, policy.off_rules());
+        out.push('}');
+    }
+    if let Some(tools) = summary.tools() {
+        out.push_str(",\"tools\":[");
+        for (idx, tool) in tools.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "{}", Quoted(rule));
+            let _ = write!(
+                out,
+                "{{\"name\":{},\"status\":{},\"invocations\":",
+                Quoted(tool.name()),
+                Quoted(tool.status()),
+            );
+            write_str_array(&mut out, tool.invocations());
+            out.push_str(",\"coverage\":{\"required\":");
+            write_str_array(&mut out, tool.coverage().required_targets());
+            out.push_str(",\"checked\":");
+            write_str_array(&mut out, tool.coverage().checked_targets());
+            out.push_str(",\"missing\":");
+            write_str_array(&mut out, tool.coverage().missing_targets());
+            out.push_str("}}");
         }
-        out.push_str("],\"off\":[");
-        for (idx, rule) in policy.off_rules().iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{}", Quoted(rule));
-        }
-        out.push_str("]}");
+        out.push(']');
     }
     out.push_str("}\n");
     out
+}
+
+fn write_str_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (idx, value) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", Quoted(value));
+    }
+    out.push(']');
 }
 
 fn lookup<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {

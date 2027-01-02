@@ -1,7 +1,7 @@
 # ADR 0011: Local Package Inventory Completeness Evaluation
 
 - **Issue**: `cubo-build/ruvek#69`
-- **Status**: **Deferred** (paired control vs. candidate correctness verified across `12/12` local synthetic fixture tests on macOS `arm64` with Rust Stable `1.100.1`; adoption into `crates/ruvek/src/ci/package` is deferred until real-workspace scale measurements, standard SBOM schema adapters such as CycloneDX/SPDX, multi-target build-matrix coverage, cryptographic signature/provenance verification design, and Linux/Windows CI execution are verified)
+- **Status**: **Deferred** (paired control vs. candidate correctness verified across `13/13` local synthetic fixture tests on macOS `arm64` with Rust Stable `1.100.1`; adoption into `crates/ruvek/src/ci/package` is deferred until real-workspace scale measurements, standard SBOM schema adapters such as CycloneDX/SPDX, multi-target build-matrix coverage, cryptographic signature/provenance verification design, and Linux/Windows CI execution are verified)
 - **Scope**: Reproducible isolated offline fixture and decision record only; production code under `crates/ruvek/src/`, CLI commands, public API, root workspace dependencies, presets, and CI workflows are unchanged.
 - **Dependencies**: `cubo-build/ruvek#14` ([ADR 0002](0002-check-dependency-capabilities-identity.md))
 - **Proposed integration point**: `crates/ruvek/src/ci/package`
@@ -21,7 +21,7 @@ Production code under `crates/ruvek/src/` is untouched. The candidate is evaluat
 - **Typed inventories and copy-only mutation (`src/inventory.rs`)**: Represents `ComponentInventory` and `NoticeInventory` bound to `(schema_version, revision, target_triple, features, provenance)`, classifying non-workspace dependencies into `Shipped` (`normal`), `BuildTime` (`build` only), and `DevOnly` (`dev` only). All negative mutations operate strictly on disposable copies via `copy_bundle`, with byte-for-byte `snapshot_dir` verification confirming the original bundle is untouched.
 - **Paired Control vs. Candidate evaluators (`src/evaluator.rs`)**:
   - **Control (`evaluate_control`)**: Scans direct dependency sections in `Cargo.toml` by crate name only, ignoring resolved transitive dependencies, versions, checksums, target triples, feature sets, license notices, `dev`-only separation, lockfile completeness, and provenance status.
-  - **Candidate (`evaluate_candidate`)**: Verifies `(revision, target_triple, features)` coverage, rejects duplicate component `(name, version, source)` and notice `(name, version, source, notice_filename)` keys (including a duplicate `Shipped` entry following a `DevOnly` entry), matches every shipped and build-time transitive component by `(name, version, source, checksum, license, role)` with concrete dependency paths, verifies required notice presence, `source`/`license` identity (even when bytes and digest match), and content digests, keeps `DevOnly` components distinctly classified, fails closed (`Incomplete`) on missing/malformed `Cargo.lock` or missing checksums, and classifies unsigned local inventories as `LocalCompleteUnsigned` (`DeferredWithoutProvenance`) rather than distribution-ready.
+  - **Candidate (`evaluate_candidate`)**: Verifies `(revision, target_triple, features)` coverage, rejects duplicate component `(name, version, source)` and notice `(name, version, source, notice_filename)` keys (including a duplicate `Shipped` entry following a `DevOnly` entry), matches every shipped and build-time transitive component by `(name, version, source, checksum, license, role)` with concrete dependency paths, verifies required notice presence, `source`/`license` identity (even when bytes and digest match), and content digests, tracks matched components and notices by index so extra/unmatched entries (including an extra `NOTICE` with a different source and license alongside a valid `NOTICE`) are rejected, keeps `DevOnly` components distinctly classified, fails closed (`Incomplete`) on missing/malformed `Cargo.lock` or missing checksums, and classifies unsigned local inventories as `LocalCompleteUnsigned` (`DeferredWithoutProvenance`) rather than distribution-ready.
 
 ## Fixture Inputs (Single-Factor Isolation)
 
@@ -44,13 +44,14 @@ Single-factor variations tested:
 6. **Single-factor target triple switch (`target-mismatch(linux)` vs `target-match(linux)`)**: Checks the `aarch64-apple-darwin` inventory against `x86_64-unknown-linux-gnu` via `--filter-platform`, then checks a matching Linux inventory.
 7. **Regression — development-only classification and unsigned provenance distinction (`dev-as-shipped`, `clean-darwin-unsigned` vs `clean-darwin-verified`)**: Verifies `test-harness` and `dev-leaf` remain classified as `DevOnly`, rejects misclassifying `test-harness` as `Shipped` in a disposable copy, and confirms `UnsignedLocal` (`LocalCompleteUnsigned` / `DeferredWithoutProvenance`) remains distinct from `VerifiedExternalReceipt` (`CompleteVerified` / `EligiblePendingExternalPolicy`).
 8. **Incomplete coverage fail-closed (`missing-lockfile`, `malformed-lockfile`, `unchecksummed-path-dep`) + post-failure recovery**: Removes `Cargo.lock` (asserting the workspace is not mutated), corrupts `Cargo.lock`, restores it to confirm clean recovery, and tests an unchecksummed external path dependency.
-9. **Regression — exclusive temp-dir collision preservation**: Pre-creates a directory containing a sentinel file at the first candidate path and verifies `TempDirGuard` allocates a fresh exclusive directory via atomic `fs::create_dir` without deleting or modifying the pre-existing directory.
+9. **Regression — exclusive temp-dir collision preservation**: Pre-creates the exact first candidate path produced by `TempDirGuard::new_in` containing a sentinel file and exercises the real allocator via `TempDirGuard::new_in_with_seed`, confirming it retries onto the `-r1` suffix without deleting or modifying the pre-existing directory.
 10. **Regression — notice `source`/`license` identity mismatch with identical bytes**: Alters `leaf-core`'s `NOTICE` record `source` and `license` in a disposable copy while preserving identical `byte_len` and `digest_hex`, confirming both mismatches are detected and followed by a clean post-failure control.
 11. **Regression — duplicate component and notice keys**: Appends a duplicate `Shipped` `test-harness` entry after the valid `DevOnly` entry in a disposable copy of `components.json` and a duplicate `leaf-core` `NOTICE` entry in a disposable copy of `notices.json`, confirming both duplicates and `DevOnlyMisclassifiedAsShipped` are rejected without masking, followed by a clean post-failure control.
+12. **Regression — extra unmatched notice alongside a valid notice**: Keeps the valid `leaf-core` `NOTICE` intact in a disposable copy and appends an extra `leaf-core` `NOTICE` with a different `source` and `license`, confirming index-based notice tracking rejects the extra entry as `UnexpectedNotice`, followed by a clean post-failure control.
 
 ## Paired Control vs. Candidate Observed Outcomes
 
-Executed locally on macOS `26.6.2` (`Build 25G83`, `arm64`) with `rustc 1.100.1` (`cargo +stable test --manifest-path fixtures/ci-package/Cargo.toml --locked --offline -- --nocapture --test-threads=1`, `12 passed; 0 failed`, `1.40s` total test runtime):
+Executed locally on macOS `26.6.2` (`Build 25G83`, `arm64`) with `rustc 1.100.1` (`cargo +stable test --manifest-path fixtures/ci-package/Cargo.toml --locked --offline -- --nocapture --test-threads=1`, `13 passed; 0 failed`, `1.47s` total test runtime):
 
 | Scenario | Control (`evaluate_control`) | Candidate (`evaluate_candidate`) | Observed Behavior |
 | --- | --- | --- | --- |
@@ -68,38 +69,38 @@ Executed locally on macOS `26.6.2` (`Build 25G83`, `arm64`) with `rustc 1.100.1`
 
 ## Observed Cost and Timing Breakdown (Measured Only)
 
-Raw non-overlapping phase timings captured from `observed_paired_comparison_summary` (`unoptimized + debuginfo` test build on a shared macOS host under `load1 = 3.57 / 12` logical CPUs, normal memory pressure `kern.memorystatus_vm_pressure_level = 1`, no dedicated benchmark reservation window):
+Raw non-overlapping phase timings captured from `observed_paired_comparison_summary` (`unoptimized + debuginfo` test build on a shared macOS host under `load1 = 4.55 / 12` logical CPUs, normal memory pressure `kern.memorystatus_vm_pressure_level = 1`, no dedicated benchmark reservation window):
 
 | Case | Evaluator | Verdict | Distribution | Shipped | Build | DevOnly | Notices | Findings | Gaps | `Lock_us` | `Meta_us` | `Parse_us` | `Cmp_us` | `Total_us` |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `clean-darwin-unsigned` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 23 | 74 | 3 | 102 |
-| `clean-darwin-unsigned` | `candidate` | `LocalCompleteUnsigned` | `DeferredWithoutProvenance` | 3 | 1 | 2 | 5 | 0 | 0 | 59 | 18,797 | 141 | 44 | 19,086 |
-| `clean-darwin-verified` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 19 | 67 | 3 | 90 |
-| `clean-darwin-verified` | `candidate` | `CompleteVerified` | `EligiblePendingExternalPolicy` | 3 | 1 | 2 | 5 | 0 | 0 | 52 | 19,742 | 141 | 47 | 20,029 |
-| `remove-transitive-leaf` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 21 | 68 | 3 | 93 |
-| `remove-transitive-leaf` | `candidate` | `Mismatch` | `BlockedByMismatch` | 3 | 1 | 2 | 5 | 1 | 0 | 60 | 19,880 | 197 | 49 | 20,230 |
-| `remove-required-notice` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 25 | 132 | 3 | 161 |
-| `remove-required-notice` | `candidate` | `Mismatch` | `BlockedByMismatch` | 3 | 1 | 2 | 5 | 1 | 0 | 56 | 18,831 | 146 | 50 | 19,134 |
-| `dev-as-shipped` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 24 | 77 | 3 | 105 |
-| `dev-as-shipped` | `candidate` | `Mismatch` | `BlockedByMismatch` | 3 | 1 | 2 | 5 | 1 | 0 | 63 | 19,990 | 206 | 49 | 20,357 |
-| `feature-mismatch(extra-tls)` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 30 | 82 | 4 | 117 |
-| `feature-mismatch(extra-tls)` | `candidate` | `Mismatch` | `BlockedByMismatch` | 4 | 1 | 2 | 7 | 5 | 0 | 65 | 20,628 | 142 | 53 | 20,937 |
-| `feature-match(extra-tls)` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 1 | 0 | 0 | 23 | 79 | 2 | 105 |
-| `feature-match(extra-tls)` | `candidate` | `LocalCompleteUnsigned` | `DeferredWithoutProvenance` | 4 | 1 | 2 | 7 | 0 | 0 | 51 | 19,086 | 179 | 55 | 19,421 |
-| `target-mismatch(linux)` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 20 | 67 | 2 | 90 |
-| `target-mismatch(linux)` | `candidate` | `Mismatch` | `BlockedByMismatch` | 3 | 1 | 2 | 5 | 5 | 0 | 58 | 18,359 | 134 | 49 | 18,641 |
-| `target-match(linux)` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 21 | 75 | 3 | 101 |
-| `target-match(linux)` | `candidate` | `LocalCompleteUnsigned` | `DeferredWithoutProvenance` | 3 | 1 | 2 | 5 | 0 | 0 | 57 | 18,326 | 149 | 44 | 18,620 |
-| `missing-lockfile` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 23 | 78 | 3 | 105 |
-| `missing-lockfile` | `candidate` | `Incomplete` | `BlockedByIncompleteCoverage` | 0 | 0 | 0 | 0 | 0 | 1 | 2 | 0 | 138 | 0 | 153 |
-| `unchecksummed-path-dep` | `control` | `Mismatch` | `BlockedByMismatch` | 7 | 0 | 0 | 0 | 2 | 0 | 0 | 25 | 83 | 4 | 113 |
-| `unchecksummed-path-dep` | `candidate` | `Incomplete` | `BlockedByIncompleteCoverage` | 4 | 1 | 2 | 6 | 0 | 1 | 67 | 22,005 | 158 | 52 | 22,340 |
+| `clean-darwin-unsigned` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 22 | 67 | 3 | 93 |
+| `clean-darwin-unsigned` | `candidate` | `LocalCompleteUnsigned` | `DeferredWithoutProvenance` | 3 | 1 | 2 | 5 | 0 | 0 | 54 | 18,385 | 150 | 56 | 18,690 |
+| `clean-darwin-verified` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 22 | 70 | 3 | 95 |
+| `clean-darwin-verified` | `candidate` | `CompleteVerified` | `EligiblePendingExternalPolicy` | 3 | 1 | 2 | 5 | 0 | 0 | 62 | 18,459 | 157 | 49 | 18,773 |
+| `remove-transitive-leaf` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 26 | 72 | 3 | 102 |
+| `remove-transitive-leaf` | `candidate` | `Mismatch` | `BlockedByMismatch` | 3 | 1 | 2 | 5 | 1 | 0 | 52 | 18,258 | 188 | 43 | 18,584 |
+| `remove-required-notice` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 21 | 111 | 3 | 136 |
+| `remove-required-notice` | `candidate` | `Mismatch` | `BlockedByMismatch` | 3 | 1 | 2 | 5 | 1 | 0 | 59 | 18,185 | 144 | 48 | 18,482 |
+| `dev-as-shipped` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 22 | 82 | 3 | 107 |
+| `dev-as-shipped` | `candidate` | `Mismatch` | `BlockedByMismatch` | 3 | 1 | 2 | 5 | 1 | 0 | 58 | 18,088 | 200 | 46 | 18,434 |
+| `feature-mismatch(extra-tls)` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 29 | 85 | 3 | 117 |
+| `feature-mismatch(extra-tls)` | `candidate` | `Mismatch` | `BlockedByMismatch` | 4 | 1 | 2 | 7 | 5 | 0 | 59 | 18,289 | 159 | 52 | 18,611 |
+| `feature-match(extra-tls)` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 1 | 0 | 0 | 19 | 87 | 3 | 110 |
+| `feature-match(extra-tls)` | `candidate` | `LocalCompleteUnsigned` | `DeferredWithoutProvenance` | 4 | 1 | 2 | 7 | 0 | 0 | 58 | 18,206 | 172 | 56 | 18,542 |
+| `target-mismatch(linux)` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 24 | 78 | 3 | 106 |
+| `target-mismatch(linux)` | `candidate` | `Mismatch` | `BlockedByMismatch` | 3 | 1 | 2 | 5 | 6 | 0 | 66 | 17,802 | 149 | 48 | 18,110 |
+| `target-match(linux)` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 21 | 87 | 2 | 112 |
+| `target-match(linux)` | `candidate` | `LocalCompleteUnsigned` | `DeferredWithoutProvenance` | 3 | 1 | 2 | 5 | 0 | 0 | 52 | 18,920 | 153 | 54 | 19,222 |
+| `missing-lockfile` | `control` | `Mismatch` | `BlockedByMismatch` | 6 | 0 | 0 | 0 | 2 | 0 | 0 | 25 | 79 | 3 | 108 |
+| `missing-lockfile` | `candidate` | `Incomplete` | `BlockedByIncompleteCoverage` | 0 | 0 | 0 | 0 | 0 | 1 | 4 | 0 | 158 | 0 | 178 |
+| `unchecksummed-path-dep` | `control` | `Mismatch` | `BlockedByMismatch` | 7 | 0 | 0 | 0 | 2 | 0 | 0 | 39 | 100 | 5 | 146 |
+| `unchecksummed-path-dep` | `candidate` | `Incomplete` | `BlockedByIncompleteCoverage` | 4 | 1 | 2 | 6 | 0 | 1 | 81 | 21,467 | 169 | 62 | 21,846 |
 
 ### Measured Cost Observations
 
-- **Subprocess resolution dominates candidate latency**: `Meta_us` (`cargo metadata --format-version=1 --offline --locked --filter-platform <target>` plus JSON parsing and notice file hashing) accounts for `~18.3–22.0 ms` per `(target, feature-set)` evaluation, whereas `Lock_us` is `51–67 µs`, `Parse_us` is `134–206 µs`, and `Cmp_us` is `44–55 µs`.
-- **Fail-closed short-circuit avoids Cargo overhead**: On `missing-lockfile`, candidate aborts before invoking `cargo metadata` (`Meta_us = 0`, `Total_us = 153 µs`) and preserves workspace immutability.
-- **Cost trade-off vs. control**: The naive `Cargo.toml` control runs in `90–161 µs` (`~160x` faster on this 8-crate fixture), but produces both false positives on target/feature-gated entries and false negatives on transitive omissions, missing notices, dev-only misclassifications, and missing lockfiles/checksums.
+- **Subprocess resolution dominates candidate latency**: `Meta_us` (`cargo metadata --format-version=1 --offline --locked --filter-platform <target>` plus JSON parsing and notice file hashing) accounts for `~17.8–21.5 ms` per `(target, feature-set)` evaluation, whereas `Lock_us` is `52–81 µs`, `Parse_us` is `144–200 µs`, and `Cmp_us` is `43–62 µs`.
+- **Fail-closed short-circuit avoids Cargo overhead**: On `missing-lockfile`, candidate aborts before invoking `cargo metadata` (`Meta_us = 0`, `Total_us = 178 µs`) and preserves workspace immutability.
+- **Cost trade-off vs. control**: The naive `Cargo.toml` control runs in `93–146 µs` (`~160x` faster on this 8-crate fixture), but produces both false positives on target/feature-gated entries and false negatives on transitive omissions, missing notices, dev-only misclassifications, and missing lockfiles/checksums.
 
 ## Verification Environment and Omissions
 
@@ -107,7 +108,7 @@ Raw non-overlapping phase timings captured from `observed_paired_comparison_summ
 - **Toolchain**: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `rustfmt 1.11.0-stable (20ddd01716 2026-11-25)`, `clippy 0.1.100 (20ddd01716 2026-11-25)`
 - **Commands executed** (under `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0`, isolated disposable `CARGO_TARGET_DIR`, `--locked --offline`):
   - `rustfmt --edition 2024 --check $(find fixtures/ci-package -name '*.rs' | sort)` — **passed**
-  - `cargo +stable test --manifest-path fixtures/ci-package/Cargo.toml --locked --offline -- --nocapture --test-threads=1` — **passed** (`12 passed; 0 failed`)
+  - `cargo +stable test --manifest-path fixtures/ci-package/Cargo.toml --locked --offline -- --nocapture --test-threads=1` — **passed** (`13 passed; 0 failed`)
   - `cargo +stable clippy --manifest-path fixtures/ci-package/Cargo.toml --all-targets --locked --offline -- -D warnings` — **passed** (`0 warnings`)
 
 ### Explicit Limits and Skipped Coverage

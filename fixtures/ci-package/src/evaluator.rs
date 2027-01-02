@@ -109,6 +109,13 @@ pub enum FindingKind {
         source: Option<String>,
         notice_filename: String,
     },
+    UnexpectedNotice {
+        name: String,
+        version: String,
+        source: Option<String>,
+        license: Option<String>,
+        notice_filename: String,
+    },
     RevisionMismatch {
         expected: String,
         observed: String,
@@ -409,12 +416,12 @@ pub fn evaluate_candidate(
         }
     }
 
-    // Detect duplicate notice keys `(name, version, source, notice_filename)` and index all notices
+    // Detect duplicate notice keys `(name, version, source, notice_filename)` and index all notices by index
+    type NoticeIndexMap<'a> = BTreeMap<(&'a str, &'a str, &'a str), Vec<(usize, &'a NoticeRecord)>>;
     let mut notice_counts_by_full_key: BTreeMap<(&str, &str, Option<&str>, &str), usize> =
         BTreeMap::new();
-    let mut notices_by_name_ver_file: BTreeMap<(&str, &str, &str), Vec<&NoticeRecord>> =
-        BTreeMap::new();
-    for rec in &notice_inv.notices {
+    let mut notices_by_name_ver_file: NoticeIndexMap<'_> = BTreeMap::new();
+    for (idx, rec) in notice_inv.notices.iter().enumerate() {
         *notice_counts_by_full_key
             .entry((
                 rec.name.as_str(),
@@ -430,7 +437,7 @@ pub fn evaluate_candidate(
                 rec.notice_filename.as_str(),
             ))
             .or_default()
-            .push(rec);
+            .push((idx, rec));
     }
     for ((name, version, source, filename), count) in &notice_counts_by_full_key {
         if *count > 1 {
@@ -444,6 +451,7 @@ pub fn evaluate_candidate(
     }
 
     let mut matched_inv_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut matched_notice_indices: BTreeSet<usize> = BTreeSet::new();
 
     for (pkg_id, (role, dep_path)) in &classified {
         let Some(pkg) = graph.packages.get(pkg_id) else {
@@ -557,7 +565,8 @@ pub fn evaluate_candidate(
                         notice_filename: expected_notice.filename.clone(),
                     });
                 } else {
-                    for observed in matched_notices {
+                    for (notice_idx, observed) in matched_notices {
+                        matched_notice_indices.insert(notice_idx);
                         if observed.source != pkg.source {
                             findings.push(FindingKind::NoticeIdentityMismatch {
                                 name: pkg.name.clone(),
@@ -607,13 +616,24 @@ pub fn evaluate_candidate(
         }
     }
 
-    // 4. Detect unexpected components in the inventory that are not matched by index
+    // 4. Detect unexpected components and unmatched/extra notices in the inventories by index
     for (idx, entry) in comp_inv.components.iter().enumerate() {
         if !matched_inv_indices.contains(&idx) {
             findings.push(FindingKind::UnexpectedComponent {
                 name: entry.name.clone(),
                 version: entry.version.clone(),
                 role: entry.role,
+            });
+        }
+    }
+    for (idx, rec) in notice_inv.notices.iter().enumerate() {
+        if !matched_notice_indices.contains(&idx) {
+            findings.push(FindingKind::UnexpectedNotice {
+                name: rec.name.clone(),
+                version: rec.version.clone(),
+                source: rec.source.clone(),
+                license: rec.license.clone(),
+                notice_filename: rec.notice_filename.clone(),
             });
         }
     }
@@ -687,13 +707,13 @@ fn find_matching_components<'a>(
 }
 
 fn find_matching_notices<'a>(
-    candidates: &'a [&'a NoticeRecord],
+    candidates: &'a [(usize, &'a NoticeRecord)],
     pkg: &ResolvedPackage,
-) -> Vec<&'a NoticeRecord> {
+) -> Vec<(usize, &'a NoticeRecord)> {
     let exact: Vec<_> = candidates
         .iter()
         .copied()
-        .filter(|r| r.source == pkg.source)
+        .filter(|(_, r)| r.source == pkg.source)
         .collect();
     if !exact.is_empty() {
         exact

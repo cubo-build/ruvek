@@ -36,8 +36,38 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
+        Self::allocate_exclusive_in(base, prefix, pid, nanos, || {
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        })
+    }
+
+    /// Deterministic entry point into the exact same exclusive allocator used by
+    /// `TempDirGuard::new_in`, allowing collision-avoidance tests to exercise the real
+    /// naming and retry logic without duplicating it.
+    pub fn new_in_with_seed(
+        base: &Path,
+        prefix: &str,
+        pid: u32,
+        nanos: u128,
+        start_id: u64,
+    ) -> io::Result<Self> {
+        let mut next = start_id;
+        Self::allocate_exclusive_in(base, prefix, pid, nanos, || {
+            let current = next;
+            next = next.wrapping_add(1);
+            current
+        })
+    }
+
+    fn allocate_exclusive_in(
+        base: &Path,
+        prefix: &str,
+        pid: u32,
+        nanos: u128,
+        mut next_id: impl FnMut() -> u64,
+    ) -> io::Result<Self> {
         for attempt in 0..1024u64 {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let id = next_id();
             let candidate = if attempt == 0 {
                 base.join(format!("ruvek-ci-pkg-{prefix}-{pid}-{nanos}-{id}"))
             } else {
@@ -54,23 +84,6 @@ impl TempDirGuard {
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("unable to allocate exclusive temp dir for prefix `{prefix}`"),
-        ))
-    }
-
-    /// Allocates an exclusive directory from an ordered candidate list using atomic
-    /// `fs::create_dir`, skipping any pre-existing path without deleting or modifying it.
-    pub fn create_exclusive_from_candidates(base: &Path, candidates: &[&str]) -> io::Result<Self> {
-        for name in candidates {
-            let candidate = base.join(name);
-            match fs::create_dir(&candidate) {
-                Ok(()) => return Ok(Self { root: candidate }),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "all candidate directory names already exist",
         ))
     }
 }

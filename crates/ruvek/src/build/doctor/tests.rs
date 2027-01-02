@@ -496,6 +496,9 @@ fn multiple_targets_per_target_multiline_rustflags_and_unparseable_config() {
     );
 
     // Multiline [build] and [target.<triple>] rustflags in .cargo/config.toml.
+    // Without `--target`, `[target.x86_64-unknown-linux-gnu]` is only active
+    // when the host itself is `x86_64-unknown-linux-gnu`; on Windows and
+    // non-x86_64-Linux Unix hosts it is an inactive Linux target.
     let cargo_dir = fixture.linked_wt.join(".cargo");
     fs::create_dir_all(&cargo_dir).unwrap();
     fs::write(
@@ -507,17 +510,68 @@ fn multiple_targets_per_target_multiline_rustflags_and_unparseable_config() {
     let right_per_target = fixture.plan(&fixture.linked_wt, Mode::Check, &["--offline"], &[]);
     let per_target_report = compare(&left_base, &right_per_target);
     fixture.assert_redacted(&per_target_report);
+    assert!(!per_target_report.to_string().contains("debuginfo=1"));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        assert_eq!(
+            per_target_report.compatibility(),
+            Compatibility::Incompatible
+        );
+        assert!(
+            per_target_report
+                .incompatible()
+                .iter()
+                .any(|m| m.field() == Field::Flags)
+        );
+    }
+    #[cfg(all(
+        unix,
+        not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))
+    ))]
+    {
+        assert!(per_target_report.incompatible().is_empty());
+        assert_eq!(per_target_report.compatibility(), Compatibility::Compatible);
+        assert!(per_target_report.unknown().is_empty());
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(per_target_report.incompatible().is_empty());
+        assert_eq!(per_target_report.compatibility(), Compatibility::Unknown);
+        assert!(
+            per_target_report
+                .unknown()
+                .iter()
+                .all(|u| u.probe() == ProbeKind::Disk && u.reason() == UnknownReason::ProbeFailed)
+        );
+    }
+
+    // Activating `--target x86_64-unknown-linux-gnu` makes those per-target
+    // flags applicable on every host platform.
+    let left_active_linux = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &[],
+    );
+    let right_active_linux = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &[],
+    );
+    let active_per_target_report = compare(&left_active_linux, &right_active_linux);
+    fixture.assert_redacted(&active_per_target_report);
     assert_eq!(
-        per_target_report.compatibility(),
+        active_per_target_report.compatibility(),
         Compatibility::Incompatible
     );
     assert!(
-        per_target_report
+        active_per_target_report
             .incompatible()
             .iter()
             .any(|m| m.field() == Field::Flags)
     );
-    assert!(!per_target_report.to_string().contains("debuginfo=1"));
+    assert!(!active_per_target_report.to_string().contains("debuginfo=1"));
 
     // Unparseable/unsupported config value must fail closed with UnknownProbe
     // and never assert Compatibility::Compatible.
@@ -598,4 +652,398 @@ fn private_profile_and_features_are_redacted_while_preserving_mismatch() {
             .any(|m| m.field() == Field::Features)
     );
     assert!(!features_report.to_string().contains("secret-internal-flag"));
+}
+
+fn assert_no_incompatible_fields(report: &Report) {
+    assert!(
+        report.incompatible().is_empty(),
+        "expected zero incompatible fields, got:\n{report}"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(report.compatibility(), Compatibility::Compatible);
+        assert!(report.unknown().is_empty());
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(report.compatibility(), Compatibility::Unknown);
+        assert!(
+            report
+                .unknown()
+                .iter()
+                .all(|u| u.probe() == ProbeKind::Disk && u.reason() == UnknownReason::ProbeFailed)
+        );
+    }
+}
+
+#[test]
+fn quoted_rustflags_and_uninterpreted_config_never_vanish_as_compatible() {
+    let fixture = WorktreeFixture::new();
+    let left_cargo = fixture.main_wt.join(".cargo");
+    let right_cargo = fixture.linked_wt.join(".cargo");
+    fs::create_dir_all(&left_cargo).unwrap();
+    fs::create_dir_all(&right_cargo).unwrap();
+
+    // 1. `[build]` with quoted `"rustflags"` must be detected as Incompatible, never Compatible.
+    fs::write(
+        right_cargo.join("config.toml"),
+        "[build]\n\"rustflags\" = [\"-C\", \"debuginfo=1\"]\n",
+    )
+    .unwrap();
+    let left = fixture.plan(&fixture.main_wt, Mode::Check, &["--offline"], &[]);
+    let right = fixture.plan(&fixture.linked_wt, Mode::Check, &["--offline"], &[]);
+    let quoted_report = compare(&left, &right);
+    fixture.assert_redacted(&quoted_report);
+    assert_eq!(quoted_report.compatibility(), Compatibility::Incompatible);
+    assert!(!quoted_report.is_compatible());
+    assert!(
+        quoted_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    assert!(!quoted_report.to_string().contains("debuginfo=1"));
+
+    // 2. Inverse control: bare `rustflags` on Left vs quoted `["build"]` + `'rustflags'` on Right match.
+    fs::write(
+        left_cargo.join("config.toml"),
+        "[build]\nrustflags = [\"-C\", \"debuginfo=1\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        right_cargo.join("config.toml"),
+        "[\"build\"]\n'rustflags' = [\"-C\", \"debuginfo=1\"]\n",
+    )
+    .unwrap();
+    let left_same = fixture.plan(&fixture.main_wt, Mode::Check, &["--offline"], &[]);
+    let right_same = fixture.plan(&fixture.linked_wt, Mode::Check, &["--offline"], &[]);
+    let same_report = compare(&left_same, &right_same);
+    fixture.assert_redacted(&same_report);
+    assert_no_incompatible_fields(&same_report);
+
+    // 3. Uninterpreted `[env] "RUSTFLAGS" = ...` fails closed as Unknown, never Compatible.
+    fs::remove_dir_all(&left_cargo).unwrap();
+    fs::write(
+        right_cargo.join("config.toml"),
+        "[env]\n\"RUSTFLAGS\" = \"-C debuginfo=1\"\n",
+    )
+    .unwrap();
+    let left_clean = fixture.plan(&fixture.main_wt, Mode::Check, &["--offline"], &[]);
+    let right_env = fixture.plan(&fixture.linked_wt, Mode::Check, &["--offline"], &[]);
+    let env_report = compare(&left_clean, &right_env);
+    fixture.assert_redacted(&env_report);
+    assert_eq!(env_report.compatibility(), Compatibility::Unknown);
+    assert!(!env_report.is_compatible());
+    assert!(env_report.unknown().iter().any(|u| {
+        u.side() == Side::Right
+            && u.probe() == ProbeKind::Config
+            && u.reason() == UnknownReason::UnparseableOutput
+    }));
+    assert!(!env_report.to_string().contains("debuginfo=1"));
+
+    // 4. Unrecognized custom `cfg(...)` predicate fails closed as Unknown when active,
+    //    and recovers when shadowed by `RUSTFLAGS` (inverse control).
+    fs::write(
+        right_cargo.join("config.toml"),
+        "[target.'cfg(tokio_unstable)']\n\"rustflags\" = [\"-C\", \"debuginfo=1\"]\n",
+    )
+    .unwrap();
+    let left_linux = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &[],
+    );
+    let right_unknown_cfg = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &[],
+    );
+    let unknown_cfg_report = compare(&left_linux, &right_unknown_cfg);
+    fixture.assert_redacted(&unknown_cfg_report);
+    assert_eq!(unknown_cfg_report.compatibility(), Compatibility::Unknown);
+    assert!(!unknown_cfg_report.is_compatible());
+    assert!(unknown_cfg_report.unknown().iter().any(|u| {
+        u.side() == Side::Right
+            && u.probe() == ProbeKind::Config
+            && u.reason() == UnknownReason::UnparseableOutput
+    }));
+
+    let override_env = [("RUSTFLAGS", OsString::from("-C opt-level=2"))];
+    let left_shadowed = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &override_env,
+    );
+    let right_shadowed = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &override_env,
+    );
+    let shadowed_report = compare(&left_shadowed, &right_shadowed);
+    fixture.assert_redacted(&shadowed_report);
+    assert_no_incompatible_fields(&shadowed_report);
+}
+
+#[test]
+fn external_sibling_sdk_flags_under_worktrees_a_and_b_respect_components_and_redact() {
+    let fixture = WorktreeFixture::new();
+    let wt_a = fixture.root.join("a");
+    let wt_b = fixture.root.join("b");
+    git(
+        &fixture.main_wt,
+        &["worktree", "add", "-q", "-b", "wt-a", "../a"],
+    );
+    git(
+        &fixture.main_wt,
+        &["worktree", "add", "-q", "-b", "wt-b", "../b"],
+    );
+
+    let flag_a_sdk = format!("-L{}/a-sdk", fixture.root.display());
+    let flag_b_sdk = format!("-L{}/b-sdk", fixture.root.display());
+
+    // Distinct external sibling paths `-L<root>/a-sdk` and `-L<root>/b-sdk`
+    // under workspaces `<root>/a` and `<root>/b` must be Incompatible and redacted.
+    let left_ext = fixture.plan(
+        &wt_a,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_a_sdk))],
+    );
+    let right_ext = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_b_sdk))],
+    );
+    let ext_report = compare(&left_ext, &right_ext);
+    fixture.assert_redacted(&ext_report);
+    assert_eq!(ext_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        ext_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    let rendered = ext_report.to_string();
+    assert!(!rendered.contains("a-sdk"));
+    assert!(!rendered.contains("b-sdk"));
+
+    // Inverse control 1: both worktrees pointing to the same external `-L<root>/a-sdk` match.
+    let right_same_ext = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_a_sdk))],
+    );
+    let same_ext_report = compare(&left_ext, &right_same_ext);
+    fixture.assert_redacted(&same_ext_report);
+    assert_no_incompatible_fields(&same_ext_report);
+    assert!(!same_ext_report.to_string().contains("a-sdk"));
+
+    // Inverse control 2: workspace-internal child paths `-L<root>/a/sdk` and `-L<root>/b/sdk` normalize and match.
+    let flag_a_child = format!("-L{}/sdk", wt_a.display());
+    let flag_b_child = format!("-L{}/sdk", wt_b.display());
+    let left_child = fixture.plan(
+        &wt_a,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_a_child))],
+    );
+    let right_child = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_b_child))],
+    );
+    let child_report = compare(&left_child, &right_child);
+    fixture.assert_redacted(&child_report);
+    assert_no_incompatible_fields(&child_report);
+}
+
+#[test]
+fn rustflags_precedence_and_target_applicability_with_inverse_controls() {
+    let fixture = WorktreeFixture::new();
+    let left_cargo = fixture.main_wt.join(".cargo");
+    let right_cargo = fixture.linked_wt.join(".cargo");
+    fs::create_dir_all(&left_cargo).unwrap();
+    fs::create_dir_all(&right_cargo).unwrap();
+
+    // 1. Inactive per-target and `cfg(windows)` flags are ignored when targeting Linux.
+    fs::write(
+        right_cargo.join("config.toml"),
+        "[target.wasm32-unknown-unknown]\nrustflags = [\"-C\", \"opt-level=s\"]\n\n\
+         [target.'cfg(windows)']\nrustflags = [\"-C\", \"target-feature=+crt-static\"]\n",
+    )
+    .unwrap();
+    let inactive_env = [(
+        "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS",
+        OsString::from("-C debuginfo=2"),
+    )];
+    let left_linux = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &[],
+    );
+    let right_linux_with_inactive = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &inactive_env,
+    );
+    let inactive_report = compare(&left_linux, &right_linux_with_inactive);
+    fixture.assert_redacted(&inactive_report);
+    assert_no_incompatible_fields(&inactive_report);
+
+    // Inverse controls: targeting wasm32 or Windows activates the respective per-target / cfg flags.
+    let left_wasm = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--target", "wasm32-unknown-unknown"],
+        &[],
+    );
+    let right_wasm = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--target", "wasm32-unknown-unknown"],
+        &inactive_env,
+    );
+    let wasm_report = compare(&left_wasm, &right_wasm);
+    fixture.assert_redacted(&wasm_report);
+    assert_eq!(wasm_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        wasm_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+
+    let left_win = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-pc-windows-msvc"],
+        &[],
+    );
+    let right_win = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-pc-windows-msvc"],
+        &[],
+    );
+    let win_cfg_report = compare(&left_win, &right_win);
+    fixture.assert_redacted(&win_cfg_report);
+    assert_eq!(win_cfg_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        win_cfg_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+
+    // 2. Active `[target.<triple>].rustflags` overrides `[build].rustflags` for that target,
+    //    while multi-target builds still expose `[build].rustflags` on non-matching targets.
+    fs::write(
+        left_cargo.join("config.toml"),
+        "[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-C\", \"opt-level=2\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        right_cargo.join("config.toml"),
+        "[build]\nrustflags = [\"-C\", \"debuginfo=1\"]\n\n\
+         [target.x86_64-unknown-linux-gnu]\nrustflags = [\"-C\", \"opt-level=2\"]\n",
+    )
+    .unwrap();
+    let left_t3 = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &[],
+    );
+    let right_t3 = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--target", "x86_64-unknown-linux-gnu"],
+        &[],
+    );
+    let tier3_shadow_report = compare(&left_t3, &right_t3);
+    fixture.assert_redacted(&tier3_shadow_report);
+    assert_no_incompatible_fields(&tier3_shadow_report);
+
+    let multi_args = [
+        "--offline",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--target",
+        "wasm32-unknown-unknown",
+    ];
+    let left_multi = fixture.plan(&fixture.main_wt, Mode::Check, &multi_args, &[]);
+    let right_multi = fixture.plan(&fixture.linked_wt, Mode::Check, &multi_args, &[]);
+    let multi_fallback_report = compare(&left_multi, &right_multi);
+    fixture.assert_redacted(&multi_fallback_report);
+    assert_eq!(
+        multi_fallback_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        multi_fallback_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+
+    // 3. `RUSTFLAGS` overrides `[target.<triple>].rustflags` and `[build].rustflags`,
+    //    and `CARGO_ENCODED_RUSTFLAGS` overrides `RUSTFLAGS`.
+    let rf_env = [("RUSTFLAGS", OsString::from("-C opt-level=1"))];
+    let left_rf = fixture.plan(&fixture.main_wt, Mode::Check, &multi_args, &rf_env);
+    let right_rf = fixture.plan(&fixture.linked_wt, Mode::Check, &multi_args, &rf_env);
+    let rf_override_report = compare(&left_rf, &right_rf);
+    fixture.assert_redacted(&rf_override_report);
+    assert_no_incompatible_fields(&rf_override_report);
+
+    let encoded_diff_env = [
+        ("RUSTFLAGS", OsString::from("-C opt-level=1")),
+        (
+            "CARGO_ENCODED_RUSTFLAGS",
+            OsString::from("-C\x1fopt-level=3"),
+        ),
+    ];
+    let right_encoded_diff = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &multi_args,
+        &encoded_diff_env,
+    );
+    let encoded_diff_report = compare(&left_rf, &right_encoded_diff);
+    fixture.assert_redacted(&encoded_diff_report);
+    assert_eq!(
+        encoded_diff_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        encoded_diff_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+
+    let encoded_same_env = [
+        ("RUSTFLAGS", OsString::from("-C opt-level=3")),
+        (
+            "CARGO_ENCODED_RUSTFLAGS",
+            OsString::from("-C\x1fopt-level=1"),
+        ),
+    ];
+    let right_encoded_same = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &multi_args,
+        &encoded_same_env,
+    );
+    let encoded_same_report = compare(&left_rf, &right_encoded_same);
+    fixture.assert_redacted(&encoded_same_report);
+    assert_no_incompatible_fields(&encoded_same_report);
 }

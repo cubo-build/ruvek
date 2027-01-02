@@ -23,12 +23,12 @@ use std::time::Duration;
 use crate::build::cargo::{Mode, Plan};
 
 use disk::probe_disk;
-use inspect::extract;
+use inspect::{EffectiveRustflags, extract};
 use redact::{
     features_label, flag_summary, path_label, profile_label, same_path, target_rustflags_summary,
     targets_label, wrapper_label,
 };
-use toolchain::probe_toolchain;
+use toolchain::{ToolchainInfo, probe_toolchain};
 use units::{GIB, gib};
 
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -350,9 +350,26 @@ pub fn compare_with(left: &Plan, right: &Plan, options: &Options) -> Report {
     let mut incompatible = Vec::new();
     let mut unknown = Vec::new();
 
+    let left_toolchain = probe_toolchain(left, options);
+    let right_toolchain = probe_toolchain(right, options);
+    let left_host = left_toolchain.as_ref().ok().map(|tc| tc.host.as_str());
+    let right_host = right_toolchain.as_ref().ok().map(|tc| tc.host.as_str());
+
     compare_paths(left, right, &mut normalized_paths, &mut incompatible);
-    compare_plan_fields(left, right, &mut incompatible, &mut unknown);
-    compare_toolchains(left, right, options, &mut incompatible, &mut unknown);
+    compare_plan_fields(
+        left,
+        right,
+        left_host,
+        right_host,
+        &mut incompatible,
+        &mut unknown,
+    );
+    compare_toolchains(
+        left_toolchain,
+        right_toolchain,
+        &mut incompatible,
+        &mut unknown,
+    );
     compare_disks(left, right, options, &mut incompatible, &mut unknown);
 
     let compatibility = if !incompatible.is_empty() {
@@ -441,6 +458,8 @@ fn compare_paths(
 fn compare_plan_fields(
     left: &Plan,
     right: &Plan,
+    left_host: Option<&str>,
+    right_host: Option<&str>,
     incompatible: &mut Vec<Mismatch>,
     unknown: &mut Vec<UnknownProbe>,
 ) {
@@ -471,8 +490,8 @@ fn compare_plan_fields(
         });
     }
 
-    let (left_settings, left_unknowns) = extract(left);
-    let (right_settings, right_unknowns) = extract(right);
+    let (left_settings, left_unknowns) = extract(left, left_host);
+    let (right_settings, right_unknowns) = extract(right, right_host);
 
     for (reason, detail) in left_unknowns {
         unknown.push(UnknownProbe {
@@ -500,21 +519,25 @@ fn compare_plan_fields(
         });
     }
 
-    if left_settings.rustflags != right_settings.rustflags {
+    if let (Some(left_flags), Some(right_flags)) = (
+        &left_settings.effective_rustflags,
+        &right_settings.effective_rustflags,
+    ) && left_flags != right_flags
+    {
+        let per_target = matches!(
+            (left_flags, right_flags),
+            (EffectiveRustflags::PerTarget(_), _) | (_, EffectiveRustflags::PerTarget(_))
+        );
         incompatible.push(Mismatch {
             field: Field::Flags,
-            left: flag_summary("rustflags", &left_settings.rustflags),
-            right: flag_summary("rustflags", &right_settings.rustflags),
-            reason: "effective rustflags differ".into(),
-        });
-    }
-
-    if left_settings.target_rustflags != right_settings.target_rustflags {
-        incompatible.push(Mismatch {
-            field: Field::Flags,
-            left: target_rustflags_summary(&left_settings.target_rustflags),
-            right: target_rustflags_summary(&right_settings.target_rustflags),
-            reason: "effective per-target rustflags differ".into(),
+            left: effective_rustflags_summary(left_flags),
+            right: effective_rustflags_summary(right_flags),
+            reason: if per_target {
+                "effective per-target rustflags differ"
+            } else {
+                "effective rustflags differ"
+            }
+            .into(),
         });
     }
 
@@ -545,16 +568,19 @@ fn compare_plan_fields(
     }
 }
 
+fn effective_rustflags_summary(flags: &EffectiveRustflags) -> String {
+    match flags {
+        EffectiveRustflags::Uniform(items) => flag_summary("rustflags", items),
+        EffectiveRustflags::PerTarget(map) => target_rustflags_summary(map),
+    }
+}
+
 fn compare_toolchains(
-    left: &Plan,
-    right: &Plan,
-    options: &Options,
+    left_probe: Result<ToolchainInfo, (UnknownReason, String)>,
+    right_probe: Result<ToolchainInfo, (UnknownReason, String)>,
     incompatible: &mut Vec<Mismatch>,
     unknown: &mut Vec<UnknownProbe>,
 ) {
-    let left_probe = probe_toolchain(left, options);
-    let right_probe = probe_toolchain(right, options);
-
     if let Err((reason, detail)) = &left_probe {
         unknown.push(UnknownProbe {
             side: Side::Left,

@@ -5,7 +5,7 @@
 //! or unsupported configuration syntax is surfaced as unknown probe evidence
 //! so the caller never asserts compatibility without proof.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -18,10 +18,15 @@ use super::UnknownReason;
 use super::redact::{normalize_flag_value, path_label, target_triple_label, wrapper_value_label};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum EffectiveRustflags {
+    Uniform(Vec<String>),
+    PerTarget(BTreeMap<String, Vec<String>>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlanSettings {
     pub(super) target_triples: Vec<String>,
-    pub(super) rustflags: Vec<String>,
-    pub(super) target_rustflags: BTreeMap<String, Vec<String>>,
+    pub(super) effective_rustflags: Option<EffectiveRustflags>,
     pub(super) cargo_flags: Vec<String>,
     pub(super) rustc_wrapper: Option<String>,
     pub(super) rustc_workspace_wrapper: Option<String>,
@@ -31,12 +36,41 @@ pub(super) struct PlanSettings {
 struct ConfigValues {
     targets: Option<Vec<String>>,
     rustflags: Option<Vec<String>>,
-    target_rustflags: BTreeMap<String, Vec<String>>,
+    exact_target_rustflags: BTreeMap<String, Vec<String>>,
+    cfg_target_rustflags: Vec<(CfgExpr, Vec<String>)>,
     rustc_wrapper: Option<(String, PathBuf)>,
     rustc_workspace_wrapper: Option<(String, PathBuf)>,
 }
 
-pub(super) fn extract(plan: &Plan) -> (PlanSettings, Vec<(UnknownReason, String)>) {
+impl ConfigValues {
+    fn insert_target_rustflags(&mut self, spec: &str, flags: Vec<String>) -> Result<(), String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err("empty target specification in Cargo config".to_owned());
+        }
+        if is_cfg_spec(trimmed) {
+            let expr = parse_cfg_expr(trimmed)?;
+            if let Some((_, existing)) = self
+                .cfg_target_rustflags
+                .iter_mut()
+                .find(|(candidate, _)| *candidate == expr)
+            {
+                *existing = flags;
+            } else {
+                self.cfg_target_rustflags.push((expr, flags));
+            }
+        } else {
+            self.exact_target_rustflags
+                .insert(trimmed.to_owned(), flags);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn extract(
+    plan: &Plan,
+    host: Option<&str>,
+) -> (PlanSettings, Vec<(UnknownReason, String)>) {
     let environment = plan.environment();
     let cwd = plan.directory();
     let workspace = plan.workspace();
@@ -64,19 +98,26 @@ pub(super) fn extract(plan: &Plan) -> (PlanSettings, Vec<(UnknownReason, String)
     } else {
         file_config.targets.clone().unwrap_or_default()
     };
+
     let target_triples = raw_targets
-        .into_iter()
-        .map(|triple| target_triple_label(&triple, workspace))
+        .iter()
+        .map(|triple| target_triple_label(triple, workspace))
         .collect();
 
-    let raw_rustflags = extract_rustflags(environment, &cli_config, &file_config);
-    let rustflags = raw_rustflags
-        .into_iter()
-        .map(|flag| normalize_flag_value(&flag, workspace))
-        .collect();
+    let active_targets = if !raw_targets.is_empty() {
+        Some(raw_targets)
+    } else {
+        host.map(|triple| vec![triple.to_owned()])
+    };
 
-    let target_rustflags =
-        extract_target_rustflags(environment, &cli_config, &file_config, workspace);
+    let effective_rustflags = resolve_effective_rustflags(
+        environment,
+        &cli_config,
+        &file_config,
+        active_targets.as_deref(),
+        workspace,
+        &mut unknowns,
+    );
 
     let rustc_wrapper = extract_wrapper(
         environment,
@@ -100,8 +141,7 @@ pub(super) fn extract(plan: &Plan) -> (PlanSettings, Vec<(UnknownReason, String)
     (
         PlanSettings {
             target_triples,
-            rustflags,
-            target_rustflags,
+            effective_rustflags,
             cargo_flags: parsed_args.other_flags,
             rustc_wrapper,
             rustc_workspace_wrapper,
@@ -165,44 +205,119 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn extract_rustflags(
+/// Resolves effective `rustflags` for the active compilation target(s) using
+/// Cargo's mutually exclusive precedence tiers:
+/// 1. `CARGO_ENCODED_RUSTFLAGS`
+/// 2. `RUSTFLAGS`
+/// 3. Matching `target.<triple>.rustflags` (`--config` \> `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`
+///    \> `.cargo/config.toml`) joined with matching `target.<cfg>.rustflags`
+///    (`--config` \> `.cargo/config.toml`), when non-empty
+/// 4. `build.rustflags` (`--config` \> `CARGO_BUILD_RUSTFLAGS` \> `.cargo/config.toml`)
+fn resolve_effective_rustflags(
     environment: &[(OsString, OsString)],
     cli_config: &ConfigValues,
     file_config: &ConfigValues,
-) -> Vec<String> {
+    active_targets: Option<&[String]>,
+    workspace: &Path,
+    unknowns: &mut Vec<(UnknownReason, String)>,
+) -> Option<EffectiveRustflags> {
     if let Some(encoded) = env_var(environment, "CARGO_ENCODED_RUSTFLAGS") {
         let text = encoded.to_string_lossy();
-        if text.is_empty() {
-            return Vec::new();
-        }
-        return text.split('\x1f').map(str::to_owned).collect();
+        let flags = if text.is_empty() {
+            Vec::new()
+        } else {
+            text.split('\x1f')
+                .map(|flag| normalize_flag_value(flag, workspace))
+                .collect()
+        };
+        return Some(EffectiveRustflags::Uniform(flags));
     }
+
     if let Some(raw) = env_var(environment, "RUSTFLAGS") {
-        return split_whitespace_flags(&raw.to_string_lossy());
+        let flags = normalize_flags(&split_whitespace_flags(&raw.to_string_lossy()), workspace);
+        return Some(EffectiveRustflags::Uniform(flags));
     }
-    if let Some(flags) = &cli_config.rustflags {
-        return flags.clone();
+
+    let build_rustflags = extract_build_rustflags(environment, cli_config, file_config, workspace);
+    let exact_map = merge_exact_target_rustflags(environment, cli_config, file_config, workspace);
+    let cfg_entries = merge_cfg_target_rustflags(cli_config, file_config, workspace);
+
+    if exact_map.is_empty() && cfg_entries.is_empty() {
+        return Some(EffectiveRustflags::Uniform(build_rustflags));
     }
-    if let Some(raw) = env_var(environment, "CARGO_BUILD_RUSTFLAGS") {
-        return split_whitespace_flags(&raw.to_string_lossy());
+
+    let targets = active_targets?;
+    if targets.is_empty() {
+        return Some(EffectiveRustflags::Uniform(build_rustflags));
     }
-    file_config.rustflags.clone().unwrap_or_default()
+
+    let mut resolved = Vec::with_capacity(targets.len());
+    for target in targets {
+        let mut tier3 = Vec::new();
+        if let Some(exact) = lookup_exact_target_flags(&exact_map, target, workspace) {
+            tier3.extend(exact.iter().cloned());
+        }
+        for (expr, flags) in &cfg_entries {
+            match eval_target_cfg(expr, target) {
+                CfgEval::True => tier3.extend(flags.iter().cloned()),
+                CfgEval::False => {}
+                CfgEval::Unknown(reason) => {
+                    unknowns.push((
+                        UnknownReason::UnparseableOutput,
+                        format!("cannot evaluate Cargo target cfg predicate: {reason}"),
+                    ));
+                    return None;
+                }
+            }
+        }
+        let effective = if tier3.is_empty() {
+            build_rustflags.clone()
+        } else {
+            tier3
+        };
+        resolved.push((target_triple_label(target, workspace), effective));
+    }
+
+    if resolved.windows(2).all(|pair| pair[0].1 == pair[1].1) {
+        return Some(EffectiveRustflags::Uniform(
+            resolved.into_iter().next().expect("non-empty targets").1,
+        ));
+    }
+
+    let mut per_target = BTreeMap::new();
+    for (label, flags) in resolved {
+        per_target.insert(label, flags);
+    }
+    Some(EffectiveRustflags::PerTarget(per_target))
 }
 
-fn extract_target_rustflags(
+fn extract_build_rustflags(
+    environment: &[(OsString, OsString)],
+    cli_config: &ConfigValues,
+    file_config: &ConfigValues,
+    workspace: &Path,
+) -> Vec<String> {
+    let raw = if let Some(flags) = &cli_config.rustflags {
+        flags.clone()
+    } else if let Some(raw) = env_var(environment, "CARGO_BUILD_RUSTFLAGS") {
+        split_whitespace_flags(&raw.to_string_lossy())
+    } else {
+        file_config.rustflags.clone().unwrap_or_default()
+    };
+    normalize_flags(&raw, workspace)
+}
+
+fn merge_exact_target_rustflags(
     environment: &[(OsString, OsString)],
     cli_config: &ConfigValues,
     file_config: &ConfigValues,
     workspace: &Path,
 ) -> BTreeMap<String, Vec<String>> {
     let mut merged = BTreeMap::new();
-    for (target, flags) in &file_config.target_rustflags {
+    for (target, flags) in &file_config.exact_target_rustflags {
         merged.insert(
-            canonical_target_key(target),
-            flags
-                .iter()
-                .map(|flag| normalize_flag_value(flag, workspace))
-                .collect(),
+            exact_target_lookup_key(target, workspace),
+            normalize_flags(flags, workspace),
         );
     }
     for (key, value) in environment {
@@ -212,31 +327,77 @@ fn extract_target_rustflags(
             .and_then(|rest| rest.strip_suffix("_RUSTFLAGS"))
             && !mid.is_empty()
         {
-            let flags = split_whitespace_flags(&value.to_string_lossy())
-                .into_iter()
-                .map(|flag| normalize_flag_value(&flag, workspace))
-                .collect();
-            merged.insert(mid.to_owned(), flags);
+            let raw = split_whitespace_flags(&value.to_string_lossy());
+            merged.insert(mid.to_owned(), normalize_flags(&raw, workspace));
         }
     }
-    for (target, flags) in &cli_config.target_rustflags {
+    for (target, flags) in &cli_config.exact_target_rustflags {
         merged.insert(
-            canonical_target_key(target),
-            flags
-                .iter()
-                .map(|flag| normalize_flag_value(flag, workspace))
-                .collect(),
+            exact_target_lookup_key(target, workspace),
+            normalize_flags(flags, workspace),
         );
     }
     merged
 }
 
-fn canonical_target_key(spec: &str) -> String {
-    let trimmed = spec.trim();
-    if trimmed.starts_with("cfg(") {
-        return trimmed.to_owned();
+fn merge_cfg_target_rustflags(
+    cli_config: &ConfigValues,
+    file_config: &ConfigValues,
+    workspace: &Path,
+) -> Vec<(CfgExpr, Vec<String>)> {
+    let mut merged: Vec<(CfgExpr, Vec<String>)> = file_config
+        .cfg_target_rustflags
+        .iter()
+        .map(|(expr, flags)| (expr.clone(), normalize_flags(flags, workspace)))
+        .collect();
+    for (expr, flags) in &cli_config.cfg_target_rustflags {
+        let normalized = normalize_flags(flags, workspace);
+        if let Some((_, existing)) = merged.iter_mut().find(|(candidate, _)| candidate == expr) {
+            *existing = normalized;
+        } else {
+            merged.push((expr.clone(), normalized));
+        }
     }
-    trimmed.to_ascii_uppercase().replace(['-', '.'], "_")
+    merged
+}
+
+fn normalize_flags(flags: &[String], workspace: &Path) -> Vec<String> {
+    flags
+        .iter()
+        .map(|flag| normalize_flag_value(flag, workspace))
+        .collect()
+}
+
+fn exact_target_lookup_key(spec: &str, workspace: &Path) -> String {
+    let trimmed = spec.trim();
+    if trimmed.contains(['/', '\\']) || trimmed.ends_with(".json") {
+        return target_triple_label(trimmed, workspace);
+    }
+    canonical_triple_env_key(trimmed)
+}
+
+fn canonical_triple_env_key(spec: &str) -> String {
+    spec.trim().to_ascii_uppercase().replace(['-', '.'], "_")
+}
+
+fn lookup_exact_target_flags<'a>(
+    exact_map: &'a BTreeMap<String, Vec<String>>,
+    target: &str,
+    workspace: &Path,
+) -> Option<&'a [String]> {
+    let primary = exact_target_lookup_key(target, workspace);
+    if let Some(flags) = exact_map.get(&primary) {
+        return Some(flags);
+    }
+    if (target.contains(['/', '\\']) || target.ends_with(".json"))
+        && let Some(stem) = Path::new(target).file_stem().and_then(OsStr::to_str)
+    {
+        let stem_key = canonical_triple_env_key(stem);
+        if let Some(flags) = exact_map.get(&stem_key) {
+            return Some(flags);
+        }
+    }
+    None
 }
 
 fn extract_wrapper(
@@ -489,378 +650,896 @@ fn cargo_home(
     Some(cwd.join(home).join(".cargo"))
 }
 
+// --- Read-only fail-closed TOML parser for Cargo configuration ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Token {
+    Newline,
+    Open,
+    Close,
+    OpenBrace,
+    CloseBrace,
+    Equals,
+    Comma,
+    Dot,
+    Str(String),
+    Bare(String),
+}
+
+enum Section {
+    Table(Vec<String>),
+    OtherArrayTable,
+}
+
 /// Read-only parser for `[build]` and `[target.*]` Cargo configuration keys
-/// relevant to cache compatibility, including multiline arrays. Returns an
-/// error on unsupported or malformed syntax so the caller fails closed.
+/// relevant to cache compatibility, supporting bare and quoted TOML keys,
+/// dotted keys, multiline arrays, and inline tables. Returns an error on
+/// unsupported or malformed syntax so the caller fails closed.
 fn parse_build_config(text: &str, base: &Path, out: &mut ConfigValues) -> Result<(), String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let statements = collect_statements(text)?;
-    let mut section = String::new();
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let tokens = lex_toml(stripped)?;
+    check_balanced_delimiters(&tokens)?;
 
-    for statement in statements {
-        let trimmed = statement.trim();
-        if trimmed.is_empty() {
+    let mut section = Section::Table(Vec::new());
+    let mut seen_keys = BTreeSet::new();
+
+    for raw_stmt in split_top_level(&tokens, &Token::Newline) {
+        let stmt = trim_newlines(raw_stmt);
+        if stmt.is_empty() {
             continue;
         }
-        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-            let inner = trimmed
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .ok_or_else(|| "malformed table header".to_owned())?;
-            section = inner.trim().to_owned();
+
+        if let [
+            Token::Open,
+            Token::Open,
+            inner @ ..,
+            Token::Close,
+            Token::Close,
+        ] = stmt
+            && !inner
+                .iter()
+                .any(|tok| matches!(tok, Token::Open | Token::Close | Token::Equals))
+        {
+            let path = parse_key_tokens(inner)?;
+            if path
+                .first()
+                .is_some_and(|root| matches!(root.as_str(), "build" | "target" | "include" | "env"))
+            {
+                return Err("unsupported array-of-tables header for Cargo build config".to_owned());
+            }
+            section = Section::OtherArrayTable;
             continue;
         }
-        if trimmed.starts_with("[[") {
-            section.clear();
+
+        if let [Token::Open, inner @ .., Token::Close] = stmt
+            && !inner
+                .iter()
+                .any(|tok| matches!(tok, Token::Open | Token::Close | Token::Equals))
+        {
+            let path = parse_key_tokens(inner)?;
+            section = Section::Table(path);
             continue;
         }
-        let Some((key_raw, val_raw)) = split_assignment(trimmed) else {
-            return Err("malformed assignment statement".to_owned());
+
+        let Some((key_tokens, val_tokens)) = split_first_top_level_equals(stmt) else {
+            return Err("malformed statement in Cargo config".to_owned());
         };
-        let key = key_raw.trim();
-        let val = val_raw.trim();
+        let key_path = parse_key_tokens(key_tokens)?;
+        let val_tokens = trim_newlines(val_tokens);
+        validate_toml_value(val_tokens)?;
 
-        if section.is_empty() && key == "include" {
-            return Err("unsupported Cargo config include directive".to_owned());
-        }
-
-        if section == "build" {
-            apply_build_key(key, val, base, out)?;
-        } else if section.is_empty()
-            && let Some(build_key) = key.strip_prefix("build.")
-        {
-            apply_build_key(build_key.trim(), val, base, out)?;
-        } else if section.is_empty() && key == "build" {
-            return Err("unsupported inline build table".to_owned());
-        } else if key == "rustflags"
-            && let Some(target_spec) = parse_target_section(&section)
-        {
-            let flags = parse_rustflags_value(val)?;
-            out.target_rustflags.insert(target_spec, flags);
-        } else if section.is_empty()
-            && let Some((target_spec, "rustflags")) = parse_dotted_target_key(key)
-        {
-            let flags = parse_rustflags_value(val)?;
-            out.target_rustflags.insert(target_spec, flags);
+        if let Section::Table(sec_path) = &section {
+            let mut full_path = Vec::with_capacity(sec_path.len() + key_path.len());
+            full_path.extend(sec_path.iter().cloned());
+            full_path.extend(key_path);
+            apply_config_assignment(&full_path, val_tokens, base, &mut seen_keys, out)?;
         }
     }
 
     Ok(())
 }
 
+fn apply_config_assignment(
+    path: &[String],
+    value: &[Token],
+    base: &Path,
+    seen_keys: &mut BTreeSet<Vec<String>>,
+    out: &mut ConfigValues,
+) -> Result<(), String> {
+    let Some(root) = path.first().map(String::as_str) else {
+        return Err("empty key path in Cargo config".to_owned());
+    };
+
+    if root == "include" {
+        return Err("unsupported Cargo config include directive".to_owned());
+    }
+
+    if is_outer_inline_table(value) && matches!(root, "build" | "target" | "env") {
+        let inner = trim_newlines(&value[1..value.len() - 1]);
+        if inner.is_empty() {
+            if !seen_keys.insert(path.to_vec()) {
+                return Err("duplicate key in Cargo config".to_owned());
+            }
+            return Ok(());
+        }
+        let entries: Vec<&[Token]> = split_top_level(inner, &Token::Comma).collect();
+        let last_idx = entries.len().saturating_sub(1);
+        for (idx, raw_entry) in entries.into_iter().enumerate() {
+            let entry = trim_newlines(raw_entry);
+            if entry.is_empty() {
+                if idx == last_idx && idx > 0 {
+                    continue;
+                }
+                return Err("empty inline table entry in Cargo config".to_owned());
+            }
+            let Some((sub_key_tokens, sub_val_tokens)) = split_first_top_level_equals(entry) else {
+                return Err("malformed inline table entry in Cargo config".to_owned());
+            };
+            let sub_key = parse_key_tokens(sub_key_tokens)?;
+            let sub_val = trim_newlines(sub_val_tokens);
+            let mut child_path = Vec::with_capacity(path.len() + sub_key.len());
+            child_path.extend(path.iter().cloned());
+            child_path.extend(sub_key);
+            apply_config_assignment(&child_path, sub_val, base, seen_keys, out)?;
+        }
+        return Ok(());
+    }
+
+    if !seen_keys.insert(path.to_vec()) {
+        return Err("duplicate key in Cargo config".to_owned());
+    }
+
+    match path {
+        [b] if b == "build" => Err("build configuration must be a table".to_owned()),
+        [b, key] if b == "build" => apply_build_key(key, value, base, out),
+        [b, _, _, ..] if b == "build" => {
+            Err("unsupported nested table under Cargo [build] config".to_owned())
+        }
+        [t] | [t, _] if t == "target" => {
+            Err("target configuration entry must be a table".to_owned())
+        }
+        [t, spec, key] if t == "target" => {
+            if is_cfg_spec(spec.trim()) {
+                let _ = parse_cfg_expr(spec.trim())?;
+            }
+            if key == "rustflags" {
+                let flags = parse_token_rustflags(value)?;
+                out.insert_target_rustflags(spec, flags)?;
+            }
+            Ok(())
+        }
+        [e, env_key, ..] if e == "env" => {
+            if is_sensitive_build_env_key(env_key) {
+                return Err(
+                    "unsupported Cargo config [env] override for compiler flags or wrappers"
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn is_sensitive_build_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "RUSTFLAGS"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "CARGO_BUILD_RUSTFLAGS"
+            | "CARGO_BUILD_TARGET"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "CARGO_BUILD_RUSTC_WRAPPER"
+            | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+    ) || (upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUSTFLAGS"))
+}
+
 fn apply_build_key(
     key: &str,
-    val: &str,
+    value: &[Token],
     base: &Path,
     out: &mut ConfigValues,
 ) -> Result<(), String> {
     match key {
         "target" => {
-            if let Some(array) = parse_toml_string_array(val) {
+            if let Some(array) = parse_token_string_array(value) {
                 let targets: Vec<String> = array.into_iter().filter(|s| !s.is_empty()).collect();
                 out.targets = Some(targets);
-            } else if let Some(single) = parse_toml_string(val) {
-                if !single.is_empty() {
-                    out.targets = Some(vec![single]);
+            } else if let [Token::Str(single)] = value {
+                if single.is_empty() {
+                    out.targets = Some(Vec::new());
+                } else {
+                    out.targets = Some(vec![single.clone()]);
                 }
             } else {
                 return Err("build.target must be a string or string array".to_owned());
             }
         }
         "rustflags" => {
-            out.rustflags = Some(parse_rustflags_value(val)?);
+            out.rustflags = Some(parse_token_rustflags(value)?);
         }
         "rustc-wrapper" => {
-            let parsed = parse_toml_string(val)
-                .ok_or_else(|| "build.rustc-wrapper must be a string".to_owned())?;
-            out.rustc_wrapper = Some((parsed, base.to_path_buf()));
+            let [Token::Str(parsed)] = value else {
+                return Err("build.rustc-wrapper must be a string".to_owned());
+            };
+            out.rustc_wrapper = Some((parsed.clone(), base.to_path_buf()));
         }
         "rustc-workspace-wrapper" => {
-            let parsed = parse_toml_string(val)
-                .ok_or_else(|| "build.rustc-workspace-wrapper must be a string".to_owned())?;
-            out.rustc_workspace_wrapper = Some((parsed, base.to_path_buf()));
+            let [Token::Str(parsed)] = value else {
+                return Err("build.rustc-workspace-wrapper must be a string".to_owned());
+            };
+            out.rustc_workspace_wrapper = Some((parsed.clone(), base.to_path_buf()));
         }
         _ => {}
     }
     Ok(())
 }
 
-fn parse_rustflags_value(val: &str) -> Result<Vec<String>, String> {
-    if let Some(array) = parse_toml_string_array(val) {
+fn parse_token_rustflags(value: &[Token]) -> Result<Vec<String>, String> {
+    if let Some(array) = parse_token_string_array(value) {
         return Ok(array);
     }
-    if let Some(single) = parse_toml_string(val) {
-        return Ok(split_whitespace_flags(&single));
+    if let [Token::Str(single)] = value {
+        return Ok(split_whitespace_flags(single));
     }
     Err("rustflags must be a string or string array".to_owned())
 }
 
-fn parse_target_section(section: &str) -> Option<String> {
-    let rest = section.strip_prefix("target.")?.trim();
-    if rest.is_empty() {
+fn parse_token_string_array(value: &[Token]) -> Option<Vec<String>> {
+    if !is_outer_array(value) {
         return None;
     }
-    if let Some(unquoted) = parse_toml_string(rest) {
-        return Some(unquoted);
+    let inner = trim_newlines(&value[1..value.len() - 1]);
+    if inner.is_empty() {
+        return Some(Vec::new());
     }
-    Some(rest.to_owned())
-}
-
-fn parse_dotted_target_key(key: &str) -> Option<(String, &str)> {
-    let rest = key.strip_prefix("target.")?;
-    let (spec_raw, leaf) = split_last_unquoted_dot(rest)?;
-    let spec = parse_toml_string(spec_raw.trim()).unwrap_or_else(|| spec_raw.trim().to_owned());
-    if spec.is_empty() {
-        return None;
-    }
-    Some((spec, leaf.trim()))
-}
-
-fn split_last_unquoted_dot(input: &str) -> Option<(&str, &str)> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut last_dot = None;
-    for (idx, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+    let chunks: Vec<&[Token]> = split_top_level(inner, &Token::Comma).collect();
+    let last_idx = chunks.len().saturating_sub(1);
+    let mut items = Vec::with_capacity(chunks.len());
+    for (idx, raw_chunk) in chunks.into_iter().enumerate() {
+        let chunk = trim_newlines(raw_chunk);
+        if chunk.is_empty() {
+            if idx == last_idx && idx > 0 {
+                continue;
+            }
+            return None;
         }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '.' if !in_single && !in_double => last_dot = Some(idx),
+        let [Token::Str(item)] = chunk else {
+            return None;
+        };
+        items.push(item.clone());
+    }
+    Some(items)
+}
+
+fn parse_key_tokens(tokens: &[Token]) -> Result<Vec<String>, String> {
+    let trimmed = trim_newlines(tokens);
+    if trimmed.is_empty() {
+        return Err("empty TOML key in Cargo config".to_owned());
+    }
+    let mut segments = Vec::new();
+    for raw_part in trimmed.split(|tok| *tok == Token::Dot) {
+        let part = trim_newlines(raw_part);
+        match part {
+            [Token::Str(name)] => segments.push(name.clone()),
+            [Token::Bare(name)] if is_valid_bare_key(name) => segments.push(name.clone()),
+            _ => return Err("invalid TOML key segment in Cargo config".to_owned()),
+        }
+    }
+    Ok(segments)
+}
+
+fn is_valid_bare_key(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn validate_toml_value(tokens: &[Token]) -> Result<(), String> {
+    let tokens = trim_newlines(tokens);
+    if tokens.is_empty() {
+        return Err("missing value in Cargo config assignment".to_owned());
+    }
+    if matches!(tokens, [Token::Str(_)] | [Token::Bare(_)]) {
+        return Ok(());
+    }
+    if is_outer_array(tokens) {
+        let inner = trim_newlines(&tokens[1..tokens.len() - 1]);
+        if inner.is_empty() {
+            return Ok(());
+        }
+        let items: Vec<&[Token]> = split_top_level(inner, &Token::Comma).collect();
+        let last_idx = items.len().saturating_sub(1);
+        for (idx, raw_item) in items.into_iter().enumerate() {
+            let item = trim_newlines(raw_item);
+            if item.is_empty() {
+                if idx == last_idx && idx > 0 {
+                    continue;
+                }
+                return Err("empty element in TOML array".to_owned());
+            }
+            validate_toml_value(item)?;
+        }
+        return Ok(());
+    }
+    if is_outer_inline_table(tokens) {
+        let inner = trim_newlines(&tokens[1..tokens.len() - 1]);
+        if inner.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<&[Token]> = split_top_level(inner, &Token::Comma).collect();
+        let last_idx = entries.len().saturating_sub(1);
+        for (idx, raw_entry) in entries.into_iter().enumerate() {
+            let entry = trim_newlines(raw_entry);
+            if entry.is_empty() {
+                if idx == last_idx && idx > 0 {
+                    continue;
+                }
+                return Err("empty entry in TOML inline table".to_owned());
+            }
+            let Some((key, val)) = split_first_top_level_equals(entry) else {
+                return Err("malformed entry in TOML inline table".to_owned());
+            };
+            let _ = parse_key_tokens(key)?;
+            validate_toml_value(val)?;
+        }
+        return Ok(());
+    }
+    // Dotted numeric floats or local date-time literals (e.g. `3.14`, `1979-05-27 07:32:00.999`).
+    if matches!(tokens.first(), Some(Token::Bare(_)))
+        && matches!(tokens.last(), Some(Token::Bare(_)))
+        && tokens
+            .iter()
+            .all(|tok| matches!(tok, Token::Bare(_) | Token::Dot))
+        && !tokens.windows(2).any(|w| w == [Token::Dot, Token::Dot])
+    {
+        return Ok(());
+    }
+    Err("malformed TOML value in Cargo config".to_owned())
+}
+
+fn is_outer_array(tokens: &[Token]) -> bool {
+    matches!(tokens.first(), Some(Token::Open))
+        && matching_delimiter_end(tokens, &Token::Open, &Token::Close)
+            == Some(tokens.len().saturating_sub(1))
+}
+
+fn is_outer_inline_table(tokens: &[Token]) -> bool {
+    matches!(tokens.first(), Some(Token::OpenBrace))
+        && matching_delimiter_end(tokens, &Token::OpenBrace, &Token::CloseBrace)
+            == Some(tokens.len().saturating_sub(1))
+}
+
+fn matching_delimiter_end(tokens: &[Token], open: &Token, close: &Token) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok == open {
+            depth += 1;
+        } else if tok == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn check_balanced_delimiters(tokens: &[Token]) -> Result<(), String> {
+    let mut stack = Vec::new();
+    for tok in tokens {
+        match tok {
+            Token::Open => stack.push(Token::Close),
+            Token::OpenBrace => stack.push(Token::CloseBrace),
+            Token::Close | Token::CloseBrace if stack.pop().as_ref() != Some(tok) => {
+                return Err("mismatched delimiter in Cargo config".to_owned());
+            }
             _ => {}
         }
     }
-    let idx = last_dot?;
-    Some((&input[..idx], &input[idx + 1..]))
-}
-
-/// Joins logical TOML statements across multiline brackets/braces while
-/// stripping comments outside quoted strings. Fails closed on unclosed
-/// delimiters or multiline triple-quoted strings.
-fn collect_statements(text: &str) -> Result<Vec<String>, String> {
-    let mut statements = Vec::new();
-    let mut current = String::new();
-    let mut bracket_depth: usize = 0;
-    let mut brace_depth: usize = 0;
-
-    for raw_line in text.lines() {
-        if raw_line.contains("\"\"\"") || raw_line.contains("'''") {
-            return Err("unsupported multiline string literal".to_owned());
-        }
-        let line = strip_toml_comment(raw_line)?.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(line);
-
-        update_delimiters(line, &mut bracket_depth, &mut brace_depth)?;
-        if bracket_depth == 0 && brace_depth == 0 {
-            statements.push(std::mem::take(&mut current));
-        }
-    }
-
-    if bracket_depth != 0 || brace_depth != 0 || !current.is_empty() {
+    if !stack.is_empty() {
         return Err("unclosed delimiter in Cargo config".to_owned());
-    }
-    Ok(statements)
-}
-
-fn update_delimiters(
-    line: &str,
-    bracket_depth: &mut usize,
-    brace_depth: &mut usize,
-) -> Result<(), String> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '[' if !in_single && !in_double => *bracket_depth += 1,
-            ']' if !in_single && !in_double => {
-                *bracket_depth = bracket_depth
-                    .checked_sub(1)
-                    .ok_or_else(|| "unexpected closing bracket".to_owned())?;
-            }
-            '{' if !in_single && !in_double => *brace_depth += 1,
-            '}' if !in_single && !in_double => {
-                *brace_depth = brace_depth
-                    .checked_sub(1)
-                    .ok_or_else(|| "unexpected closing brace".to_owned())?;
-            }
-            _ => {}
-        }
-    }
-    if in_single || in_double {
-        return Err("unterminated string literal".to_owned());
     }
     Ok(())
 }
 
-fn split_assignment(statement: &str) -> Option<(&str, &str)> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in statement.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+fn split_top_level<'a>(
+    tokens: &'a [Token],
+    separator: &'a Token,
+) -> impl Iterator<Item = &'a [Token]> {
+    let mut depth = 0_usize;
+    tokens.split(move |tok| match tok {
+        Token::Open | Token::OpenBrace => {
+            depth += 1;
+            false
         }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '=' if !in_single && !in_double => {
-                return Some((&statement[..idx], &statement[idx + 1..]));
-            }
+        Token::Close | Token::CloseBrace => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        other => depth == 0 && other == separator,
+    })
+}
+
+fn split_first_top_level_equals(tokens: &[Token]) -> Option<(&[Token], &[Token])> {
+    let mut depth = 0_usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok {
+            Token::Open | Token::OpenBrace => depth += 1,
+            Token::Close | Token::CloseBrace => depth = depth.saturating_sub(1),
+            Token::Equals if depth == 0 => return Some((&tokens[..idx], &tokens[idx + 1..])),
             _ => {}
         }
     }
     None
 }
 
-fn strip_toml_comment(line: &str) -> Result<&str, String> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_single && !in_double => return Ok(&line[..idx]),
-            _ => {}
-        }
+fn trim_newlines(mut tokens: &[Token]) -> &[Token] {
+    while let Some((Token::Newline, rest)) = tokens.split_first() {
+        tokens = rest;
     }
-    if in_single || in_double {
-        return Err("unterminated string literal".to_owned());
+    while let Some((Token::Newline, rest)) = tokens.split_last() {
+        tokens = rest;
     }
-    Ok(line)
+    tokens
 }
 
-fn parse_toml_string(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        if inner.contains('\'') {
-            return None;
-        }
-        return Some(inner.to_owned());
-    }
-    let inner = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next()? {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                other => out.push(other),
+fn lex_toml(text: &str) -> Result<Vec<Token>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut at = 0_usize;
+    let mut out = Vec::new();
+
+    while let Some(&ch) = chars.get(at) {
+        let punct = match ch {
+            '\n' => Some(Token::Newline),
+            '[' => Some(Token::Open),
+            ']' => Some(Token::Close),
+            '{' => Some(Token::OpenBrace),
+            '}' => Some(Token::CloseBrace),
+            '=' => Some(Token::Equals),
+            ',' => Some(Token::Comma),
+            '.' => Some(Token::Dot),
+            _ => None,
+        };
+        if let Some(tok) = punct {
+            out.push(tok);
+            at += 1;
+        } else if ch == '#' {
+            while chars.get(at).is_some_and(|&c| c != '\n') {
+                at += 1;
             }
-        } else if ch == '"' {
-            return None;
+        } else if ch == '"' || ch == '\'' {
+            let decoded = lex_toml_string(&chars, &mut at, ch)?;
+            out.push(Token::Str(decoded));
+        } else if ch.is_whitespace() {
+            at += 1;
         } else {
-            out.push(ch);
+            let start = at;
+            while let Some(&c) = chars.get(at) {
+                if c.is_whitespace() || "[]{}=,.\"'#".contains(c) {
+                    break;
+                }
+                at += 1;
+            }
+            out.push(Token::Bare(chars[start..at].iter().collect()));
         }
     }
-    Some(out)
+
+    Ok(out)
 }
 
-fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
-    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
+fn lex_toml_string(chars: &[char], at: &mut usize, quote: char) -> Result<String, String> {
+    let multi = chars.get(*at + 1) == Some(&quote) && chars.get(*at + 2) == Some(&quote);
+    *at += if multi { 3 } else { 1 };
+    if multi {
+        if chars.get(*at) == Some(&'\r') && chars.get(*at + 1) == Some(&'\n') {
+            *at += 2;
+        } else if chars.get(*at) == Some(&'\n') {
+            *at += 1;
+        }
+    }
 
-    for ch in inner.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
+    let mut out = String::new();
+    loop {
+        if multi {
+            if chars.get(*at) == Some(&quote)
+                && chars.get(*at + 1) == Some(&quote)
+                && chars.get(*at + 2) == Some(&quote)
+                && chars.get(*at + 3) != Some(&quote)
+            {
+                *at += 3;
+                return Ok(out);
+            }
+        } else if chars.get(*at) == Some(&quote) {
+            *at += 1;
+            return Ok(out);
         }
-        match ch {
-            '\\' if in_double => {
-                current.push(ch);
-                escaped = true;
+
+        match chars.get(*at).copied() {
+            None => return Err("unterminated string literal".to_owned()),
+            Some('\n' | '\r') if !multi => {
+                return Err("newline in single-line string literal".to_owned());
             }
-            '"' if !in_single => {
-                in_double = !in_double;
-                current.push(ch);
-            }
-            '\'' if !in_double => {
-                in_single = !in_single;
-                current.push(ch);
-            }
-            ',' if !in_single && !in_double => {
-                let token = current.trim();
-                if !token.is_empty() {
-                    items.push(parse_toml_string(token)?);
+            Some('\\') if quote == '"' => {
+                let next = chars
+                    .get(*at + 1)
+                    .copied()
+                    .ok_or_else(|| "unterminated string escape".to_owned())?;
+                *at += 2;
+                match next {
+                    'b' => out.push('\u{0008}'),
+                    't' => out.push('\t'),
+                    'n' => out.push('\n'),
+                    'f' => out.push('\u{000c}'),
+                    'r' => out.push('\r'),
+                    'e' => out.push('\u{001b}'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'x' | 'u' | 'U' => {
+                        let width = match next {
+                            'x' => 2,
+                            'u' => 4,
+                            _ => 8,
+                        };
+                        let slice = chars
+                            .get(*at..*at + width)
+                            .ok_or_else(|| "incomplete unicode escape".to_owned())?;
+                        let hex: String = slice.iter().collect();
+                        let code = u32::from_str_radix(&hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .ok_or_else(|| "invalid unicode escape".to_owned())?;
+                        out.push(code);
+                        *at += width;
+                    }
+                    ws if multi && ws.is_whitespace() => {
+                        while chars.get(*at).is_some_and(|c| c.is_whitespace()) {
+                            *at += 1;
+                        }
+                    }
+                    _ => return Err("unsupported escape sequence in string literal".to_owned()),
                 }
-                current.clear();
             }
-            _ => current.push(ch),
+            Some(ch) => {
+                out.push(ch);
+                *at += 1;
+            }
         }
     }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        items.push(parse_toml_string(tail)?);
+}
+
+// --- Read-only `target.'cfg(...)'` parser and Kleene three-valued evaluator ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CfgExpr {
+    All(Vec<CfgExpr>),
+    Any(Vec<CfgExpr>),
+    Not(Box<CfgExpr>),
+    Name(String),
+    KeyValue(String, String),
+}
+
+enum CfgEval {
+    True,
+    False,
+    Unknown(&'static str),
+}
+
+fn is_cfg_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    trimmed == "cfg"
+        || trimmed
+            .strip_prefix("cfg")
+            .is_some_and(|rest| rest.starts_with('(') || rest.starts_with(char::is_whitespace))
+}
+
+fn parse_cfg_expr(raw: &str) -> Result<CfgExpr, String> {
+    let rest = raw
+        .trim()
+        .strip_prefix("cfg")
+        .ok_or_else(|| "target cfg must start with cfg(...)".to_owned())?
+        .trim_start();
+    let mut cursor = rest
+        .strip_prefix('(')
+        .ok_or_else(|| "target cfg missing opening '('".to_owned())?;
+    let expr = parse_cfg_inner(&mut cursor)?;
+    cursor = cursor.trim_start();
+    cursor = cursor
+        .strip_prefix(')')
+        .ok_or_else(|| "target cfg missing closing ')'".to_owned())?;
+    if !cursor.trim().is_empty() {
+        return Err("unexpected trailing tokens after cfg(...)".to_owned());
     }
-    Some(items)
+    Ok(expr)
+}
+
+fn parse_cfg_inner(cursor: &mut &str) -> Result<CfgExpr, String> {
+    *cursor = cursor.trim_start();
+    let ident_len = cursor
+        .bytes()
+        .enumerate()
+        .take_while(|&(idx, b)| {
+            b == b'_' || b.is_ascii_alphabetic() || (idx > 0 && b.is_ascii_digit())
+        })
+        .count();
+    if ident_len == 0 {
+        return Err("expected identifier in target cfg expression".to_owned());
+    }
+    let ident = &cursor[..ident_len];
+    *cursor = cursor[ident_len..].trim_start();
+
+    if let Some(after_paren) = cursor.strip_prefix('(') {
+        *cursor = after_paren;
+        let items = parse_cfg_list(cursor)?;
+        match ident {
+            "all" => Ok(CfgExpr::All(items)),
+            "any" => Ok(CfgExpr::Any(items)),
+            "not" => {
+                if items.len() != 1 {
+                    return Err("cfg not(...) requires exactly one predicate".to_owned());
+                }
+                Ok(CfgExpr::Not(Box::new(
+                    items.into_iter().next().expect("single item"),
+                )))
+            }
+            _ => Err("unsupported combinator in target cfg expression".to_owned()),
+        }
+    } else if let Some(after_eq) = cursor.strip_prefix('=') {
+        *cursor = after_eq.trim_start();
+        let value = parse_cfg_quoted_string(cursor)?;
+        Ok(CfgExpr::KeyValue(ident.to_owned(), value))
+    } else {
+        Ok(CfgExpr::Name(ident.to_owned()))
+    }
+}
+
+fn parse_cfg_list(cursor: &mut &str) -> Result<Vec<CfgExpr>, String> {
+    let mut items = Vec::new();
+    loop {
+        *cursor = cursor.trim_start();
+        if let Some(after_close) = cursor.strip_prefix(')') {
+            *cursor = after_close;
+            return Ok(items);
+        }
+        items.push(parse_cfg_inner(cursor)?);
+        *cursor = cursor.trim_start();
+        if let Some(after_comma) = cursor.strip_prefix(',') {
+            *cursor = after_comma;
+        } else if let Some(after_close) = cursor.strip_prefix(')') {
+            *cursor = after_close;
+            return Ok(items);
+        } else {
+            return Err("expected ',' or ')' in target cfg list".to_owned());
+        }
+    }
+}
+
+fn parse_cfg_quoted_string(cursor: &mut &str) -> Result<String, String> {
+    let rest = cursor
+        .strip_prefix('"')
+        .ok_or_else(|| "expected double-quoted string in target cfg predicate".to_owned())?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => {
+                *cursor = &rest[idx + 1..];
+                return Ok(out);
+            }
+            '\\' => {
+                let (_, esc) = chars
+                    .next()
+                    .ok_or_else(|| "unterminated escape in target cfg string".to_owned())?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    _ => return Err("unsupported escape in target cfg string".to_owned()),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Err("unterminated string in target cfg predicate".to_owned())
+}
+
+struct TargetCfgProps<'a> {
+    arch: &'a str,
+    vendor: &'a str,
+    os: &'a str,
+    env: Option<&'a str>,
+    family: &'a str,
+    pointer_width: &'a str,
+    endian: &'a str,
+}
+
+fn eval_target_cfg(expr: &CfgExpr, target: &str) -> CfgEval {
+    let Some(props) = known_target_cfg_props(target) else {
+        return CfgEval::Unknown("target triple cfg properties are unknown");
+    };
+    eval_cfg_with_props(expr, &props)
+}
+
+fn eval_cfg_with_props(expr: &CfgExpr, props: &TargetCfgProps<'_>) -> CfgEval {
+    match expr {
+        CfgExpr::Not(inner) => match eval_cfg_with_props(inner, props) {
+            CfgEval::True => CfgEval::False,
+            CfgEval::False => CfgEval::True,
+            unknown @ CfgEval::Unknown(_) => unknown,
+        },
+        CfgExpr::All(items) => {
+            let mut unknown_reason = None;
+            for item in items {
+                match eval_cfg_with_props(item, props) {
+                    CfgEval::False => return CfgEval::False,
+                    CfgEval::True => {}
+                    CfgEval::Unknown(reason) => {
+                        if unknown_reason.is_none() {
+                            unknown_reason = Some(reason);
+                        }
+                    }
+                }
+            }
+            match unknown_reason {
+                Some(reason) => CfgEval::Unknown(reason),
+                None => CfgEval::True,
+            }
+        }
+        CfgExpr::Any(items) => {
+            let mut unknown_reason = None;
+            for item in items {
+                match eval_cfg_with_props(item, props) {
+                    CfgEval::True => return CfgEval::True,
+                    CfgEval::False => {}
+                    CfgEval::Unknown(reason) => {
+                        if unknown_reason.is_none() {
+                            unknown_reason = Some(reason);
+                        }
+                    }
+                }
+            }
+            match unknown_reason {
+                Some(reason) => CfgEval::Unknown(reason),
+                None => CfgEval::False,
+            }
+        }
+        CfgExpr::Name(name) => match name.as_str() {
+            "unix" => bool_eval(props.family == "unix"),
+            "windows" => bool_eval(props.family == "windows"),
+            _ => CfgEval::Unknown("unrecognized bare cfg predicate"),
+        },
+        CfgExpr::KeyValue(key, val) => match key.as_str() {
+            "target_arch" => bool_eval(props.arch == val),
+            "target_vendor" => bool_eval(props.vendor == val),
+            "target_os" => bool_eval(props.os == val),
+            "target_env" => match props.env {
+                Some(env) => bool_eval(env == val),
+                None => CfgEval::Unknown("target_env is uncertain for target triple"),
+            },
+            "target_family" => bool_eval(!props.family.is_empty() && props.family == val),
+            "target_pointer_width" => bool_eval(props.pointer_width == val),
+            "target_endian" => bool_eval(props.endian == val),
+            _ => CfgEval::Unknown("unrecognized key-value cfg predicate"),
+        },
+    }
+}
+
+fn bool_eval(matched: bool) -> CfgEval {
+    if matched {
+        CfgEval::True
+    } else {
+        CfgEval::False
+    }
+}
+
+fn known_target_cfg_props(triple: &str) -> Option<TargetCfgProps<'_>> {
+    if triple.contains(['/', '\\']) || triple.ends_with(".json") {
+        return None;
+    }
+    let parts: Vec<&str> = triple.split('-').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let (arch, pointer_width, endian) = match parts[0] {
+        "x86_64" => ("x86_64", "64", "little"),
+        "i686" | "i586" | "i386" => ("x86", "32", "little"),
+        "aarch64" | "arm64e" => ("aarch64", "64", "little"),
+        "arm" | "armv7" | "armv7a" | "thumbv7neon" => ("arm", "32", "little"),
+        "riscv64gc" | "riscv64" => ("riscv64", "64", "little"),
+        "riscv32imac" | "riscv32imc" | "riscv32i" => ("riscv32", "32", "little"),
+        "wasm32" => ("wasm32", "32", "little"),
+        "wasm64" => ("wasm64", "64", "little"),
+        "powerpc64le" => ("powerpc64", "64", "little"),
+        "powerpc64" => ("powerpc64", "64", "big"),
+        "s390x" => ("s390x", "64", "big"),
+        "loongarch64" => ("loongarch64", "64", "little"),
+        _ => return None,
+    };
+
+    let (vendor, os, env, family) = match parts.as_slice() {
+        [_, "apple", "darwin"] => ("apple", "macos", Some(""), "unix"),
+        [_, "apple", "ios"] => ("apple", "ios", Some(""), "unix"),
+        [_, "unknown", "linux", raw_env] => {
+            if raw_env.ends_with("x32") {
+                return None;
+            }
+            let env = match *raw_env {
+                "gnu" | "gnueabi" | "gnueabihf" => Some("gnu"),
+                "musl" | "musleabi" | "musleabihf" => Some("musl"),
+                "ohos" => Some("ohos"),
+                "uclibc" => Some("uclibc"),
+                _ => None,
+            };
+            ("unknown", "linux", env, "unix")
+        }
+        [_, "linux", "android" | "androideabi"] => ("unknown", "android", Some(""), "unix"),
+        [_, vendor @ ("pc" | "uwp"), "windows", raw_env] => {
+            let env = match *raw_env {
+                "msvc" => Some("msvc"),
+                "gnu" | "gnullvm" => Some("gnu"),
+                _ => None,
+            };
+            (*vendor, "windows", env, "windows")
+        }
+        [
+            _,
+            "unknown",
+            os @ ("freebsd" | "netbsd" | "openbsd" | "dragonfly" | "illumos" | "solaris"
+            | "fuchsia" | "redox"),
+        ] => ("unknown", *os, Some(""), "unix"),
+        ["wasm32" | "wasm64", "unknown", "unknown"] => ("unknown", "unknown", Some(""), "wasm"),
+        ["wasm32", "wasip1"] => ("unknown", "wasi", Some("p1"), "wasm"),
+        ["wasm32", "wasip2"] => ("unknown", "wasi", Some("p2"), "wasm"),
+        ["wasm32", "wasi"] => ("unknown", "wasi", Some(""), "wasm"),
+        _ => return None,
+    };
+
+    Some(TargetCfgProps {
+        arch,
+        vendor,
+        os,
+        env,
+        family,
+        pointer_width,
+        endian,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{ConfigValues, parse_build_config};
+    use super::{
+        CfgEval, CfgExpr, ConfigValues, eval_target_cfg, parse_build_config, parse_cfg_expr,
+    };
 
     #[test]
-    fn parses_multiline_rustflags_and_per_target_rustflags() {
+    fn parses_multiline_quoted_and_inline_rustflags_and_per_target_rustflags() {
         let config = r#"
-[build]
-target = [
+["build"]
+"target" = [
   "aarch64-apple-darwin",
   "x86_64-unknown-linux-gnu",
 ]
-rustflags = [
+"rustflags" = [
   "-C",
   "debuginfo=1", # trailing comment
 ]
 
-[target.x86_64-unknown-linux-gnu]
-rustflags = [
+[target."x86_64-unknown-linux-gnu"]
+"rustflags" = [
   "-C",
   "link-arg=-fuse-ld=lld",
 ]
 
 [target.'cfg(unix)']
-rustflags = ["-D", "warnings"]
+'rustflags' = ["-D", "warnings"]
 "#;
         let mut out = ConfigValues::default();
         parse_build_config(config, Path::new("/tmp"), &mut out).unwrap();
@@ -878,14 +1557,29 @@ rustflags = ["-D", "warnings"]
             Some(&["-C".to_owned(), "debuginfo=1".to_owned()][..])
         );
         assert_eq!(
-            out.target_rustflags
+            out.exact_target_rustflags
                 .get("x86_64-unknown-linux-gnu")
                 .map(Vec::as_slice),
             Some(&["-C".to_owned(), "link-arg=-fuse-ld=lld".to_owned()][..])
         );
         assert_eq!(
-            out.target_rustflags.get("cfg(unix)").map(Vec::as_slice),
-            Some(&["-D".to_owned(), "warnings".to_owned()][..])
+            out.cfg_target_rustflags,
+            vec![(
+                CfgExpr::Name("unix".into()),
+                vec!["-D".to_owned(), "warnings".to_owned()]
+            )]
+        );
+
+        let mut inline_out = ConfigValues::default();
+        parse_build_config(
+            r#""build" = { "\u0072ustflags" = ["-C", "opt-level=2"] }"#,
+            Path::new("/tmp"),
+            &mut inline_out,
+        )
+        .unwrap();
+        assert_eq!(
+            inline_out.rustflags.as_deref(),
+            Some(&["-C".to_owned(), "opt-level=2".to_owned()][..])
         );
     }
 
@@ -904,7 +1598,70 @@ rustflags = ["-D", "warnings"]
             parse_build_config("include = \"other.toml\"\n", Path::new("/tmp"), &mut out).is_err()
         );
         assert!(
-            parse_build_config("[build]\nrustflags = 42\n", Path::new("/tmp"), &mut out).is_err()
+            parse_build_config(
+                "\"include\" = \"other.toml\"\n",
+                Path::new("/tmp"),
+                &mut out
+            )
+            .is_err()
         );
+        assert!(
+            parse_build_config("[build]\n\"rustflags\" = 42\n", Path::new("/tmp"), &mut out)
+                .is_err()
+        );
+        assert!(
+            parse_build_config(
+                "[env]\n\"RUSTFLAGS\" = \"-C debuginfo=1\"\n",
+                Path::new("/tmp"),
+                &mut out
+            )
+            .is_err()
+        );
+        assert!(
+            parse_build_config(
+                "[build]\nrustflags = [\"-A\"]\n\"rustflags\" = [\"-B\"]\n",
+                Path::new("/tmp"),
+                &mut out
+            )
+            .is_err()
+        );
+        assert!(
+            parse_build_config(
+                "[target.'cfg(not())']\nrustflags = [\"-D\", \"warnings\"]\n",
+                Path::new("/tmp"),
+                &mut out
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn evaluates_target_cfg_with_kleene_three_valued_logic() {
+        let unix_x64 = parse_cfg_expr(r#"cfg(all(unix, target_arch = "x86_64"))"#).unwrap();
+        assert!(matches!(
+            eval_target_cfg(&unix_x64, "x86_64-unknown-linux-gnu"),
+            CfgEval::True
+        ));
+        assert!(matches!(
+            eval_target_cfg(&unix_x64, "aarch64-apple-darwin"),
+            CfgEval::False
+        ));
+        assert!(matches!(
+            eval_target_cfg(&unix_x64, "x86_64-pc-windows-msvc"),
+            CfgEval::False
+        ));
+
+        // Short-circuits `all(windows, <unknown>)` to False on non-Windows targets,
+        // while failing closed as Unknown on Windows targets.
+        let win_crt =
+            parse_cfg_expr(r#"cfg(all(windows, target_feature = "crt-static"))"#).unwrap();
+        assert!(matches!(
+            eval_target_cfg(&win_crt, "x86_64-unknown-linux-gnu"),
+            CfgEval::False
+        ));
+        assert!(matches!(
+            eval_target_cfg(&win_crt, "x86_64-pc-windows-msvc"),
+            CfgEval::Unknown(_)
+        ));
     }
 }

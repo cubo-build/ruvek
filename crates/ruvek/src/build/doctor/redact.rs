@@ -151,8 +151,10 @@ pub(super) fn wrapper_label(
     }
 }
 
-/// Normalizes any occurrence of `workspace` (native or Windows verbatim form)
-/// inside a flag value to `<workspace>` so worktree-local paths compare equal.
+/// Normalizes occurrences of `workspace` (native or Windows verbatim form)
+/// inside a flag value to `<workspace>` only when they fall on path-component
+/// boundaries, leaving sibling external paths (such as `-L/tmp/a-sdk` under
+/// workspace `/tmp/a`) untouched.
 pub(super) fn normalize_flag_value(value: &str, workspace: &Path) -> String {
     let Some(ws) = workspace.to_str() else {
         return value.to_owned();
@@ -160,16 +162,141 @@ pub(super) fn normalize_flag_value(value: &str, workspace: &Path) -> String {
     if ws.is_empty() {
         return value.to_owned();
     }
-    let mut out = value.replace(ws, "<workspace>");
+
+    let mut prefixes: Vec<(String, bool)> = Vec::new();
+    let is_win_raw = looks_like_windows_absolute(ws) || ws.starts_with(r"\\?\");
+    push_workspace_prefix(&mut prefixes, ws, is_win_raw);
+
     let stripped = strip_windows_verbatim(ws);
     if stripped.as_ref() != ws {
-        out = out.replace(stripped.as_ref(), "<workspace>");
+        push_workspace_prefix(&mut prefixes, stripped.as_ref(), true);
     }
     if looks_like_windows_absolute(stripped.as_ref()) {
         let slashed = stripped.replace('\\', "/");
-        out = out.replace(&slashed, "<workspace>");
+        push_workspace_prefix(&mut prefixes, &slashed, true);
+    }
+    prefixes.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
+
+    let mut out = value.to_owned();
+    for (prefix, is_win) in &prefixes {
+        out = replace_workspace_at_boundaries(&out, prefix, *is_win);
     }
     out
+}
+
+fn push_workspace_prefix(prefixes: &mut Vec<(String, bool)>, raw: &str, is_win: bool) {
+    let mut trimmed = raw;
+    while trimmed.len() > 1 && (trimmed.ends_with('/') || (is_win && trimmed.ends_with('\\'))) {
+        if is_win && is_windows_drive_prefix(trimmed) && trimmed.len() <= 3 {
+            break;
+        }
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    if trimmed.is_empty() || trimmed == "/" {
+        return;
+    }
+    let add_unique = |list: &mut Vec<(String, bool)>, candidate: String| {
+        if !list.iter().any(|(existing, _)| existing == &candidate) {
+            list.push((candidate, is_win));
+        }
+    };
+    add_unique(prefixes, trimmed.to_owned());
+    if is_win && is_windows_drive_prefix(trimmed) {
+        let mut flipped = trimmed.as_bytes().to_vec();
+        flipped[0] = if flipped[0].is_ascii_uppercase() {
+            flipped[0].to_ascii_lowercase()
+        } else {
+            flipped[0].to_ascii_uppercase()
+        };
+        if let Ok(alt) = String::from_utf8(flipped) {
+            add_unique(prefixes, alt);
+        }
+    }
+}
+
+fn replace_workspace_at_boundaries(input: &str, prefix: &str, is_win: bool) -> String {
+    if prefix.is_empty() || input.len() < prefix.len() {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut copied_up_to = 0;
+    let mut search_from = 0;
+
+    while let Some(rel_idx) = input[search_from..].find(prefix) {
+        let start = search_from + rel_idx;
+        let end = start + prefix.len();
+        if has_valid_left_boundary(input, start) && has_valid_right_boundary(input, end, is_win) {
+            out.push_str(&input[copied_up_to..start]);
+            out.push_str("<workspace>");
+            copied_up_to = end;
+            search_from = end;
+        } else {
+            let step = input[start..].chars().next().map_or(1, char::len_utf8);
+            search_from = start + step;
+        }
+    }
+
+    if copied_up_to == 0 {
+        return input.to_owned();
+    }
+    out.push_str(&input[copied_up_to..]);
+    out
+}
+
+fn has_valid_left_boundary(input: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let before = &input[..start];
+    let Some(prev) = before.chars().next_back() else {
+        return true;
+    };
+    if prev == ':' {
+        // Do not split a Windows drive prefix such as `C:/tmp/a` at `:`.
+        let without_colon = &before[..before.len() - 1];
+        if let Some(drive) = without_colon.chars().next_back()
+            && drive.is_ascii_alphabetic()
+        {
+            let pre_drive = &without_colon[..without_colon.len() - 1];
+            if pre_drive.is_empty()
+                || pre_drive
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| !ch.is_ascii_alphanumeric())
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if is_flag_delimiter(prev) {
+        return true;
+    }
+    if prev.is_ascii_alphabetic() && before.len() >= 2 {
+        let dash_idx = before.len() - 2;
+        if before.as_bytes()[dash_idx] == b'-' {
+            if dash_idx == 0 {
+                return true;
+            }
+            if let Some(pre_dash) = before[..dash_idx].chars().next_back()
+                && is_flag_delimiter(pre_dash)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_valid_right_boundary(input: &str, end: usize, is_win: bool) -> bool {
+    let Some(next) = input[end..].chars().next() else {
+        return true;
+    };
+    next == '/' || (is_win && next == '\\') || next == ':' || is_flag_delimiter(next)
+}
+
+fn is_flag_delimiter(ch: char) -> bool {
+    matches!(ch, '=' | ',' | ';' | ' ' | '\t' | '"' | '\'')
 }
 
 /// Redacts a raw wrapper value or resolved executable path.
@@ -404,5 +531,67 @@ mod tests {
             normalize_flag_value(r"--remap-path-prefix=C:\Users\alice\wt-a=/src", win_ws),
             "--remap-path-prefix=<workspace>=/src"
         );
+    }
+
+    #[test]
+    fn external_sibling_paths_respect_component_boundaries_and_redact_in_summaries() {
+        let ws_a = Path::new("/tmp/a");
+        let ws_b = Path::new("/tmp/b");
+
+        // Distinct sibling SDK paths outside `/tmp/a` and `/tmp/b` must not collapse.
+        let ext_a = normalize_flag_value("-L/tmp/a-sdk", ws_a);
+        let ext_b = normalize_flag_value("-L/tmp/b-sdk", ws_b);
+        assert_eq!(ext_a, "-L/tmp/a-sdk");
+        assert_eq!(ext_b, "-L/tmp/b-sdk");
+        assert_ne!(ext_a, ext_b);
+
+        // Parent paths ending with `/tmp/a` or `/tmp/b` under `/var` must not collapse either.
+        assert_ne!(
+            normalize_flag_value("-L/var/tmp/a", ws_a),
+            normalize_flag_value("-L/var/tmp/b", ws_b)
+        );
+
+        // Inverse control 1: identical external SDK across both worktrees compares equal.
+        assert_eq!(
+            normalize_flag_value("-L/tmp/a-sdk", ws_a),
+            normalize_flag_value("-L/tmp/a-sdk", ws_b)
+        );
+
+        // Inverse control 2: child component inside each worktree normalizes to `<workspace>/sdk`.
+        assert_eq!(
+            normalize_flag_value("-L/tmp/a/sdk", ws_a),
+            "-L<workspace>/sdk"
+        );
+        assert_eq!(
+            normalize_flag_value("-L/tmp/a/sdk", ws_a),
+            normalize_flag_value("-L/tmp/b/sdk", ws_b)
+        );
+
+        // Compound flag with sibling external prefix followed by real workspace path.
+        assert_eq!(
+            normalize_flag_value("--remap-path-prefix=/tmp/a-sdk=/tmp/a", ws_a),
+            "--remap-path-prefix=/tmp/a-sdk=<workspace>"
+        );
+
+        // Windows verbatim/native sibling paths respect component boundaries too.
+        let win_a = Path::new(r"\\?\C:\tmp\a");
+        let win_b = Path::new(r"\\?\C:\tmp\b");
+        assert_ne!(
+            normalize_flag_value(r"-LC:\tmp\a-sdk", win_a),
+            normalize_flag_value(r"-LC:\tmp\b-sdk", win_b)
+        );
+        assert_eq!(
+            normalize_flag_value(r"-LC:\tmp\a\sdk", win_a),
+            normalize_flag_value(r"-LC:\tmp\b\sdk", win_b)
+        );
+
+        // Summaries never leak the private external paths.
+        let summary_a = flag_summary("rustflags", &[ext_a]);
+        let summary_b = flag_summary("rustflags", &[ext_b]);
+        assert_ne!(summary_a, summary_b);
+        assert!(!summary_a.contains("a-sdk"));
+        assert!(!summary_a.contains("/tmp"));
+        assert!(!summary_b.contains("b-sdk"));
+        assert!(!summary_b.contains("/tmp"));
     }
 }

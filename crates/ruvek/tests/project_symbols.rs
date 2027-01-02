@@ -1847,3 +1847,360 @@ autobins = false
         LookupStatus::NotFoundIncomplete
     );
 }
+
+#[test]
+fn shared_lib_path_and_identical_name_across_members_preserve_manifest_dedup_and_separate_dependencies()
+ {
+    let ws = TempWorkspace::new("shared-lib-path-two-members");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/member-a", "crates/member-b"]
+resolver = "3"
+"#,
+    );
+    ws.write(
+        "crates/member-a/Cargo.toml",
+        r#"[package]
+name = "member-a"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "api"
+path = "../shared.rs"
+
+[features]
+feat_a = []
+
+[dependencies]
+opt_a = { version = "1", optional = true }
+"#,
+    );
+    ws.write(
+        "crates/member-b/Cargo.toml",
+        r#"[package]
+name = "member-b"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "api"
+path = "../shared.rs"
+
+[features]
+feat_b = []
+
+[dependencies]
+opt_b = { version = "1", optional = true }
+"#,
+    );
+    ws.write(
+        "crates/shared.rs",
+        r#"pub mod sub;
+
+#[cfg(feature = "feat_a")]
+pub fn only_a() {}
+
+#[cfg(feature = "feat_b")]
+pub fn only_b() {}
+
+pub fn common() {}
+"#,
+    );
+    ws.write(
+        "crates/sub.rs",
+        r#"#[cfg(feature = "feat_b")]
+pub fn sub_only_b() {}
+"#,
+    );
+
+    let snap = SymbolSnapshot::build(
+        ws.path(),
+        &IndexOptions::new()
+            .with_feature_config(FeatureConfig::new().with_features(["feat_a", "feat_b"])),
+    );
+    assert!(snap.coverage().is_complete());
+
+    // Both members walk `../shared.rs` (Stage 1 root dedup + Stage 2 recursive walker dedup)
+    // under their own distinct manifest configurations.
+    let only_a = snap.query(&SymbolQuery::by_qualified_name("api::only_a"));
+    assert_eq!(only_a.status(), LookupStatus::Found);
+    assert_eq!(only_a.matches().len(), 1);
+    assert!(
+        only_a.matches()[0]
+            .symbol()
+            .dependencies()
+            .contains("opt_a")
+    );
+    assert!(
+        !only_a.matches()[0]
+            .symbol()
+            .dependencies()
+            .contains("opt_b")
+    );
+
+    let only_b = snap.query(&SymbolQuery::by_qualified_name("api::only_b"));
+    assert_eq!(only_b.status(), LookupStatus::Found);
+    assert_eq!(only_b.matches().len(), 1);
+    assert!(
+        only_b.matches()[0]
+            .symbol()
+            .dependencies()
+            .contains("opt_b")
+    );
+    assert!(
+        !only_b.matches()[0]
+            .symbol()
+            .dependencies()
+            .contains("opt_a")
+    );
+
+    let sub_b = snap.query(&SymbolQuery::by_qualified_name("api::sub::sub_only_b"));
+    assert_eq!(sub_b.status(), LookupStatus::Found);
+    assert_eq!(sub_b.matches().len(), 1);
+    assert!(sub_b.matches()[0].symbol().dependencies().contains("opt_b"));
+    assert!(!sub_b.matches()[0].symbol().dependencies().contains("opt_a"));
+
+    let common = snap.query(&SymbolQuery::by_qualified_name("api::common"));
+    assert_eq!(common.status(), LookupStatus::Found);
+    assert_eq!(common.matches().len(), 2);
+    assert!(
+        common
+            .matches()
+            .iter()
+            .any(|m| m.symbol().dependencies().contains("opt_a")
+                && !m.symbol().dependencies().contains("opt_b"))
+    );
+    assert!(
+        common
+            .matches()
+            .iter()
+            .any(|m| m.symbol().dependencies().contains("opt_b")
+                && !m.symbol().dependencies().contains("opt_a"))
+    );
+
+    // P2: Per-member dependencies remain strictly separated even when crate identifier `api` collides.
+    let member_a_deps = snap
+        .member_dependencies()
+        .get(Path::new("crates/member-a/Cargo.toml"))
+        .expect("member-a dependencies");
+    assert!(member_a_deps.contains("opt_a"));
+    assert!(!member_a_deps.contains("opt_b"));
+
+    let member_b_deps = snap
+        .member_dependencies()
+        .get(Path::new("crates/member-b/Cargo.toml"))
+        .expect("member-b dependencies");
+    assert!(member_b_deps.contains("opt_b"));
+    assert!(!member_b_deps.contains("opt_a"));
+
+    assert!(!snap.package_dependencies().contains_key("api"));
+    let pkg_a_deps = snap
+        .package_dependencies()
+        .get("crates/member-a/Cargo.toml::api")
+        .expect("disambiguated member-a package dependencies");
+    assert!(pkg_a_deps.contains("opt_a"));
+    assert!(!pkg_a_deps.contains("opt_b"));
+
+    let pkg_b_deps = snap
+        .package_dependencies()
+        .get("crates/member-b/Cargo.toml::api")
+        .expect("disambiguated member-b package dependencies");
+    assert!(pkg_b_deps.contains("opt_b"));
+    assert!(!pkg_b_deps.contains("opt_a"));
+
+    // Paired inverse control: with default features, both members still walk `api::common`,
+    // while `only_a`, `only_b`, and `sub_only_b` remain inactive.
+    let snap_default = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap_default.coverage().is_complete());
+    assert_eq!(
+        snap_default
+            .query(&SymbolQuery::by_qualified_name("api::common"))
+            .matches()
+            .len(),
+        2
+    );
+    assert_eq!(
+        snap_default
+            .query(&SymbolQuery::by_qualified_name("api::only_a"))
+            .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap_default
+            .query(&SymbolQuery::by_qualified_name("api::only_b"))
+            .status(),
+        LookupStatus::NotFound
+    );
+    assert_eq!(
+        snap_default
+            .query(&SymbolQuery::by_qualified_name("api::sub::sub_only_b"))
+            .status(),
+        LookupStatus::NotFound
+    );
+}
+
+#[test]
+fn quoted_toml_keys_reuse_toml_doc_and_uninterpretable_targets_record_discovery_gap() {
+    // 1. Valid quoted basic and literal keys in `["package"]`, `['lib']`, and `[["bin"]]`.
+    let ws = TempWorkspace::new("quoted-toml-keys");
+    ws.write(
+        "Cargo.toml",
+        r#"["package"]
+name = "quoted-pkg"
+version = "0.1.0"
+edition = "2024"
+"autobins" = false
+
+['lib']
+"name" = "quoted_api"
+'path' = "custom/lib_entry.rs"
+
+[["bin"]]
+'name' = "quoted_tool"
+"#,
+    );
+    ws.write("custom/lib_entry.rs", "pub fn api_fn() {}\n");
+    ws.write(
+        "src/bin/quoted_tool.rs",
+        "pub fn tool_fn() {}\nfn main() {}\n",
+    );
+    ws.write(
+        "src/bin/ignored_orphan.rs",
+        "pub fn orphan_fn() {}\nfn main() {}\n",
+    );
+
+    let snap = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap.coverage().is_complete());
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name("quoted_api::api_fn"))
+            .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_qualified_name("quoted_tool::tool_fn"))
+            .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap.query(&SymbolQuery::by_name("orphan_fn")).status(),
+        LookupStatus::NotFound
+    );
+
+    // Inverse control: flipping quoted `"autobins" = true` discovers `ignored_orphan::orphan_fn`.
+    ws.write(
+        "Cargo.toml",
+        r#"["package"]
+name = "quoted-pkg"
+version = "0.1.0"
+edition = "2024"
+"autobins" = true
+
+['lib']
+"name" = "quoted_api"
+'path' = "custom/lib_entry.rs"
+
+[["bin"]]
+'name' = "quoted_tool"
+"#,
+    );
+    let snap_autobins = SymbolSnapshot::build(ws.path(), &IndexOptions::new());
+    assert!(snap_autobins.coverage().is_complete());
+    assert_eq!(
+        snap_autobins
+            .query(&SymbolQuery::by_qualified_name("ignored_orphan::orphan_fn"))
+            .status(),
+        LookupStatus::Found
+    );
+
+    // 2. Dotted quoted keys at root scope (`"package"."autobins"` and `"lib"."name"`).
+    let ws_dotted = TempWorkspace::new("dotted-quoted-toml-keys");
+    ws_dotted.write(
+        "Cargo.toml",
+        r#""package"."name" = "dotted-pkg"
+"package"."version" = "0.1.0"
+"package"."edition" = "2024"
+"package"."autobins" = false
+"lib"."name" = "dotted_api"
+"#,
+    );
+    ws_dotted.write("src/lib.rs", "pub fn dotted_fn() {}\n");
+    ws_dotted.write(
+        "src/bin/unlisted.rs",
+        "pub fn hidden_bin() {}\nfn main() {}\n",
+    );
+
+    let snap_dotted = SymbolSnapshot::build(ws_dotted.path(), &IndexOptions::new());
+    assert!(snap_dotted.coverage().is_complete());
+    assert_eq!(
+        snap_dotted
+            .query(&SymbolQuery::by_qualified_name("dotted_api::dotted_fn"))
+            .status(),
+        LookupStatus::Found
+    );
+    assert_eq!(
+        snap_dotted
+            .query(&SymbolQuery::by_name("hidden_bin"))
+            .status(),
+        LookupStatus::NotFound
+    );
+
+    // 3. Uninterpretable TOML or invalid target field types record `CoverageGapKind::Discovery`.
+    let ws_bad_toml = TempWorkspace::new("uninterpretable-toml");
+    ws_bad_toml.write(
+        "Cargo.toml",
+        r#"[package]
+name = "bad-toml"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+"name = "unterminated
+"#,
+    );
+    ws_bad_toml.write("src/lib.rs", "pub fn present_fn() {}\n");
+
+    let snap_bad_toml = SymbolSnapshot::build(ws_bad_toml.path(), &IndexOptions::new());
+    assert!(!snap_bad_toml.coverage().is_complete());
+    assert!(snap_bad_toml.coverage().gaps().iter().any(|gap| {
+        gap.kind() == CoverageGapKind::Discovery && gap.path() == Path::new("Cargo.toml")
+    }));
+    assert_eq!(
+        snap_bad_toml
+            .query(&SymbolQuery::by_name("present_fn"))
+            .status(),
+        LookupStatus::NotFoundIncomplete
+    );
+
+    let ws_bad_type = TempWorkspace::new("uninterpretable-target-type");
+    ws_bad_type.write(
+        "Cargo.toml",
+        r#"[package]
+name = "bad-target-type"
+version = "0.1.0"
+edition = "2024"
+"autobins" = "false"
+
+[lib]
+"name" = 123
+"#,
+    );
+    ws_bad_type.write("src/lib.rs", "pub fn lib_fn() {}\n");
+    ws_bad_type.write(
+        "src/bin/unlisted.rs",
+        "pub fn unlisted_fn() {}\nfn main() {}\n",
+    );
+
+    let snap_bad_type = SymbolSnapshot::build(ws_bad_type.path(), &IndexOptions::new());
+    assert!(!snap_bad_type.coverage().is_complete());
+    assert!(snap_bad_type.coverage().gaps().iter().any(|gap| {
+        gap.kind() == CoverageGapKind::Discovery && gap.path() == Path::new("Cargo.toml")
+    }));
+    assert_eq!(
+        snap_bad_type
+            .query(&SymbolQuery::by_name("unlisted_fn"))
+            .status(),
+        LookupStatus::NotFoundIncomplete
+    );
+}

@@ -143,6 +143,7 @@ pub struct SymbolSnapshot {
     coverage: IndexCoverage,
     symbols: Vec<SymbolRecord>,
     package_dependencies: BTreeMap<String, BTreeSet<String>>,
+    member_dependencies: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 impl SymbolSnapshot {
@@ -346,6 +347,7 @@ impl SymbolSnapshot {
                 .feature_config()
                 .resolve_for_package(declared_features);
             walker.walk_file(
+                root_entry.manifest_path.as_deref(),
                 &root_entry.file_path,
                 &root_entry.module_root,
                 &resolved_features,
@@ -362,6 +364,9 @@ impl SymbolSnapshot {
                 .cmp(right.qualified_name())
                 .then_with(|| left.location().cmp(right.location()))
                 .then_with(|| left.signature().cmp(right.signature()))
+                .then_with(|| left.cfg_state().as_str().cmp(right.cfg_state().as_str()))
+                .then_with(|| left.dependencies().cmp(right.dependencies()))
+                .then_with(|| left.cfg_predicates().cmp(right.cfg_predicates()))
         });
 
         let inactive_cfg_symbols = symbols
@@ -390,6 +395,7 @@ impl SymbolSnapshot {
             coverage,
             symbols,
             package_dependencies,
+            member_dependencies,
         }
     }
 
@@ -411,10 +417,18 @@ impl SymbolSnapshot {
         &self.symbols
     }
 
-    /// Known package-level optional dependencies keyed by crate identifier.
+    /// Known package-level optional dependencies keyed by crate identifier
+    /// (disambiguated as `<manifest_path>::<crate_ident>` when multiple workspace
+    /// members declare the same crate identifier).
     #[must_use]
     pub fn package_dependencies(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.package_dependencies
+    }
+
+    /// Known package-level optional dependencies keyed by member manifest path.
+    #[must_use]
+    pub fn member_dependencies(&self) -> &BTreeMap<PathBuf, BTreeSet<String>> {
+        &self.member_dependencies
     }
 
     /// Executes a structured symbol query against this snapshot.
@@ -518,16 +532,17 @@ struct ModuleWalker<'a> {
     unparsed_files: &'a BTreeSet<PathBuf>,
     symbols: &'a mut Vec<SymbolRecord>,
     gaps: &'a mut Vec<CoverageGap>,
-    visited: BTreeSet<(PathBuf, String, CfgState)>,
+    visited: BTreeSet<(Option<PathBuf>, PathBuf, String, CfgState)>,
 }
 
 impl ModuleWalker<'_> {
     #[expect(
         clippy::too_many_arguments,
-        reason = "recursive module-graph walker tracking file, logical path, cfg, and depth"
+        reason = "recursive module-graph walker tracking manifest, file, logical path, cfg, and depth"
     )]
     fn walk_file(
         &mut self,
+        manifest_path: Option<&Path>,
         file_path: &Path,
         module_root: &str,
         resolved_features: &provenance::ResolvedFeatureConfig<'_>,
@@ -547,6 +562,7 @@ impl ModuleWalker<'_> {
             return;
         }
         if !self.visited.insert((
+            manifest_path.map(Path::to_path_buf),
             file_path.to_path_buf(),
             module_root.to_owned(),
             inherited_cfg,
@@ -626,6 +642,7 @@ impl ModuleWalker<'_> {
             match resolved {
                 Some(target_path) if self.parsed_map.contains_key(&target_path) => {
                     self.walk_file(
+                        manifest_path,
                         &target_path,
                         &child.logical_module_path,
                         resolved_features,
@@ -671,7 +688,7 @@ fn discover_crate_roots(
     gaps: &mut Vec<CoverageGap>,
 ) -> Vec<CrateRoot> {
     let mut roots = Vec::new();
-    let mut seen_roots: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    let mut seen_roots: BTreeSet<(Option<PathBuf>, PathBuf, String)> = BTreeSet::new();
 
     if has_cargo_manifest {
         if package_members.is_empty() {
@@ -693,11 +710,13 @@ fn discover_crate_roots(
                 .map(|m| m.manifest_path.as_path())
         };
 
+        let mut member_ident_claims: Vec<(PathBuf, BTreeSet<String>)> = Vec::new();
+
         for member in package_members {
             let manifest_disk = workspace_root.join(&member.manifest_path);
             let manifest_targets = match parse_manifest_targets(&manifest_disk) {
                 Ok(targets) => targets,
-                Err(error) => {
+                Err(ManifestTargetError::Read(error)) => {
                     gaps.push(CoverageGap::new(
                         member.manifest_path.clone(),
                         CoverageGapKind::Read,
@@ -706,6 +725,26 @@ fn discover_crate_roots(
                             "failed to read manifest '{}' for target discovery: {error}",
                             member.manifest_path.display()
                         ),
+                    ));
+                    member_ident_claims.push((
+                        member.manifest_path.clone(),
+                        BTreeSet::from([member.default_crate_ident.clone()]),
+                    ));
+                    continue;
+                }
+                Err(ManifestTargetError::Parse(error)) => {
+                    gaps.push(CoverageGap::new(
+                        member.manifest_path.clone(),
+                        CoverageGapKind::Discovery,
+                        None,
+                        format!(
+                            "failed to parse manifest '{}' for target discovery: {error}",
+                            member.manifest_path.display()
+                        ),
+                    ));
+                    member_ident_claims.push((
+                        member.manifest_path.clone(),
+                        BTreeSet::from([member.default_crate_ident.clone()]),
                     ));
                     continue;
                 }
@@ -733,7 +772,7 @@ fn discover_crate_roots(
 
             let mut claimed_files: BTreeSet<PathBuf> = BTreeSet::new();
             let mut lib_crate_ident: Option<String> = None;
-            let mut bin_crate_idents: Vec<String> = Vec::new();
+            let mut bin_crate_idents: BTreeSet<String> = BTreeSet::new();
 
             // Library root: `[lib]` without `path` still requires `src/lib.rs`.
             let valid_lib_name = match manifest_targets.lib_name.as_deref() {
@@ -753,7 +792,7 @@ fn discover_crate_roots(
                 _ => true,
             };
 
-            if valid_lib_name {
+            if valid_lib_name && !manifest_targets.lib_invalid {
                 let lib_mod_name = manifest_targets
                     .lib_name
                     .as_deref()
@@ -776,7 +815,11 @@ fn discover_crate_roots(
                             claimed_files.insert(norm.clone());
                             lib_crate_ident = Some(lib_mod_name.clone());
                             member_had_target_or_gap = true;
-                            if seen_roots.insert((norm.clone(), lib_mod_name.clone())) {
+                            if seen_roots.insert((
+                                Some(member.manifest_path.clone()),
+                                norm.clone(),
+                                lib_mod_name.clone(),
+                            )) {
                                 roots.push(CrateRoot {
                                     file_path: norm,
                                     manifest_path: Some(member.manifest_path.clone()),
@@ -850,8 +893,12 @@ fn discover_crate_roots(
                     if let Some(norm) = normalize_rel_path(&full) {
                         if parsed_map.contains_key(&norm) {
                             claimed_files.insert(norm.clone());
-                            bin_crate_idents.push(mod_name.clone());
-                            if seen_roots.insert((norm.clone(), mod_name.clone())) {
+                            bin_crate_idents.insert(mod_name.clone());
+                            if seen_roots.insert((
+                                Some(member.manifest_path.clone()),
+                                norm.clone(),
+                                mod_name.clone(),
+                            )) {
                                 roots.push(CrateRoot {
                                     file_path: norm,
                                     manifest_path: Some(member.manifest_path.clone()),
@@ -860,7 +907,7 @@ fn discover_crate_roots(
                             }
                         } else if unparsed_files.contains(&norm) {
                             claimed_files.insert(norm);
-                            bin_crate_idents.push(mod_name);
+                            bin_crate_idents.insert(mod_name);
                         } else {
                             gaps.push(CoverageGap::new(
                                 norm,
@@ -910,9 +957,13 @@ fn discover_crate_roots(
                     if present.len() == 1 {
                         let norm = present[0].clone();
                         claimed_files.insert(norm.clone());
-                        bin_crate_idents.push(mod_name.clone());
+                        bin_crate_idents.insert(mod_name.clone());
                         if parsed_map.contains_key(&norm)
-                            && seen_roots.insert((norm.clone(), mod_name.clone()))
+                            && seen_roots.insert((
+                                Some(member.manifest_path.clone()),
+                                norm.clone(),
+                                mod_name.clone(),
+                            ))
                         {
                             roots.push(CrateRoot {
                                 file_path: norm,
@@ -959,8 +1010,12 @@ fn discover_crate_roots(
                         claimed_files.insert(norm.clone());
                         member_had_target_or_gap = true;
                         let mod_name = member.default_crate_ident.clone();
-                        bin_crate_idents.push(mod_name.clone());
-                        if seen_roots.insert((norm.clone(), mod_name.clone())) {
+                        bin_crate_idents.insert(mod_name.clone());
+                        if seen_roots.insert((
+                            Some(member.manifest_path.clone()),
+                            norm.clone(),
+                            mod_name.clone(),
+                        )) {
                             roots.push(CrateRoot {
                                 file_path: norm,
                                 manifest_path: Some(member.manifest_path.clone()),
@@ -981,8 +1036,12 @@ fn discover_crate_roots(
                         claimed_files.insert(path.clone());
                         member_had_target_or_gap = true;
                         let mod_name = bin_name.replace('-', "_");
-                        bin_crate_idents.push(mod_name.clone());
-                        if seen_roots.insert((path.clone(), mod_name.clone())) {
+                        bin_crate_idents.insert(mod_name.clone());
+                        if seen_roots.insert((
+                            Some(member.manifest_path.clone()),
+                            path.clone(),
+                            mod_name.clone(),
+                        )) {
                             roots.push(CrateRoot {
                                 file_path: path.clone(),
                                 manifest_path: Some(member.manifest_path.clone()),
@@ -1013,25 +1072,33 @@ fn discover_crate_roots(
                 ));
             }
 
-            if let Some(deps) = member_dependencies.get(&member.manifest_path) {
-                if let Some(lib_ident) = lib_crate_ident {
-                    package_dependencies
-                        .entry(lib_ident)
-                        .or_default()
-                        .extend(deps.iter().cloned());
-                } else if !bin_crate_idents.is_empty() {
-                    for ident in bin_crate_idents {
-                        package_dependencies
-                            .entry(ident)
-                            .or_default()
-                            .extend(deps.iter().cloned());
-                    }
+            let claimed_idents = if let Some(lib_ident) = lib_crate_ident {
+                BTreeSet::from([lib_ident])
+            } else if !bin_crate_idents.is_empty() {
+                bin_crate_idents
+            } else {
+                BTreeSet::from([member.default_crate_ident.clone()])
+            };
+            member_ident_claims.push((member.manifest_path.clone(), claimed_idents));
+        }
+
+        let mut ident_manifest_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, idents) in &member_ident_claims {
+            for ident in idents {
+                *ident_manifest_counts.entry(ident.clone()).or_insert(0) += 1;
+            }
+        }
+        for (manifest_path, idents) in member_ident_claims {
+            let Some(deps) = member_dependencies.get(&manifest_path) else {
+                continue;
+            };
+            for ident in idents {
+                let key = if ident_manifest_counts.get(&ident).copied().unwrap_or(0) > 1 {
+                    format!("{}::{ident}", crate::check::wire_path(&manifest_path))
                 } else {
-                    package_dependencies
-                        .entry(member.default_crate_ident.clone())
-                        .or_default()
-                        .extend(deps.iter().cloned());
-                }
+                    ident
+                };
+                package_dependencies.insert(key, deps.clone());
             }
         }
     } else {
@@ -1043,7 +1110,7 @@ fn discover_crate_roots(
         ] {
             if let Some(norm) = normalize_rel_path(&candidate)
                 && parsed_map.contains_key(&norm)
-                && seen_roots.insert((norm.clone(), String::new()))
+                && seen_roots.insert((None, norm.clone(), String::new()))
             {
                 roots.push(CrateRoot {
                     file_path: norm,
@@ -1098,6 +1165,7 @@ struct DeclaredBin {
 
 struct ManifestTargets {
     has_lib: bool,
+    lib_invalid: bool,
     lib_path: Option<String>,
     lib_name: Option<String>,
     bins: Vec<DeclaredBin>,
@@ -1110,6 +1178,7 @@ impl Default for ManifestTargets {
     fn default() -> Self {
         Self {
             has_lib: false,
+            lib_invalid: false,
             lib_path: None,
             lib_name: None,
             bins: Vec::new(),
@@ -1120,438 +1189,122 @@ impl Default for ManifestTargets {
     }
 }
 
-#[derive(Default)]
-struct TomlScanState {
-    in_multiline_basic: bool,
-    in_multiline_literal: bool,
-    value_nesting: usize,
+enum ManifestTargetError {
+    Read(String),
+    Parse(String),
 }
 
-fn parse_manifest_targets(manifest_path: &Path) -> Result<ManifestTargets, std::io::Error> {
-    let raw_text = fs::read_to_string(manifest_path)?;
-    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
+fn parse_manifest_targets(manifest_path: &Path) -> Result<ManifestTargets, ManifestTargetError> {
+    let raw_text = fs::read_to_string(manifest_path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            ManifestTargetError::Parse(error.to_string())
+        } else {
+            ManifestTargetError::Read(error.to_string())
+        }
+    })?;
+    let root_table = manifests::toml_doc::parse(&raw_text)
+        .map_err(|error| ManifestTargetError::Parse(error.message))?;
+
     let mut targets = ManifestTargets::default();
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        Root,
-        Other,
-        Package,
-        Lib,
-        Bin,
-    }
-    let mut section = Section::Root;
-    let mut cur_bin = DeclaredBin::default();
-    let mut scan_state = TomlScanState::default();
 
-    for raw_line in text.lines() {
-        if scan_state.in_multiline_basic {
-            if let Some(after) = close_multiline_basic(raw_line) {
-                scan_state.in_multiline_basic = false;
-                update_rhs_scan_state(after, &mut scan_state);
-            }
-            continue;
-        }
-        if scan_state.in_multiline_literal {
-            if let Some(idx) = raw_line.find("'''") {
-                scan_state.in_multiline_literal = false;
-                update_rhs_scan_state(&raw_line[idx + 3..], &mut scan_state);
-            }
-            continue;
-        }
-        if scan_state.value_nesting > 0 {
-            update_rhs_scan_state(raw_line, &mut scan_state);
-            continue;
-        }
-
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            if section == Section::Bin {
-                targets.bins.push(std::mem::take(&mut cur_bin));
-            }
-            if let Some(inner) = line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
-                section = if inner.trim() == "bin" {
-                    Section::Bin
+    if let Some(pkg_val) = root_table.get("package") {
+        if let Some(pkg_table) = pkg_val.as_table() {
+            if let Some(autobins_val) = pkg_table.get("autobins") {
+                if let Some(flag) = autobins_val.as_bool() {
+                    targets.autobins = flag;
                 } else {
-                    Section::Other
-                };
-            } else if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                section = match inner.trim() {
-                    "package" => Section::Package,
-                    "lib" => {
-                        targets.has_lib = true;
-                        Section::Lib
-                    }
-                    _ => Section::Other,
-                };
-            } else {
-                section = Section::Other;
+                    targets.autobins = false;
+                    targets
+                        .issues
+                        .push("package.autobins must be a boolean".to_owned());
+                }
             }
-            continue;
+            if let Some(autolib_val) = pkg_table.get("autolib") {
+                if let Some(flag) = autolib_val.as_bool() {
+                    targets.autolib = flag;
+                } else {
+                    targets.autolib = false;
+                    targets
+                        .issues
+                        .push("package.autolib must be a boolean".to_owned());
+                }
+            }
+        } else {
+            targets.autobins = false;
+            targets.autolib = false;
+            targets
+                .issues
+                .push("package must be a table in Cargo.toml".to_owned());
         }
+    }
 
-        if let Some((raw_key, raw_val)) = split_toml_key_value(line) {
-            let key = raw_key.trim();
-            let val = raw_val.trim();
-            update_rhs_scan_state(val, &mut scan_state);
+    if let Some(lib_val) = root_table.get("lib") {
+        targets.has_lib = true;
+        if let Some(lib_table) = lib_val.as_table() {
+            if let Some(name_val) = lib_table.get("name") {
+                if let Some(parsed) = name_val.as_str() {
+                    targets.lib_name = Some(parsed.to_owned());
+                } else {
+                    targets.lib_invalid = true;
+                    targets.issues.push("lib.name must be a string".to_owned());
+                }
+            }
+            if let Some(path_val) = lib_table.get("path") {
+                if let Some(parsed) = path_val.as_str() {
+                    targets.lib_path = Some(parsed.to_owned());
+                } else {
+                    targets.lib_invalid = true;
+                    targets.issues.push("lib.path must be a string".to_owned());
+                }
+            }
+        } else {
+            targets.lib_invalid = true;
+            targets
+                .issues
+                .push("lib must be a table in Cargo.toml".to_owned());
+        }
+    }
 
-            match (section, key) {
-                (Section::Package, "autobins") | (Section::Root, "package.autobins") => match val {
-                    "true" => targets.autobins = true,
-                    "false" => targets.autobins = false,
-                    _ => targets
+    if let Some(bin_val) = root_table.get("bin") {
+        if let Some(bin_items) = bin_val.as_array() {
+            for item in bin_items {
+                let Some(bin_table) = item.as_table() else {
+                    targets
                         .issues
-                        .push("package.autobins must be a boolean".to_owned()),
-                },
-                (Section::Package, "autolib") | (Section::Root, "package.autolib") => match val {
-                    "true" => targets.autolib = true,
-                    "false" => targets.autolib = false,
-                    _ => targets
-                        .issues
-                        .push("package.autolib must be a boolean".to_owned()),
-                },
-                (Section::Lib, "path") | (Section::Root, "lib.path") => {
-                    targets.has_lib = true;
-                    if let Some(parsed) = parse_toml_string(val) {
-                        targets.lib_path = Some(parsed);
+                        .push("each [[bin]] entry must be a table".to_owned());
+                    continue;
+                };
+                let mut bin_invalid = false;
+                let mut name = None;
+                if let Some(name_val) = bin_table.get("name") {
+                    if let Some(parsed) = name_val.as_str() {
+                        name = Some(parsed.to_owned());
                     } else {
-                        targets.issues.push("lib.path must be a string".to_owned());
-                    }
-                }
-                (Section::Lib, "name") | (Section::Root, "lib.name") => {
-                    targets.has_lib = true;
-                    if let Some(parsed) = parse_toml_string(val) {
-                        targets.lib_name = Some(parsed);
-                    } else {
-                        targets.issues.push("lib.name must be a string".to_owned());
-                    }
-                }
-                (Section::Root, "lib") => {
-                    targets.has_lib = true;
-                    if let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                        parse_inline_lib_table(inner, &mut targets);
-                    } else {
-                        targets
-                            .issues
-                            .push("lib must be a table in Cargo.toml".to_owned());
-                    }
-                }
-                (Section::Bin, "path") => {
-                    if let Some(parsed) = parse_toml_string(val) {
-                        cur_bin.path = Some(parsed);
-                    } else {
-                        targets.issues.push("bin.path must be a string".to_owned());
-                    }
-                }
-                (Section::Bin, "name") => {
-                    if let Some(parsed) = parse_toml_string(val) {
-                        cur_bin.name = Some(parsed);
-                    } else {
+                        bin_invalid = true;
                         targets.issues.push("bin.name must be a string".to_owned());
                     }
                 }
-                _ => {}
+                let mut path = None;
+                if let Some(path_val) = bin_table.get("path") {
+                    if let Some(parsed) = path_val.as_str() {
+                        path = Some(parsed.to_owned());
+                    } else {
+                        bin_invalid = true;
+                        targets.issues.push("bin.path must be a string".to_owned());
+                    }
+                }
+                if !bin_invalid {
+                    targets.bins.push(DeclaredBin { name, path });
+                }
             }
+        } else {
+            targets
+                .issues
+                .push("bin must be an array of tables ([[bin]]) in Cargo.toml".to_owned());
         }
     }
-    if section == Section::Bin {
-        targets.bins.push(cur_bin);
-    }
+
     Ok(targets)
-}
-
-fn parse_inline_lib_table(inner: &str, targets: &mut ManifestTargets) {
-    for entry in split_outside_quotes(inner, ',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        if let Some((raw_k, raw_v)) = split_toml_key_value(entry) {
-            match raw_k.trim() {
-                "name" => {
-                    if let Some(parsed) = parse_toml_string(raw_v.trim()) {
-                        targets.lib_name = Some(parsed);
-                    } else {
-                        targets.issues.push("lib.name must be a string".to_owned());
-                    }
-                }
-                "path" => {
-                    if let Some(parsed) = parse_toml_string(raw_v.trim()) {
-                        targets.lib_path = Some(parsed);
-                    } else {
-                        targets.issues.push("lib.path must be a string".to_owned());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn close_multiline_basic(line: &str) -> Option<&str> {
-    let mut idx = 0;
-    let bytes = line.as_bytes();
-    while idx < bytes.len() {
-        if bytes[idx] == b'\\' {
-            idx += 1;
-            if idx < bytes.len() {
-                let ch = line[idx..].chars().next().map_or(1, char::len_utf8);
-                idx += ch;
-            }
-            continue;
-        }
-        if line[idx..].starts_with("\"\"\"") {
-            return Some(&line[idx + 3..]);
-        }
-        let ch = line[idx..].chars().next().map_or(1, char::len_utf8);
-        idx += ch;
-    }
-    None
-}
-
-fn update_rhs_scan_state(segment: &str, state: &mut TomlScanState) {
-    let mut idx = 0;
-    let bytes = segment.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    while idx < bytes.len() {
-        if state.in_multiline_basic {
-            if bytes[idx] == b'\\' {
-                idx += 1;
-                if idx < bytes.len() {
-                    idx += segment[idx..].chars().next().map_or(1, char::len_utf8);
-                }
-                continue;
-            }
-            if segment[idx..].starts_with("\"\"\"") {
-                state.in_multiline_basic = false;
-                idx += 3;
-                continue;
-            }
-            idx += segment[idx..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        if state.in_multiline_literal {
-            if segment[idx..].starts_with("'''") {
-                state.in_multiline_literal = false;
-                idx += 3;
-                continue;
-            }
-            idx += segment[idx..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        if in_double {
-            if bytes[idx] == b'\\' {
-                idx += 1;
-                if idx < bytes.len() {
-                    idx += segment[idx..].chars().next().map_or(1, char::len_utf8);
-                }
-                continue;
-            }
-            if bytes[idx] == b'"' {
-                in_double = false;
-            }
-            idx += 1;
-            continue;
-        }
-        if in_single {
-            if bytes[idx] == b'\'' {
-                in_single = false;
-            }
-            idx += 1;
-            continue;
-        }
-        if segment[idx..].starts_with("\"\"\"") {
-            state.in_multiline_basic = true;
-            idx += 3;
-            continue;
-        }
-        if segment[idx..].starts_with("'''") {
-            state.in_multiline_literal = true;
-            idx += 3;
-            continue;
-        }
-        match bytes[idx] {
-            b'"' => {
-                in_double = true;
-                idx += 1;
-            }
-            b'\'' => {
-                in_single = true;
-                idx += 1;
-            }
-            b'#' => break,
-            b'[' | b'{' => {
-                state.value_nesting += 1;
-                idx += 1;
-            }
-            b']' | b'}' => {
-                state.value_nesting = state.value_nesting.saturating_sub(1);
-                idx += 1;
-            }
-            _ => {
-                idx += segment[idx..].chars().next().map_or(1, char::len_utf8);
-            }
-        }
-    }
-}
-
-fn split_toml_key_value(line: &str) -> Option<(&str, &str)> {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '=' if !in_double && !in_single => {
-                return Some((&line[..idx], &line[idx + 1..]));
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_outside_quotes(input: &str, sep: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            c if c == sep && !in_double && !in_single => {
-                parts.push(&input[start..idx]);
-                start = idx + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&input[start..]);
-    parts
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut idx = 0;
-    let bytes = line.as_bytes();
-    let mut in_ml_basic = false;
-    let mut in_ml_lit = false;
-    let mut in_double = false;
-    let mut in_single = false;
-    while idx < bytes.len() {
-        if in_ml_basic {
-            if bytes[idx] == b'\\' {
-                idx += 1;
-                if idx < bytes.len() {
-                    idx += line[idx..].chars().next().map_or(1, char::len_utf8);
-                }
-                continue;
-            }
-            if line[idx..].starts_with("\"\"\"") {
-                in_ml_basic = false;
-                idx += 3;
-                continue;
-            }
-            idx += line[idx..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        if in_ml_lit {
-            if line[idx..].starts_with("'''") {
-                in_ml_lit = false;
-                idx += 3;
-                continue;
-            }
-            idx += line[idx..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        if in_double {
-            if bytes[idx] == b'\\' {
-                idx += 1;
-                if idx < bytes.len() {
-                    idx += line[idx..].chars().next().map_or(1, char::len_utf8);
-                }
-                continue;
-            }
-            if bytes[idx] == b'"' {
-                in_double = false;
-            }
-            idx += 1;
-            continue;
-        }
-        if in_single {
-            if bytes[idx] == b'\'' {
-                in_single = false;
-            }
-            idx += 1;
-            continue;
-        }
-        if line[idx..].starts_with("\"\"\"") {
-            in_ml_basic = true;
-            idx += 3;
-            continue;
-        }
-        if line[idx..].starts_with("'''") {
-            in_ml_lit = true;
-            idx += 3;
-            continue;
-        }
-        match bytes[idx] {
-            b'"' => {
-                in_double = true;
-                idx += 1;
-            }
-            b'\'' => {
-                in_single = true;
-                idx += 1;
-            }
-            b'#' => return &line[..idx],
-            _ => {
-                idx += line[idx..].chars().next().map_or(1, char::len_utf8);
-            }
-        }
-    }
-    line
-}
-
-fn parse_toml_string(val: &str) -> Option<String> {
-    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next()? {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'r' => out.push('\r'),
-                    other => out.push(other),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        Some(out)
-    } else {
-        val.strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .map(ToOwned::to_owned)
-    }
 }
 
 fn normalize_rel_path(path: &Path) -> Option<PathBuf> {

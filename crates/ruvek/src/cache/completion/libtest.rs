@@ -6,7 +6,7 @@
 mod results;
 
 use self::results::{Outcome, Results, Summary, SummaryCheck};
-use super::receipt::{Tally, TestCaseId, push_unique};
+use super::receipt::{Tally, TestCaseId, push_unique, push_unique_str};
 
 /// Whether a libtest stream corroborated its own run headers, individual
 /// results, and terminal summary.
@@ -225,7 +225,9 @@ impl Libtest {
         if !matches!(self.target, LibtestTarget::Doctest(_)) {
             self.completed_batches += 1;
         }
+        let target_label = self.target.name().to_owned();
         let tally = &mut self.tally;
+        push_unique_str(&mut tally.batch_targets, target_label);
         tally.executed = tally
             .executed
             .saturating_add(counts.results.passed + counts.results.failed);
@@ -328,6 +330,18 @@ mod tests {
         assert!(tally.receipt().is_cacheable_pass());
         assert!(!tally.names_every_test());
         assert!(!tally.ran_doctests());
+        assert_eq!(tally.batch_targets, ["fx"]);
+    }
+
+    #[test]
+    fn unnamed_terse_batch_records_empty_target_identity() {
+        let mut libtest = Libtest::new(Verification::Corroborate);
+        libtest.line("running 2 tests");
+        libtest.line("..");
+        libtest.line("test result: ok. 2 passed; 0 failed; 0 ignored");
+        let (tally, completion) = libtest.finish();
+        assert_eq!(completion, LibtestCompletion::Complete);
+        assert_eq!(tally.batch_targets, [""]);
     }
 
     #[test]

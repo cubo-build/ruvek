@@ -49,12 +49,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::build::process::{
-    DescendantState, IncompleteReason, ProcessOutcome, ProcessPhase, TerminalRecord,
-    TerminationProof, TerminationReason,
+    CancellationToken, DescendantState, IncompleteReason, ProcessOutcome, ProcessPhase,
+    ProcessPolicy, TerminalRecord, TerminationProof, TerminationReason, run_supervised,
 };
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_run_id() -> u64 {
+    RUN_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 pub mod libtest;
 pub mod receipt;
@@ -343,14 +352,83 @@ impl ExpectedTarget {
     }
 }
 
-/// Terminal supervisor evidence extracted from [`ProcessOutcome`] or
-/// [`TerminalRecord`], bound unambiguously to an [`InvocationId`] and
-/// [`TargetId`].
+/// Supervised process outcome bound at execution time to a specific
+/// [`InvocationId`], [`TargetId`], and unique run identifier.
+///
+/// Constructed exclusively by [`run_bound_target`] so the raw outcome of one
+/// target or invocation cannot be re-labeled to certify another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundProcessOutcome {
+    run_id: u64,
+    invocation: InvocationId,
+    target: TargetId,
+    outcome: ProcessOutcome,
+}
+
+impl BoundProcessOutcome {
+    /// Unique monotonic identifier assigned when this supervised run executed.
+    #[must_use]
+    pub fn run_id(&self) -> u64 {
+        self.run_id
+    }
+
+    /// Invocation identity bound when this command was executed.
+    #[must_use]
+    pub fn invocation(&self) -> &InvocationId {
+        &self.invocation
+    }
+
+    /// Target identity bound when this command was executed.
+    #[must_use]
+    pub fn target(&self) -> &TargetId {
+        &self.target
+    }
+
+    /// Underlying supervised [`ProcessOutcome`] produced by [`crate::build::process`].
+    #[must_use]
+    pub fn outcome(&self) -> &ProcessOutcome {
+        &self.outcome
+    }
+
+    /// Extracts a [`SupervisorTerminal`] preserving this run's original
+    /// `run_id`, `invocation`, and `target`.
+    #[must_use]
+    pub fn to_terminal(&self) -> SupervisorTerminal {
+        SupervisorTerminal::from_bound(self)
+    }
+}
+
+/// Runs `command` through [`crate::build::process::run_supervised`] and binds
+/// the resulting [`ProcessOutcome`] to `invocation` and `target` at execution
+/// time.
+///
+/// # Errors
+/// Propagates any [`io::Error`] from [`run_supervised`].
+pub fn run_bound_target(
+    invocation: InvocationId,
+    target: TargetId,
+    command: Command,
+    policy: &ProcessPolicy,
+    cancel: &CancellationToken,
+) -> io::Result<BoundProcessOutcome> {
+    let outcome = run_supervised(command, policy, cancel)?;
+    Ok(BoundProcessOutcome {
+        run_id: next_run_id(),
+        invocation,
+        target,
+        outcome,
+    })
+}
+
+/// Terminal supervisor evidence extracted from [`BoundProcessOutcome`] or
+/// [`TerminalRecord`], bound unambiguously to an [`InvocationId`],
+/// [`TargetId`], and unique `run_id`.
 ///
 /// Consumes [`crate::build::process`] types directly without reimplementing
 /// process supervision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SupervisorTerminal {
+    run_id: u64,
     invocation: InvocationId,
     target: TargetId,
     reason: TerminationReason,
@@ -363,19 +441,23 @@ pub struct SupervisorTerminal {
 }
 
 impl SupervisorTerminal {
-    /// Extracts terminal supervisor evidence directly from a [`ProcessOutcome`],
-    /// bound to `invocation` and `target`.
+    /// Extracts terminal supervisor evidence directly from a [`BoundProcessOutcome`],
+    /// preserving the original `run_id`, `invocation`, and `target` recorded at
+    /// execution time.
     #[must_use]
-    pub fn from_outcome(
-        invocation: InvocationId,
-        target: TargetId,
-        outcome: &ProcessOutcome,
-    ) -> Self {
-        let final_phase = outcome
+    pub fn from_bound(bound: &BoundProcessOutcome) -> Self {
+        let final_phase = bound
+            .outcome()
             .transitions()
             .last()
             .map_or(ProcessPhase::Pending, |transition| transition.to());
-        Self::from_terminal_record(invocation, target, outcome.terminal_record(), final_phase)
+        Self::from_terminal_record_with_id(
+            bound.run_id(),
+            bound.invocation().clone(),
+            bound.target().clone(),
+            bound.outcome().terminal_record(),
+            final_phase,
+        )
     }
 
     /// Extracts terminal supervisor evidence directly from a supervisor
@@ -387,7 +469,18 @@ impl SupervisorTerminal {
         record: TerminalRecord,
         final_phase: ProcessPhase,
     ) -> Self {
+        Self::from_terminal_record_with_id(next_run_id(), invocation, target, record, final_phase)
+    }
+
+    fn from_terminal_record_with_id(
+        run_id: u64,
+        invocation: InvocationId,
+        target: TargetId,
+        record: TerminalRecord,
+        final_phase: ProcessPhase,
+    ) -> Self {
         Self {
+            run_id,
             invocation,
             target,
             reason: record.reason(),
@@ -405,6 +498,7 @@ impl SupervisorTerminal {
     #[must_use]
     pub fn clean_exit(invocation: InvocationId, target: TargetId, exit_code: i32) -> Self {
         Self {
+            run_id: next_run_id(),
             invocation,
             target,
             reason: TerminationReason::Exited,
@@ -415,6 +509,12 @@ impl SupervisorTerminal {
             proof: TerminationProof::Complete,
             final_phase: ProcessPhase::Reaped,
         }
+    }
+
+    /// Unique run identifier bound to this terminal record.
+    #[must_use]
+    pub fn run_id(&self) -> u64 {
+        self.run_id
     }
 
     /// Invocation identity bound to this terminal record.
@@ -522,6 +622,7 @@ pub struct HarnessSignal {
     target: TargetId,
     receipt: Receipt,
     libtest_completion: LibtestCompletion,
+    batch_targets: BTreeSet<String>,
     completed_cases: BTreeSet<TestCaseId>,
     ignored_cases: BTreeSet<TestCaseId>,
     failed_cases: BTreeSet<TestCaseId>,
@@ -532,7 +633,8 @@ pub struct HarnessSignal {
 impl HarnessSignal {
     /// Builds a harness signal from a corroborated [`Tally`] and
     /// [`LibtestCompletion`], preserving every [`TestCaseId::target`] label and
-    /// pairing them with independent sentinel and truncation flags.
+    /// every completed batch target label (including terse batches without test
+    /// names), paired with independent sentinel and truncation flags.
     #[must_use]
     pub fn from_libtest(
         invocation: InvocationId,
@@ -542,6 +644,7 @@ impl HarnessSignal {
         final_sentinel_seen: bool,
         truncated: bool,
     ) -> Self {
+        let batch_targets = tally.batch_targets.iter().cloned().collect();
         let completed_cases = tally.passed_tests.iter().cloned().collect();
         let ignored_cases = tally.ignored_tests.iter().cloned().collect();
         let failed_cases = tally.failed_tests.iter().cloned().collect();
@@ -550,6 +653,7 @@ impl HarnessSignal {
             target,
             receipt: tally.receipt(),
             libtest_completion,
+            batch_targets,
             completed_cases,
             ignored_cases,
             failed_cases,
@@ -565,17 +669,36 @@ impl HarnessSignal {
     /// observing the independent terminal signal.
     #[must_use]
     pub fn new(invocation: InvocationId, target: TargetId, receipt: Receipt) -> Self {
+        let batch_targets = BTreeSet::from([target.to_string()]);
         Self {
             invocation,
             target,
             receipt,
             libtest_completion: LibtestCompletion::Complete,
+            batch_targets,
             completed_cases: BTreeSet::new(),
             ignored_cases: BTreeSet::new(),
             failed_cases: BTreeSet::new(),
             final_sentinel_seen: false,
             truncated: false,
         }
+    }
+
+    /// Overrides the originating batch target labels recorded for this signal.
+    #[must_use]
+    pub fn with_batch_targets<I, S>(mut self, labels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.batch_targets = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Originating batch target labels recorded for this signal (including terse batches).
+    #[must_use]
+    pub fn batch_targets(&self) -> &BTreeSet<String> {
+        &self.batch_targets
     }
 
     /// Sets the libtest corroboration status.
@@ -1023,6 +1146,8 @@ pub struct TargetReceipt {
     target: TargetId,
     invocation: InvocationId,
     artifact: Option<ArtifactRecord>,
+    require_artifact: bool,
+    expected_tests: BTreeSet<String>,
     receipt: Receipt,
     completed_tests: BTreeSet<String>,
     ignored_tests: BTreeSet<String>,
@@ -1036,6 +1161,8 @@ pub(super) struct TargetReceiptInit {
     pub(super) target: TargetId,
     pub(super) invocation: InvocationId,
     pub(super) artifact: Option<ArtifactRecord>,
+    pub(super) require_artifact: bool,
+    pub(super) expected_tests: BTreeSet<String>,
     pub(super) receipt: Receipt,
     pub(super) completed_tests: BTreeSet<String>,
     pub(super) ignored_tests: BTreeSet<String>,
@@ -1051,6 +1178,8 @@ impl TargetReceipt {
             target: init.target,
             invocation: init.invocation,
             artifact: init.artifact,
+            require_artifact: init.require_artifact,
+            expected_tests: init.expected_tests,
             receipt: init.receipt,
             completed_tests: init.completed_tests,
             ignored_tests: init.ignored_tests,
@@ -1077,6 +1206,18 @@ impl TargetReceipt {
     #[must_use]
     pub fn artifact(&self) -> Option<&ArtifactRecord> {
         self.artifact.as_ref()
+    }
+
+    /// Whether a Cargo artifact was required for this target.
+    #[must_use]
+    pub fn requires_artifact(&self) -> bool {
+        self.require_artifact
+    }
+
+    /// Catalog-declared expected tests that were required for this target.
+    #[must_use]
+    pub fn expected_tests(&self) -> &BTreeSet<String> {
+        &self.expected_tests
     }
 
     /// Test-count receipt for this target.
@@ -1188,6 +1329,7 @@ impl TargetSlot {
 pub struct CompletionTracker {
     invocation: InvocationId,
     slots: BTreeMap<TargetId, TargetSlot>,
+    consumed_run_ids: BTreeSet<u64>,
     transitions: Vec<TargetTransition>,
     rejections: Vec<RejectionReason>,
 }
@@ -1224,6 +1366,7 @@ impl CompletionTracker {
         Ok(Self {
             invocation,
             slots,
+            consumed_run_ids: BTreeSet::new(),
             transitions: Vec::new(),
             rejections: Vec::new(),
         })
@@ -1348,36 +1491,36 @@ impl CompletionTracker {
         Ok(transition)
     }
 
-    /// Records supervisor termination directly from a [`ProcessOutcome`].
+    /// Records supervisor termination directly from a [`BoundProcessOutcome`].
+    ///
+    /// The invocation and target identities are read from `bound` (recorded at
+    /// execution time by [`run_bound_target`]), never stamped from caller
+    /// arguments, so a single supervised run cannot prove another target or
+    /// invocation.
     ///
     /// # Errors
     /// Returns the specific [`RejectionReason`] if the outcome is stale,
-    /// unexpected, unstarted, duplicate, truncated, incomplete, or non-zero.
+    /// mismatched, unexpected, unstarted, duplicate/reused, truncated,
+    /// incomplete, or non-zero.
     pub fn record_supervisor_outcome(
         &mut self,
-        invocation: &InvocationId,
         target: &TargetId,
-        outcome: &ProcessOutcome,
+        bound: &BoundProcessOutcome,
     ) -> Result<TargetTransition, RejectionReason> {
-        self.record_supervisor_terminal(
-            invocation,
-            target,
-            SupervisorTerminal::from_outcome(invocation.clone(), target.clone(), outcome),
-        )
+        self.record_supervisor_terminal(target, bound.to_terminal())
     }
 
     /// Records supervisor termination from [`SupervisorTerminal`].
     ///
     /// # Errors
     /// Returns the specific [`RejectionReason`] if validation fails, including
-    /// when `terminal` is bound to a different invocation or target.
+    /// when `terminal` is bound to a different invocation or target or reuses a
+    /// previously consumed supervised run.
     pub fn record_supervisor_terminal(
         &mut self,
-        invocation: &InvocationId,
         target: &TargetId,
         terminal: SupervisorTerminal,
     ) -> Result<TargetTransition, RejectionReason> {
-        self.check_invocation(invocation)?;
         self.check_invocation(terminal.invocation())?;
         let Some(slot) = self.slots.get(target) else {
             let reason = RejectionReason::UnexpectedTarget {
@@ -1401,7 +1544,7 @@ impl CompletionTracker {
             };
             return Err(self.reject_target(target, TargetEventKind::SupervisorTerminated, reason));
         }
-        if slot.supervisor.is_some() {
+        if slot.supervisor.is_some() || self.consumed_run_ids.contains(&terminal.run_id()) {
             let reason = RejectionReason::DuplicateCompletion {
                 target: target.clone(),
             };
@@ -1412,6 +1555,8 @@ impl CompletionTracker {
             return Err(self.reject_target(target, TargetEventKind::SupervisorTerminated, reason));
         }
 
+        let run_id = terminal.run_id();
+        self.consumed_run_ids.insert(run_id);
         let slot = self
             .slots
             .get_mut(target)
@@ -1594,6 +1739,8 @@ impl CompletionTracker {
                     BTreeSet::new(),
                 ),
             };
+            let require_artifact = slot.expected.requires_artifact();
+            let expected_tests = slot.expected.expected_tests().cloned().unwrap_or_default();
             summary.accumulate(receipt);
             targets.insert(
                 target.clone(),
@@ -1601,6 +1748,8 @@ impl CompletionTracker {
                     target,
                     invocation: self.invocation.clone(),
                     artifact: slot.artifact,
+                    require_artifact,
+                    expected_tests,
                     receipt,
                     completed_tests,
                     ignored_tests,
@@ -1774,6 +1923,23 @@ fn validate_harness_signal(
     }
 
     let expected_label = target.to_string();
+    if (signal.receipt.executed > 0 || signal.receipt.picked > 0) && signal.batch_targets.is_empty()
+    {
+        return Err(RejectionReason::TargetLabelMismatch {
+            target: target.clone(),
+            observed_label: "<none>".to_owned(),
+            test_name: "<batch>".to_owned(),
+        });
+    }
+    for batch_label in &signal.batch_targets {
+        if batch_label != &expected_label {
+            return Err(RejectionReason::TargetLabelMismatch {
+                target: target.clone(),
+                observed_label: batch_label.clone(),
+                test_name: "<batch>".to_owned(),
+            });
+        }
+    }
     for case in signal
         .completed_cases
         .iter()

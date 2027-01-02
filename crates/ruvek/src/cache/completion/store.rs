@@ -197,6 +197,13 @@ fn encode_receipt(receipt: &CompletionReceipt) -> String {
             target_receipt.receipt().skipped,
             target_receipt.receipt().cached,
         ));
+        out.push_str(&format!(
+            "target_req\t{}\t{}\t{}\t{}\n",
+            u8::from(target_receipt.requires_artifact()),
+            target_receipt.completed_tests().len(),
+            target_receipt.ignored_tests().len(),
+            target_receipt.expected_tests().len(),
+        ));
         if let Some(artifact) = target_receipt.artifact() {
             let exe = artifact
                 .executable()
@@ -207,6 +214,11 @@ fn encode_receipt(receipt: &CompletionReceipt) -> String {
                 u8::from(artifact.is_fresh()),
                 u8::from(artifact.has_doctests()),
             ));
+        }
+        for name in target_receipt.expected_tests() {
+            out.push_str("expected\t");
+            out.push_str(&encode_hex(name.as_bytes()));
+            out.push('\n');
         }
         for name in target_receipt.completed_tests() {
             out.push_str("passed\t");
@@ -369,12 +381,76 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                     target: TargetId::new(package, kind, name),
                     invocation: inv,
                     artifact: None,
+                    requirements: None,
+                    expected_tests: BTreeSet::new(),
                     receipt,
                     exit_code,
                     completed_tests: BTreeSet::new(),
                     ignored_tests: BTreeSet::new(),
                     failed_tests: BTreeSet::new(),
                 });
+            }
+            [
+                "target_req",
+                require_artifact,
+                named_passed,
+                named_ignored,
+                expected_count,
+            ] => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "target_req appeared outside a target block".to_owned(),
+                })?;
+                if builder.requirements.is_some() {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!("duplicate target_req for target '{}'", builder.target),
+                    });
+                }
+                let require_artifact = parse_bool_flag(path, require_artifact)?;
+                let named_passed =
+                    named_passed
+                        .parse::<usize>()
+                        .map_err(|_| StoreError::CorruptReceipt {
+                            path: path.to_path_buf(),
+                            detail: format!("invalid named_passed '{named_passed}'"),
+                        })?;
+                let named_ignored =
+                    named_ignored
+                        .parse::<usize>()
+                        .map_err(|_| StoreError::CorruptReceipt {
+                            path: path.to_path_buf(),
+                            detail: format!("invalid named_ignored '{named_ignored}'"),
+                        })?;
+                let expected_count =
+                    expected_count
+                        .parse::<usize>()
+                        .map_err(|_| StoreError::CorruptReceipt {
+                            path: path.to_path_buf(),
+                            detail: format!("invalid expected_count '{expected_count}'"),
+                        })?;
+                builder.requirements = Some(TargetRequirements {
+                    require_artifact,
+                    named_passed,
+                    named_ignored,
+                    expected_count,
+                });
+            }
+            ["expected", hex] => {
+                let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: "expected test appeared outside a target block".to_owned(),
+                })?;
+                let name = decode_hex_string(path, hex)?;
+                if !builder.expected_tests.insert(name.clone()) {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "duplicate expected test '{name}' in target '{}'",
+                            builder.target
+                        ),
+                    });
+                }
             }
             ["artifact", exe_hex, fresh, has_doctests] => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
@@ -524,10 +600,19 @@ fn insert_unique_target(
     Ok(())
 }
 
+struct TargetRequirements {
+    require_artifact: bool,
+    named_passed: usize,
+    named_ignored: usize,
+    expected_count: usize,
+}
+
 struct TargetBuilder {
     target: TargetId,
     invocation: InvocationId,
     artifact: Option<ArtifactRecord>,
+    requirements: Option<TargetRequirements>,
+    expected_tests: BTreeSet<String>,
     receipt: Receipt,
     exit_code: i32,
     completed_tests: BTreeSet<String>,
@@ -537,6 +622,79 @@ struct TargetBuilder {
 
 impl TargetBuilder {
     fn finish(self, path: &Path) -> Result<TargetReceipt, StoreError> {
+        let requirements = self
+            .requirements
+            .ok_or_else(|| StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!("committed target '{}' missing target_req line", self.target),
+            })?;
+        if requirements.require_artifact && self.artifact.is_none() {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' missing required artifact line",
+                    self.target
+                ),
+            });
+        }
+        if self
+            .artifact
+            .as_ref()
+            .and_then(ArtifactRecord::executable)
+            .is_some_and(|exe| exe.as_os_str().is_empty())
+        {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' has empty artifact executable path",
+                    self.target
+                ),
+            });
+        }
+        if self.completed_tests.len() != requirements.named_passed {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' missing required passed lines: expected {}, decoded {}",
+                    self.target,
+                    requirements.named_passed,
+                    self.completed_tests.len()
+                ),
+            });
+        }
+        if self.ignored_tests.len() != requirements.named_ignored {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' missing required ignored lines: expected {}, decoded {}",
+                    self.target,
+                    requirements.named_ignored,
+                    self.ignored_tests.len()
+                ),
+            });
+        }
+        if self.expected_tests.len() != requirements.expected_count {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' missing expected test lines: expected {}, decoded {}",
+                    self.target,
+                    requirements.expected_count,
+                    self.expected_tests.len()
+                ),
+            });
+        }
+        for name in &self.expected_tests {
+            if !self.completed_tests.contains(name) && !self.ignored_tests.contains(name) {
+                return Err(StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "committed target '{}' missing required expected test '{name}' in passed/ignored lines",
+                        self.target
+                    ),
+                });
+            }
+        }
         if self.exit_code != 0 {
             return Err(StoreError::CorruptReceipt {
                 path: path.to_path_buf(),
@@ -621,6 +779,8 @@ impl TargetBuilder {
             target: self.target,
             invocation: self.invocation,
             artifact: self.artifact,
+            require_artifact: requirements.require_artifact,
+            expected_tests: self.expected_tests,
             receipt: self.receipt,
             completed_tests: self.completed_tests,
             ignored_tests: self.ignored_tests,

@@ -106,6 +106,9 @@ pub struct Tally {
     pub failed_tests: Vec<TestCaseId>,
     pub passed_tests: Vec<TestCaseId>,
     pub ignored_tests: Vec<TestCaseId>,
+    /// Target labels observed on completed libtest batches, including terse batches
+    /// that emit dots instead of individual test names.
+    pub batch_targets: Vec<String>,
 }
 
 impl Tally {
@@ -200,6 +203,9 @@ impl Tally {
         for id in other.ignored_tests {
             push_unique(&mut self.ignored_tests, id);
         }
+        for target in other.batch_targets {
+            push_unique_str(&mut self.batch_targets, target);
+        }
     }
 
     /// The names of the failed tests, each once.
@@ -232,6 +238,12 @@ impl Tally {
 pub(super) fn push_unique(ids: &mut Vec<TestCaseId>, id: TestCaseId) {
     if !ids.contains(&id) {
         ids.push(id);
+    }
+}
+
+pub(super) fn push_unique_str(items: &mut Vec<String>, item: String) {
+    if !items.contains(&item) {
+        items.push(item);
     }
 }
 

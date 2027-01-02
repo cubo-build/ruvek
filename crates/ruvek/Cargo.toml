@@ -11,10 +11,10 @@ check = ["dep:proc-macro2", "dep:syn"]
 build = []
 cache = ["build"]
 ci = []
+bench = []
 
 [[bin]]
 name = "ruvek"
-required-features = ["check"]
 
 [dependencies]
 proc-macro2 = { version = "1.0.113", optional = true, default-features = false, features = ["span-locations"] }

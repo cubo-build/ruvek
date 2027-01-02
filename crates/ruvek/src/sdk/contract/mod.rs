@@ -45,6 +45,11 @@ mod report;
 mod snapshot;
 mod verify;
 
+#[cfg(feature = "bench")]
+pub use cli_parse::{
+    BENCH_USAGE, BenchFormat, BenchParseError, ParsedBenchArgs, ParsedBenchCommand,
+    parse_bench_args,
+};
 #[cfg(feature = "build")]
 pub use cli_parse::{CARGO_USAGE, CargoParseError, ParsedCargoCommand, parse_cargo_args};
 #[cfg(feature = "check")]

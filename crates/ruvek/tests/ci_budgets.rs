@@ -1,0 +1,364 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#![cfg(feature = "ci")]
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use ruvek::ci::budgets::{
+    ApprovalRecord, BudgetChangeKind, BudgetChecker, BudgetFindingKind, BudgetIncompleteKind,
+    BudgetOutcome, BudgetPolicy, BudgetViolationKind, DeadlineSource, TimingEvidence,
+    WorkflowSnapshot,
+};
+use ruvek::ci::workflows::Limits;
+
+struct TempRepo {
+    root: PathBuf,
+}
+
+impl TempRepo {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let root = loop {
+            let candidate = base.join(format!(
+                "ruvek-ci-budgets-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("failed to create temp fixture dir: {error}"),
+            }
+        };
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, contents: &str) {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn mins(m: u64) -> Duration {
+    Duration::from_secs(m * 60)
+}
+
+#[test]
+fn repository_fixture_control_negative_regression_and_post_failure_control_repeat() {
+    let policy = BudgetPolicy::new().with_min_evidence_samples(3);
+    let checker = BudgetChecker::new(policy.clone());
+
+    let base_repo = TempRepo::new("base");
+    base_repo.write(
+        ".github/workflows/ci.yml",
+        "\
+on: pull_request
+x-job: &base_job
+  runs-on: ubuntu-latest
+  timeout-minutes: 10
+jobs:
+  lint:
+    <<: *base_job
+  verify:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      timeout-minutes: 12
+",
+    );
+    base_repo.write(
+        ".github/workflows/reusable.yml",
+        "\
+on:
+  workflow_call:
+    inputs:
+      timeout-minutes:
+        default: 10
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+",
+    );
+
+    let head_control_repo = TempRepo::new("head-control");
+    head_control_repo.write(
+        ".github/workflows/ci.yml",
+        "\
+on: pull_request
+x-job: &base_job
+  runs-on: ubuntu-latest
+  timeout-minutes: 10
+jobs:
+  lint:
+    <<: *base_job
+  verify:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      timeout-minutes: 20
+",
+    );
+    head_control_repo.write(
+        ".github/workflows/reusable.yml",
+        "\
+on:
+  workflow_call:
+    inputs:
+      timeout-minutes:
+        default: 10
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+",
+    );
+
+    let base_snapshot =
+        WorkflowSnapshot::from_repository("rev-base-001", base_repo.path(), policy.limits());
+    let head_control_snapshot = WorkflowSnapshot::from_repository(
+        "rev-head-002",
+        head_control_repo.path(),
+        policy.limits(),
+    );
+
+    let matching_evidence = [TimingEvidence::new(
+        ".github/workflows/ci.yml",
+        "verify/test",
+        "rev-head-002",
+        mins(16),
+        4,
+        "synthetic-ci-timings",
+    )];
+    let matching_approval = [ApprovalRecord::new(
+        ".github/workflows/ci.yml",
+        "verify/test",
+        "rev-head-002",
+        "reviewer-1",
+        mins(20),
+        "verified regression-free timing increase",
+    )];
+
+    // 1. Control: unchanged `lint` (10m -> 10m) and increased `verify/test` (12m -> 20m)
+    //    with matching evidence and approval satisfy the declared policy.
+    let first_control = checker.check(
+        Some(&base_snapshot),
+        &head_control_snapshot,
+        &matching_evidence,
+        &matching_approval,
+    );
+    assert_eq!(
+        first_control.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        first_control.findings()
+    );
+    assert_eq!(first_control.changes().len(), 2);
+    assert_eq!(first_control.changes()[0].stage().job(), "lint");
+    assert_eq!(
+        first_control.changes()[0].kind(),
+        BudgetChangeKind::Unchanged
+    );
+    assert_eq!(first_control.changes()[1].stage().job(), "verify/test");
+    assert_eq!(
+        first_control.changes()[1].kind(),
+        BudgetChangeKind::Increased
+    );
+    assert_eq!(first_control.changes()[1].previous_limit(), Some(mins(12)));
+    assert_eq!(first_control.changes()[1].proposed_limit(), Some(mins(20)));
+
+    // 2. Negative: larger inherited limit (via anchor + reusable workflow) without evidence
+    //    identifies the affected jobs and reports previous vs proposed limits.
+    let head_unproven_repo = TempRepo::new("head-unproven");
+    head_unproven_repo.write(
+        ".github/workflows/ci.yml",
+        "\
+on: pull_request
+x-job: &base_job
+  runs-on: ubuntu-latest
+  timeout-minutes: 18
+jobs:
+  lint:
+    <<: *base_job
+  verify:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      timeout-minutes: 25
+",
+    );
+    head_unproven_repo.write(
+        ".github/workflows/reusable.yml",
+        "\
+on:
+  workflow_call:
+    inputs:
+      timeout-minutes:
+        default: 10
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+",
+    );
+    let head_unproven = WorkflowSnapshot::from_repository(
+        "rev-head-003",
+        head_unproven_repo.path(),
+        policy.limits(),
+    );
+    let negative = checker.check(Some(&base_snapshot), &head_unproven, &[], &[]);
+    assert_eq!(negative.outcome(), BudgetOutcome::Violation);
+    assert!(negative.findings().iter().any(|f| {
+        f.stage().map(|s| s.job()) == Some("lint")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(18))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+    assert!(negative.findings().iter().any(|f| {
+        f.stage().map(|s| s.job()) == Some("verify/test")
+            && f.previous_limit() == Some(mins(12))
+            && f.proposed_limit() == Some(mins(25))
+            && f.stage().map(|s| s.source())
+                == Some(&DeadlineSource::ReusableWorkflow {
+                    workflow: Path::new(".github/workflows/reusable.yml").to_path_buf(),
+                    job: "test".to_owned(),
+                })
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // 3. Regression: approval for a different revision is rejected.
+    let stale_approval = [ApprovalRecord::new(
+        ".github/workflows/ci.yml",
+        "verify/test",
+        "rev-other-999",
+        "reviewer-1",
+        mins(20),
+        "stale approval from earlier commit",
+    )];
+    let divergent = checker.check(
+        Some(&base_snapshot),
+        &head_control_snapshot,
+        &matching_evidence,
+        &stale_approval,
+    );
+    assert_eq!(divergent.outcome(), BudgetOutcome::Violation);
+    assert_eq!(
+        divergent.findings()[0].kind(),
+        &BudgetFindingKind::Violation(BudgetViolationKind::ApprovalRevisionMismatch {
+            expected_revision: "rev-head-002".to_owned(),
+            approved_revision: "rev-other-999".to_owned(),
+        })
+    );
+
+    // 4. Regression: missing base snapshot yields incomplete analysis.
+    let missing_base = checker.check(
+        None,
+        &head_control_snapshot,
+        &matching_evidence,
+        &matching_approval,
+    );
+    assert_eq!(missing_base.outcome(), BudgetOutcome::Incomplete);
+    assert_eq!(
+        missing_base.findings()[0].kind(),
+        &BudgetFindingKind::Incomplete(BudgetIncompleteKind::MissingBase)
+    );
+
+    // 5. Regression: dynamic unresolved timeout yields incomplete analysis.
+    let dynamic_repo = TempRepo::new("head-dynamic");
+    dynamic_repo.write(
+        ".github/workflows/ci.yml",
+        "\
+on: pull_request
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ vars.LINT_TIMEOUT }}
+",
+    );
+    let dynamic_snapshot =
+        WorkflowSnapshot::from_repository("rev-head-004", dynamic_repo.path(), policy.limits());
+    let dynamic = checker.check(Some(&base_snapshot), &dynamic_snapshot, &[], &[]);
+    assert_eq!(dynamic.outcome(), BudgetOutcome::Incomplete);
+    assert!(dynamic.findings().iter().any(|f| matches!(
+        f.kind(),
+        BudgetFindingKind::Incomplete(BudgetIncompleteKind::DynamicTimeout { expression })
+            if expression == "${{ vars.LINT_TIMEOUT }}"
+    )));
+
+    // 6. Post-failure control repeat: identical passed outcome, zero leaked state.
+    let repeated_control = checker.check(
+        Some(&base_snapshot),
+        &head_control_snapshot,
+        &matching_evidence,
+        &matching_approval,
+    );
+    assert_eq!(repeated_control, first_control);
+}
+
+#[test]
+fn bounded_limits_fail_closed_on_oversized_and_recursive_alias_workflows() {
+    let limits = Limits::new().with_max_file_bytes(128);
+    let policy = BudgetPolicy::new().with_limits(limits);
+    let checker = BudgetChecker::new(policy);
+
+    let small_wf = "\
+on: pull_request
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+";
+    let huge_wf = format!("{small_wf}{}", "# padding line\n".repeat(20));
+
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), small_wf)],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), &huge_wf)],
+    );
+
+    let oversized = checker.check(Some(&base), &head, &[], &[]);
+    assert_eq!(oversized.outcome(), BudgetOutcome::Incomplete);
+    assert!(oversized.findings().iter().any(|f| matches!(
+        f.kind(),
+        BudgetFindingKind::Incomplete(BudgetIncompleteKind::FileSizeLimit { max_bytes: 128 })
+    )));
+
+    let recursive_wf = "\
+on: pull_request
+x-loop: &loop
+  next: *loop
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+";
+    let recursive = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), recursive_wf)],
+    );
+    let recursive_report = BudgetChecker::default().check(Some(&base), &recursive, &[], &[]);
+    assert_eq!(recursive_report.outcome(), BudgetOutcome::Incomplete);
+    assert!(recursive_report.findings().iter().any(|f| matches!(
+        f.kind(),
+        BudgetFindingKind::Incomplete(BudgetIncompleteKind::RecursiveAlias { name }) if name == "loop"
+    )));
+}

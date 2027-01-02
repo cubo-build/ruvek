@@ -1,0 +1,583 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::Path;
+use std::time::Duration;
+
+use super::{
+    ApprovalRecord, BudgetChangeKind, BudgetChecker, BudgetFindingKind, BudgetIncompleteKind,
+    BudgetOutcome, BudgetPolicy, BudgetViolationKind, DeadlineSource, TimingEvidence,
+    WorkflowSnapshot,
+};
+
+fn mins(m: u64) -> Duration {
+    Duration::from_secs(m * 60)
+}
+
+#[test]
+fn unchanged_and_decreased_limits_pass_without_evidence_or_approval() {
+    let base_wf = "\
+on: pull_request
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+";
+    let head_wf = "\
+on: pull_request
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), head_wf)],
+    );
+
+    let checker = BudgetChecker::default();
+    let report = checker.check(Some(&base), &head, &[], &[]);
+    assert_eq!(
+        report.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        report.findings()
+    );
+    assert!(report.is_passed());
+    assert!(report.findings().is_empty());
+    assert_eq!(report.changes().len(), 2);
+    assert_eq!(report.changes()[0].kind(), BudgetChangeKind::Unchanged);
+    assert_eq!(report.changes()[1].kind(), BudgetChangeKind::Decreased);
+    assert_eq!(report.changes()[1].previous_limit(), Some(mins(20)));
+    assert_eq!(report.changes()[1].proposed_limit(), Some(mins(15)));
+}
+
+#[test]
+fn increase_with_matching_evidence_and_approval_passes() {
+    let base_wf = "\
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let head_wf = "\
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head-42",
+        &[(Path::new(".github/workflows/ci.yml"), head_wf)],
+    );
+    let evidence = [TimingEvidence::new(
+        ".github/workflows/ci.yml",
+        "test",
+        "rev-head-42",
+        mins(14),
+        5,
+        "local-synthetic-p95",
+    )];
+    let approvals = [ApprovalRecord::new(
+        ".github/workflows/ci.yml",
+        "test",
+        "rev-head-42",
+        "maintainer-a",
+        mins(20),
+        "new integration matrix adds 4m",
+    )];
+
+    let checker = BudgetChecker::default();
+    let report = checker.check(Some(&base), &head, &evidence, &approvals);
+    assert_eq!(
+        report.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        report.findings()
+    );
+    assert_eq!(report.changes().len(), 1);
+    assert_eq!(report.changes()[0].kind(), BudgetChangeKind::Increased);
+    assert_eq!(report.changes()[0].previous_limit(), Some(mins(10)));
+    assert_eq!(report.changes()[0].proposed_limit(), Some(mins(18)));
+}
+
+#[test]
+fn inherited_yaml_merge_increase_without_evidence_identifies_affected_job() {
+    let base_wf = "\
+on: pull_request
+x-defaults: &job_defaults
+  runs-on: ubuntu-latest
+  timeout-minutes: 10
+jobs:
+  unit:
+    <<: *job_defaults
+";
+    let head_wf = "\
+on: pull_request
+x-defaults: &job_defaults
+  runs-on: ubuntu-latest
+  timeout-minutes: 25
+jobs:
+  unit:
+    <<: *job_defaults
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), head_wf)],
+    );
+
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+    let report = checker.check(Some(&base), &head, &[], &[]);
+    assert_eq!(report.outcome(), BudgetOutcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    let finding = &report.findings()[0];
+    assert_eq!(finding.stage().map(|s| s.job()), Some("unit"));
+    assert_eq!(finding.previous_limit(), Some(mins(10)));
+    assert_eq!(finding.proposed_limit(), Some(mins(25)));
+    assert_eq!(
+        finding.kind(),
+        &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    );
+}
+
+#[test]
+fn inherited_workflow_default_increase_without_evidence_identifies_affected_job() {
+    let base_wf = "\
+on: pull_request
+defaults:
+  timeout-minutes: 12
+jobs:
+  check:
+    runs-on: ubuntu-latest
+";
+    let head_wf = "\
+on: pull_request
+defaults:
+  timeout-minutes: 24
+jobs:
+  check:
+    runs-on: ubuntu-latest
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), head_wf)],
+    );
+
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+    let report = checker.check(Some(&base), &head, &[], &[]);
+    assert_eq!(report.outcome(), BudgetOutcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    let stage = report.findings()[0].stage().expect("stage");
+    assert_eq!(stage.job(), "check");
+    assert_eq!(stage.source(), &DeadlineSource::WorkflowDefault);
+    assert_eq!(report.findings()[0].previous_limit(), Some(mins(12)));
+    assert_eq!(report.findings()[0].proposed_limit(), Some(mins(24)));
+}
+
+#[test]
+fn inherited_reusable_workflow_increase_without_evidence_identifies_affected_stage() {
+    let caller = "\
+on: pull_request
+jobs:
+  verify:
+    uses: ./.github/workflows/reusable.yml
+";
+    let reusable_base = "\
+on:
+  workflow_call:
+    inputs:
+      limit:
+        default: 10
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.limit }}
+";
+    let reusable_head = "\
+on:
+  workflow_call:
+    inputs:
+      limit:
+        default: 30
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.limit }}
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[
+            (Path::new(".github/workflows/ci.yml"), caller),
+            (Path::new(".github/workflows/reusable.yml"), reusable_base),
+        ],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[
+            (Path::new(".github/workflows/ci.yml"), caller),
+            (Path::new(".github/workflows/reusable.yml"), reusable_head),
+        ],
+    );
+
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+    let report = checker.check(Some(&base), &head, &[], &[]);
+    assert_eq!(report.outcome(), BudgetOutcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    let finding = &report.findings()[0];
+    let stage = finding.stage().expect("stage");
+    assert_eq!(stage.job(), "verify/suite");
+    assert_eq!(
+        stage.source(),
+        &DeadlineSource::ReusableWorkflow {
+            workflow: Path::new(".github/workflows/reusable.yml").to_path_buf(),
+            job: "suite".to_owned(),
+        }
+    );
+    assert_eq!(finding.previous_limit(), Some(mins(10)));
+    assert_eq!(finding.proposed_limit(), Some(mins(30)));
+}
+
+#[test]
+fn rejects_approval_for_different_revision() {
+    let base_wf = "\
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let head_wf = "\
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head-2",
+        &[(Path::new(".github/workflows/ci.yml"), head_wf)],
+    );
+    let evidence = [TimingEvidence::new(
+        ".github/workflows/ci.yml",
+        "build",
+        "rev-head-2",
+        mins(16),
+        3,
+        "local-log",
+    )];
+    let stale_approval = [ApprovalRecord::new(
+        ".github/workflows/ci.yml",
+        "build",
+        "rev-head-1",
+        "maintainer-a",
+        mins(20),
+        "approved for previous commit",
+    )];
+
+    let checker = BudgetChecker::default();
+    let report = checker.check(Some(&base), &head, &evidence, &stale_approval);
+    assert_eq!(report.outcome(), BudgetOutcome::Violation);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &BudgetFindingKind::Violation(BudgetViolationKind::ApprovalRevisionMismatch {
+            expected_revision: "rev-head-2".to_owned(),
+            approved_revision: "rev-head-1".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn missing_base_and_dynamic_unresolved_timeout_yield_incomplete() {
+    let head_wf = "\
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+";
+    let head = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), head_wf)],
+    );
+    let checker = BudgetChecker::default();
+
+    let missing_base = checker.check(None, &head, &[], &[]);
+    assert_eq!(missing_base.outcome(), BudgetOutcome::Incomplete);
+    assert_eq!(
+        missing_base.findings()[0].kind(),
+        &BudgetFindingKind::Incomplete(BudgetIncompleteKind::MissingBase)
+    );
+
+    let dynamic_wf = "\
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ vars.BUILD_TIMEOUT }}
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), head_wf)],
+    );
+    let dynamic_head = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), dynamic_wf)],
+    );
+    let dynamic_report = checker.check(Some(&base), &dynamic_head, &[], &[]);
+    assert_eq!(dynamic_report.outcome(), BudgetOutcome::Incomplete);
+    assert!(dynamic_report.findings().iter().any(|finding| matches!(
+        finding.kind(),
+        BudgetFindingKind::Incomplete(BudgetIncompleteKind::DynamicTimeout { expression })
+            if expression == "${{ vars.BUILD_TIMEOUT }}"
+    )));
+}
+
+#[test]
+fn invalid_timeout_and_cyclic_reusable_workflow_fail_closed() {
+    let base_wf = "\
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let invalid_wf = "\
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 0
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let invalid = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), invalid_wf)],
+    );
+    let checker = BudgetChecker::default();
+
+    let report = checker.check(Some(&base), &invalid, &[], &[]);
+    assert_eq!(report.outcome(), BudgetOutcome::Incomplete);
+    assert!(report.findings().iter().any(|finding| matches!(
+        finding.kind(),
+        BudgetFindingKind::Incomplete(BudgetIncompleteKind::InvalidTimeout { value }) if value == "0"
+    )));
+
+    let cycle_a = "\
+on: pull_request
+jobs:
+  a:
+    uses: ./.github/workflows/b.yml
+";
+    let cycle_b = "\
+on: workflow_call
+jobs:
+  b:
+    uses: ./.github/workflows/ci.yml
+";
+    let cyclic = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[
+            (Path::new(".github/workflows/ci.yml"), cycle_a),
+            (Path::new(".github/workflows/b.yml"), cycle_b),
+        ],
+    );
+    let cyclic_report = checker.check(Some(&base), &cyclic, &[], &[]);
+    assert_eq!(cyclic_report.outcome(), BudgetOutcome::Incomplete);
+    assert!(cyclic_report.findings().iter().any(|finding| matches!(
+        finding.kind(),
+        BudgetFindingKind::Incomplete(BudgetIncompleteKind::CyclicReusableWorkflow { .. })
+    )));
+}
+
+#[test]
+fn policy_default_timeout_catches_removed_explicit_timeout_and_allows_post_failure_repeat() {
+    let base_wf = "\
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+";
+    let head_removed_wf = "\
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let head_removed = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(Path::new(".github/workflows/ci.yml"), head_removed_wf)],
+    );
+
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_default_job_timeout(mins(360)));
+
+    // 1. Control before failure.
+    let before = checker.check(Some(&base), &base, &[], &[]);
+    assert_eq!(before.outcome(), BudgetOutcome::Passed);
+
+    // 2. Negative: removing timeout-minutes inherits 360m default -> violation.
+    let failed = checker.check(Some(&base), &head_removed, &[], &[]);
+    assert_eq!(failed.outcome(), BudgetOutcome::Violation);
+    assert_eq!(failed.findings()[0].previous_limit(), Some(mins(15)));
+    assert_eq!(failed.findings()[0].proposed_limit(), Some(mins(360)));
+    assert_eq!(
+        failed.findings()[0].stage().map(|s| s.source()),
+        Some(&DeadlineSource::PolicyDefault)
+    );
+
+    // 3. Control repeated after failure: zero leaked state.
+    let after = checker.check(Some(&base), &base, &[], &[]);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn rejects_stale_or_insufficient_evidence_and_exceeded_or_invalid_approval() {
+    let base_wf = "\
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let head_wf = "\
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+";
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[(Path::new(".github/workflows/ci.yml"), base_wf)],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head-5",
+        &[(Path::new(".github/workflows/ci.yml"), head_wf)],
+    );
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_min_evidence_samples(3));
+
+    // Stale evidence + approval cap below proposed limit.
+    let stale_ev = [TimingEvidence::new(
+        ".github/workflows/ci.yml",
+        "build",
+        "rev-head-4",
+        mins(20),
+        4,
+        "local-log",
+    )];
+    let low_cap = [ApprovalRecord::new(
+        ".github/workflows/ci.yml",
+        "build",
+        "rev-head-5",
+        "maintainer-a",
+        mins(15),
+        "only approved up to 15m",
+    )];
+    let r1 = checker.check(Some(&base), &head, &stale_ev, &low_cap);
+    assert_eq!(r1.outcome(), BudgetOutcome::Violation);
+    assert!(r1.findings().iter().any(|f| {
+        f.kind()
+            == &BudgetFindingKind::Violation(BudgetViolationKind::EvidenceRevisionMismatch {
+                expected_revision: "rev-head-5".to_owned(),
+                evidence_revision: "rev-head-4".to_owned(),
+            })
+    }));
+    assert!(r1.findings().iter().any(|f| {
+        f.kind()
+            == &BudgetFindingKind::Violation(BudgetViolationKind::ApprovalLimitExceeded {
+                approved_limit: mins(15),
+                proposed_limit: mins(25),
+            })
+    }));
+
+    // Insufficient samples + empty approver.
+    let few_samples = [TimingEvidence::new(
+        ".github/workflows/ci.yml",
+        "build",
+        "rev-head-5",
+        mins(20),
+        1,
+        "local-log",
+    )];
+    let bad_approval = [ApprovalRecord::new(
+        ".github/workflows/ci.yml",
+        "build",
+        "rev-head-5",
+        "   ",
+        mins(30),
+        "missing approver",
+    )];
+    let r2 = checker.check(Some(&base), &head, &few_samples, &bad_approval);
+    assert_eq!(r2.outcome(), BudgetOutcome::Violation);
+    assert!(r2.findings().iter().any(|f| {
+        f.kind()
+            == &BudgetFindingKind::Violation(BudgetViolationKind::InsufficientTimingEvidence {
+                observed_samples: 1,
+                required_samples: 3,
+            })
+    }));
+    assert!(r2.findings().iter().any(|f| matches!(
+        f.kind(),
+        BudgetFindingKind::Violation(BudgetViolationKind::InvalidApproval { .. })
+    )));
+
+    // Zero observed duration.
+    let zero_ev = [TimingEvidence::new(
+        ".github/workflows/ci.yml",
+        "build",
+        "rev-head-5",
+        Duration::ZERO,
+        5,
+        "local-log",
+    )];
+    let valid_approval = [ApprovalRecord::new(
+        ".github/workflows/ci.yml",
+        "build",
+        "rev-head-5",
+        "maintainer-a",
+        mins(30),
+        "approved",
+    )];
+    let r3 = checker.check(Some(&base), &head, &zero_ev, &valid_approval);
+    assert_eq!(r3.outcome(), BudgetOutcome::Violation);
+    assert!(r3.findings().iter().any(|f| matches!(
+        f.kind(),
+        BudgetFindingKind::Violation(BudgetViolationKind::InvalidTimingEvidence { .. })
+    )));
+}

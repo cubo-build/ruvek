@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use super::model::{
+    ApprovalRecord, BudgetChange, BudgetChangeKind, BudgetFinding, BudgetIncompleteKind,
+    BudgetPolicy, BudgetReport, BudgetStage, BudgetViolationKind, TimingEvidence,
+};
+use super::resolve::{WorkflowSnapshot, resolve_snapshot};
+
+/// Stateless checker comparing resolved CI time budgets between base and head
+/// workflow snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct BudgetChecker {
+    policy: BudgetPolicy,
+}
+
+impl BudgetChecker {
+    /// Creates a checker enforcing `policy`.
+    #[must_use]
+    pub const fn new(policy: BudgetPolicy) -> Self {
+        Self { policy }
+    }
+
+    /// Returns the active [`BudgetPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> &BudgetPolicy {
+        &self.policy
+    }
+
+    /// Compares resolved job deadlines between `base` and `head` and validates
+    /// any increases against `evidence` and `approvals`.
+    #[must_use]
+    pub fn check(
+        &self,
+        base: Option<&WorkflowSnapshot>,
+        head: &WorkflowSnapshot,
+        evidence: &[TimingEvidence],
+        approvals: &[ApprovalRecord],
+    ) -> BudgetReport {
+        let head_revision = head.revision().to_owned();
+        let Some(base) = base else {
+            return BudgetReport::build(
+                None,
+                head_revision,
+                Vec::new(),
+                vec![BudgetFinding::incomplete(
+                    None,
+                    BudgetIncompleteKind::MissingBase,
+                    "base workflow snapshot is required to compare CI time budgets",
+                )],
+            );
+        };
+        let base_revision = Some(base.revision().to_owned());
+        if base.is_empty() {
+            return BudgetReport::build(
+                base_revision,
+                head_revision,
+                Vec::new(),
+                vec![BudgetFinding::incomplete(
+                    None,
+                    BudgetIncompleteKind::MissingBase,
+                    "base workflow snapshot contains no workflow files",
+                )],
+            );
+        }
+
+        let resolved_base = resolve_snapshot(base, &self.policy);
+        let resolved_head = resolve_snapshot(head, &self.policy);
+
+        let mut findings = resolved_base.findings;
+        findings.extend(resolved_head.findings);
+
+        let mut keys = BTreeSet::new();
+        keys.extend(resolved_base.deadlines.keys().cloned());
+        keys.extend(resolved_head.deadlines.keys().cloned());
+
+        let mut changes = Vec::new();
+        for key in keys {
+            match (
+                resolved_base.deadlines.get(&key),
+                resolved_head.deadlines.get(&key),
+            ) {
+                (Some(prev), Some(next)) => {
+                    let kind = match next.limit.cmp(&prev.limit) {
+                        std::cmp::Ordering::Equal => BudgetChangeKind::Unchanged,
+                        std::cmp::Ordering::Less => BudgetChangeKind::Decreased,
+                        std::cmp::Ordering::Greater => BudgetChangeKind::Increased,
+                    };
+                    if kind == BudgetChangeKind::Increased {
+                        self.validate_increase(
+                            &next.stage,
+                            prev.limit,
+                            next.limit,
+                            &head_revision,
+                            evidence,
+                            approvals,
+                            &mut findings,
+                        );
+                    }
+                    changes.push(BudgetChange::new(
+                        next.stage.clone(),
+                        Some(prev.limit),
+                        Some(next.limit),
+                        kind,
+                    ));
+                }
+                (None, Some(next)) => {
+                    changes.push(BudgetChange::new(
+                        next.stage.clone(),
+                        None,
+                        Some(next.limit),
+                        BudgetChangeKind::Added,
+                    ));
+                }
+                (Some(prev), None) => {
+                    changes.push(BudgetChange::new(
+                        prev.stage.clone(),
+                        Some(prev.limit),
+                        None,
+                        BudgetChangeKind::Removed,
+                    ));
+                }
+                (None, None) => {}
+            }
+        }
+
+        BudgetReport::build(base_revision, head_revision, changes, findings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_increase(
+        &self,
+        stage: &BudgetStage,
+        previous_limit: Duration,
+        proposed_limit: Duration,
+        head_revision: &str,
+        evidence: &[TimingEvidence],
+        approvals: &[ApprovalRecord],
+        findings: &mut Vec<BudgetFinding>,
+    ) {
+        if self.policy.require_evidence() {
+            self.validate_evidence(
+                stage,
+                previous_limit,
+                proposed_limit,
+                head_revision,
+                evidence,
+                findings,
+            );
+        }
+        if self.policy.require_approval() {
+            self.validate_approval(
+                stage,
+                previous_limit,
+                proposed_limit,
+                head_revision,
+                approvals,
+                findings,
+            );
+        }
+    }
+
+    fn validate_evidence(
+        &self,
+        stage: &BudgetStage,
+        previous_limit: Duration,
+        proposed_limit: Duration,
+        head_revision: &str,
+        evidence: &[TimingEvidence],
+        findings: &mut Vec<BudgetFinding>,
+    ) {
+        let matching_stage: Vec<&TimingEvidence> = evidence
+            .iter()
+            .filter(|item| {
+                item.workflow_path() == stage.workflow_path() && item.job() == stage.job()
+            })
+            .collect();
+        if matching_stage.is_empty() {
+            findings.push(BudgetFinding::violation(
+                stage.clone(),
+                previous_limit,
+                proposed_limit,
+                BudgetViolationKind::MissingTimingEvidence,
+                format!("stage `{stage}` increased timeout without declared timing evidence"),
+            ));
+            return;
+        }
+
+        let matching_rev: Vec<&TimingEvidence> = matching_stage
+            .iter()
+            .copied()
+            .filter(|item| item.revision() == head_revision)
+            .collect();
+        if matching_rev.is_empty() {
+            let evidence_revision = matching_stage[0].revision().to_owned();
+            findings.push(BudgetFinding::violation(
+                stage.clone(),
+                previous_limit,
+                proposed_limit,
+                BudgetViolationKind::EvidenceRevisionMismatch {
+                    expected_revision: head_revision.to_owned(),
+                    evidence_revision: evidence_revision.clone(),
+                },
+                format!(
+                    "timing evidence for `{stage}` targets revision `{evidence_revision}` instead of `{head_revision}`"
+                ),
+            ));
+            return;
+        }
+
+        let min_samples = self.policy.min_evidence_samples();
+        let mut best_samples = 0usize;
+        let mut invalid_reason: Option<String> = None;
+        for item in matching_rev {
+            if item.observed_duration().is_zero() {
+                invalid_reason = Some("observed duration must be greater than zero".to_owned());
+                continue;
+            }
+            if item.source().trim().is_empty() {
+                invalid_reason = Some("evidence source must not be empty".to_owned());
+                continue;
+            }
+            if item.sample_count() < min_samples {
+                best_samples = best_samples.max(item.sample_count());
+                continue;
+            }
+            return;
+        }
+
+        if let Some(reason) = invalid_reason {
+            findings.push(BudgetFinding::violation(
+                stage.clone(),
+                previous_limit,
+                proposed_limit,
+                BudgetViolationKind::InvalidTimingEvidence {
+                    reason: reason.clone(),
+                },
+                format!("timing evidence for `{stage}` is invalid: {reason}"),
+            ));
+        } else {
+            findings.push(BudgetFinding::violation(
+                stage.clone(),
+                previous_limit,
+                proposed_limit,
+                BudgetViolationKind::InsufficientTimingEvidence {
+                    observed_samples: best_samples,
+                    required_samples: min_samples,
+                },
+                format!(
+                    "timing evidence for `{stage}` has {best_samples} sample(s); policy requires at least {min_samples}"
+                ),
+            ));
+        }
+    }
+
+    fn validate_approval(
+        &self,
+        stage: &BudgetStage,
+        previous_limit: Duration,
+        proposed_limit: Duration,
+        head_revision: &str,
+        approvals: &[ApprovalRecord],
+        findings: &mut Vec<BudgetFinding>,
+    ) {
+        let matching_stage: Vec<&ApprovalRecord> = approvals
+            .iter()
+            .filter(|item| {
+                item.workflow_path() == stage.workflow_path() && item.job() == stage.job()
+            })
+            .collect();
+        if matching_stage.is_empty() {
+            findings.push(BudgetFinding::violation(
+                stage.clone(),
+                previous_limit,
+                proposed_limit,
+                BudgetViolationKind::MissingApproval,
+                format!("stage `{stage}` increased timeout without a matching approval record"),
+            ));
+            return;
+        }
+
+        let matching_rev: Vec<&ApprovalRecord> = matching_stage
+            .iter()
+            .copied()
+            .filter(|item| item.revision() == head_revision)
+            .collect();
+        if matching_rev.is_empty() {
+            let approved_revision = matching_stage[0].revision().to_owned();
+            findings.push(BudgetFinding::violation(
+                stage.clone(),
+                previous_limit,
+                proposed_limit,
+                BudgetViolationKind::ApprovalRevisionMismatch {
+                    expected_revision: head_revision.to_owned(),
+                    approved_revision: approved_revision.clone(),
+                },
+                format!(
+                    "approval for `{stage}` targets revision `{approved_revision}` instead of `{head_revision}`"
+                ),
+            ));
+            return;
+        }
+
+        let mut highest_approved: Option<Duration> = None;
+        let mut invalid_reason: Option<String> = None;
+        for record in matching_rev {
+            if record.approver().trim().is_empty() {
+                invalid_reason = Some("approver must not be empty".to_owned());
+                continue;
+            }
+            if record.reason().trim().is_empty() {
+                invalid_reason = Some("approval reason must not be empty".to_owned());
+                continue;
+            }
+            if record.approved_limit() < proposed_limit {
+                highest_approved = Some(highest_approved.map_or(record.approved_limit(), |cur| {
+                    cur.max(record.approved_limit())
+                }));
+                continue;
+            }
+            return;
+        }
+
+        if let Some(approved_limit) = highest_approved {
+            findings.push(BudgetFinding::violation(
+                stage.clone(),
+                previous_limit,
+                proposed_limit,
+                BudgetViolationKind::ApprovalLimitExceeded {
+                    approved_limit,
+                    proposed_limit,
+                },
+                format!(
+                    "approval for `{stage}` authorizes at most {}m, below proposed {}m",
+                    approved_limit.as_secs() / 60,
+                    proposed_limit.as_secs() / 60
+                ),
+            ));
+        } else {
+            let reason = invalid_reason.unwrap_or_else(|| "invalid approval record".to_owned());
+            findings.push(BudgetFinding::violation(
+                stage.clone(),
+                previous_limit,
+                proposed_limit,
+                BudgetViolationKind::InvalidApproval {
+                    reason: reason.clone(),
+                },
+                format!("approval for `{stage}` is invalid: {reason}"),
+            ));
+        }
+    }
+}

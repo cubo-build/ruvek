@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use crate::build::cargo::Plan;
 
 use super::UnknownReason;
-use super::redact::{normalize_flag_value, path_label, target_triple_label, wrapper_value_label};
+use super::redact::{
+    cli_config_label, normalize_flag_value, path_label, same_path, target_triple_label,
+    wrapper_value_label,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum EffectiveRustflags {
@@ -25,25 +28,50 @@ pub(super) enum EffectiveRustflags {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PlanSettings {
-    pub(super) target_triples: Vec<String>,
+    pub(super) target_triples: Option<Vec<String>>,
     pub(super) effective_rustflags: Option<EffectiveRustflags>,
     pub(super) cargo_flags: Vec<String>,
     pub(super) rustc_wrapper: Option<String>,
     pub(super) rustc_workspace_wrapper: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListSetting {
+    Array(Vec<String>),
+    Scalar(Vec<String>),
+    Ambiguous(&'static str),
+}
+
+impl ListSetting {
+    fn merge_layer(&mut self, next: Self, ambiguous_reason: &'static str) {
+        match (&mut *self, next) {
+            (Self::Array(existing), Self::Array(more)) => existing.extend(more),
+            (Self::Ambiguous(_), _) => {}
+            (_, Self::Ambiguous(reason)) => *self = Self::Ambiguous(reason),
+            _ => *self = Self::Ambiguous(ambiguous_reason),
+        }
+    }
+
+    fn resolve(&self) -> Result<&[String], &'static str> {
+        match self {
+            Self::Array(items) | Self::Scalar(items) => Ok(items),
+            Self::Ambiguous(reason) => Err(reason),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ConfigValues {
-    targets: Option<Vec<String>>,
-    rustflags: Option<Vec<String>>,
-    exact_target_rustflags: BTreeMap<String, Vec<String>>,
-    cfg_target_rustflags: Vec<(CfgExpr, Vec<String>)>,
+    targets: Option<ListSetting>,
+    rustflags: Option<ListSetting>,
+    exact_target_rustflags: BTreeMap<String, ListSetting>,
+    cfg_target_rustflags: Vec<(CfgExpr, ListSetting)>,
     rustc_wrapper: Option<(String, PathBuf)>,
     rustc_workspace_wrapper: Option<(String, PathBuf)>,
 }
 
 impl ConfigValues {
-    fn insert_target_rustflags(&mut self, spec: &str, flags: Vec<String>) -> Result<(), String> {
+    fn insert_target_rustflags(&mut self, spec: &str, setting: ListSetting) -> Result<(), String> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
             return Err("empty target specification in Cargo config".to_owned());
@@ -55,15 +83,122 @@ impl ConfigValues {
                 .iter_mut()
                 .find(|(candidate, _)| *candidate == expr)
             {
-                *existing = flags;
+                existing.merge_layer(
+                    setting,
+                    "mixed string and array target cfg rustflags in Cargo config",
+                );
             } else {
-                self.cfg_target_rustflags.push((expr, flags));
+                self.cfg_target_rustflags.push((expr, setting));
             }
         } else {
             self.exact_target_rustflags
-                .insert(trimmed.to_owned(), flags);
+                .insert(trimmed.to_owned(), setting);
         }
         Ok(())
+    }
+
+    fn merge_cli_doc(&mut self, doc: Self, workspace: &Path) {
+        if let Some(next) = doc.targets {
+            match &mut self.targets {
+                Some(existing) => existing.merge_layer(
+                    next,
+                    "mixed string and array build.target across --config overrides",
+                ),
+                None => self.targets = Some(next),
+            }
+        }
+        if let Some(next) = doc.rustflags {
+            match &mut self.rustflags {
+                Some(existing) => existing.merge_layer(
+                    next,
+                    "mixed string and array build.rustflags across --config overrides",
+                ),
+                None => self.rustflags = Some(next),
+            }
+        }
+        for (raw_spec, next) in doc.exact_target_rustflags {
+            let key = exact_target_lookup_key(&raw_spec, workspace);
+            if let Some(existing) = self.exact_target_rustflags.get_mut(&key) {
+                existing.merge_layer(
+                    next,
+                    "mixed string and array target rustflags across --config overrides",
+                );
+            } else {
+                self.exact_target_rustflags.insert(key, next);
+            }
+        }
+        for (expr, next) in doc.cfg_target_rustflags {
+            if let Some((_, existing)) = self
+                .cfg_target_rustflags
+                .iter_mut()
+                .find(|(candidate, _)| *candidate == expr)
+            {
+                existing.merge_layer(
+                    next,
+                    "mixed string and array target cfg rustflags across --config overrides",
+                );
+            } else {
+                self.cfg_target_rustflags.push((expr, next));
+            }
+        }
+        if doc.rustc_wrapper.is_some() {
+            self.rustc_wrapper = doc.rustc_wrapper;
+        }
+        if doc.rustc_workspace_wrapper.is_some() {
+            self.rustc_workspace_wrapper = doc.rustc_workspace_wrapper;
+        }
+    }
+
+    fn merge_file_doc(&mut self, doc: Self, workspace: &Path) {
+        if let Some(next) = doc.targets {
+            match &mut self.targets {
+                Some(existing) => existing.merge_layer(
+                    next,
+                    "mixed string and array build.target across Cargo config files",
+                ),
+                None => self.targets = Some(next),
+            }
+        }
+        if let Some(next) = doc.rustflags {
+            match &mut self.rustflags {
+                Some(existing) => existing.merge_layer(
+                    next,
+                    "mixed string and array build.rustflags across Cargo config files",
+                ),
+                None => self.rustflags = Some(next),
+            }
+        }
+        for (raw_spec, next) in doc.exact_target_rustflags {
+            let key = exact_target_lookup_key(&raw_spec, workspace);
+            if let Some(existing) = self.exact_target_rustflags.get_mut(&key) {
+                existing.merge_layer(
+                    next,
+                    "mixed string and array target rustflags across Cargo config files",
+                );
+            } else {
+                self.exact_target_rustflags.insert(key, next);
+            }
+        }
+        for (expr, next) in doc.cfg_target_rustflags {
+            if let Some((_, existing)) = self
+                .cfg_target_rustflags
+                .iter_mut()
+                .find(|(candidate, _)| *candidate == expr)
+            {
+                existing.merge_layer(
+                    next,
+                    "mixed string and array target cfg rustflags across Cargo config files",
+                );
+            } else {
+                self.cfg_target_rustflags.push((expr, next));
+            }
+        }
+        if self.rustc_wrapper.is_none() {
+            self.rustc_wrapper = doc.rustc_wrapper;
+        }
+        if self.rustc_workspace_wrapper.is_none() {
+            self.rustc_workspace_wrapper = doc.rustc_workspace_wrapper;
+        }
     }
 }
 
@@ -86,28 +221,25 @@ pub(super) fn extract(
     let cli_config = read_cli_config_overrides(cwd, workspace, plan.config_args(), &mut unknowns);
     let parsed_args = parse_plan_arguments(plan.arguments(), workspace);
 
-    let raw_targets = if !parsed_args.targets.is_empty() {
-        parsed_args.targets
-    } else if let Some(targets) = &cli_config.targets {
-        targets.clone()
-    } else if let Some(target) = env_var(environment, "CARGO_BUILD_TARGET")
-        .and_then(OsStr::to_str)
-        .filter(|v| !v.is_empty())
-    {
-        vec![target.to_owned()]
-    } else {
-        file_config.targets.clone().unwrap_or_default()
-    };
+    let raw_targets = resolve_selected_targets(
+        &parsed_args.targets,
+        environment,
+        &cli_config,
+        &file_config,
+        &mut unknowns,
+    );
 
-    let target_triples = raw_targets
-        .iter()
-        .map(|triple| target_triple_label(triple, workspace))
-        .collect();
+    let target_triples = raw_targets.as_ref().map(|targets| {
+        targets
+            .iter()
+            .map(|triple| target_triple_label(triple, workspace))
+            .collect()
+    });
 
-    let active_targets = if !raw_targets.is_empty() {
-        Some(raw_targets)
-    } else {
-        host.map(|triple| vec![triple.to_owned()])
+    let active_targets = match raw_targets {
+        Some(targets) if !targets.is_empty() => Some(targets),
+        Some(_) => host.map(|triple| vec![triple.to_owned()]),
+        None => None,
     };
 
     let effective_rustflags = resolve_effective_rustflags(
@@ -205,6 +337,55 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn resolve_selected_targets(
+    cli_arg_targets: &[String],
+    environment: &[(OsString, OsString)],
+    cli_config: &ConfigValues,
+    file_config: &ConfigValues,
+    unknowns: &mut Vec<(UnknownReason, String)>,
+) -> Option<Vec<String>> {
+    if !cli_arg_targets.is_empty() {
+        return Some(cli_arg_targets.to_vec());
+    }
+    let env_target = env_var(environment, "CARGO_BUILD_TARGET")
+        .and_then(OsStr::to_str)
+        .filter(|v| !v.is_empty());
+
+    if let Some(cli_targets) = &cli_config.targets {
+        if env_target.is_some() || file_config.targets.is_some() {
+            unknowns.push((
+                UnknownReason::UnparseableOutput,
+                "cannot prove precedence across combined --config and file/env build.target"
+                    .to_owned(),
+            ));
+            return None;
+        }
+        return match cli_targets.resolve() {
+            Ok(targets) => Some(targets.to_vec()),
+            Err(reason) => {
+                unknowns.push((UnknownReason::UnparseableOutput, (*reason).to_owned()));
+                None
+            }
+        };
+    }
+
+    if let Some(target) = env_target {
+        return Some(vec![target.to_owned()]);
+    }
+
+    if let Some(file_targets) = &file_config.targets {
+        return match file_targets.resolve() {
+            Ok(targets) => Some(targets.to_vec()),
+            Err(reason) => {
+                unknowns.push((UnknownReason::UnparseableOutput, (*reason).to_owned()));
+                None
+            }
+        };
+    }
+
+    Some(Vec::new())
+}
+
 /// Resolves effective `rustflags` for the active compilation target(s) using
 /// Cargo's mutually exclusive precedence tiers:
 /// 1. `CARGO_ENCODED_RUSTFLAGS`
@@ -238,40 +419,52 @@ fn resolve_effective_rustflags(
         return Some(EffectiveRustflags::Uniform(flags));
     }
 
-    let build_rustflags = extract_build_rustflags(environment, cli_config, file_config, workspace);
-    let exact_map = merge_exact_target_rustflags(environment, cli_config, file_config, workspace);
-    let cfg_entries = merge_cfg_target_rustflags(cli_config, file_config, workspace);
+    let env_exact_map = collect_env_target_rustflags(environment, workspace);
+    let no_target_configs = file_config.exact_target_rustflags.is_empty()
+        && cli_config.exact_target_rustflags.is_empty()
+        && env_exact_map.is_empty()
+        && file_config.cfg_target_rustflags.is_empty()
+        && cli_config.cfg_target_rustflags.is_empty();
 
-    if exact_map.is_empty() && cfg_entries.is_empty() {
+    if no_target_configs {
+        let build_rustflags =
+            extract_build_rustflags(environment, cli_config, file_config, workspace, unknowns)?;
         return Some(EffectiveRustflags::Uniform(build_rustflags));
     }
 
     let targets = active_targets?;
     if targets.is_empty() {
+        let build_rustflags =
+            extract_build_rustflags(environment, cli_config, file_config, workspace, unknowns)?;
         return Some(EffectiveRustflags::Uniform(build_rustflags));
     }
 
+    let mut cached_build_rustflags: Option<Vec<String>> = None;
     let mut resolved = Vec::with_capacity(targets.len());
+
     for target in targets {
-        let mut tier3 = Vec::new();
-        if let Some(exact) = lookup_exact_target_flags(&exact_map, target, workspace) {
-            tier3.extend(exact.iter().cloned());
-        }
-        for (expr, flags) in &cfg_entries {
-            match eval_target_cfg(expr, target) {
-                CfgEval::True => tier3.extend(flags.iter().cloned()),
-                CfgEval::False => {}
-                CfgEval::Unknown(reason) => {
-                    unknowns.push((
-                        UnknownReason::UnparseableOutput,
-                        format!("cannot evaluate Cargo target cfg predicate: {reason}"),
-                    ));
-                    return None;
-                }
-            }
-        }
+        let tier3 = resolve_tier3_target_rustflags(
+            target,
+            &env_exact_map,
+            cli_config,
+            file_config,
+            workspace,
+            unknowns,
+        )?;
         let effective = if tier3.is_empty() {
-            build_rustflags.clone()
+            if let Some(flags) = &cached_build_rustflags {
+                flags.clone()
+            } else {
+                let flags = extract_build_rustflags(
+                    environment,
+                    cli_config,
+                    file_config,
+                    workspace,
+                    unknowns,
+                )?;
+                cached_build_rustflags = Some(flags.clone());
+                flags
+            }
         } else {
             tier3
         };
@@ -296,30 +489,49 @@ fn extract_build_rustflags(
     cli_config: &ConfigValues,
     file_config: &ConfigValues,
     workspace: &Path,
-) -> Vec<String> {
-    let raw = if let Some(flags) = &cli_config.rustflags {
-        flags.clone()
-    } else if let Some(raw) = env_var(environment, "CARGO_BUILD_RUSTFLAGS") {
-        split_whitespace_flags(&raw.to_string_lossy())
-    } else {
-        file_config.rustflags.clone().unwrap_or_default()
-    };
-    normalize_flags(&raw, workspace)
+    unknowns: &mut Vec<(UnknownReason, String)>,
+) -> Option<Vec<String>> {
+    let env_build = env_var(environment, "CARGO_BUILD_RUSTFLAGS");
+    if let Some(cli_rf) = &cli_config.rustflags {
+        if env_build.is_some() || file_config.rustflags.is_some() {
+            unknowns.push((
+                UnknownReason::UnparseableOutput,
+                "cannot prove precedence across combined --config and file/env build.rustflags"
+                    .to_owned(),
+            ));
+            return None;
+        }
+        return match cli_rf.resolve() {
+            Ok(flags) => Some(normalize_flags(flags, workspace)),
+            Err(reason) => {
+                unknowns.push((UnknownReason::UnparseableOutput, (*reason).to_owned()));
+                None
+            }
+        };
+    }
+    if let Some(raw) = env_build {
+        return Some(normalize_flags(
+            &split_whitespace_flags(&raw.to_string_lossy()),
+            workspace,
+        ));
+    }
+    if let Some(file_rf) = &file_config.rustflags {
+        return match file_rf.resolve() {
+            Ok(flags) => Some(normalize_flags(flags, workspace)),
+            Err(reason) => {
+                unknowns.push((UnknownReason::UnparseableOutput, (*reason).to_owned()));
+                None
+            }
+        };
+    }
+    Some(Vec::new())
 }
 
-fn merge_exact_target_rustflags(
+fn collect_env_target_rustflags(
     environment: &[(OsString, OsString)],
-    cli_config: &ConfigValues,
-    file_config: &ConfigValues,
     workspace: &Path,
 ) -> BTreeMap<String, Vec<String>> {
-    let mut merged = BTreeMap::new();
-    for (target, flags) in &file_config.exact_target_rustflags {
-        merged.insert(
-            exact_target_lookup_key(target, workspace),
-            normalize_flags(flags, workspace),
-        );
-    }
+    let mut env_map = BTreeMap::new();
     for (key, value) in environment {
         let upper = key.to_string_lossy().to_ascii_uppercase();
         if let Some(mid) = upper
@@ -328,37 +540,110 @@ fn merge_exact_target_rustflags(
             && !mid.is_empty()
         {
             let raw = split_whitespace_flags(&value.to_string_lossy());
-            merged.insert(mid.to_owned(), normalize_flags(&raw, workspace));
+            env_map.insert(mid.to_owned(), normalize_flags(&raw, workspace));
         }
     }
-    for (target, flags) in &cli_config.exact_target_rustflags {
-        merged.insert(
-            exact_target_lookup_key(target, workspace),
-            normalize_flags(flags, workspace),
-        );
-    }
-    merged
+    env_map
 }
 
-fn merge_cfg_target_rustflags(
+fn resolve_tier3_target_rustflags(
+    target: &str,
+    env_exact_map: &BTreeMap<String, Vec<String>>,
     cli_config: &ConfigValues,
     file_config: &ConfigValues,
     workspace: &Path,
-) -> Vec<(CfgExpr, Vec<String>)> {
-    let mut merged: Vec<(CfgExpr, Vec<String>)> = file_config
-        .cfg_target_rustflags
-        .iter()
-        .map(|(expr, flags)| (expr.clone(), normalize_flags(flags, workspace)))
-        .collect();
-    for (expr, flags) in &cli_config.cfg_target_rustflags {
-        let normalized = normalize_flags(flags, workspace);
-        if let Some((_, existing)) = merged.iter_mut().find(|(candidate, _)| candidate == expr) {
-            *existing = normalized;
-        } else {
-            merged.push((expr.clone(), normalized));
+    unknowns: &mut Vec<(UnknownReason, String)>,
+) -> Option<Vec<String>> {
+    let mut tier3 = Vec::new();
+
+    let file_exact =
+        lookup_exact_target_entry(&file_config.exact_target_rustflags, target, workspace);
+    let env_exact = lookup_exact_target_entry(env_exact_map, target, workspace);
+    let cli_exact =
+        lookup_exact_target_entry(&cli_config.exact_target_rustflags, target, workspace);
+
+    if let Some(cli_setting) = cli_exact {
+        if env_exact.is_some() || file_exact.is_some() {
+            unknowns.push((
+                UnknownReason::UnparseableOutput,
+                "cannot prove precedence across combined --config and file/env target rustflags"
+                    .to_owned(),
+            ));
+            return None;
+        }
+        match cli_setting.resolve() {
+            Ok(flags) => tier3.extend(normalize_flags(flags, workspace)),
+            Err(reason) => {
+                unknowns.push((UnknownReason::UnparseableOutput, (*reason).to_owned()));
+                return None;
+            }
+        }
+    } else if let Some(env_flags) = env_exact {
+        tier3.extend(env_flags.iter().cloned());
+    } else if let Some(file_setting) = file_exact {
+        match file_setting.resolve() {
+            Ok(flags) => tier3.extend(normalize_flags(flags, workspace)),
+            Err(reason) => {
+                unknowns.push((UnknownReason::UnparseableOutput, (*reason).to_owned()));
+                return None;
+            }
         }
     }
-    merged
+
+    let mut ordered_exprs: Vec<&CfgExpr> = file_config
+        .cfg_target_rustflags
+        .iter()
+        .map(|(expr, _)| expr)
+        .collect();
+    for (expr, _) in &cli_config.cfg_target_rustflags {
+        if !ordered_exprs.contains(&expr) {
+            ordered_exprs.push(expr);
+        }
+    }
+
+    for expr in ordered_exprs {
+        match eval_target_cfg(expr, target) {
+            CfgEval::False => {}
+            CfgEval::Unknown(reason) => {
+                unknowns.push((
+                    UnknownReason::UnparseableOutput,
+                    format!("cannot evaluate Cargo target cfg predicate: {reason}"),
+                ));
+                return None;
+            }
+            CfgEval::True => {
+                let file_cfg = file_config
+                    .cfg_target_rustflags
+                    .iter()
+                    .find_map(|(candidate, setting)| (candidate == expr).then_some(setting));
+                let cli_cfg = cli_config
+                    .cfg_target_rustflags
+                    .iter()
+                    .find_map(|(candidate, setting)| (candidate == expr).then_some(setting));
+                let active_setting = match (file_cfg, cli_cfg) {
+                    (Some(_), Some(_)) => {
+                        unknowns.push((
+                            UnknownReason::UnparseableOutput,
+                            "cannot prove precedence across combined --config and file target cfg rustflags"
+                                .to_owned(),
+                        ));
+                        return None;
+                    }
+                    (None, Some(setting)) | (Some(setting), None) => setting,
+                    (None, None) => continue,
+                };
+                match active_setting.resolve() {
+                    Ok(flags) => tier3.extend(normalize_flags(flags, workspace)),
+                    Err(reason) => {
+                        unknowns.push((UnknownReason::UnparseableOutput, (*reason).to_owned()));
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(tier3)
 }
 
 fn normalize_flags(flags: &[String], workspace: &Path) -> Vec<String> {
@@ -380,21 +665,21 @@ fn canonical_triple_env_key(spec: &str) -> String {
     spec.trim().to_ascii_uppercase().replace(['-', '.'], "_")
 }
 
-fn lookup_exact_target_flags<'a>(
-    exact_map: &'a BTreeMap<String, Vec<String>>,
+fn lookup_exact_target_entry<'a, V>(
+    exact_map: &'a BTreeMap<String, V>,
     target: &str,
     workspace: &Path,
-) -> Option<&'a [String]> {
+) -> Option<&'a V> {
     let primary = exact_target_lookup_key(target, workspace);
-    if let Some(flags) = exact_map.get(&primary) {
-        return Some(flags);
+    if let Some(entry) = exact_map.get(&primary) {
+        return Some(entry);
     }
     if (target.contains(['/', '\\']) || target.ends_with(".json"))
         && let Some(stem) = Path::new(target).file_stem().and_then(OsStr::to_str)
     {
         let stem_key = canonical_triple_env_key(stem);
-        if let Some(flags) = exact_map.get(&stem_key) {
-            return Some(flags);
+        if let Some(entry) = exact_map.get(&stem_key) {
+            return Some(entry);
         }
     }
     None
@@ -521,8 +806,13 @@ fn read_config_files(
 ) -> ConfigValues {
     let mut values = ConfigValues::default();
     let home = cargo_home(cwd, environment, system_home);
-    let dirs: Vec<_> = cwd.ancestors().map(|dir| dir.join(".cargo")).collect();
-    for dir in home.iter().chain(dirs.iter().rev()) {
+    let mut dirs: Vec<PathBuf> = cwd.ancestors().map(|dir| dir.join(".cargo")).collect();
+    if let Some(home_dir) = home
+        && !dirs.iter().any(|existing| same_path(existing, &home_dir))
+    {
+        dirs.push(home_dir);
+    }
+    for dir in &dirs {
         for filename in ["config", "config.toml"] {
             let file = dir.join(filename);
             let label = path_label(&file, workspace);
@@ -547,11 +837,14 @@ fn read_config_files(
             match fs::read_to_string(&file) {
                 Ok(text) => {
                     let base = dir.parent().unwrap_or(cwd);
-                    if let Err(reason) = parse_build_config(&text, base, &mut values) {
+                    let mut doc = ConfigValues::default();
+                    if let Err(reason) = parse_build_config(&text, base, &mut doc) {
                         unknowns.push((
                             UnknownReason::UnparseableOutput,
                             format!("cannot parse Cargo config {label}: {reason}"),
                         ));
+                    } else {
+                        values.merge_file_doc(doc, workspace);
                     }
                 }
                 Err(error) => {
@@ -575,18 +868,22 @@ fn read_cli_config_overrides(
 ) -> ConfigValues {
     let mut values = ConfigValues::default();
     for arg in config_args {
+        let label = cli_config_label(arg);
+        let inline_candidate = arg.to_str().filter(|s| s.contains('='));
         let file = cwd.join(arg);
         match fs::metadata(&file) {
             Ok(meta) if meta.is_file() => {
-                let label = path_label(&file, workspace);
                 match fs::read_to_string(&file) {
                     Ok(text) => {
                         let base = file.parent().and_then(Path::parent).unwrap_or(cwd);
-                        if let Err(reason) = parse_build_config(&text, base, &mut values) {
+                        let mut doc = ConfigValues::default();
+                        if let Err(reason) = parse_build_config(&text, base, &mut doc) {
                             unknowns.push((
                                 UnknownReason::UnparseableOutput,
                                 format!("cannot parse --config file {label}: {reason}"),
                             ));
+                        } else {
+                            values.merge_cli_doc(doc, workspace);
                         }
                     }
                     Err(error) => {
@@ -599,35 +896,54 @@ fn read_cli_config_overrides(
                 continue;
             }
             Ok(_) => {
-                let label = path_label(&file, workspace);
                 unknowns.push((
                     UnknownReason::UnparseableOutput,
-                    format!("--config path {label} is not a regular file"),
+                    format!("--config target {label} is not a regular file"),
                 ));
                 continue;
             }
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                let label = path_label(&file, workspace);
+            Err(error) if inline_candidate.is_none() && error.kind() != io::ErrorKind::NotFound => {
+                let reason = if error.kind() == io::ErrorKind::PermissionDenied {
+                    UnknownReason::UnreadableDirectory
+                } else {
+                    UnknownReason::UnparseableOutput
+                };
+                unknowns.push((
+                    reason,
+                    format!("cannot inspect --config target {label} ({})", error.kind()),
+                ));
+                continue;
+            }
+            Err(error)
+                if inline_candidate.is_some()
+                    && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
                 unknowns.push((
                     UnknownReason::UnreadableDirectory,
-                    format!("cannot inspect --config path {label} ({})", error.kind()),
+                    format!(
+                        "cannot inspect --config override {label} ({})",
+                        error.kind()
+                    ),
                 ));
                 continue;
             }
             Err(_) => {}
         }
 
-        if let Some(inline) = arg.to_str().filter(|s| s.contains('=')) {
-            if let Err(reason) = parse_build_config(inline, cwd, &mut values) {
+        if let Some(inline) = inline_candidate {
+            let mut doc = ConfigValues::default();
+            if let Err(reason) = parse_build_config(inline, cwd, &mut doc) {
                 unknowns.push((
                     UnknownReason::UnparseableOutput,
-                    format!("cannot parse inline --config override: {reason}"),
+                    format!("cannot parse inline --config override {label}: {reason}"),
                 ));
+            } else {
+                values.merge_cli_doc(doc, workspace);
             }
         } else {
             unknowns.push((
                 UnknownReason::UnparseableOutput,
-                "unrecognized --config override".to_owned(),
+                format!("unrecognized --config override {label}"),
             ));
         }
     }
@@ -846,13 +1162,14 @@ fn apply_build_key(
         "target" => {
             if let Some(array) = parse_token_string_array(value) {
                 let targets: Vec<String> = array.into_iter().filter(|s| !s.is_empty()).collect();
-                out.targets = Some(targets);
+                out.targets = Some(ListSetting::Array(targets));
             } else if let [Token::Str(single)] = value {
-                if single.is_empty() {
-                    out.targets = Some(Vec::new());
+                let targets = if single.is_empty() {
+                    Vec::new()
                 } else {
-                    out.targets = Some(vec![single.clone()]);
-                }
+                    vec![single.clone()]
+                };
+                out.targets = Some(ListSetting::Scalar(targets));
             } else {
                 return Err("build.target must be a string or string array".to_owned());
             }
@@ -877,12 +1194,12 @@ fn apply_build_key(
     Ok(())
 }
 
-fn parse_token_rustflags(value: &[Token]) -> Result<Vec<String>, String> {
+fn parse_token_rustflags(value: &[Token]) -> Result<ListSetting, String> {
     if let Some(array) = parse_token_string_array(value) {
-        return Ok(array);
+        return Ok(ListSetting::Array(array));
     }
     if let [Token::Str(single)] = value {
-        return Ok(split_whitespace_flags(single));
+        return Ok(ListSetting::Scalar(split_whitespace_flags(single)));
     }
     Err("rustflags must be a string or string array".to_owned())
 }
@@ -1513,10 +1830,15 @@ fn known_target_cfg_props(triple: &str) -> Option<TargetCfgProps<'_>> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::path::Path;
 
+    use crate::build::doctor::UnknownReason;
+    use crate::build::doctor::private::PrivateDir;
+
     use super::{
-        CfgEval, CfgExpr, ConfigValues, eval_target_cfg, parse_build_config, parse_cfg_expr,
+        CfgEval, CfgExpr, ConfigValues, ListSetting, eval_target_cfg, parse_build_config,
+        parse_cfg_expr, read_cli_config_overrides,
     };
 
     #[test]
@@ -1544,7 +1866,7 @@ mod tests {
         let mut out = ConfigValues::default();
         parse_build_config(config, Path::new("/tmp"), &mut out).unwrap();
         assert_eq!(
-            out.targets.as_deref(),
+            out.targets.as_ref().and_then(|s| s.resolve().ok()),
             Some(
                 &[
                     "aarch64-apple-darwin".to_owned(),
@@ -1553,20 +1875,20 @@ mod tests {
             )
         );
         assert_eq!(
-            out.rustflags.as_deref(),
+            out.rustflags.as_ref().and_then(|s| s.resolve().ok()),
             Some(&["-C".to_owned(), "debuginfo=1".to_owned()][..])
         );
         assert_eq!(
             out.exact_target_rustflags
                 .get("x86_64-unknown-linux-gnu")
-                .map(Vec::as_slice),
+                .and_then(|s| s.resolve().ok()),
             Some(&["-C".to_owned(), "link-arg=-fuse-ld=lld".to_owned()][..])
         );
         assert_eq!(
             out.cfg_target_rustflags,
             vec![(
                 CfgExpr::Name("unix".into()),
-                vec!["-D".to_owned(), "warnings".to_owned()]
+                ListSetting::Array(vec!["-D".to_owned(), "warnings".to_owned()])
             )]
         );
 
@@ -1578,9 +1900,124 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            inline_out.rustflags.as_deref(),
+            inline_out.rustflags.as_ref().and_then(|s| s.resolve().ok()),
             Some(&["-C".to_owned(), "opt-level=2".to_owned()][..])
         );
+    }
+
+    #[test]
+    fn repeated_cli_config_arrays_concatenate_in_order_and_mixed_forms_mark_unknown() {
+        let dir = PrivateDir::create(&std::env::temp_dir()).unwrap();
+        let ws = dir.path();
+        let mut unknowns = Vec::new();
+        let args = [
+            OsString::from(r#"build.rustflags=["-C","opt-level=1"]"#),
+            OsString::from(r#"build.rustflags=["-C","debuginfo=1"]"#),
+            OsString::from(r#"target.x86_64-unknown-linux-gnu.rustflags=["-C","codegen-units=1"]"#),
+            OsString::from(r#"target."x86_64-unknown-linux-gnu".rustflags=["-D","warnings"]"#),
+            OsString::from(r#"build.target=["x86_64-unknown-linux-gnu"]"#),
+            OsString::from(r#"build.target=["wasm32-unknown-unknown"]"#),
+        ];
+        let values = read_cli_config_overrides(ws, ws, &args, &mut unknowns);
+        assert!(unknowns.is_empty());
+        assert_eq!(
+            values.rustflags.as_ref().and_then(|s| s.resolve().ok()),
+            Some(
+                &[
+                    "-C".to_owned(),
+                    "opt-level=1".to_owned(),
+                    "-C".to_owned(),
+                    "debuginfo=1".to_owned()
+                ][..]
+            )
+        );
+        assert_eq!(
+            values
+                .exact_target_rustflags
+                .get("X86_64_UNKNOWN_LINUX_GNU")
+                .and_then(|s| s.resolve().ok()),
+            Some(
+                &[
+                    "-C".to_owned(),
+                    "codegen-units=1".to_owned(),
+                    "-D".to_owned(),
+                    "warnings".to_owned()
+                ][..]
+            )
+        );
+        assert_eq!(
+            values.targets.as_ref().and_then(|s| s.resolve().ok()),
+            Some(
+                &[
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                    "wasm32-unknown-unknown".to_owned()
+                ][..]
+            )
+        );
+
+        let mixed_args = [
+            OsString::from(r#"build.rustflags="-C opt-level=1""#),
+            OsString::from(r#"build.rustflags=["-C","debuginfo=1"]"#),
+        ];
+        let mixed = read_cli_config_overrides(ws, ws, &mixed_args, &mut unknowns);
+        assert!(unknowns.is_empty());
+        assert!(mixed.rustflags.as_ref().unwrap().resolve().is_err());
+    }
+
+    #[test]
+    fn inline_cli_config_never_leaks_in_error_labels_including_name_too_long() {
+        let dir = PrivateDir::create(&std::env::temp_dir()).unwrap();
+        let ws = dir.path();
+        std::fs::write(ws.join("Cargo.toml"), "[package]\nname = 'x'\n").unwrap();
+
+        let long_secret_tail = "synthetic_over255_secret_".to_owned() + &"z".repeat(275);
+        assert!(long_secret_tail.len() > 255);
+
+        // 1. Valid >255-byte inline `--config` parses cleanly despite `NameTooLong` (`InvalidFilename`).
+        let valid_long = format!(r#"build.rustflags=["-C","remark={long_secret_tail}"]"#);
+        #[cfg(unix)]
+        assert_ne!(
+            std::fs::metadata(ws.join(&valid_long)).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let mut valid_unknowns = Vec::new();
+        let parsed = read_cli_config_overrides(
+            ws,
+            ws,
+            std::slice::from_ref(&OsString::from(&valid_long)),
+            &mut valid_unknowns,
+        );
+        assert!(valid_unknowns.is_empty());
+        assert_eq!(
+            parsed
+                .rustflags
+                .as_ref()
+                .and_then(|s| s.resolve().ok())
+                .map(|v| v.len()),
+            Some(2)
+        );
+
+        // 2. Malformed >255-byte inline `--config`, >255-byte non-inline `--config`,
+        //    and `NotADirectory` inline `--config` never embed raw values in `unknowns`.
+        let broken_long_inline = format!("build.rustflags=[\"-C\",\"{long_secret_tail}");
+        let broken_long_token = format!("non_inline_{long_secret_tail}");
+        let not_a_dir_inline = "Cargo.toml/inline_secret_marker=1".to_owned();
+        let bad_args = [
+            OsString::from(&broken_long_inline),
+            OsString::from(&broken_long_token),
+            OsString::from(&not_a_dir_inline),
+        ];
+        let mut unknowns = Vec::new();
+        let _ = read_cli_config_overrides(ws, ws, &bad_args, &mut unknowns);
+        assert_eq!(unknowns.len(), 3);
+        for (reason, detail) in &unknowns {
+            assert_eq!(*reason, UnknownReason::UnparseableOutput);
+            assert!(detail.contains("<cli-config#"), "detail={detail}");
+            assert!(!detail.contains("synthetic_over255_secret"));
+            assert!(!detail.contains(&long_secret_tail));
+            assert!(!detail.contains("inline_secret_marker"));
+            assert!(!detail.contains("<workspace>/"));
+        }
     }
 
     #[test]

@@ -510,11 +510,15 @@ fn compare_plan_fields(
         });
     }
 
-    if left_settings.target_triples != right_settings.target_triples {
+    if let (Some(left_targets), Some(right_targets)) = (
+        &left_settings.target_triples,
+        &right_settings.target_triples,
+    ) && left_targets != right_targets
+    {
         incompatible.push(Mismatch {
             field: Field::TargetTriple,
-            left: targets_label(&left_settings.target_triples),
-            right: targets_label(&right_settings.target_triples),
+            left: targets_label(left_targets),
+            right: targets_label(right_targets),
             reason: "selected target triples differ".into(),
         });
     }

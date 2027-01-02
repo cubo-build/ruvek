@@ -932,6 +932,69 @@ fn external_sibling_sdk_flags_under_worktrees_a_and_b_respect_components_and_red
     assert!(!alt_rendered.contains("a-sdk"));
     assert!(!alt_rendered.contains("b-sdk"));
     assert!(!alt_rendered.contains(&alt_root));
+
+    // Comma-containing external sibling paths `-L<root>/a,sdk` and `-L<root>/b,sdk`
+    // must not treat `,` as a path boundary and must redact private values.
+    let flag_a_comma = format!("-L{}/a,sdk", fixture.root.display());
+    let flag_b_comma = format!("-L{alt_root}/b,sdk");
+    let left_comma_ext = fixture.plan(
+        &wt_a,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_a_comma))],
+    );
+    let right_comma_ext = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_b_comma))],
+    );
+    let comma_ext_report = compare(&left_comma_ext, &right_comma_ext);
+    fixture.assert_redacted(&comma_ext_report);
+    assert_eq!(
+        comma_ext_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        comma_ext_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    let comma_rendered = comma_ext_report.to_string();
+    assert!(!comma_rendered.contains("a,sdk"));
+    assert!(!comma_rendered.contains("b,sdk"));
+    assert!(!comma_rendered.contains(&alt_root));
+
+    // Inverse controls for comma-containing paths: identical external `a,sdk`
+    // and workspace-internal `sdk,v1` across native/Windows representations match.
+    let right_same_comma_ext = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_a_comma))],
+    );
+    let same_comma_report = compare(&left_comma_ext, &right_same_comma_ext);
+    fixture.assert_redacted(&same_comma_report);
+    assert_no_incompatible_fields(&same_comma_report);
+
+    let flag_a_comma_child = format!("-L{}", wt_a.join("sdk,v1").join("lib").display());
+    let flag_b_comma_child = format!("-L{alt_wt_b}/sdk,v1/lib");
+    let left_comma_child = fixture.plan(
+        &wt_a,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_a_comma_child))],
+    );
+    let right_comma_child = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_b_comma_child))],
+    );
+    let comma_child_report = compare(&left_comma_child, &right_comma_child);
+    fixture.assert_redacted(&comma_child_report);
+    assert_no_incompatible_fields(&comma_child_report);
 }
 
 fn alternate_platform_path_form(path: &Path) -> String {
@@ -1144,4 +1207,248 @@ fn rustflags_precedence_and_target_applicability_with_inverse_controls() {
     let encoded_same_report = compare(&left_rf, &right_encoded_same);
     fixture.assert_redacted(&encoded_same_report);
     assert_no_incompatible_fields(&encoded_same_report);
+}
+
+#[test]
+fn repeated_cli_config_arrays_preserve_order_and_over255_inline_values_never_leak_labels() {
+    let fixture = WorktreeFixture::new();
+
+    // 1. Repeated `--config` arrays concatenate in order: changing a single flag
+    //    in the first `--config` must not be masked by an identical second `--config`.
+    let left_repeated = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.rustflags=["-C","opt-level=1"]"#,
+            "--config",
+            r#"build.rustflags=["-C","debuginfo=1"]"#,
+        ],
+        &[],
+    );
+    let right_repeated_diff = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.rustflags=["-C","opt-level=2"]"#,
+            "--config",
+            r#"build.rustflags=["-C","debuginfo=1"]"#,
+        ],
+        &[],
+    );
+    let repeated_diff_report = compare(&left_repeated, &right_repeated_diff);
+    fixture.assert_redacted(&repeated_diff_report);
+    assert_eq!(
+        repeated_diff_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        repeated_diff_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    assert!(!repeated_diff_report.to_string().contains("opt-level"));
+
+    // Inverse control A: repeated `--config` arrays match a single combined array in the same order.
+    let right_combined_same = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.rustflags=["-C","opt-level=1","-C","debuginfo=1"]"#,
+        ],
+        &[],
+    );
+    let combined_same_report = compare(&left_repeated, &right_combined_same);
+    fixture.assert_redacted(&combined_same_report);
+    assert_no_incompatible_fields(&combined_same_report);
+
+    // Inverse control B: reversing repeated `--config` order changes effective flag order.
+    let right_reversed = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.rustflags=["-C","debuginfo=1"]"#,
+            "--config",
+            r#"build.rustflags=["-C","opt-level=1"]"#,
+        ],
+        &[],
+    );
+    let reversed_report = compare(&left_repeated, &right_reversed);
+    fixture.assert_redacted(&reversed_report);
+    assert_eq!(reversed_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        reversed_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+
+    // Repeated `--config` arrays on `build.target` and `target.<triple>.rustflags` concatenate in order.
+    let left_targets_cfg = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.target=["x86_64-unknown-linux-gnu"]"#,
+            "--config",
+            r#"build.target=["wasm32-unknown-unknown"]"#,
+            "--config",
+            r#"target.x86_64-unknown-linux-gnu.rustflags=["-C","opt-level=1"]"#,
+            "--config",
+            r#"target.x86_64-unknown-linux-gnu.rustflags=["-C","debuginfo=1"]"#,
+        ],
+        &[],
+    );
+    let right_targets_cfg_same = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.target=["x86_64-unknown-linux-gnu","wasm32-unknown-unknown"]"#,
+            "--config",
+            r#"target.x86_64-unknown-linux-gnu.rustflags=["-C","opt-level=1","-C","debuginfo=1"]"#,
+        ],
+        &[],
+    );
+    let targets_cfg_same_report = compare(&left_targets_cfg, &right_targets_cfg_same);
+    fixture.assert_redacted(&targets_cfg_same_report);
+    assert_no_incompatible_fields(&targets_cfg_same_report);
+
+    // Mixing string and array across repeated `--config` fails closed as Unknown (ProbeKind::Config).
+    let left_clean = fixture.plan(&fixture.main_wt, Mode::Check, &["--offline"], &[]);
+    let right_mixed_cfg = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &[
+            "--offline",
+            "--config",
+            r#"build.rustflags="-C opt-level=1""#,
+            "--config",
+            r#"build.rustflags=["-C","debuginfo=1"]"#,
+        ],
+        &[],
+    );
+    let mixed_cfg_report = compare(&left_clean, &right_mixed_cfg);
+    fixture.assert_redacted(&mixed_cfg_report);
+    assert_eq!(mixed_cfg_report.compatibility(), Compatibility::Unknown);
+    assert!(!mixed_cfg_report.is_compatible());
+    assert!(mixed_cfg_report.unknown().iter().any(|u| {
+        u.side() == Side::Right
+            && u.probe() == ProbeKind::Config
+            && u.reason() == UnknownReason::UnparseableOutput
+    }));
+
+    // 2. Synthetic >255-byte inline `--config` overrides hitting `NameTooLong` (`InvalidFilename`)
+    //    must parse when valid, differentiate single-flag changes, and never use inline values
+    //    as error labels when unparseable or uninterpreted.
+    let synthetic_a = "synthetic_private_flag_a_".to_owned() + &"a".repeat(275);
+    let synthetic_b = "synthetic_private_flag_b_".to_owned() + &"b".repeat(275);
+    assert!(synthetic_a.len() > 255);
+    assert!(synthetic_b.len() > 255);
+
+    let inline_long_a = format!(r#"build.rustflags=["-C","remark={synthetic_a}"]"#);
+    let inline_long_b = format!(r#"build.rustflags=["-C","remark={synthetic_b}"]"#);
+    #[cfg(unix)]
+    assert_ne!(
+        fs::metadata(fixture.main_wt.join(&inline_long_a))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let left_long = fixture.plan(
+        &fixture.main_wt,
+        Mode::Check,
+        &["--offline", "--config", &inline_long_a],
+        &[],
+    );
+    let right_long_diff = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--config", &inline_long_b],
+        &[],
+    );
+    let long_diff_report = compare(&left_long, &right_long_diff);
+    fixture.assert_redacted(&long_diff_report);
+    assert_eq!(
+        long_diff_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        long_diff_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    let rendered_long_diff = long_diff_report.to_string();
+    assert!(!rendered_long_diff.contains("synthetic_private_flag"));
+    assert!(!rendered_long_diff.contains(&synthetic_a));
+    assert!(!rendered_long_diff.contains(&synthetic_b));
+
+    // Inverse control: matching >255-byte inline `--config` across both worktrees reports 0 incompatible fields.
+    let right_long_same = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--config", &inline_long_a],
+        &[],
+    );
+    let long_same_report = compare(&left_long, &right_long_same);
+    fixture.assert_redacted(&long_same_report);
+    assert_no_incompatible_fields(&long_same_report);
+    assert!(
+        !long_same_report
+            .to_string()
+            .contains("synthetic_private_flag")
+    );
+
+    // Uninterpreted >255-byte inline `--config` (`env.RUSTFLAGS=...`) hits `NameTooLong` and
+    // fails closed as Unknown with `<cli-config#...>` and zero leaked inline characters.
+    let synthetic_env = "synthetic_env_inline_secret_".to_owned() + &"e".repeat(275);
+    let inline_long_env = format!(r#"env.RUSTFLAGS="-Cremark={synthetic_env}""#);
+    #[cfg(unix)]
+    assert_ne!(
+        fs::metadata(fixture.linked_wt.join(&inline_long_env))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    let right_long_env = fixture.plan(
+        &fixture.linked_wt,
+        Mode::Check,
+        &["--offline", "--config", &inline_long_env],
+        &[],
+    );
+    let long_env_report = compare(&left_clean, &right_long_env);
+    fixture.assert_redacted(&long_env_report);
+    assert_eq!(long_env_report.compatibility(), Compatibility::Unknown);
+    assert!(!long_env_report.is_compatible());
+    assert!(long_env_report.unknown().iter().any(|u| {
+        u.side() == Side::Right
+            && u.probe() == ProbeKind::Config
+            && u.reason() == UnknownReason::UnparseableOutput
+            && u.detail().contains("<cli-config#")
+    }));
+    let rendered_long_env = long_env_report.to_string();
+    assert!(!rendered_long_env.contains("synthetic_env_inline_secret"));
+    assert!(!rendered_long_env.contains(&synthetic_env));
+    assert!(!rendered_long_env.contains("env.RUSTFLAGS"));
+    for unknown in long_env_report
+        .unknown()
+        .iter()
+        .filter(|u| u.probe() == ProbeKind::Config)
+    {
+        assert!(!unknown.detail().contains("synthetic_env_inline_secret"));
+        assert!(!unknown.detail().contains("env.RUSTFLAGS"));
+        assert!(!unknown.detail().contains("<workspace>/"));
+    }
 }

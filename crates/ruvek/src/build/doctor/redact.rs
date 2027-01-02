@@ -158,6 +158,12 @@ pub(super) fn wrapper_label(
     }
 }
 
+/// Returns a redacted fingerprint label for a `--config` CLI argument so
+/// inline overrides and private paths are never echoed in error details.
+pub(super) fn cli_config_label(arg: &OsStr) -> String {
+    format!("<cli-config#{}>", fingerprint_bytes(arg.as_encoded_bytes()))
+}
+
 /// Normalizes occurrences of `workspace` (native or Windows verbatim form,
 /// across drive-letter case and `/` or `\` separators) inside a flag value to
 /// `<workspace>` only when they fall on path-component boundaries, leaving
@@ -254,11 +260,11 @@ fn replace_windows_workspace_at_boundaries(input: &str, ws: &WindowsWorkspace<'_
     while cursor < input.len() {
         if has_valid_left_boundary(input, cursor)
             && let Some(end) = match_windows_workspace_at(input, cursor, ws)
-            && has_valid_right_boundary(input, end, true)
+            && has_valid_right_boundary(input, cursor, end, true)
         {
             out.push_str(&input[copied_up_to..cursor]);
             out.push_str("<workspace>");
-            let tail_end = consume_windows_relative_tail(input, end, &mut out);
+            let tail_end = consume_windows_relative_tail(input, cursor, end, &mut out);
             copied_up_to = tail_end;
             cursor = tail_end;
             continue;
@@ -356,14 +362,15 @@ fn match_ascii_case_or_exact(s: &str, pos: usize, expected: &str) -> Option<usiz
     (got == expected || got.eq_ignore_ascii_case(expected)).then_some(end)
 }
 
-fn consume_windows_relative_tail(input: &str, end: usize, out: &mut String) -> usize {
+fn consume_windows_relative_tail(input: &str, start: usize, end: usize, out: &mut String) -> usize {
     if !input.as_bytes().get(end).copied().is_some_and(is_win_sep) {
         return end;
     }
+    let stop_at_eq = is_remap_path_prefix_flag(&input[..start]);
     let mut prev_was_sep = false;
     let mut consumed = 0;
     for (rel_idx, ch) in input[end..].char_indices() {
-        if ch == ':' || is_flag_delimiter(ch) {
+        if stop_at_eq && ch == '=' {
             return end + rel_idx;
         }
         if ch == '\\' || ch == '/' {
@@ -395,7 +402,9 @@ fn replace_unix_workspace_at_boundaries(input: &str, prefix: &str) -> String {
     while let Some(rel_idx) = input[search_from..].find(prefix) {
         let start = search_from + rel_idx;
         let end = start + prefix.len();
-        if has_valid_left_boundary(input, start) && has_valid_right_boundary(input, end, false) {
+        if has_valid_left_boundary(input, start)
+            && has_valid_right_boundary(input, start, end, false)
+        {
             out.push_str(&input[copied_up_to..start]);
             out.push_str("<workspace>");
             copied_up_to = end;
@@ -421,25 +430,10 @@ fn has_valid_left_boundary(input: &str, start: usize) -> bool {
     let Some(prev) = before.chars().next_back() else {
         return true;
     };
-    if prev == ':' {
-        // Do not split a Windows drive prefix such as `C:/tmp/a` at `:`.
-        let without_colon = &before[..before.len() - 1];
-        if let Some(drive) = without_colon.chars().next_back()
-            && drive.is_ascii_alphabetic()
-        {
-            let pre_drive = &without_colon[..without_colon.len() - 1];
-            if pre_drive.is_empty()
-                || pre_drive
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| !ch.is_ascii_alphanumeric())
-            {
-                return false;
-            }
-        }
+    if prev == '=' {
         return true;
     }
-    if is_flag_delimiter(prev) {
+    if prev == ',' && is_driver_comma_flag(input) {
         return true;
     }
     if prev.is_ascii_alphabetic() && before.len() >= 2 {
@@ -449,7 +443,7 @@ fn has_valid_left_boundary(input: &str, start: usize) -> bool {
                 return true;
             }
             if let Some(pre_dash) = before[..dash_idx].chars().next_back()
-                && is_flag_delimiter(pre_dash)
+                && (pre_dash == '=' || (pre_dash == ',' && is_driver_comma_flag(input)))
             {
                 return true;
             }
@@ -458,15 +452,26 @@ fn has_valid_left_boundary(input: &str, start: usize) -> bool {
     false
 }
 
-fn has_valid_right_boundary(input: &str, end: usize, is_win: bool) -> bool {
+fn has_valid_right_boundary(input: &str, start: usize, end: usize, is_win: bool) -> bool {
     let Some(next) = input[end..].chars().next() else {
         return true;
     };
-    next == '/' || (is_win && next == '\\') || next == ':' || is_flag_delimiter(next)
+    next == '/'
+        || (is_win && next == '\\')
+        || (next == '=' && is_remap_path_prefix_flag(&input[..start]))
 }
 
-fn is_flag_delimiter(ch: char) -> bool {
-    matches!(ch, '=' | ',' | ';' | ' ' | '\t' | '"' | '\'')
+fn is_remap_path_prefix_flag(before: &str) -> bool {
+    before.contains("remap-path-prefix")
+}
+
+fn is_driver_comma_flag(input: &str) -> bool {
+    input.starts_with("-Wl,")
+        || input.starts_with("-Wa,")
+        || input.starts_with("-Wp,")
+        || input.contains("=-Wl,")
+        || input.contains("=-Wa,")
+        || input.contains("=-Wp,")
 }
 
 /// Redacts a raw wrapper value or resolved executable path.
@@ -714,12 +719,35 @@ mod tests {
         let ws_a = Path::new("/tmp/a");
         let ws_b = Path::new("/tmp/b");
 
-        // Distinct sibling SDK paths outside `/tmp/a` and `/tmp/b` must not collapse.
+        // Distinct sibling SDK paths outside `/tmp/a` and `/tmp/b` must not collapse,
+        // including comma-containing directory names `-L/tmp/a,sdk` and `-L/tmp/b,sdk`.
         let ext_a = normalize_flag_value("-L/tmp/a-sdk", ws_a);
         let ext_b = normalize_flag_value("-L/tmp/b-sdk", ws_b);
         assert_eq!(ext_a, "-L/tmp/a-sdk");
         assert_eq!(ext_b, "-L/tmp/b-sdk");
         assert_ne!(ext_a, ext_b);
+
+        let comma_a = normalize_flag_value("-L/tmp/a,sdk", ws_a);
+        let comma_b = normalize_flag_value("-L/tmp/b,sdk", ws_b);
+        assert_eq!(comma_a, "-L/tmp/a,sdk");
+        assert_eq!(comma_b, "-L/tmp/b,sdk");
+        assert_ne!(comma_a, comma_b);
+        assert_eq!(
+            normalize_flag_value("-L/tmp/a,sdk", ws_a),
+            normalize_flag_value("-L/tmp/a,sdk", ws_b)
+        );
+        assert_eq!(
+            normalize_flag_value("-L/tmp/a/sdk,v1", ws_a),
+            "-L<workspace>/sdk,v1"
+        );
+        assert_eq!(
+            normalize_flag_value("-L/tmp/a/sdk,v1", ws_a),
+            normalize_flag_value("-L/tmp/b/sdk,v1", ws_b)
+        );
+        assert_ne!(
+            normalize_flag_value("-L/var,/tmp/a", ws_a),
+            normalize_flag_value("-L/var,/tmp/b", ws_b)
+        );
 
         // Parent paths ending with `/tmp/a` or `/tmp/b` under `/var` must not collapse either.
         assert_ne!(
@@ -828,11 +856,25 @@ mod tests {
             normalize_flag_value(r"-L\\?\C:\tmp\b-sdk", win_verbatim_b)
         );
         assert_ne!(
+            normalize_flag_value(r"-L\\?\C:\tmp\a,sdk", win_native_a),
+            normalize_flag_value("-Lc:/tmp/b,sdk", win_verbatim_b)
+        );
+        assert_eq!(
+            normalize_flag_value(r"-L\\?\C:\tmp\a\sdk,v1\lib", win_native_a),
+            normalize_flag_value("-Lc:/tmp/b/sdk,v1/lib", win_verbatim_b)
+        );
+        assert_ne!(
             normalize_flag_value(r"-L\\?\UNC\fileserver\builds\a-sdk", unc_native_a),
             normalize_flag_value(r"-L\\fileserver\builds\b-sdk", unc_verbatim_b)
         );
 
-        // Summaries never leak the private external paths.
+        // Summaries and CLI config labels never leak private values.
+        let cli_label = super::cli_config_label(std::ffi::OsStr::new(
+            "build.rustflags=[\"-L/tmp/a,sdk-secret\"]",
+        ));
+        assert!(cli_label.starts_with("<cli-config#"));
+        assert!(!cli_label.contains("a,sdk"));
+        assert!(!cli_label.contains("rustflags"));
         let summary_a = flag_summary("rustflags", &[ext_a]);
         let summary_b = flag_summary("rustflags", &[ext_b]);
         assert_ne!(summary_a, summary_b);

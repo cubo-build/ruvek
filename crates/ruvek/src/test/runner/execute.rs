@@ -888,7 +888,7 @@ pub(super) fn parse_nextest_output(
             continue;
         }
 
-        let Ok(after_counter) = strip_optional_progress_counter(after_bracket) else {
+        let Some(after_counter) = strip_optional_progress_counter(after_bracket) else {
             line_error.get_or_insert_with(|| {
                 format!("malformed nextest progress counter in line: {line:?}")
             });
@@ -995,21 +995,16 @@ pub(super) fn parse_nextest_output(
     }
 }
 
-fn strip_optional_progress_counter(after_bracket: &str) -> Result<&str, ()> {
+fn strip_optional_progress_counter(after_bracket: &str) -> Option<&str> {
     let trimmed = after_bracket.trim_start();
     let Some(inside) = trimmed.strip_prefix('(') else {
-        return Ok(trimmed);
+        return Some(trimmed);
     };
-    let Some((counter, rest)) = inside.split_once(')') else {
-        return Err(());
-    };
-    let Some((done, total)) = counter.split_once('/') else {
-        return Err(());
-    };
-    if parse_strict_u64(done.trim()).is_none() || parse_strict_u64(total.trim()).is_none() {
-        return Err(());
-    }
-    Ok(rest.trim_start())
+    let (counter, rest) = inside.split_once(')')?;
+    let (done, total) = counter.split_once('/')?;
+    parse_strict_u64(done.trim())?;
+    parse_strict_u64(total.trim())?;
+    Some(rest.trim_start())
 }
 
 fn is_valid_nextest_duration(raw: &str) -> bool {
@@ -1047,10 +1042,9 @@ fn parse_raw_nextest_summary(summary: &str) -> Option<(u64, u64, u64, u64)> {
     let run_part = run_part.trim();
     let (executed_raw, singular) = if let Some(num) = run_part.strip_suffix(" tests run") {
         (num, false)
-    } else if let Some(num) = run_part.strip_suffix(" test run") {
-        (num, true)
     } else {
-        return None;
+        let num = run_part.strip_suffix(" test run")?;
+        (num, true)
     };
     let executed = parse_strict_u64(executed_raw)?;
     if singular != (executed == 1) {

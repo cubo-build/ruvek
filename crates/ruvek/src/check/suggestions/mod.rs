@@ -5,6 +5,7 @@
 //! validation, and atomic source replacement for stable Rust `MachineApplicable`
 //! diagnostics.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -111,8 +112,11 @@ impl SuggestionOrigin {
 /// Originating Cargo target identity captured from a compiler diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuggestionTarget {
+    package_key: Option<String>,
     name: String,
     kinds: Vec<String>,
+    features: Option<BTreeSet<String>>,
+    test_profiles: BTreeSet<bool>,
 }
 
 impl SuggestionTarget {
@@ -128,17 +132,39 @@ impl SuggestionTarget {
         &self.kinds
     }
 
+    /// Active Cargo features observed for this target, when present in the capture stream.
+    #[must_use]
+    pub fn features(&self) -> Option<&BTreeSet<String>> {
+        self.features.as_ref()
+    }
+
+    /// Whether `cfg(test)` compilation was observed for this target.
+    #[must_use]
+    pub fn requires_cfg_test(&self) -> bool {
+        self.test_profiles.contains(&true)
+    }
+
     fn cargo_selector_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
         if self.kinds.iter().any(|kind| {
             matches!(
                 kind.as_str(),
                 "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
             )
         }) {
-            return vec!["--lib".to_owned()];
+            args.push("--lib".to_owned());
+            if self.requires_cfg_test() {
+                args.push("--tests".to_owned());
+            }
+            return args;
         }
         if self.kinds.iter().any(|kind| kind == "bin") {
-            return vec!["--bin".to_owned(), self.name.clone()];
+            args.push("--bin".to_owned());
+            args.push(self.name.clone());
+            if self.requires_cfg_test() {
+                args.push("--tests".to_owned());
+            }
+            return args;
         }
         if self.kinds.iter().any(|kind| kind == "test") {
             return vec!["--test".to_owned(), self.name.clone()];
@@ -149,7 +175,7 @@ impl SuggestionTarget {
         if self.kinds.iter().any(|kind| kind == "bench") {
             return vec!["--bench".to_owned(), self.name.clone()];
         }
-        Vec::new()
+        args
     }
 }
 
@@ -160,6 +186,7 @@ pub struct SuggestionCandidate {
     origin: SuggestionOrigin,
     rule: String,
     target: Option<SuggestionTarget>,
+    capture_cargo_args: Vec<String>,
     diagnostic_message: String,
     suggestion_message: String,
     source: SourceIdentity,
@@ -630,7 +657,7 @@ pub fn parse_suggestions(
     root: &Path,
     json_stream: &str,
 ) -> Result<SuggestionCatalog, SuggestionError> {
-    parse::parse_suggestion_stream(root, json_stream, None)
+    parse::parse_suggestion_stream(root, json_stream, None, None, &[])
 }
 
 /// Run Cargo with `--message-format=json` in `root` using [`ScopedCargoRunner`] and capture
@@ -658,7 +685,7 @@ pub fn capture_with_runner(
 ) -> Result<SuggestionCatalog, SuggestionError> {
     let pre_cargo_snapshot = parse::snapshot_authorized_sources(root)?;
     let origin = policy.origin.unwrap_or(SuggestionOrigin::Rustc);
-    let args = build_cargo_args(origin, policy, policy.target_dir.as_deref(), None);
+    let args = build_cargo_args(origin, policy, policy.target_dir.as_deref(), None, &[]);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = runner.run(root, "cargo", &arg_refs).map_err(|error| {
         SuggestionError::ValidationInterrupted {
@@ -673,7 +700,13 @@ pub fn capture_with_runner(
             reason: "capture command was terminated by a signal".to_owned(),
         });
     }
-    parse::parse_suggestion_stream(root, &output.stdout, Some(&pre_cargo_snapshot))
+    parse::parse_suggestion_stream(
+        root,
+        &output.stdout,
+        Some(&pre_cargo_snapshot),
+        Some(origin),
+        &policy.extra_cargo_args,
+    )
 }
 
 /// Build a reviewable unified diff preview for one [`SuggestionCandidate`] without modifying disk.
@@ -806,6 +839,7 @@ pub fn apply_selected_with_runner(
         policy,
         Some(stage_target.as_path()),
         candidate.target.as_ref(),
+        &candidate.capture_cargo_args,
     );
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let invocation_display = format!("cargo {}", arg_refs.join(" "));
@@ -845,6 +879,7 @@ fn build_cargo_args(
     policy: &ValidationPolicy,
     target_dir: Option<&Path>,
     target: Option<&SuggestionTarget>,
+    captured_extra_args: &[String],
 ) -> Vec<String> {
     let mut args = vec![
         origin.cargo_subcommand().to_owned(),
@@ -861,8 +896,13 @@ fn build_cargo_args(
     if policy.offline {
         args.push("--offline".to_owned());
     }
+    let effective_extra: &[String] = if policy.extra_cargo_args.is_empty() {
+        captured_extra_args
+    } else {
+        &policy.extra_cargo_args
+    };
     if let Some(target) = target {
-        let has_explicit_target_flag = policy.extra_cargo_args.iter().any(|arg| {
+        let has_explicit_target_flag = effective_extra.iter().any(|arg| {
             matches!(
                 arg.as_str(),
                 "--lib"
@@ -881,7 +921,7 @@ fn build_cargo_args(
             args.extend(target.cargo_selector_args());
         }
     }
-    args.extend(policy.extra_cargo_args.iter().cloned());
+    args.extend(effective_extra.iter().cloned());
     args
 }
 

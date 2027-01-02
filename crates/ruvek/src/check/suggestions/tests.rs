@@ -86,6 +86,15 @@ fn build_finished_ok() -> ToolOutput {
     }
 }
 
+fn line_col(source: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(source.len());
+    let prefix = &source[..clamped];
+    let line = prefix.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |pos| pos + 1);
+    let col = source[line_start..clamped].chars().count() + 1;
+    (line, col)
+}
+
 fn single_span_diagnostic(
     rule: &str,
     file_name: &str,
@@ -95,7 +104,23 @@ fn single_span_diagnostic(
     applicability: &str,
 ) -> String {
     format!(
-        r#"{{"reason":"compiler-message","message":{{"code":{{"code":"{rule}","explanation":null}},"level":"warning","message":"diagnostic message","spans":[{{"file_name":"{file_name}","byte_start":{byte_start},"byte_end":{byte_end},"line_start":2,"line_end":2,"column_start":5,"column_end":9,"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"apply fix","spans":[{{"file_name":"{file_name}","byte_start":{byte_start},"byte_end":{byte_end},"line_start":2,"line_end":2,"column_start":5,"column_end":9,"is_primary":true,"suggested_replacement":"{replacement}","suggestion_applicability":"{applicability}"}}]}}]}}}}"#
+        r#"{{"reason":"compiler-message","message":{{"code":{{"code":"{rule}","explanation":null}},"level":"warning","message":"diagnostic message","spans":[{{"file_name":"{file_name}","byte_start":{byte_start},"byte_end":{byte_end},"line_start":2,"line_end":2,"column_start":9,"column_end":13,"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"apply fix","spans":[{{"file_name":"{file_name}","byte_start":{byte_start},"byte_end":{byte_end},"line_start":2,"line_end":2,"column_start":9,"column_end":13,"is_primary":true,"suggested_replacement":"{replacement}","suggestion_applicability":"{applicability}"}}]}}]}}}}"#
+    )
+}
+
+fn diagnostic_for_source(
+    source: &str,
+    rule: &str,
+    file_name: &str,
+    byte_start: usize,
+    byte_end: usize,
+    replacement: &str,
+    applicability: &str,
+) -> String {
+    let (ls, cs) = line_col(source, byte_start);
+    let (le, ce) = line_col(source, byte_end);
+    format!(
+        r#"{{"reason":"compiler-message","message":{{"code":{{"code":"{rule}","explanation":null}},"level":"warning","message":"diagnostic message","spans":[{{"file_name":"{file_name}","byte_start":{byte_start},"byte_end":{byte_end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"apply fix","spans":[{{"file_name":"{file_name}","byte_start":{byte_start},"byte_end":{byte_end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"{replacement}","suggestion_applicability":"{applicability}"}}]}}]}}}}"#
     )
 }
 
@@ -579,51 +604,247 @@ fn rejects_clippy_downgrade_to_check_and_requires_originating_target_artifact() 
 fn atomic_swap_preserves_concurrent_edit_after_temp_sync_before_rename() {
     let original = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
     let proposed = "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n";
-    let concurrent = "pub fn demo() -> i32 {\n    let mut x = 777;\n    x\n}\n";
     let project = TempCrate::new(original);
     let abs_path = project.path().join("src/lib.rs");
     let rel_path = Path::new("src/lib.rs");
     let expected_hash = sha256::digest(original.as_bytes());
     let proposed_hash = sha256::digest(proposed.as_bytes());
 
-    // Negative case: concurrent edit arrives after temp write+sync, right before rename.
-    let err = apply::atomic_replace_if_unchanged_with_hook(
-        &abs_path,
-        rel_path,
-        &expected_hash,
-        &proposed_hash,
-        proposed.as_bytes(),
-        || {
-            fs::write(&abs_path, concurrent).unwrap();
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, SuggestionError::SourceChanged { .. }));
-    assert_eq!(project.read_lib(), concurrent);
-    let leftover_tmps: Vec<_> = fs::read_dir(project.path().join("src"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .contains(".ruvek-suggest-")
-        })
-        .collect();
-    assert!(leftover_tmps.is_empty(), "temp file must be cleaned up");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let concurrent_a = "pub fn demo() -> i32 {\n    let mut x = 777;\n    x\n}\n";
+        let concurrent_b = "pub fn demo() -> i32 {\n    let mut x = 888;\n    x\n}\n";
 
-    // Inverse control: restore original bytes, no concurrent edit -> swap succeeds cleanly.
+        // Negative 1: concurrent atomic rename arrives after temp write+sync, before pre-commit check.
+        let other_tmp_a = project.path().join("src/.concurrent-a.tmp");
+        let err_a = apply::atomic_replace_if_unchanged_with_hooks(
+            &abs_path,
+            rel_path,
+            &expected_hash,
+            &proposed_hash,
+            proposed.as_bytes(),
+            || {
+                fs::write(&other_tmp_a, concurrent_a).unwrap();
+                fs::rename(&other_tmp_a, &abs_path).unwrap();
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(err_a, SuggestionError::SourceChanged { .. }));
+        assert_eq!(project.read_lib(), concurrent_a);
+
+        // Negative 2: concurrent atomic rename arrives AFTER pre-commit check, right before
+        // RENAME_SWAP / RENAME_EXCHANGE commit; exchange detects mismatch and rolls back cleanly.
+        fs::write(&abs_path, original).unwrap();
+        let other_tmp_b = project.path().join("src/.concurrent-b.tmp");
+        let err_b = apply::atomic_replace_if_unchanged_with_hooks(
+            &abs_path,
+            rel_path,
+            &expected_hash,
+            &proposed_hash,
+            proposed.as_bytes(),
+            || {},
+            || {
+                fs::write(&other_tmp_b, concurrent_b).unwrap();
+                fs::rename(&other_tmp_b, &abs_path).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_b, SuggestionError::SourceChanged { .. }));
+        assert_eq!(
+            project.read_lib(),
+            concurrent_b,
+            "concurrent atomic rename right before commit must be preserved by rollback"
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(project.path().join("src"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".ruvek-suggest-")
+            })
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp file must be cleaned up");
+    }
+
+    // Inverse control (all platforms, including Windows mandatory file locks): no concurrent edit ->
+    // swap succeeds cleanly without lock violations or leftover temp files.
     fs::write(&abs_path, original).unwrap();
-    apply::atomic_replace_if_unchanged_with_hook(
+    apply::atomic_replace_if_unchanged_with_hooks(
         &abs_path,
         rel_path,
         &expected_hash,
         &proposed_hash,
         proposed.as_bytes(),
         || {},
+        || {},
     )
     .unwrap();
     assert_eq!(project.read_lib(), proposed);
+}
+
+#[test]
+fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
+    let source = "pub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(source);
+    let start = source.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let (ls, cs) = line_col(source, start);
+    let (le, ce) = line_col(source, end);
+
+    let capture_stdout = format!(
+        concat!(
+            r#"{{"reason":"compiler-message","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"message":{{"code":{{"code":"unused_mut","explanation":null}},"level":"warning","message":"variable does not need to be mutable","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":null,"suggestion_applicability":null}}],"children":[{{"level":"help","message":"remove this `mut`","spans":[{{"file_name":"src/lib.rs","byte_start":{start},"byte_end":{end},"line_start":{ls},"line_end":{le},"column_start":{cs},"column_end":{ce},"is_primary":true,"suggested_replacement":"","suggestion_applicability":"MachineApplicable"}}]}}]}}}}"#,
+            "\n",
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///orig#sample@0.1.0","target":{{"name":"sample","kind":["lib"]}},"profile":{{"test":true}},"features":["extra"]}}"#,
+            "\n",
+            r#"{{"reason":"build-finished","success":true}}"#,
+            "\n"
+        ),
+        start = start,
+        end = end,
+        ls = ls,
+        le = le,
+        cs = cs,
+        ce = ce
+    );
+
+    let capture_policy = ValidationPolicy::new()
+        .with_origin(SuggestionOrigin::Clippy)
+        .with_extra_cargo_arg("--features")
+        .with_extra_cargo_arg("extra")
+        .with_extra_cargo_arg("--tests");
+    let catalog = capture_with_runner(
+        project.path(),
+        &capture_policy,
+        &runner(|_, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: capture_stdout.clone(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap();
+    assert_eq!(catalog.candidates().len(), 1);
+    let candidate = &catalog.candidates()[0];
+    assert_eq!(
+        candidate.origin(),
+        SuggestionOrigin::Clippy,
+        "unused_mut captured via Clippy must remain bound to Clippy, not inferred as Rustc"
+    );
+    let target = candidate.target().unwrap();
+    assert!(target.requires_cfg_test());
+    assert!(target.features().unwrap().contains("extra"));
+    let id = candidate.id().clone();
+
+    // Negative 1: wrong features in validation artifact must fail.
+    let wrong_features_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &runner(|_, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"test\":true},\"features\":[]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        wrong_features_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+
+    // Negative 2: missing cfg(test) (`profile.test: false`) in validation artifact must fail.
+    let wrong_cfg_test_err = apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id.clone()),
+        &ValidationPolicy::new(),
+        &runner(|_, _, _| {
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"test\":false},\"features\":[\"extra\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        wrong_cfg_test_err,
+        SuggestionError::ValidationFailed { .. }
+    ));
+
+    // Inverse control: validation runs `cargo clippy ... --features extra --tests` and matches
+    // package, target, features, and cfg(test) profile.
+    let seen_args = RefCell::new(Vec::<String>::new());
+    apply_selected_with_runner(
+        project.path(),
+        &catalog,
+        &Selection::exact(id),
+        &ValidationPolicy::new(),
+        &runner(|_, _, args| {
+            *seen_args.borrow_mut() = args.iter().map(|arg| (*arg).to_owned()).collect();
+            Ok(ToolOutput {
+                status: Some(0),
+                stdout: "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///stage#sample@0.1.0\",\"target\":{\"name\":\"sample\",\"kind\":[\"lib\"]},\"profile\":{\"test\":true},\"features\":[\"extra\"]}\n{\"reason\":\"build-finished\",\"success\":true}\n".to_owned(),
+                stderr: String::new(),
+            })
+        }),
+    )
+    .unwrap();
+    let args = seen_args.borrow();
+    assert_eq!(args.first().map(String::as_str), Some("clippy"));
+    assert!(args.iter().any(|arg| arg == "--features"));
+    assert!(args.iter().any(|arg| arg == "extra"));
+    assert!(args.iter().any(|arg| arg == "--tests"));
+    assert_eq!(
+        project.read_lib(),
+        "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n"
+    );
+}
+
+#[test]
+fn rejects_stale_json_after_earlier_line_edit() {
+    let original = "fn a() {}\npub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    let project = TempCrate::new(original);
+    let start = original.find("mut ").unwrap();
+    let end = start + "mut ".len();
+    let stale_json = diagnostic_for_source(
+        original,
+        "unused_mut",
+        "src/lib.rs",
+        start,
+        end,
+        "",
+        "MachineApplicable",
+    );
+
+    // Edit line 1 (+2 bytes) without changing line 3's text or line count.
+    let shifted = "fn aaa() {}\npub fn demo() -> i32 {\n    let mut x = 1;\n    x\n}\n";
+    fs::write(project.path().join("src/lib.rs"), shifted).unwrap();
+
+    let catalog = parse_suggestions(project.path(), &stale_json).unwrap();
+    assert!(
+        catalog.candidates().is_empty(),
+        "stale JSON after earlier-line edit must be rejected"
+    );
+    assert_eq!(catalog.rejected().len(), 1);
+    assert!(matches!(
+        catalog.rejected()[0].reason(),
+        SuggestionError::SourceChanged { .. }
+    ));
+
+    // Inverse control: restoring original bytes accepts the diagnostic.
+    fs::write(project.path().join("src/lib.rs"), original).unwrap();
+    let ok_catalog = parse_suggestions(project.path(), &stale_json).unwrap();
+    assert!(ok_catalog.rejected().is_empty());
+    assert_eq!(ok_catalog.candidates().len(), 1);
 }
 
 #[test]

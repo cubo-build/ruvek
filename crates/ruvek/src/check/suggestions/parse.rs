@@ -35,10 +35,26 @@ struct RawSuggestionSpan {
     file_name: String,
     byte_start: usize,
     byte_end: usize,
-    line_start: Option<usize>,
+    line_start: usize,
+    line_end: usize,
+    column_start: usize,
+    column_end: usize,
     expected_lines: Vec<String>,
     replacement: String,
     applicability: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TargetKey {
+    package_key: Option<String>,
+    name: String,
+    kinds: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ObservedArtifact {
+    features: Option<BTreeSet<String>>,
+    test_profiles: BTreeSet<bool>,
 }
 
 /// Snapshot all authorized regular `.rs` files under `root` BEFORE invoking Cargo so
@@ -104,19 +120,54 @@ fn collect_rust_sources(
 /// Parse a Cargo `--message-format=json` stream into a [`SuggestionCatalog`].
 ///
 /// When `pre_cargo_snapshot` is provided (from `capture`), byte ranges and `SourceIdentity`
-/// are bound strictly to the pre-Cargo snapshot, and any file mutated during Cargo execution
-/// is refused with [`SuggestionError::SourceChanged`].
+/// are bound strictly to the pre-Cargo snapshot, any file mutated during Cargo execution
+/// is refused with [`SuggestionError::SourceChanged`], and `captured_origin` binds the
+/// originating tool (rather than inferring `cargo check` from non-`clippy::` rule names).
 pub(super) fn parse_suggestion_stream(
     root: &Path,
     json_stream: &str,
     pre_cargo_snapshot: Option<&SourceSnapshot>,
+    captured_origin: Option<SuggestionOrigin>,
+    capture_cargo_args: &[String],
 ) -> Result<SuggestionCatalog, SuggestionError> {
+    let mut records = Vec::new();
+    for record_result in json_lines(json_stream.lines()) {
+        records.push(record_result.map_err(SuggestionError::MalformedDiagnostic)?);
+    }
+
+    // Pass 1: collect compiler-artifact metadata (features + profile.test) per target.
+    let mut artifacts: BTreeMap<TargetKey, ObservedArtifact> = BTreeMap::new();
+    let mut saw_build_finished = false;
+    for record in &records {
+        match record.get("reason").and_then(Json::text) {
+            Some("build-finished") => saw_build_finished = true,
+            Some("compiler-artifact") => {
+                if let Some((key, feats, is_test)) = extract_artifact_info(record) {
+                    let entry = artifacts.entry(key).or_default();
+                    if let Some(feats) = feats {
+                        entry.features = Some(feats);
+                    }
+                    if let Some(is_test) = is_test {
+                        entry.test_profiles.insert(is_test);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if pre_cargo_snapshot.is_some() && !saw_build_finished {
+        return Err(SuggestionError::ValidationInterrupted {
+            reason: "capture command exited before emitting Cargo `build-finished`".to_owned(),
+        });
+    }
+
+    // Pass 2: parse compiler-message suggestions bound to pre-Cargo snapshot and target context.
     let mut candidates_by_id: BTreeMap<SuggestionId, SuggestionCandidate> = BTreeMap::new();
     let mut rejected = Vec::new();
     let mut file_cache: BTreeMap<PathBuf, (String, [u8; 32])> = BTreeMap::new();
 
-    for record_result in json_lines(json_stream.lines()) {
-        let record = record_result.map_err(SuggestionError::MalformedDiagnostic)?;
+    for record in &records {
         if record.get("reason").and_then(Json::text) != Some("compiler-message") {
             continue;
         }
@@ -151,7 +202,7 @@ pub(super) fn parse_suggestion_stream(
             .unwrap_or_default()
             .to_owned();
 
-        let target = extract_target(&record);
+        let target = extract_target(record, &artifacts);
 
         if groups.len() > 1 {
             rejected.push(RejectedSuggestion {
@@ -176,6 +227,8 @@ pub(super) fn parse_suggestion_stream(
             target,
             group,
             pre_cargo_snapshot,
+            captured_origin,
+            capture_cargo_args,
             &mut file_cache,
         ) {
             Ok(candidate) => {
@@ -206,7 +259,18 @@ pub(super) fn parse_suggestion_stream(
     })
 }
 
-fn extract_target(record: &Json) -> Option<SuggestionTarget> {
+/// Normalize a Cargo `package_id` to its path-independent package suffix (`name@version`)
+/// so staged copies in a different directory match the original package identity.
+fn normalize_package_key(package_id: &str) -> String {
+    if let Some((_, suffix)) = package_id.rsplit_once('#')
+        && !suffix.is_empty()
+    {
+        return suffix.to_owned();
+    }
+    package_id.to_owned()
+}
+
+fn extract_target_key(record: &Json) -> Option<TargetKey> {
     let target = record.get("target")?;
     let name = target
         .get("name")
@@ -224,7 +288,51 @@ fn extract_target(record: &Json) -> Option<SuggestionTarget> {
     if kinds.is_empty() {
         return None;
     }
-    Some(SuggestionTarget { name, kinds })
+    let package_key = record
+        .get("package_id")
+        .and_then(Json::text)
+        .filter(|value| !value.is_empty())
+        .map(normalize_package_key);
+    Some(TargetKey {
+        package_key,
+        name,
+        kinds,
+    })
+}
+
+fn extract_artifact_info(
+    record: &Json,
+) -> Option<(TargetKey, Option<BTreeSet<String>>, Option<bool>)> {
+    let key = extract_target_key(record)?;
+    let features = record.get("features").map(|val| {
+        val.items()
+            .iter()
+            .filter_map(Json::text)
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+    });
+    let is_test = record.at(&["profile", "test"]).and_then(|val| match val {
+        Json::Bool(flag) => Some(*flag),
+        _ => None,
+    });
+    Some((key, features, is_test))
+}
+
+fn extract_target(
+    record: &Json,
+    artifacts: &BTreeMap<TargetKey, ObservedArtifact>,
+) -> Option<SuggestionTarget> {
+    let key = extract_target_key(record)?;
+    let observed = artifacts.get(&key);
+    Some(SuggestionTarget {
+        package_key: key.package_key,
+        name: key.name,
+        kinds: key.kinds,
+        features: observed.and_then(|item| item.features.clone()),
+        test_profiles: observed
+            .map(|item| item.test_profiles.clone())
+            .unwrap_or_default(),
+    })
 }
 
 fn first_group_path(groups: &[RawSuggestionGroup]) -> Option<PathBuf> {
@@ -307,6 +415,42 @@ fn parse_suggestion_spans(spans: &Json) -> Result<Vec<RawSuggestionSpan>, Sugges
                 "suggestion span is missing integer `byte_end`".to_owned(),
             ));
         };
+        let Some(line_start) = span
+            .get("line_start")
+            .and_then(Json::usize_number)
+            .filter(|line| *line > 0)
+        else {
+            return Err(SuggestionError::MalformedDiagnostic(
+                "suggestion span is missing positive `line_start`".to_owned(),
+            ));
+        };
+        let Some(line_end) = span
+            .get("line_end")
+            .and_then(Json::usize_number)
+            .filter(|line| *line > 0)
+        else {
+            return Err(SuggestionError::MalformedDiagnostic(
+                "suggestion span is missing positive `line_end`".to_owned(),
+            ));
+        };
+        let Some(column_start) = span
+            .get("column_start")
+            .and_then(Json::usize_number)
+            .filter(|col| *col > 0)
+        else {
+            return Err(SuggestionError::MalformedDiagnostic(
+                "suggestion span is missing positive `column_start`".to_owned(),
+            ));
+        };
+        let Some(column_end) = span
+            .get("column_end")
+            .and_then(Json::usize_number)
+            .filter(|col| *col > 0)
+        else {
+            return Err(SuggestionError::MalformedDiagnostic(
+                "suggestion span is missing positive `column_end`".to_owned(),
+            ));
+        };
         let Some(applicability) = span
             .get("suggestion_applicability")
             .and_then(Json::text)
@@ -317,10 +461,6 @@ fn parse_suggestion_spans(spans: &Json) -> Result<Vec<RawSuggestionSpan>, Sugges
             ));
         };
 
-        let line_start = span
-            .get("line_start")
-            .and_then(Json::usize_number)
-            .filter(|line| *line > 0);
         let expected_lines: Vec<String> = span
             .get("text")
             .map(Json::items)
@@ -334,6 +474,9 @@ fn parse_suggestion_spans(spans: &Json) -> Result<Vec<RawSuggestionSpan>, Sugges
             byte_start,
             byte_end,
             line_start,
+            line_end,
+            column_start,
+            column_end,
             expected_lines,
             replacement: replacement.to_owned(),
             applicability: applicability.to_owned(),
@@ -342,6 +485,7 @@ fn parse_suggestion_spans(spans: &Json) -> Result<Vec<RawSuggestionSpan>, Sugges
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_candidate(
     root: &Path,
     rule: &str,
@@ -349,6 +493,8 @@ fn build_candidate(
     target: Option<SuggestionTarget>,
     group: RawSuggestionGroup,
     pre_cargo_snapshot: Option<&SourceSnapshot>,
+    captured_origin: Option<SuggestionOrigin>,
+    capture_cargo_args: &[String],
     file_cache: &mut BTreeMap<PathBuf, (String, [u8; 32])>,
 ) -> Result<SuggestionCandidate, SuggestionError> {
     for span in &group.spans {
@@ -415,39 +561,42 @@ fn build_candidate(
         (text, digest)
     };
 
-    // Cross-check Cargo span text lines against the bound source snapshot when present.
-    verify_span_text_matches_snapshot(&source_text, &group.spans, &rel_path, &source_hash)?;
-
     let raw_replacements: Vec<ByteReplacement> = group
         .spans
-        .into_iter()
+        .iter()
         .map(|span| ByteReplacement {
             byte_start: span.byte_start,
             byte_end: span.byte_end,
-            replacement: span.replacement,
+            replacement: span.replacement.clone(),
         })
         .collect();
 
     let replacements = validate_and_sort_replacements(&source_text, raw_replacements, &rel_path)?;
+
+    // Cross-check byte_start/byte_end line+column geometry AND span.text against the bound
+    // source snapshot so stale JSON after an earlier-line edit is always rejected.
+    verify_span_geometry_matches_snapshot(&source_text, &group.spans, &rel_path, &source_hash)?;
+
     let proposed_bytes = apply_replacements(&source_text, &replacements, &rel_path)?;
     let proposed_sha256 = sha256::digest(&proposed_bytes);
     let origin = if rule.starts_with("clippy::") {
         SuggestionOrigin::Clippy
     } else {
-        SuggestionOrigin::Rustc
+        captured_origin.unwrap_or(SuggestionOrigin::Rustc)
     };
     let source = SourceIdentity {
         path: rel_path,
         sha256: source_hash,
         byte_len: source_text.len(),
     };
-    let id = compute_suggestion_id(rule, &source, &replacements);
+    let id = compute_suggestion_id(rule, origin, &source, &replacements);
 
     Ok(SuggestionCandidate {
         id,
         origin,
         rule: rule.to_owned(),
         target,
+        capture_cargo_args: capture_cargo_args.to_vec(),
         diagnostic_message: diagnostic_message.to_owned(),
         suggestion_message: group.message,
         source,
@@ -456,7 +605,7 @@ fn build_candidate(
     })
 }
 
-fn verify_span_text_matches_snapshot(
+fn verify_span_geometry_matches_snapshot(
     source_text: &str,
     spans: &[RawSuggestionSpan],
     rel_path: &Path,
@@ -464,14 +613,28 @@ fn verify_span_text_matches_snapshot(
 ) -> Result<(), SuggestionError> {
     let lines: Vec<&str> = source_text.lines().collect();
     for span in spans {
-        if span.expected_lines.is_empty() {
-            continue;
+        let (actual_start_line, actual_start_col) =
+            line_column_at_byte(source_text, span.byte_start);
+        let (actual_end_line, actual_end_col) = line_column_at_byte(source_text, span.byte_end);
+        if actual_start_line != span.line_start
+            || actual_start_col != span.column_start
+            || actual_end_line != span.line_end
+            || actual_end_col != span.column_end
+        {
+            return Err(SuggestionError::SourceChanged {
+                path: rel_path.to_path_buf(),
+                expected_sha256: format!(
+                    "span-{}:{}-{}:{}",
+                    span.line_start, span.column_start, span.line_end, span.column_end
+                ),
+                actual_sha256: format!(
+                    "actual-{actual_start_line}:{actual_start_col}-{actual_end_line}:{actual_end_col} ({})",
+                    sha256::to_hex(source_hash)
+                ),
+            });
         }
-        let Some(line_start) = span.line_start else {
-            continue;
-        };
         for (offset, expected) in span.expected_lines.iter().enumerate() {
-            let line_idx = line_start - 1 + offset;
+            let line_idx = span.line_start - 1 + offset;
             let actual = lines
                 .get(line_idx)
                 .copied()
@@ -488,12 +651,24 @@ fn verify_span_text_matches_snapshot(
     Ok(())
 }
 
+fn line_column_at_byte(text: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(text.len());
+    let prefix = &text[..clamped];
+    let line = prefix.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |pos| pos + 1);
+    let col = text[line_start..clamped].chars().count() + 1;
+    (line, col)
+}
+
 fn compute_suggestion_id(
     rule: &str,
+    origin: SuggestionOrigin,
     source: &SourceIdentity,
     replacements: &[ByteReplacement],
 ) -> SuggestionId {
     let mut payload = String::new();
+    payload.push_str(origin.cargo_subcommand());
+    payload.push('\0');
     payload.push_str(rule);
     payload.push('\0');
     payload.push_str(&source.path.to_string_lossy().replace('\\', "/"));
@@ -512,8 +687,8 @@ fn compute_suggestion_id(
 }
 
 /// Verify that a staged validation command completed cleanly without compiler errors,
-/// compiled the originating target when known, and removed the originating diagnostic
-/// in the edited region.
+/// compiled the originating target (including package, features, and `cfg(test)` profile)
+/// when known, and removed the originating diagnostic in the edited region.
 pub(super) fn verify_validation_output(
     stage_root: &Path,
     candidate: &SuggestionCandidate,
@@ -529,7 +704,8 @@ pub(super) fn verify_validation_output(
     let edited_lines = edited_line_range(candidate, proposed_source);
     let canonical_stage = fs::canonicalize(stage_root).unwrap_or_else(|_| stage_root.to_path_buf());
     let mut finished = None;
-    let mut saw_originating_target = candidate.target.is_none();
+    let mut matched_target_base = candidate.target.is_none();
+    let mut matched_test_profiles: BTreeSet<bool> = BTreeSet::new();
 
     for record_result in json_lines(output.stdout.lines()) {
         let record = record_result.map_err(|reason| SuggestionError::ValidationInterrupted {
@@ -543,10 +719,28 @@ pub(super) fn verify_validation_output(
                 });
             }
             Some("compiler-artifact") => {
-                if let (Some(expected), Some(actual)) = (&candidate.target, extract_target(&record))
-                    && actual == *expected
+                if let (Some(expected), Some((actual_key, actual_feats, actual_is_test))) =
+                    (&candidate.target, extract_artifact_info(&record))
                 {
-                    saw_originating_target = true;
+                    let pkg_matches = match (&expected.package_key, &actual_key.package_key) {
+                        (Some(exp), Some(act)) => exp == act,
+                        (None, _) => true,
+                        (Some(_), None) => false,
+                    };
+                    let target_matches = pkg_matches
+                        && actual_key.name == expected.name
+                        && actual_key.kinds == expected.kinds;
+                    let features_match = match (&expected.features, &actual_feats) {
+                        (Some(exp), Some(act)) => exp == act,
+                        (None, _) => true,
+                        (Some(_), None) => false,
+                    };
+                    if target_matches && features_match {
+                        matched_target_base = true;
+                        if let Some(is_test) = actual_is_test {
+                            matched_test_profiles.insert(is_test);
+                        }
+                    }
                 }
             }
             Some("compiler-message") => {
@@ -622,17 +816,21 @@ pub(super) fn verify_validation_output(
                 output.status
             ),
         }),
-        Some(true) if !saw_originating_target => {
-            let target = candidate.target.as_ref().expect("checked is_some");
-            Err(SuggestionError::ValidationFailed {
-                reason: format!(
-                    "staged validation did not compile originating target `{}` ({})",
-                    target.name,
-                    target.kinds.join("+")
-                ),
-            })
+        Some(true) => {
+            if let Some(expected) = &candidate.target {
+                let profiles_ok = expected.test_profiles.is_subset(&matched_test_profiles);
+                if !matched_target_base || !profiles_ok {
+                    return Err(SuggestionError::ValidationFailed {
+                        reason: format!(
+                            "staged validation did not compile originating target `{}` ({}) with matching features and cfg(test) profile",
+                            expected.name,
+                            expected.kinds.join("+")
+                        ),
+                    });
+                }
+            }
+            Ok(())
         }
-        Some(true) => Ok(()),
     }
 }
 

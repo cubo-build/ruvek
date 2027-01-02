@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
@@ -377,7 +377,6 @@ fn open_regular_no_follow(target_abs: &Path, rel_path: &Path) -> Result<File, Su
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW on macOS (0x0100) / Linux (0x20000); use platform constant via cfg.
         #[cfg(target_os = "macos")]
         const O_NOFOLLOW: i32 = 0x0100;
         #[cfg(target_os = "linux")]
@@ -413,6 +412,11 @@ fn read_and_verify_digest(
     expected_sha256: &[u8; 32],
     proposed_sha256: &[u8; 32],
 ) -> Result<(), SuggestionError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: format!("could not seek target file for verification: {error}"),
+        })?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| SuggestionError::Io {
@@ -436,9 +440,63 @@ fn read_and_verify_digest(
     Ok(())
 }
 
+/// Atomically exchange two paths in the same directory so the displaced target inode
+/// can be verified post-commit and rolled back if a concurrent rename occurred.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn atomic_exchange_paths(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+
+    let from_c = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+    let to_c = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+
+    #[cfg(target_os = "macos")]
+    let rc = {
+        const RENAME_SWAP: u32 = 0x0000_0002;
+        unsafe extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
+        }
+        // SAFETY: `from_c` and `to_c` are valid NUL-terminated C strings for the call duration.
+        unsafe { renamex_np(from_c.as_ptr(), to_c.as_ptr(), RENAME_SWAP) }
+    };
+
+    #[cfg(target_os = "linux")]
+    let rc = {
+        const AT_FDCWD: c_int = -100;
+        const RENAME_EXCHANGE: u32 = 2;
+        unsafe extern "C" {
+            fn renameat2(
+                olddirfd: c_int,
+                oldpath: *const c_char,
+                newdirfd: c_int,
+                newpath: *const c_char,
+                flags: u32,
+            ) -> c_int;
+        }
+        // SAFETY: `from_c` and `to_c` are valid NUL-terminated C strings for the call duration.
+        unsafe {
+            renameat2(
+                AT_FDCWD,
+                from_c.as_ptr(),
+                AT_FDCWD,
+                to_c.as_ptr(),
+                RENAME_EXCHANGE,
+            )
+        }
+    };
+
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Atomically replace `target_abs` with `new_bytes` only if the authorized file remains
-/// locked, regular, and byte-identical to `expected_sha256` both before writing the
-/// sibling temp file and again immediately before `fs::rename` (failing closed on any doubt).
+/// locked, regular, and byte-identical to `expected_sha256` through commit, preserving
+/// concurrent edits and atomic renames (failing closed on any doubt).
 pub(super) fn atomic_replace_if_unchanged(
     target_abs: &Path,
     rel_path: &Path,
@@ -446,23 +504,25 @@ pub(super) fn atomic_replace_if_unchanged(
     proposed_sha256: &[u8; 32],
     new_bytes: &[u8],
 ) -> Result<(), SuggestionError> {
-    atomic_replace_if_unchanged_with_hook(
+    atomic_replace_if_unchanged_with_hooks(
         target_abs,
         rel_path,
         expected_sha256,
         proposed_sha256,
         new_bytes,
         || {},
+        || {},
     )
 }
 
-pub(super) fn atomic_replace_if_unchanged_with_hook(
+pub(super) fn atomic_replace_if_unchanged_with_hooks(
     target_abs: &Path,
     rel_path: &Path,
     expected_sha256: &[u8; 32],
     proposed_sha256: &[u8; 32],
     new_bytes: &[u8],
     after_temp_sync_hook: impl FnOnce(),
+    before_commit_hook: impl FnOnce(),
 ) -> Result<(), SuggestionError> {
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
@@ -531,38 +591,148 @@ pub(super) fn atomic_replace_if_unchanged_with_hook(
 
     after_temp_sync_hook();
 
-    // Final pre-rename verification: re-open by path without following symlinks and
-    // verify inode/device/size/mtime AND exact content digest still match.
-    let mut pre_rename_file = open_regular_no_follow(target_abs, rel_path)?;
-    let pre_rename_meta = pre_rename_file
-        .metadata()
-        .map_err(|error| SuggestionError::Io {
-            path: Some(rel_path.to_path_buf()),
-            message: format!("could not re-inspect target before rename: {error}"),
-        })?;
-    let pre_rename_fp = fingerprint_from_metadata(&pre_rename_meta, rel_path)?;
+    // Re-verify the live path's metadata AND locked handle bytes (using the same handle
+    // so Windows mandatory byte-range locks never trigger ERROR_LOCK_VIOLATION).
+    let live_lstat = fs::symlink_metadata(target_abs).map_err(|error| SuggestionError::Io {
+        path: Some(rel_path.to_path_buf()),
+        message: format!("could not re-inspect target before commit: {error}"),
+    })?;
+    if live_lstat.file_type().is_symlink() || !live_lstat.file_type().is_file() {
+        return Err(SuggestionError::UnauthorizedSource {
+            path: rel_path.to_path_buf(),
+            reason: "target is no longer an authorized regular file".to_owned(),
+        });
+    }
+    let live_fp = fingerprint_from_metadata(&live_lstat, rel_path)?;
+    if live_fp != initial_fp {
+        return Err(SuggestionError::SourceChanged {
+            path: rel_path.to_path_buf(),
+            expected_sha256: sha256::to_hex(expected_sha256),
+            actual_sha256: "replaced-or-modified-before-commit".to_owned(),
+        });
+    }
     read_and_verify_digest(
-        &mut pre_rename_file,
+        &mut locked_target,
         rel_path,
         expected_sha256,
         proposed_sha256,
     )?;
-    if pre_rename_fp != initial_fp {
+
+    before_commit_hook();
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        // Atomically exchange `tmp_path` and `target_abs`. After exchange, `tmp_path`
+        // points to the exact file displaced from `target_abs` at the commit instant.
+        atomic_exchange_paths(&tmp_path, target_abs).map_err(|error| SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: format!(
+                "refusing swap because atomic exchange is unavailable or failed: {error}"
+            ),
+        })?;
+
+        // Verify the displaced inode at `tmp_path` still matches `initial_fp` and
+        // `expected_sha256`. If a concurrent rename or write landed before commit,
+        // swap it right back to preserve the concurrent edit.
+        let displaced_ok = verify_displaced_matches(
+            &tmp_path,
+            rel_path,
+            initial_fp,
+            expected_sha256,
+            proposed_sha256,
+        );
+        match displaced_ok {
+            Ok(()) => {
+                // Confirmed unchanged up to the exact commit instant; delete displaced old file.
+                let _ = fs::remove_file(&tmp_path);
+                guard.disarm();
+                Ok(())
+            }
+            Err(conflict_err) => {
+                // Restore the concurrently edited/renamed file back to `target_abs`.
+                if let Err(rollback_err) = atomic_exchange_paths(&tmp_path, target_abs) {
+                    // Keep `tmp_path` on disk so the concurrent edit is never destroyed.
+                    guard.disarm();
+                    return Err(SuggestionError::Io {
+                        path: Some(rel_path.to_path_buf()),
+                        message: format!(
+                            "concurrent edit detected at commit and rollback failed ({rollback_err}); preserved at {}",
+                            tmp_path.display()
+                        ),
+                    });
+                }
+                // `tmp_path` now holds our discarded `new_bytes`; guard will remove it.
+                Err(conflict_err)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        // On Windows, drop our lock handle immediately before `fs::rename`.
+        // Re-check metadata one more time right after unlock; refuse on any change.
+        drop(locked_target);
+        let post_unlock_lstat =
+            fs::symlink_metadata(target_abs).map_err(|error| SuggestionError::Io {
+                path: Some(rel_path.to_path_buf()),
+                message: format!("could not re-inspect target before rename: {error}"),
+            })?;
+        if post_unlock_lstat.file_type().is_symlink()
+            || !post_unlock_lstat.file_type().is_file()
+            || fingerprint_from_metadata(&post_unlock_lstat, rel_path)? != initial_fp
+        {
+            return Err(SuggestionError::SourceChanged {
+                path: rel_path.to_path_buf(),
+                expected_sha256: sha256::to_hex(expected_sha256),
+                actual_sha256: "changed-before-rename".to_owned(),
+            });
+        }
+        fs::rename(&tmp_path, target_abs).map_err(|error| SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: format!("atomic rename failed: {error}"),
+        })?;
+        guard.disarm();
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Err(SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: "refusing swap on platform without verified atomic exchange support"
+                .to_owned(),
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn verify_displaced_matches(
+    displaced_path: &Path,
+    rel_path: &Path,
+    initial_fp: FileFingerprint,
+    expected_sha256: &[u8; 32],
+    proposed_sha256: &[u8; 32],
+) -> Result<(), SuggestionError> {
+    let mut displaced_file = open_regular_no_follow(displaced_path, rel_path)?;
+    let displaced_meta = displaced_file
+        .metadata()
+        .map_err(|error| SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: format!("could not inspect displaced file after atomic exchange: {error}"),
+        })?;
+    let displaced_fp = fingerprint_from_metadata(&displaced_meta, rel_path)?;
+    read_and_verify_digest(
+        &mut displaced_file,
+        rel_path,
+        expected_sha256,
+        proposed_sha256,
+    )?;
+    if displaced_fp != initial_fp {
         return Err(SuggestionError::SourceChanged {
             path: rel_path.to_path_buf(),
             expected_sha256: sha256::to_hex(expected_sha256),
-            actual_sha256: "metadata-changed-before-rename".to_owned(),
+            actual_sha256: "concurrent-rename-at-commit".to_owned(),
         });
     }
-    drop(pre_rename_file);
-
-    #[cfg(windows)]
-    drop(locked_target);
-
-    fs::rename(&tmp_path, target_abs).map_err(|error| SuggestionError::Io {
-        path: Some(rel_path.to_path_buf()),
-        message: format!("atomic rename failed: {error}"),
-    })?;
-    guard.disarm();
     Ok(())
 }

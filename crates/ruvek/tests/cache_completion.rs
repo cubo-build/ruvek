@@ -120,8 +120,7 @@ fn run_verified_bound_test(
     .expect("supervised child executes");
     assert!(bound.outcome().is_success());
     let sentinel_seen = fs::read_to_string(&sentinel_path)
-        .map(|text| text.trim() == format!("DONE:{test_name}"))
-        .unwrap_or(false);
+        .is_ok_and(|text| text.trim() == format!("DONE:{test_name}"));
     assert!(
         sentinel_seen,
         "expected independent sentinel for {test_name}"
@@ -156,9 +155,10 @@ fn run_verified_terse_two_tests(
         "DONE:synthetic_fixture_alpha".to_owned(),
         "DONE:synthetic_fixture_beta".to_owned(),
     ]);
-    let observed_sentinels: BTreeSet<String> = fs::read_to_string(&sentinel_path)
-        .map(|text| text.lines().map(str::to_owned).collect())
-        .unwrap_or_default();
+    let observed_sentinels: BTreeSet<String> = fs::read_to_string(&sentinel_path).map_or_else(
+        |_| BTreeSet::new(),
+        |text| text.lines().map(str::to_owned).collect(),
+    );
     let sentinel_seen = observed_sentinels == expected_sentinels;
     assert!(
         sentinel_seen,
@@ -1372,8 +1372,7 @@ fn real_two_test_rust_fixture_controls_two_order_early_exit_and_clean_retry() {
         )
         .expect("supervised real Rust test executes");
         let sentinel_seen = fs::read_to_string(sentinel_path)
-            .map(|text| text.trim() == format!("DONE:{test_name}"))
-            .unwrap_or(false);
+            .is_ok_and(|text| text.trim() == format!("DONE:{test_name}"));
         let signal = HarnessSignal::from_bound_libtest(&bound, sentinel_seen);
         (bound, signal, sentinel_seen)
     };

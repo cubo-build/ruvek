@@ -44,7 +44,7 @@ pub fn check_source(path: impl AsRef<Path>, source: &str, policy: &CommentPolicy
     if !policy.is_enabled() {
         return disabled_report();
     }
-    let mut report = CheckReport::new();
+    let mut report = CheckReport::for_rule(COMMENT_POLICY_ID);
     check_source_into(path.as_ref(), source, policy, &mut report);
     report.sort_diagnostics();
     report
@@ -60,7 +60,7 @@ pub fn check_directory(root: &Path, policy: &CommentPolicy) -> CheckReport {
         return disabled_report();
     }
     let root: PathBuf = root.components().collect();
-    let mut report = CheckReport::new();
+    let mut report = CheckReport::for_rule(COMMENT_POLICY_ID);
     let discovery = sources::discover_single_root(&root, &mut report);
     scan_discovered_files(discovery.files, policy, &mut report, |path| {
         fs::read_to_string(path)
@@ -77,7 +77,17 @@ pub fn check_captured_files(files: &CapturedFiles, policy: &CommentPolicy) -> Ch
     if !policy.is_enabled() {
         return disabled_report();
     }
-    let mut report = CheckReport::new();
+    let mut report = CheckReport::for_rule(COMMENT_POLICY_ID);
+    if files.is_empty() {
+        report.record_for_rule(
+            COMMENT_POLICY_ID,
+            Path::new("."),
+            None,
+            Some(CheckErrorKind::Empty),
+            "no Rust source files were captured",
+        );
+        return report;
+    }
     for (path, bytes) in files.iter() {
         match std::str::from_utf8(bytes) {
             Ok(text) => check_source_into(path, text, policy, &mut report),
@@ -101,6 +111,10 @@ pub fn check_captured_files(files: &CapturedFiles, policy: &CommentPolicy) -> Ch
 ///
 /// Returns `None` if `rule.id()` is not [`COMMENT_POLICY_ID`] or if the snapshot carries neither
 /// captured files nor captured bytes for this rule.
+///
+/// Blocking rules with missing, conflicting, unknown, or disabled policy clauses fail closed with
+/// an unverified [`CheckOutcome::Incomplete`] evaluation so [`crate::check::profiles::PlanCache`]
+/// never caches a vacuous pass.
 #[must_use]
 pub fn evaluate_rule_snapshot(
     rule: &EffectiveRule,
@@ -110,8 +124,8 @@ pub fn evaluate_rule_snapshot(
         return None;
     }
     let policy = match CommentPolicy::from_effective_rule(rule) {
-        Ok(policy) => policy,
-        Err(_) => return Some(RuleEvaluation::unverified(CheckOutcome::Incomplete)),
+        Ok(policy) if policy.is_enabled() => policy,
+        Ok(_) | Err(_) => return Some(RuleEvaluation::unverified(CheckOutcome::Incomplete)),
     };
     if let Some(eval) =
         snapshot.evaluate_files(|files| check_captured_files(files, &policy).outcome())
@@ -323,9 +337,10 @@ fn classify_comment(
 }
 
 fn stands_alone(source: &str, byte_start: usize) -> bool {
-    let line_prefix = source
-        .get(..byte_start)
-        .and_then(|head| head.rsplit('\n').next())
-        .unwrap_or_default();
+    let head = source.get(..byte_start).unwrap_or_default();
+    let line_prefix = match head.rsplit_once('\n') {
+        Some((_, tail)) => tail,
+        None => head.strip_prefix('\u{feff}').unwrap_or(head),
+    };
     line_prefix.chars().all(char::is_whitespace)
 }

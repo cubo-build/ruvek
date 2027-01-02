@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use ruvek::check::CheckOutcome;
 use ruvek::check::comments::{
     COMMENT_POLICY_ID, COMMENT_POLICY_SETTING_KEY, CommentPolicy, CommentsModule, check_directory,
     check_source, evaluate_rule_snapshot,
@@ -12,6 +11,7 @@ use ruvek::check::profiles::{
     AnalysisSnapshot, InvocationOverrides as RuleInvocationOverrides, PlanCache, ProjectProfile,
     RuleRegistry, RuleState, TEST_CONDITIONAL_ASSERTION_ID,
 };
+use ruvek::check::{CheckErrorKind, CheckOutcome};
 use ruvek::sdk::init::InvocationOverrides as ConfigInvocationOverrides;
 
 use super::Project;
@@ -245,4 +245,162 @@ fn plan_cache_invalidates_only_comment_rule_when_only_policy_changes() {
     let disabled = check_source("src/broken.rs", "fn broken(", &CommentPolicy::disabled());
     assert_eq!(disabled.outcome(), CheckOutcome::Passed);
     assert_eq!(disabled.coverage().examined(), 0);
+}
+
+#[test]
+fn blocking_comment_rule_with_invalid_or_conflicting_policy_never_caches_pass_and_recovers() {
+    let project = Project::new();
+    project.write(
+        "src/lib.rs",
+        "pub fn work() {\n    // forbidden private comment\n}\n",
+    );
+
+    let snapshot = AnalysisSnapshot::from_input_files(&project.0, ["src/lib.rs"]).unwrap();
+    let mut registry = RuleRegistry::builtin();
+    registry.register_module(&CommentsModule::new()).unwrap();
+
+    let mut cache = PlanCache::new();
+    let mut comment_evals = 0usize;
+
+    // Invalid policy without mode (`allow-safety` alone) fails closed as unverified Incomplete.
+    let missing_mode = ProjectProfile::new()
+        .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+        .with_rule(COMMENT_POLICY_ID, RuleState::Blocking)
+        .with_setting(
+            COMMENT_POLICY_ID,
+            COMMENT_POLICY_SETTING_KEY,
+            "allow-safety",
+        );
+
+    for expected_evals in [1usize, 2usize] {
+        let (exec, _) = cache
+            .run_with_snapshot(
+                &registry,
+                Some(&snapshot),
+                &missing_mode,
+                &RuleInvocationOverrides::new(),
+                |rule, rule_snapshot| {
+                    comment_evals += 1;
+                    evaluate_rule_snapshot(rule, rule_snapshot).unwrap()
+                },
+            )
+            .unwrap();
+        assert_eq!(exec.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(exec.executed_rules(), &[COMMENT_POLICY_ID]);
+        assert_eq!(cache.cached_outcome(), None);
+        assert_eq!(comment_evals, expected_evals);
+    }
+
+    // Conflicting policy (`restrict-private,off`) also fails closed as unverified Incomplete.
+    let conflicting = ProjectProfile::new()
+        .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+        .with_rule(COMMENT_POLICY_ID, RuleState::Blocking)
+        .with_setting(
+            COMMENT_POLICY_ID,
+            COMMENT_POLICY_SETTING_KEY,
+            "restrict-private,off",
+        );
+
+    for expected_evals in [3usize, 4usize] {
+        let (exec, _) = cache
+            .run_with_snapshot(
+                &registry,
+                Some(&snapshot),
+                &conflicting,
+                &RuleInvocationOverrides::new(),
+                |rule, rule_snapshot| {
+                    comment_evals += 1;
+                    evaluate_rule_snapshot(rule, rule_snapshot).unwrap()
+                },
+            )
+            .unwrap();
+        assert_eq!(exec.outcome(), CheckOutcome::Incomplete);
+        assert_eq!(exec.executed_rules(), &[COMMENT_POLICY_ID]);
+        assert_eq!(cache.cached_outcome(), None);
+        assert_eq!(comment_evals, expected_evals);
+    }
+
+    // Transitioning to a valid enabled policy on the exact same snapshot evaluates and caches Violation.
+    let valid = ProjectProfile::new()
+        .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+        .with_rule(COMMENT_POLICY_ID, RuleState::Blocking)
+        .with_setting(
+            COMMENT_POLICY_ID,
+            COMMENT_POLICY_SETTING_KEY,
+            "restrict-private,allow-public-docs",
+        );
+
+    let (recovered, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &valid,
+            &RuleInvocationOverrides::new(),
+            |rule, rule_snapshot| {
+                comment_evals += 1;
+                evaluate_rule_snapshot(rule, rule_snapshot).unwrap()
+            },
+        )
+        .unwrap();
+    assert_eq!(recovered.outcome(), CheckOutcome::Violation);
+    assert_eq!(recovered.executed_rules(), &[COMMENT_POLICY_ID]);
+    assert_eq!(cache.cached_outcome(), Some(CheckOutcome::Violation));
+    assert_eq!(comment_evals, 5);
+
+    // Repeating the valid policy on the same snapshot reuses the cached Violation (0 callbacks).
+    let (cached, diff) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &valid,
+            &RuleInvocationOverrides::new(),
+            |_, _| {
+                comment_evals += 1;
+                CheckOutcome::Incomplete
+            },
+        )
+        .unwrap();
+    assert!(diff.is_empty());
+    assert!(cached.executed_rules().is_empty());
+    assert_eq!(cached.outcome(), CheckOutcome::Violation);
+    assert_eq!(comment_evals, 5);
+}
+
+#[test]
+fn directory_scan_uses_comment_rule_id_for_summary_and_missing_or_empty_roots() {
+    let project = Project::new();
+    project.write("src/lib.rs", "/// Public docs.\npub fn ok() {}\n");
+
+    let passed = check_directory(&project.0, &fixture_policy());
+    assert_eq!(passed.outcome(), CheckOutcome::Passed);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    passed
+        .write_summary(&project.0, &mut out, &mut err)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "passed [rust-comment-policy] — examined 1 Rust source file(s)\n"
+    );
+    assert!(err.is_empty());
+
+    let missing = check_directory(&project.0.join("missing"), &fixture_policy());
+    assert_eq!(missing.outcome(), CheckOutcome::Incomplete);
+    let [missing_diag] = missing.diagnostics() else {
+        panic!(
+            "expected 1 discovery diagnostic, got {:?}",
+            missing.diagnostics()
+        );
+    };
+    assert_eq!(missing_diag.rule(), COMMENT_POLICY_ID);
+    assert_eq!(missing_diag.error_kind(), Some(CheckErrorKind::Discovery));
+
+    let empty_project = Project::new();
+    let empty = check_directory(&empty_project.0, &fixture_policy());
+    assert_eq!(empty.outcome(), CheckOutcome::Incomplete);
+    let [empty_diag] = empty.diagnostics() else {
+        panic!("expected 1 empty diagnostic, got {:?}", empty.diagnostics());
+    };
+    assert_eq!(empty_diag.rule(), COMMENT_POLICY_ID);
+    assert_eq!(empty_diag.error_kind(), Some(CheckErrorKind::Empty));
 }

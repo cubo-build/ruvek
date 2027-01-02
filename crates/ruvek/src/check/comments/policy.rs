@@ -65,6 +65,12 @@ pub enum PolicyParseError {
     UnknownClause(String),
     /// An `allow-directive:<prefix>` clause had an empty prefix.
     EmptyDirective,
+    /// Policy setting combined `off` with active mode or exception clauses.
+    ConflictingClauses,
+    /// Policy setting listed exception clauses without an enabling mode such as `restrict-private`.
+    MissingMode,
+    /// A blocking rule resolved to a disabled comment policy.
+    DisabledInBlockingRule,
     /// An enabled rule had no `policy` setting configured.
     MissingPolicySetting,
 }
@@ -79,6 +85,16 @@ impl fmt::Display for PolicyParseError {
             Self::EmptyDirective => {
                 f.write_str("`allow-directive:` requires a non-empty directive prefix")
             }
+            Self::ConflictingClauses => {
+                f.write_str("comment policy cannot combine `off` with active clauses")
+            }
+            Self::MissingMode => f.write_str(
+                "comment policy exception clauses require `restrict-private` to enable checking",
+            ),
+            Self::DisabledInBlockingRule => write!(
+                f,
+                "blocking rule `{COMMENT_POLICY_ID}` requires an enabled comment policy"
+            ),
             Self::MissingPolicySetting => {
                 write!(
                     f,
@@ -219,38 +235,52 @@ impl CommentPolicy {
     /// - `allow-directive:<prefix>`: permits line comments starting with `<prefix>`
     ///
     /// # Errors
-    /// Returns [`PolicyParseError`] on empty input, empty directive prefix, or any unknown clause.
+    /// Returns [`PolicyParseError`] on empty input, empty directive prefix, conflicting clauses
+    /// (`off` combined with active clauses), exception clauses without `restrict-private`, or any
+    /// unknown clause.
     pub fn from_setting(raw: &str) -> Result<Self, PolicyParseError> {
         let mut policy = Self::disabled();
-        let mut saw_clause = false;
+        let mut saw_off = false;
+        let mut saw_restrict_private = false;
+        let mut saw_exception = false;
         for part in raw.split(',') {
             let clause = part.trim();
             if clause.is_empty() {
                 continue;
             }
-            saw_clause = true;
             if clause == "off" {
-                policy.enabled = false;
+                saw_off = true;
             } else if clause == "restrict-private" {
+                saw_restrict_private = true;
                 policy.enabled = true;
             } else if clause == "allow-public-docs" {
+                saw_exception = true;
                 policy.allow_public_docs = true;
             } else if clause == "allow-private-docs" {
+                saw_exception = true;
                 policy.allow_private_docs = true;
             } else if clause == "allow-safety" {
+                saw_exception = true;
                 policy.allow_safety_comments = true;
             } else if let Some(prefix) = clause.strip_prefix("allow-directive:") {
                 let prefix = prefix.trim();
                 if prefix.is_empty() {
                     return Err(PolicyParseError::EmptyDirective);
                 }
+                saw_exception = true;
                 policy = policy.allow_directive(prefix);
             } else {
                 return Err(PolicyParseError::UnknownClause(clause.to_owned()));
             }
         }
-        if !saw_clause {
+        if !saw_off && !saw_restrict_private && !saw_exception {
             return Err(PolicyParseError::Empty);
+        }
+        if saw_off && (saw_restrict_private || saw_exception) {
+            return Err(PolicyParseError::ConflictingClauses);
+        }
+        if !saw_off && !saw_restrict_private {
+            return Err(PolicyParseError::MissingMode);
         }
         Ok(policy)
     }
@@ -261,7 +291,7 @@ impl CommentPolicy {
     ///
     /// # Errors
     /// Returns [`PolicyParseError`] when the rule is `Blocking` and its `policy` setting is
-    /// missing or invalid.
+    /// missing, invalid, conflicting, or resolves to a disabled policy.
     pub fn from_effective_rule(rule: &EffectiveRule) -> Result<Self, PolicyParseError> {
         if rule.is_off() {
             return Ok(Self::disabled());
@@ -269,7 +299,11 @@ impl CommentPolicy {
         let setting = rule
             .setting(COMMENT_POLICY_SETTING_KEY)
             .ok_or(PolicyParseError::MissingPolicySetting)?;
-        Self::from_setting(setting.value())
+        let policy = Self::from_setting(setting.value())?;
+        if !policy.is_enabled() {
+            return Err(PolicyParseError::DisabledInBlockingRule);
+        }
+        Ok(policy)
     }
 }
 

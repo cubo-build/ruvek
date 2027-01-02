@@ -267,6 +267,135 @@ fn policy_setting_parser_fails_closed_on_unknown_or_empty_clauses() {
             "allow-everything".to_owned()
         ))
     );
+    assert_eq!(
+        CommentPolicy::from_setting("allow-safety"),
+        Err(PolicyParseError::MissingMode)
+    );
+    assert_eq!(
+        CommentPolicy::from_setting("restrict-private,off"),
+        Err(PolicyParseError::ConflictingClauses)
+    );
+    assert_eq!(
+        CommentPolicy::from_setting("off,allow-public-docs"),
+        Err(PolicyParseError::ConflictingClauses)
+    );
+    assert_eq!(
+        CommentPolicy::from_setting("off"),
+        Ok(CommentPolicy::disabled())
+    );
+}
+
+#[test]
+fn blocking_rule_with_disabled_or_conflicting_policy_fails_closed() {
+    let mut registry = RuleRegistry::builtin();
+    registry.register_module(&CommentsModule::new()).unwrap();
+
+    let off_plan = resolve(
+        &registry,
+        &ProjectProfile::new()
+            .with_rule(COMMENT_POLICY_ID, RuleState::Blocking)
+            .with_setting(COMMENT_POLICY_ID, COMMENT_POLICY_SETTING_KEY, "off"),
+        &InvocationOverrides::new(),
+    )
+    .unwrap();
+    let off_rule = off_plan.rule(COMMENT_POLICY_ID).unwrap();
+    assert_eq!(
+        CommentPolicy::from_effective_rule(off_rule),
+        Err(PolicyParseError::DisabledInBlockingRule)
+    );
+
+    let conflict_plan = resolve(
+        &registry,
+        &ProjectProfile::new()
+            .with_rule(COMMENT_POLICY_ID, RuleState::Blocking)
+            .with_setting(
+                COMMENT_POLICY_ID,
+                COMMENT_POLICY_SETTING_KEY,
+                "restrict-private,off",
+            ),
+        &InvocationOverrides::new(),
+    )
+    .unwrap();
+    let conflict_rule = conflict_plan.rule(COMMENT_POLICY_ID).unwrap();
+    assert_eq!(
+        CommentPolicy::from_effective_rule(conflict_rule),
+        Err(PolicyParseError::ConflictingClauses)
+    );
+}
+
+#[test]
+fn rejects_docs_on_pub_members_of_private_containers_and_private_impls() {
+    let source = concat!(
+        "struct PrivateStruct {\n",
+        "    /// Public field on private struct.\n",
+        "    pub hidden_field: u8,\n",
+        "}\n",
+        "/// Doc on private inherent impl.\n",
+        "impl PrivateStruct {\n",
+        "    /// Public method on private inherent impl.\n",
+        "    pub fn hidden_method(&self) {}\n",
+        "}\n",
+        "trait PrivateTrait {\n",
+        "    fn run(&self);\n",
+        "}\n",
+        "pub struct PublicApi {\n",
+        "    /// Public field on public struct.\n",
+        "    pub visible_field: u8,\n",
+        "}\n",
+        "impl PublicApi {\n",
+        "    /// Public method on public struct.\n",
+        "    pub fn visible_method(&self) {}\n",
+        "}\n",
+        "impl PrivateTrait for PublicApi {\n",
+        "    /// Method on private trait impl.\n",
+        "    fn run(&self) {}\n",
+        "}\n",
+        "mod private_mod {\n",
+        "    /// Public fn inside private module.\n",
+        "    pub fn hidden_in_mod() {}\n",
+        "}\n",
+    );
+    let report = check_source("src/lib.rs", source, &fixture_policy());
+    assert_eq!(report.outcome(), CheckOutcome::Violation);
+    let lines: Vec<usize> = report
+        .diagnostics()
+        .iter()
+        .map(|d| d.location().position().unwrap().0)
+        .collect();
+    assert_eq!(lines, [2, 5, 7, 22, 26]);
+}
+
+#[test]
+fn bom_before_first_line_safety_preserves_aligned_continuation() {
+    let clean_col1 = concat!(
+        "\u{feff}// SAFETY: pointer is valid for the duration of the call.\n",
+        "// Aligned continuation after BOM on line 1.\n",
+        "pub fn ok() {}\n",
+    );
+    let report_col1 = check_source("src/bom1.rs", clean_col1, &fixture_policy());
+    assert_eq!(report_col1.outcome(), CheckOutcome::Passed);
+    assert!(report_col1.diagnostics().is_empty());
+
+    let clean_indented = concat!(
+        "\u{feff}    // SAFETY: indented safety rationale after BOM.\n",
+        "    // Aligned indented continuation.\n",
+        "pub fn ok() {}\n",
+    );
+    let report_indented = check_source("src/bom2.rs", clean_indented, &fixture_policy());
+    assert_eq!(report_indented.outcome(), CheckOutcome::Passed);
+    assert!(report_indented.diagnostics().is_empty());
+
+    let misaligned = concat!(
+        "\u{feff}// SAFETY: first line after BOM.\n",
+        "  // Misaligned continuation is still rejected.\n",
+        "pub fn bad() {}\n",
+    );
+    let report_bad = check_source("src/bom3.rs", misaligned, &fixture_policy());
+    assert_eq!(report_bad.outcome(), CheckOutcome::Violation);
+    let [diag] = report_bad.diagnostics() else {
+        panic!("expected 1 violation, got {:?}", report_bad.diagnostics());
+    };
+    assert_eq!(diag.location().position(), Some((2, 3)));
 }
 
 #[test]

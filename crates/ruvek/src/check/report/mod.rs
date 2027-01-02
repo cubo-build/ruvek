@@ -256,6 +256,7 @@ impl PolicySummary {
 /// Immutable evidence from a single run. Rendering does not access the source files.
 #[derive(Debug)]
 pub struct CheckReport {
+    default_rule: &'static str,
     coverage: Coverage,
     diagnostics: Vec<CheckDiagnostic>,
     policy: Option<PolicySummary>,
@@ -263,11 +264,20 @@ pub struct CheckReport {
 
 impl CheckReport {
     pub(in crate::check) fn new() -> Self {
+        Self::for_rule(RULE_ID)
+    }
+
+    pub(in crate::check) fn for_rule(default_rule: &'static str) -> Self {
         Self {
+            default_rule,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: None,
         }
+    }
+
+    pub(in crate::check) fn default_rule(&self) -> &'static str {
+        self.default_rule
     }
 
     pub(in crate::check) fn with_policy(mut self, policy: PolicySummary) -> Self {
@@ -277,6 +287,7 @@ impl CheckReport {
 
     pub(in crate::check) fn disabled(policy: PolicySummary) -> Self {
         Self {
+            default_rule: RULE_ID,
             coverage: Coverage::default(),
             diagnostics: Vec::new(),
             policy: Some(policy),
@@ -290,7 +301,7 @@ impl CheckReport {
         error_kind: Option<CheckErrorKind>,
         message: impl Into<String>,
     ) {
-        self.record_for_rule(RULE_ID, path, source, error_kind, message);
+        self.record_for_rule(self.default_rule, path, source, error_kind, message);
     }
 
     pub(in crate::check) fn record_for_rule(

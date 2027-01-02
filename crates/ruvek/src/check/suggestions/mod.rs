@@ -196,6 +196,7 @@ impl CompilationProfile {
 pub struct SuggestionTarget {
     package_origin: Option<parse::LocalPackageOrigin>,
     manifest_rel_path: Option<PathBuf>,
+    src_rel_path: Option<PathBuf>,
     name: String,
     kinds: Vec<String>,
     features: Option<BTreeSet<String>>,
@@ -917,6 +918,24 @@ pub fn apply_selected_with_runner(
         });
     }
 
+    let Some(expected_target) = candidate.target.as_ref() else {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing staged validation for `{}` because originating Cargo target is undetermined",
+                candidate.rule
+            ),
+        });
+    };
+    if expected_target.src_rel_path.is_none() {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing staged validation for target `{}` ({}) because originating `target.src_path` is undetermined",
+                expected_target.name,
+                expected_target.kinds.join("+")
+            ),
+        });
+    }
+
     let preview_result = preview(root, candidate)?;
     let proposed_text = String::from_utf8(preview_result.proposed_bytes.clone()).map_err(|_| {
         SuggestionError::ConflictingRanges {
@@ -963,16 +982,39 @@ pub fn apply_selected_with_runner(
 
     parse::verify_validation_output(staging.path(), candidate, &proposed_text, &output)?;
 
+    // Re-authorize and re-read the staged candidate file after Cargo exits so any modification
+    // inside staging during compilation is caught and refused, proving that the exact bytes
+    // validated in staging are the bytes installed on disk.
+    let (staged_rel, staged_abs) =
+        apply::authorize_source_path(staging.path(), &candidate.source.path.to_string_lossy())?;
+    let staged_after_bytes = fs::read(&staged_abs).map_err(|error| SuggestionError::Io {
+        path: Some(staged_rel.clone()),
+        message: format!("could not re-read staged source after Cargo validation: {error}"),
+    })?;
+    let staged_after_sha256 = sha256::digest(&staged_after_bytes);
+    if staged_after_sha256 != preview_result.proposed_sha256
+        || staged_after_bytes != preview_result.proposed_bytes
+    {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "staged source `{}` diverged from validated proposal during Cargo execution (expected {}, found {})",
+                staged_rel.display(),
+                sha256::to_hex(&preview_result.proposed_sha256),
+                sha256::to_hex(&staged_after_sha256)
+            ),
+        });
+    }
+
     // Re-authorize and atomically replace only if the live file stays locked and
-    // byte-identical through temp write, sync, and final pre-rename verification.
+    // byte-identical through temp write, sync, pre-commit check, and post-swap verification.
     let (rel_path, abs_path) =
         apply::authorize_source_path(root, &candidate.source.path.to_string_lossy())?;
     apply::atomic_replace_if_unchanged(
         &abs_path,
         &rel_path,
         &candidate.source.sha256,
-        &preview_result.proposed_sha256,
-        &preview_result.proposed_bytes,
+        &staged_after_sha256,
+        &staged_after_bytes,
     )?;
 
     Ok(ApplyOutcome {

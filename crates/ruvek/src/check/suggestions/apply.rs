@@ -302,11 +302,12 @@ fn push_diff_line(buf: &mut String, marker: char, line: &str) {
 
 /// Guard for our owned sibling temporary file.
 ///
-/// Only unlinks `path` on [`Drop`] when `owned_fp` matches the current file at `path`
-/// (or before any exchange has occurred), so foreign concurrent content is never deleted.
+/// Only unlinks `path` on [`Drop`] when `armed` is `true` and `path` is still a regular
+/// non-symlink file matching both `owned` fingerprint and SHA-256 digest, so divergent or
+/// concurrent content (including same-inode truncation edits) is never deleted.
 struct TempFileGuard {
     path: PathBuf,
-    owned_fp: Option<FileFingerprint>,
+    owned: Option<(FileFingerprint, [u8; 32])>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     armed: bool,
 }
@@ -315,14 +316,14 @@ impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            owned_fp: None,
+            owned: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             armed: true,
         }
     }
 
-    fn bind_owned(&mut self, fp: FileFingerprint) {
-        self.owned_fp = Some(fp);
+    fn bind_owned(&mut self, fp: FileFingerprint, sha256: [u8; 32]) {
+        self.owned = Some((fp, sha256));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -337,15 +338,15 @@ impl Drop for TempFileGuard {
         if !self.armed {
             return;
         }
-        if let Some(expected_fp) = self.owned_fp {
-            let matches_owned = fs::symlink_metadata(&self.path).ok().is_some_and(|meta| {
-                !meta.file_type().is_symlink()
-                    && meta.file_type().is_file()
-                    && fingerprint_from_metadata(&meta, &self.path).ok() == Some(expected_fp)
-            });
-            if !matches_owned {
-                return;
-            }
+        if let Some((expected_fp, expected_sha256)) = self.owned
+            && !path_matches_fingerprint_and_digest(
+                &self.path,
+                &self.path,
+                expected_fp,
+                &expected_sha256,
+            )
+        {
+            return;
         }
         let _ = fs::remove_file(&self.path);
     }
@@ -359,13 +360,6 @@ struct FileFingerprint {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-}
-
-impl FileFingerprint {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn same_file_identity(self, other: Self) -> bool {
-        self.dev == other.dev && self.ino == other.ino
-    }
 }
 
 fn fingerprint_from_metadata(
@@ -791,7 +785,7 @@ fn prepare_locked_swap(
             message: "temporary swap path changed during initialization".to_owned(),
         });
     }
-    guard.bind_owned(proposed_fp);
+    guard.bind_owned(proposed_fp, *target.proposed_sha256);
     drop(tmp_file);
 
     after_temp_sync_hook();
@@ -825,17 +819,23 @@ fn prepare_locked_swap(
 
     before_commit_hook();
 
-    // Re-verify our temporary swap file immediately before exchange so a tampered or replaced
-    // temp path can never be installed onto `target_abs`.
+    // Re-verify our temporary swap file immediately before exchange so a tampered, truncated, or
+    // replaced temp path can never be installed onto `target_abs` and divergent bytes are never
+    // deleted by `TempFileGuard::drop`.
     if !path_matches_fingerprint_and_digest(
         &tmp_path,
         target.rel_path,
         proposed_fp,
         target.proposed_sha256,
     ) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        guard.disarm();
         return Err(SuggestionError::Io {
-            path: Some(tmp_path),
-            message: "temporary swap file failed pre-commit verification".to_owned(),
+            path: Some(target.rel_path.to_path_buf()),
+            message: format!(
+                "temporary swap file failed pre-commit verification; divergent bytes preserved at {}",
+                tmp_path.display()
+            ),
         });
     }
 
@@ -905,73 +905,24 @@ impl PreparedSwap {
         );
         match displaced_ok {
             Ok(()) => {
-                // Verify the proposed file (`self.proposed_fp` and `proposed_sha256`) is
-                // effectively installed at `target_abs` before deleting the displaced original.
+                // Verify the exact validated proposal (`self.proposed_fp` and `proposed_sha256`)
+                // is effectively installed at `target_abs` before deleting the displaced original.
                 if !path_matches_fingerprint_and_digest(
                     target.target_abs,
                     target.rel_path,
                     self.proposed_fp,
                     target.proposed_sha256,
                 ) {
-                    let same_installed_inode = path_has_same_file_identity(
-                        target.target_abs,
-                        target.rel_path,
-                        self.proposed_fp,
-                    );
-                    if same_installed_inode {
-                        // Our installed temp inode failed verification; restore displaced original.
-                        if let Err(restore_err) = exchange(&self.tmp_path, target.target_abs) {
-                            self.guard.disarm();
-                            return Err(SuggestionError::Io {
-                                path: Some(target.rel_path.to_path_buf()),
-                                message: format!(
-                                    "installed proposal failed post-swap verification and rollback failed ({restore_err}); original preserved at {}",
-                                    self.tmp_path.display()
-                                ),
-                            });
-                        }
-                        if path_has_same_file_identity(
-                            &self.tmp_path,
-                            target.rel_path,
-                            self.proposed_fp,
-                        ) {
-                            let _ = fs::remove_file(&self.tmp_path);
-                            self.guard.disarm();
-                            return Err(SuggestionError::Io {
-                                path: Some(target.rel_path.to_path_buf()),
-                                message: "installed proposal failed post-swap verification; restored original source".to_owned(),
-                            });
-                        }
-                        // A concurrent edit raced into `target_abs` right before restore; 3rd swap
-                        // puts the concurrent edit back at `target_abs` while preserving original.
-                        self.guard.disarm();
-                        if let Err(third_err) = exchange(&self.tmp_path, target.target_abs) {
-                            return Err(SuggestionError::Io {
-                                path: Some(target.rel_path.to_path_buf()),
-                                message: format!(
-                                    "installed proposal verification failed and third-swap recovery failed ({third_err}); displaced edit preserved at {}",
-                                    self.tmp_path.display()
-                                ),
-                            });
-                        }
-                        return Err(SuggestionError::SourceChanged {
-                            path: target.rel_path.to_path_buf(),
-                            expected_sha256: sha256::to_hex(target.proposed_sha256),
-                            actual_sha256: format!(
-                                "concurrent-edit-during-restore-original-preserved-at-{}",
-                                self.tmp_path.display()
-                            ),
-                        });
-                    }
-
-                    // A foreign concurrent edit replaced `target_abs` immediately after commit:
-                    // keep the concurrent edit live and preserve displaced original at `tmp_path`.
+                    // `target_abs` diverged after exchange (whether via atomic rename or via
+                    // in-place truncation keeping the same inode). Never delete either file:
+                    // keep the concurrent edit intact at `target_abs`, preserve the displaced
+                    // original at `tmp_path`, and report where the displaced bytes were saved.
                     self.guard.disarm();
                     return Err(SuggestionError::SourceChanged {
                         path: target.rel_path.to_path_buf(),
                         expected_sha256: sha256::to_hex(target.proposed_sha256),
                         actual_sha256: format!(
-                            "replaced-after-commit-original-preserved-at-{}",
+                            "modified-after-commit (divergent bytes preserved at {})",
                             self.tmp_path.display()
                         ),
                     });
@@ -986,9 +937,11 @@ impl PreparedSwap {
                 // `tmp_path` holds a concurrent edit (`concurrent_1`), NEVER delete it blindly.
                 before_rollback();
 
-                // Check whether `target_abs` still holds our `proposed_fp`. If a second
-                // concurrent edit (`concurrent_2`) already replaced `target_abs`, keep
-                // `concurrent_2` live at `target_abs` and preserve `concurrent_1` at `tmp_path`.
+                // Check whether `target_abs` still holds our exact unmodified proposal
+                // (`proposed_fp` and `proposed_sha256`). If a second concurrent edit
+                // (`concurrent_2`, via rename or same-inode truncation) already altered
+                // `target_abs`, keep `concurrent_2` live at `target_abs`, preserve
+                // `concurrent_1` at `tmp_path`, and report where `concurrent_1` was saved.
                 let target_still_ours = path_matches_fingerprint_and_digest(
                     target.target_abs,
                     target.rel_path,
@@ -997,7 +950,7 @@ impl PreparedSwap {
                 );
                 if !target_still_ours {
                     self.guard.disarm();
-                    return Err(conflict_err);
+                    return Err(attach_preserved_path(conflict_err, &self.tmp_path));
                 }
 
                 before_rollback_swap();
@@ -1008,18 +961,20 @@ impl PreparedSwap {
                     return Err(SuggestionError::Io {
                         path: Some(target.rel_path.to_path_buf()),
                         message: format!(
-                            "concurrent edit detected at commit and rollback failed ({rollback_err}); preserved at {}",
+                            "concurrent edit detected at commit and rollback failed ({rollback_err}); divergent bytes preserved at {}",
                             self.tmp_path.display()
                         ),
                     });
                 }
 
                 // Verify what landed in `tmp_path` after the rollback exchange:
-                // - If it is our own `proposed_fp`, `TempFileGuard` safely removes it on drop.
-                // - If a second concurrent edit (`concurrent_2`) raced into `target_abs` right
-                //   before rollback, `tmp_path` now holds `concurrent_2`; 3rd swap restores it
-                //   to `target_abs` and disarms `guard`, reporting the recoverable path if the
-                //   3rd swap itself fails.
+                // - If it matches `(proposed_fp, proposed_sha256)`, `TempFileGuard` safely
+                //   removes our unmodified proposal on drop.
+                // - If a second concurrent edit (`concurrent_2`, via rename or same-inode
+                //   truncation) raced into `target_abs` right before rollback, `tmp_path` now
+                //   holds `concurrent_2`; disarm `guard`, 3rd-swap `concurrent_2` back onto
+                //   `target_abs` (leaving `concurrent_1` preserved at `tmp_path`), and report
+                //   the preserved `tmp_path` on both success and 3rd-swap failure.
                 if !path_matches_fingerprint_and_digest(
                     &self.tmp_path,
                     target.rel_path,
@@ -1031,11 +986,12 @@ impl PreparedSwap {
                         return Err(SuggestionError::Io {
                             path: Some(target.rel_path.to_path_buf()),
                             message: format!(
-                                "concurrent edit detected during rollback and third-swap recovery failed ({recovery_err}); displaced edit preserved at {}",
+                                "concurrent edit detected during rollback and third-swap recovery failed ({recovery_err}); divergent bytes preserved at {}",
                                 self.tmp_path.display()
                             ),
                         });
                     }
+                    return Err(attach_preserved_path(conflict_err, &self.tmp_path));
                 }
                 Err(conflict_err)
             }
@@ -1044,12 +1000,28 @@ impl PreparedSwap {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn path_has_same_file_identity(path: &Path, rel_path: &Path, expected_fp: FileFingerprint) -> bool {
-    fs::symlink_metadata(path)
-        .ok()
-        .filter(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
-        .and_then(|meta| fingerprint_from_metadata(&meta, rel_path).ok())
-        .is_some_and(|fp| fp.same_file_identity(expected_fp))
+fn attach_preserved_path(error: SuggestionError, preserved_path: &Path) -> SuggestionError {
+    let location = preserved_path.display();
+    match error {
+        SuggestionError::SourceChanged {
+            path,
+            expected_sha256,
+            actual_sha256,
+        } => SuggestionError::SourceChanged {
+            path,
+            expected_sha256,
+            actual_sha256: format!("{actual_sha256} (divergent bytes preserved at {location})"),
+        },
+        SuggestionError::AlreadyApplied { path, sha256 } => SuggestionError::AlreadyApplied {
+            path,
+            sha256: format!("{sha256} (divergent bytes preserved at {location})"),
+        },
+        SuggestionError::Io { path, message } => SuggestionError::Io {
+            path,
+            message: format!("{message}; divergent bytes preserved at {location}"),
+        },
+        other => other,
+    }
 }
 
 fn path_matches_fingerprint_and_digest(

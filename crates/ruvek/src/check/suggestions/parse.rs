@@ -55,6 +55,7 @@ pub(super) struct LocalPackageOrigin {
 struct VerifiedRecordOrigin {
     package_origin: Option<LocalPackageOrigin>,
     manifest_rel_path: Option<PathBuf>,
+    src_rel_path: Option<PathBuf>,
     has_positive_origin: bool,
 }
 
@@ -62,6 +63,7 @@ struct VerifiedRecordOrigin {
 struct TargetKey {
     package_origin: Option<LocalPackageOrigin>,
     manifest_rel_path: Option<PathBuf>,
+    src_rel_path: Option<PathBuf>,
     name: String,
     kinds: Vec<String>,
 }
@@ -516,16 +518,25 @@ fn verify_record_origin_within_root(
         _ => None,
     };
 
-    if let Some(raw_src) = record.at(&["target", "src_path"]).and_then(Json::text)
-        && !raw_src.is_empty()
-    {
-        has_positive_origin = true;
-        let _ = normalize_contained_rel_path(raw_src, root, canonical_root)?;
-    }
+    let src_rel_path = match record.at(&["target", "src_path"]).and_then(Json::text) {
+        Some(raw_src) if !raw_src.is_empty() => {
+            has_positive_origin = true;
+            let rel_src = normalize_contained_rel_path(raw_src, root, canonical_root)?;
+            if rel_src == Path::new(".") {
+                return Err(format!(
+                    "`target.src_path` `{raw_src}` must name a source file inside `{}`",
+                    root.display()
+                ));
+            }
+            Some(rel_src)
+        }
+        _ => None,
+    };
 
     Ok(VerifiedRecordOrigin {
         package_origin,
         manifest_rel_path,
+        src_rel_path,
         has_positive_origin,
     })
 }
@@ -551,6 +562,7 @@ fn extract_target_key(record: &Json, origin: &VerifiedRecordOrigin) -> Option<Ta
     Some(TargetKey {
         package_origin: origin.package_origin.clone(),
         manifest_rel_path: origin.manifest_rel_path.clone(),
+        src_rel_path: origin.src_rel_path.clone(),
         name,
         kinds,
     })
@@ -623,6 +635,11 @@ fn find_observed_artifact<'a>(
                     (Some(a), Some(b)) => a == b,
                     (None, _) | (_, None) => true,
                 }
+                && match (&key.src_rel_path, &cand_key.src_rel_path) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                }
         })
         .map(|(_, obs)| obs)
 }
@@ -637,6 +654,7 @@ fn extract_target(
     Some(SuggestionTarget {
         package_origin: key.package_origin,
         manifest_rel_path: key.manifest_rel_path,
+        src_rel_path: key.src_rel_path,
         name: key.name,
         kinds: key.kinds,
         features: observed.and_then(|item| item.features.clone()),
@@ -1000,6 +1018,22 @@ pub(super) fn verify_validation_output(
         });
     }
 
+    let Some(expected) = &candidate.target else {
+        return Err(SuggestionError::ValidationFailed {
+            reason: "refusing staged validation because originating Cargo target is undetermined"
+                .to_owned(),
+        });
+    };
+    let Some(expected_src_rel) = &expected.src_rel_path else {
+        return Err(SuggestionError::ValidationFailed {
+            reason: format!(
+                "refusing staged validation for target `{}` ({}) because originating `target.src_path` is undetermined",
+                expected.name,
+                expected.kinds.join("+")
+            ),
+        });
+    };
+
     let edited_lines = edited_line_range(candidate, proposed_source);
     let canonical_stage = fs::canonicalize(stage_root).unwrap_or_else(|_| stage_root.to_path_buf());
     let mut finished = None;
@@ -1023,37 +1057,31 @@ pub(super) fn verify_validation_output(
                 else {
                     continue;
                 };
-                match &candidate.target {
-                    Some(expected) => {
-                        let pkg_matches =
-                            match (&expected.package_origin, &actual_key.package_origin) {
-                                (Some(exp), Some(act)) => exp == act,
-                                (None, _) => true,
-                                (Some(_), None) => false,
-                            };
-                        let manifest_matches =
-                            match (&expected.manifest_rel_path, &actual_key.manifest_rel_path) {
-                                (Some(exp), Some(act)) => exp == act,
-                                (None, _) | (_, None) => true,
-                            };
-                        let target_matches = pkg_matches
-                            && manifest_matches
-                            && actual_key.name == expected.name
-                            && actual_key.kinds == expected.kinds;
-                        let features_match = match (&expected.features, &actual_feats) {
-                            (Some(exp), Some(act)) => exp == act,
-                            (None, _) => true,
-                            (Some(_), None) => false,
-                        };
-                        if target_matches && features_match {
-                            matched_target_base = true;
-                            if let Some(profile) = actual_profile {
-                                matched_profiles.insert(profile);
-                            }
-                        }
-                    }
-                    None => {
-                        matched_target_base = true;
+                let pkg_matches = match (&expected.package_origin, &actual_key.package_origin) {
+                    (Some(exp), Some(act)) => exp == act,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                let manifest_matches =
+                    match (&expected.manifest_rel_path, &actual_key.manifest_rel_path) {
+                        (Some(exp), Some(act)) => exp == act,
+                        (None, _) | (_, None) => true,
+                    };
+                let src_path_matches = actual_key.src_rel_path.as_ref() == Some(expected_src_rel);
+                let target_matches = pkg_matches
+                    && manifest_matches
+                    && src_path_matches
+                    && actual_key.name == expected.name
+                    && actual_key.kinds == expected.kinds;
+                let features_match = match (&expected.features, &actual_feats) {
+                    (Some(exp), Some(act)) => exp == act,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if target_matches && features_match {
+                    matched_target_base = true;
+                    if let Some(profile) = actual_profile {
+                        matched_profiles.insert(profile);
                     }
                 }
             }
@@ -1131,23 +1159,18 @@ pub(super) fn verify_validation_output(
             ),
         }),
         Some(true) => {
-            if let Some(expected) = &candidate.target {
-                let profiles_ok = expected
-                    .profiles
-                    .iter()
-                    .all(|req| matched_profiles.iter().any(|act| req.matches(act)));
-                if !matched_target_base || !profiles_ok {
-                    return Err(SuggestionError::ValidationFailed {
-                        reason: format!(
-                            "staged validation did not compile originating target `{}` ({}) from staged copy with matching package origin, features, cfg(test), and compilation profile",
-                            expected.name,
-                            expected.kinds.join("+")
-                        ),
-                    });
-                }
-            } else if !matched_target_base {
+            let profiles_ok = expected
+                .profiles
+                .iter()
+                .all(|req| matched_profiles.iter().any(|act| req.matches(act)));
+            if !matched_target_base || !profiles_ok {
                 return Err(SuggestionError::ValidationFailed {
-                    reason: "staged validation did not emit any local compiler-artifact originating inside the disposable staging copy".to_owned(),
+                    reason: format!(
+                        "staged validation did not compile originating target `{}` ({}, `{}`) from staged copy with matching package origin, target.src_path, features, cfg(test), and compilation profile",
+                        expected.name,
+                        expected.kinds.join("+"),
+                        expected_src_rel.display()
+                    ),
                 });
             }
             Ok(())

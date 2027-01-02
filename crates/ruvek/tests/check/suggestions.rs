@@ -398,3 +398,72 @@ fn regression_interrupt_validation_and_retry_after_apply_preserves_exact_bytes()
         assert_eq!(fixture.read_lib(), UNUSED_MUT_SOURCE);
     }
 }
+
+#[test]
+fn refuses_when_lib_path_switches_to_another_file_in_same_package_and_recovers() {
+    let fixture = DisposableFixture::new(UNUSED_MUT_SOURCE);
+    let policy = fixture.policy();
+
+    let catalog = capture(&fixture.root, &policy).unwrap();
+    assert_eq!(catalog.candidates().len(), 1);
+    let candidate = &catalog.candidates()[0];
+    let id = candidate.id().clone();
+    let diff_preview = preview(&fixture.root, candidate).unwrap();
+
+    // Redirect `[lib] path` in Cargo.toml to `src/other.rs` within the same package while
+    // keeping `src/lib.rs` byte-identical; real Cargo validation must refuse because
+    // `target.src_path` changed from `src/lib.rs` to `src/other.rs`.
+    fs::write(
+        fixture.root.join("src/other.rs"),
+        "pub fn compute() -> i32 {\n    42\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"unused_mut_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/other.rs\"\n",
+    )
+    .unwrap();
+
+    let switched_err = apply_selected(
+        &fixture.root,
+        &catalog,
+        &Selection::exact(id.clone()),
+        &policy,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(switched_err, SuggestionError::ValidationFailed { .. }),
+        "expected ValidationFailed when lib.path changed, got {switched_err:?}"
+    );
+    assert_eq!(fixture.read_lib(), UNUSED_MUT_SOURCE);
+
+    // Restore `[lib] path = "src/lib.rs"` and verify recovery control passes cleanly.
+    fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"unused_mut_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+    )
+    .unwrap();
+    let recovered = apply_selected(&fixture.root, &catalog, &Selection::exact(id), &policy);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let outcome = recovered.unwrap();
+        assert_eq!(fixture.read_lib(), EXPECTED_FIXED_SOURCE);
+        assert_eq!(
+            outcome.applied_sha256_hex(),
+            diff_preview.proposed_sha256_hex()
+        );
+        assert_clean_cargo_check(
+            &fixture.root,
+            &fixture.target_dir,
+            &policy,
+            "unused_mut_fixture",
+            "unused_mut",
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = diff_preview;
+        assert!(matches!(recovered.unwrap_err(), SuggestionError::Io { .. }));
+        assert_eq!(fixture.read_lib(), UNUSED_MUT_SOURCE);
+    }
+}

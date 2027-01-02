@@ -1005,6 +1005,13 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "StartTime is String on non-Linux Unix targets"
+        )
+    )]
     fn clone_started(started: &StartTime) -> StartTime {
         #[cfg(target_os = "linux")]
         {

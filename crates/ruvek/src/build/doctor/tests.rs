@@ -36,7 +36,7 @@ impl WorktreeFixture {
             ));
             match fs::create_dir(&path) {
                 Ok(()) => break path,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("create doctor fixture: {error}"),
             }
         };
@@ -202,7 +202,11 @@ fn equivalent_worktrees_explain_intentionally_normalized_paths() {
         }));
     }
 
-    let kinds: Vec<PathKind> = report.normalized_paths().iter().map(|p| p.kind()).collect();
+    let kinds: Vec<PathKind> = report
+        .normalized_paths()
+        .iter()
+        .map(super::NormalizedPath::kind)
+        .collect();
     assert!(kinds.contains(&PathKind::WorkspaceRoot));
     assert!(kinds.contains(&PathKind::WorkingDirectory));
     assert!(kinds.contains(&PathKind::Manifest));

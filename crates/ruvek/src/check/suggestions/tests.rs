@@ -2683,8 +2683,7 @@ fn refuses_staging_directory_inside_workspace_root() {
         .unwrap_err();
         assert!(
             matches!(err, SuggestionError::UnauthorizedSource { .. }),
-            "expected UnauthorizedSource for {:?}, got {err:?}",
-            bad_stage_parent
+            "expected UnauthorizedSource for {bad_stage_parent:?}, got {err:?}",
         );
     }
     assert!(

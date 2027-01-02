@@ -2162,7 +2162,7 @@ mod tests {
                 .rustflags
                 .as_ref()
                 .and_then(|s| s.resolve().ok())
-                .map(|v| v.len()),
+                .map(<[String]>::len),
             Some(2)
         );
 

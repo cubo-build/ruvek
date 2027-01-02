@@ -141,7 +141,7 @@ pub(super) struct Summary {
 
 impl Summary {
     pub(super) fn parse(summary: &str) -> Option<Self> {
-        let (_, counts) = summary.split_once(". ")?;
+        let (status, counts) = summary.split_once(". ")?;
         let mut counts = counts.split(';').filter_map(count_and_word);
         let mut summary = Self {
             results: Counts {
@@ -159,7 +159,12 @@ impl Summary {
                 _ => {}
             }
         }
-        Some(summary)
+        let status_matches = match status {
+            "ok" => summary.results.failed == 0,
+            "FAILED" => summary.results.failed > 0,
+            _ => false,
+        };
+        status_matches.then_some(summary)
     }
 
     pub(super) fn total(&self) -> Option<u64> {

@@ -252,17 +252,32 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
     let mut saw_end = false;
 
     for line in lines {
+        if saw_end {
+            if !line.trim().is_empty() {
+                return Err(StoreError::CorruptReceipt {
+                    path: path.to_path_buf(),
+                    detail: format!("unexpected trailing content after {FORMAT_END}: '{line}'"),
+                });
+            }
+            continue;
+        }
         if line == FORMAT_END {
             if let Some(builder) = current.take() {
                 let target_receipt = builder.finish(path)?;
-                targets.insert(target_receipt.target().clone(), target_receipt);
+                insert_unique_target(path, &mut targets, target_receipt)?;
             }
             saw_end = true;
-            break;
+            continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
             ["invocation", hex] => {
+                if invocation.is_some() {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: "duplicate invocation field".to_owned(),
+                    });
+                }
                 let raw = decode_hex_string(path, hex)?;
                 invocation =
                     Some(
@@ -282,6 +297,12 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                 skipped,
                 cached,
             ] => {
+                if summary.is_some() {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: "duplicate summary field".to_owned(),
+                    });
+                }
                 summary = Some(parse_receipt_counts(
                     path,
                     [
@@ -290,6 +311,12 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                 )?);
             }
             ["target_count", count] => {
+                if expected_targets.is_some() {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: "duplicate target_count field".to_owned(),
+                    });
+                }
                 let count = count
                     .parse::<usize>()
                     .map_err(|_| StoreError::CorruptReceipt {
@@ -314,7 +341,7 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
             ] => {
                 if let Some(builder) = current.take() {
                     let target_receipt = builder.finish(path)?;
-                    targets.insert(target_receipt.target().clone(), target_receipt);
+                    insert_unique_target(path, &mut targets, target_receipt)?;
                 }
                 let inv = invocation
                     .clone()
@@ -354,6 +381,12 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                     path: path.to_path_buf(),
                     detail: "artifact appeared outside a target block".to_owned(),
                 })?;
+                if builder.artifact.is_some() {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!("duplicate artifact for target '{}'", builder.target),
+                    });
+                }
                 let executable = if exe_hex.is_empty() {
                     None
                 } else {
@@ -373,23 +406,48 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
                     path: path.to_path_buf(),
                     detail: "passed test appeared outside a target block".to_owned(),
                 })?;
-                builder
-                    .completed_tests
-                    .insert(decode_hex_string(path, hex)?);
+                let name = decode_hex_string(path, hex)?;
+                if !builder.completed_tests.insert(name.clone()) {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "duplicate passed test '{name}' in target '{}'",
+                            builder.target
+                        ),
+                    });
+                }
             }
             ["ignored", hex] => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
                     path: path.to_path_buf(),
                     detail: "ignored test appeared outside a target block".to_owned(),
                 })?;
-                builder.ignored_tests.insert(decode_hex_string(path, hex)?);
+                let name = decode_hex_string(path, hex)?;
+                if !builder.ignored_tests.insert(name.clone()) {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "duplicate ignored test '{name}' in target '{}'",
+                            builder.target
+                        ),
+                    });
+                }
             }
             ["failed", hex] => {
                 let builder = current.as_mut().ok_or_else(|| StoreError::CorruptReceipt {
                     path: path.to_path_buf(),
                     detail: "failed test appeared outside a target block".to_owned(),
                 })?;
-                builder.failed_tests.insert(decode_hex_string(path, hex)?);
+                let name = decode_hex_string(path, hex)?;
+                if !builder.failed_tests.insert(name.clone()) {
+                    return Err(StoreError::CorruptReceipt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "duplicate failed test '{name}' in target '{}'",
+                            builder.target
+                        ),
+                    });
+                }
             }
             _ => {
                 return Err(StoreError::CorruptReceipt {
@@ -418,6 +476,12 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
         path: path.to_path_buf(),
         detail: "missing target_count field".to_owned(),
     })?;
+    if expected_targets == 0 || targets.is_empty() {
+        return Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: "committed receipt must contain at least one target".to_owned(),
+        });
+    }
     if targets.len() != expected_targets {
         return Err(StoreError::CorruptReceipt {
             path: path.to_path_buf(),
@@ -428,7 +492,36 @@ fn decode_receipt(path: &Path, content: &str) -> Result<CompletionReceipt, Store
         });
     }
 
+    let mut recomputed = Receipt::default();
+    for target_receipt in targets.values() {
+        recomputed.accumulate(target_receipt.receipt());
+    }
+    if recomputed != summary {
+        return Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: format!(
+                "summary ({summary}) does not match sum of target receipts ({recomputed})"
+            ),
+        });
+    }
+
     Ok(CompletionReceipt::from_parts(invocation, targets, summary))
+}
+
+fn insert_unique_target(
+    path: &Path,
+    targets: &mut BTreeMap<TargetId, TargetReceipt>,
+    target_receipt: TargetReceipt,
+) -> Result<(), StoreError> {
+    let key = target_receipt.target().clone();
+    if targets.contains_key(&key) {
+        return Err(StoreError::CorruptReceipt {
+            path: path.to_path_buf(),
+            detail: format!("duplicate target '{key}' in receipt"),
+        });
+    }
+    targets.insert(key, target_receipt);
+    Ok(())
 }
 
 struct TargetBuilder {
@@ -448,6 +541,80 @@ impl TargetBuilder {
             return Err(StoreError::CorruptReceipt {
                 path: path.to_path_buf(),
                 detail: format!("committed target had non-zero exit code {}", self.exit_code),
+            });
+        }
+        if self.receipt.failed != 0 || !self.failed_tests.is_empty() {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!("committed target '{}' recorded failed tests", self.target),
+            });
+        }
+        if self.receipt.cached != 0 {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' had non-zero cached count {}",
+                    self.target, self.receipt.cached
+                ),
+            });
+        }
+        if self.receipt.passed.checked_add(self.receipt.failed) != Some(self.receipt.executed) {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' has inconsistent executed/passed counts ({})",
+                    self.target, self.receipt
+                ),
+            });
+        }
+        let accounted = self.receipt.executed.checked_add(self.receipt.skipped);
+        if accounted.is_none_or(|n| n > self.receipt.picked)
+            || self.receipt.picked > self.receipt.listed
+        {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' has inconsistent listed/picked counts ({})",
+                    self.target, self.receipt
+                ),
+            });
+        }
+        if !self.completed_tests.is_empty()
+            && self.completed_tests.len() as u64 != self.receipt.passed
+        {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' has {} named passed tests but receipt.passed={}",
+                    self.target,
+                    self.completed_tests.len(),
+                    self.receipt.passed
+                ),
+            });
+        }
+        if self.ignored_tests.len() as u64 > self.receipt.skipped {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' has {} named ignored tests exceeding receipt.skipped={}",
+                    self.target,
+                    self.ignored_tests.len(),
+                    self.receipt.skipped
+                ),
+            });
+        }
+        if self
+            .completed_tests
+            .intersection(&self.ignored_tests)
+            .next()
+            .is_some()
+        {
+            return Err(StoreError::CorruptReceipt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "committed target '{}' lists the same test as both passed and ignored",
+                    self.target
+                ),
             });
         }
         Ok(TargetReceipt::from_parts(TargetReceiptInit {

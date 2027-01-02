@@ -433,4 +433,30 @@ mod tests {
             matches!(completion, LibtestCompletion::Incomplete(reason) if reason.contains("ended without a libtest summary"))
         );
     }
+
+    #[test]
+    fn failed_status_with_zero_failures_is_rejected() {
+        let mut libtest = Libtest::new(Verification::Corroborate);
+        libtest.enter_target(LibtestTarget::Test("fx::it".to_owned()));
+        libtest.line("running 1 test");
+        libtest.line("test a ... ok");
+        libtest.line("test result: FAILED. 1 passed; 0 failed; 0 ignored");
+        let (_, completion) = libtest.finish();
+        assert!(
+            matches!(completion, LibtestCompletion::Incomplete(reason) if reason.contains("does not match"))
+        );
+    }
+
+    #[test]
+    fn ok_status_with_nonzero_failures_is_rejected() {
+        let mut libtest = Libtest::new(Verification::Corroborate);
+        libtest.enter_target(LibtestTarget::Test("fx::it".to_owned()));
+        libtest.line("running 1 test");
+        libtest.line("test a ... FAILED");
+        libtest.line("test result: ok. 0 passed; 1 failed; 0 ignored");
+        let (_, completion) = libtest.finish();
+        assert!(
+            matches!(completion, LibtestCompletion::Incomplete(reason) if reason.contains("does not match"))
+        );
+    }
 }

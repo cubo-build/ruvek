@@ -86,7 +86,7 @@ const NEXTEST_FAILURES: [&str; 9] = [
 
 /// A test, and the target label it ran in, named as nextest names binaries:
 /// `pkg` for library tests, `pkg::it` for integration tests, `pkg::bin/x`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TestCaseId {
     pub target: String,
     pub name: String,

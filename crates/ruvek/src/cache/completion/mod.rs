@@ -227,43 +227,71 @@ impl ArtifactRecord {
 pub struct ExpectedTarget {
     target: TargetId,
     require_harness_signal: bool,
+    require_artifact: bool,
+    expected_artifact: Option<ArtifactRecord>,
     expected_tests: Option<BTreeSet<String>>,
     allow_zero_executed: bool,
 }
 
 impl ExpectedTarget {
-    /// Declares a test target requiring an independent harness completion signal
-    /// and at least one executed test.
+    /// Declares a test target requiring a bound Cargo artifact, an independent
+    /// harness completion signal, and at least one executed test.
     #[must_use]
     pub fn test(target: TargetId) -> Self {
         Self {
             target,
             require_harness_signal: true,
+            require_artifact: true,
+            expected_artifact: None,
             expected_tests: None,
             allow_zero_executed: false,
         }
     }
 
     /// Declares a target that completes on supervisor exit/reap alone without a
-    /// separate test harness signal.
+    /// separate test harness signal unless expected tests are later bound.
     #[must_use]
     pub fn supervisor_only(target: TargetId) -> Self {
         Self {
             target,
             require_harness_signal: false,
+            require_artifact: false,
+            expected_artifact: None,
             expected_tests: None,
             allow_zero_executed: true,
         }
     }
 
     /// Binds an explicit set of expected test names (catalog contract hook).
+    ///
+    /// When `names` is non-empty, an independent harness completion signal is
+    /// automatically required.
     #[must_use]
     pub fn with_expected_tests<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.expected_tests = Some(names.into_iter().map(Into::into).collect());
+        let set: BTreeSet<String> = names.into_iter().map(Into::into).collect();
+        if !set.is_empty() {
+            self.require_harness_signal = true;
+        }
+        self.expected_tests = Some(set);
+        self
+    }
+
+    /// Controls whether a Cargo [`ArtifactRecord`] must be bound before finalization.
+    #[must_use]
+    pub fn with_require_artifact(mut self, require: bool) -> Self {
+        self.require_artifact = require;
+        self
+    }
+
+    /// Requires a specific Cargo [`ArtifactRecord`] identity for this target.
+    #[must_use]
+    pub fn with_expected_artifact(mut self, artifact: ArtifactRecord) -> Self {
+        self.require_artifact = true;
+        self.expected_artifact = Some(artifact);
         self
     }
 
@@ -284,6 +312,22 @@ impl ExpectedTarget {
     #[must_use]
     pub fn requires_harness_signal(&self) -> bool {
         self.require_harness_signal
+            || self
+                .expected_tests
+                .as_ref()
+                .is_some_and(|tests| !tests.is_empty())
+    }
+
+    /// Whether a Cargo artifact record must be bound before finalization.
+    #[must_use]
+    pub fn requires_artifact(&self) -> bool {
+        self.require_artifact || self.expected_artifact.is_some()
+    }
+
+    /// Exact expected Cargo artifact identity, if specified.
+    #[must_use]
+    pub fn expected_artifact(&self) -> Option<&ArtifactRecord> {
+        self.expected_artifact.as_ref()
     }
 
     /// Expected test names, if supplied by a test catalog.
@@ -299,12 +343,16 @@ impl ExpectedTarget {
     }
 }
 
-/// Terminal supervisor evidence extracted from [`ProcessOutcome`].
+/// Terminal supervisor evidence extracted from [`ProcessOutcome`] or
+/// [`TerminalRecord`], bound unambiguously to an [`InvocationId`] and
+/// [`TargetId`].
 ///
 /// Consumes [`crate::build::process`] types directly without reimplementing
 /// process supervision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SupervisorTerminal {
+    invocation: InvocationId,
+    target: TargetId,
     reason: TerminationReason,
     exit_code: Option<i32>,
     stdout_truncated: bool,
@@ -315,20 +363,33 @@ pub struct SupervisorTerminal {
 }
 
 impl SupervisorTerminal {
-    /// Extracts terminal supervisor evidence directly from a [`ProcessOutcome`].
+    /// Extracts terminal supervisor evidence directly from a [`ProcessOutcome`],
+    /// bound to `invocation` and `target`.
     #[must_use]
-    pub fn from_outcome(outcome: &ProcessOutcome) -> Self {
+    pub fn from_outcome(
+        invocation: InvocationId,
+        target: TargetId,
+        outcome: &ProcessOutcome,
+    ) -> Self {
         let final_phase = outcome
             .transitions()
             .last()
             .map_or(ProcessPhase::Pending, |transition| transition.to());
-        Self::from_terminal_record(outcome.terminal_record(), final_phase)
+        Self::from_terminal_record(invocation, target, outcome.terminal_record(), final_phase)
     }
 
-    /// Extracts terminal supervisor evidence directly from a supervisor [`TerminalRecord`].
+    /// Extracts terminal supervisor evidence directly from a supervisor
+    /// [`TerminalRecord`], bound to `invocation` and `target`.
     #[must_use]
-    pub fn from_terminal_record(record: TerminalRecord, final_phase: ProcessPhase) -> Self {
+    pub fn from_terminal_record(
+        invocation: InvocationId,
+        target: TargetId,
+        record: TerminalRecord,
+        final_phase: ProcessPhase,
+    ) -> Self {
         Self {
+            invocation,
+            target,
             reason: record.reason(),
             exit_code: record.exit_code(),
             stdout_truncated: record.stdout_truncated() || !record.stdout_eof_reached(),
@@ -339,10 +400,13 @@ impl SupervisorTerminal {
         }
     }
 
-    /// Constructs a clean, reaped supervisor exit with `exit_code`.
+    /// Constructs a clean, reaped supervisor exit with `exit_code`, bound to
+    /// `invocation` and `target`.
     #[must_use]
-    pub fn clean_exit(exit_code: i32) -> Self {
+    pub fn clean_exit(invocation: InvocationId, target: TargetId, exit_code: i32) -> Self {
         Self {
+            invocation,
+            target,
             reason: TerminationReason::Exited,
             exit_code: Some(exit_code),
             stdout_truncated: false,
@@ -351,6 +415,18 @@ impl SupervisorTerminal {
             proof: TerminationProof::Complete,
             final_phase: ProcessPhase::Reaped,
         }
+    }
+
+    /// Invocation identity bound to this terminal record.
+    #[must_use]
+    pub fn invocation(&self) -> &InvocationId {
+        &self.invocation
+    }
+
+    /// Target identity bound to this terminal record.
+    #[must_use]
+    pub fn target(&self) -> &TargetId {
+        &self.target
     }
 
     /// Overrides the termination reason.
@@ -437,24 +513,26 @@ impl SupervisorTerminal {
 ///
 /// Printing a success-looking line on stdout is never sufficient on its own:
 /// `final_sentinel_seen` must be `true`, `truncated` must be `false`, and
-/// `libtest_completion` must be [`LibtestCompletion::Complete`].
+/// `libtest_completion` must be [`LibtestCompletion::Complete`]. Each recorded
+/// [`TestCaseId`] preserves its originating target label so results from one
+/// target cannot be reused under another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessSignal {
     invocation: InvocationId,
     target: TargetId,
     receipt: Receipt,
     libtest_completion: LibtestCompletion,
-    completed_tests: BTreeSet<String>,
-    ignored_tests: BTreeSet<String>,
-    failed_tests: BTreeSet<String>,
+    completed_cases: BTreeSet<TestCaseId>,
+    ignored_cases: BTreeSet<TestCaseId>,
+    failed_cases: BTreeSet<TestCaseId>,
     final_sentinel_seen: bool,
     truncated: bool,
 }
 
 impl HarnessSignal {
     /// Builds a harness signal from a corroborated [`Tally`] and
-    /// [`LibtestCompletion`], paired with independent sentinel and truncation
-    /// flags.
+    /// [`LibtestCompletion`], preserving every [`TestCaseId::target`] label and
+    /// pairing them with independent sentinel and truncation flags.
     #[must_use]
     pub fn from_libtest(
         invocation: InvocationId,
@@ -464,29 +542,17 @@ impl HarnessSignal {
         final_sentinel_seen: bool,
         truncated: bool,
     ) -> Self {
-        let completed_tests = tally
-            .passed_tests
-            .iter()
-            .map(|id| id.name.clone())
-            .collect();
-        let ignored_tests = tally
-            .ignored_tests
-            .iter()
-            .map(|id| id.name.clone())
-            .collect();
-        let failed_tests = tally
-            .failed_tests
-            .iter()
-            .map(|id| id.name.clone())
-            .collect();
+        let completed_cases = tally.passed_tests.iter().cloned().collect();
+        let ignored_cases = tally.ignored_tests.iter().cloned().collect();
+        let failed_cases = tally.failed_tests.iter().cloned().collect();
         Self {
             invocation,
             target,
             receipt: tally.receipt(),
             libtest_completion,
-            completed_tests,
-            ignored_tests,
-            failed_tests,
+            completed_cases,
+            ignored_cases,
+            failed_cases,
             final_sentinel_seen,
             truncated,
         }
@@ -504,9 +570,9 @@ impl HarnessSignal {
             target,
             receipt,
             libtest_completion: LibtestCompletion::Complete,
-            completed_tests: BTreeSet::new(),
-            ignored_tests: BTreeSet::new(),
-            failed_tests: BTreeSet::new(),
+            completed_cases: BTreeSet::new(),
+            ignored_cases: BTreeSet::new(),
+            failed_cases: BTreeSet::new(),
             final_sentinel_seen: false,
             truncated: false,
         }
@@ -519,36 +585,67 @@ impl HarnessSignal {
         self
     }
 
-    /// Sets the passed test names observed in this target.
+    /// Sets the passed test names observed in this target, bound to `self.target`.
     #[must_use]
     pub fn with_completed_tests<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.completed_tests = names.into_iter().map(Into::into).collect();
+        let label = self.target.to_string();
+        self.completed_cases = names
+            .into_iter()
+            .map(|name| TestCaseId {
+                target: label.clone(),
+                name: name.into(),
+            })
+            .collect();
         self
     }
 
-    /// Sets the ignored test names observed in this target.
+    /// Sets the passed [`TestCaseId`] entries preserving their originating target labels.
+    #[must_use]
+    pub fn with_completed_cases<I>(mut self, cases: I) -> Self
+    where
+        I: IntoIterator<Item = TestCaseId>,
+    {
+        self.completed_cases = cases.into_iter().collect();
+        self
+    }
+
+    /// Sets the ignored test names observed in this target, bound to `self.target`.
     #[must_use]
     pub fn with_ignored_tests<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.ignored_tests = names.into_iter().map(Into::into).collect();
+        let label = self.target.to_string();
+        self.ignored_cases = names
+            .into_iter()
+            .map(|name| TestCaseId {
+                target: label.clone(),
+                name: name.into(),
+            })
+            .collect();
         self
     }
 
-    /// Sets the failed test names observed in this target.
+    /// Sets the failed test names observed in this target, bound to `self.target`.
     #[must_use]
     pub fn with_failed_tests<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.failed_tests = names.into_iter().map(Into::into).collect();
+        let label = self.target.to_string();
+        self.failed_cases = names
+            .into_iter()
+            .map(|name| TestCaseId {
+                target: label.clone(),
+                name: name.into(),
+            })
+            .collect();
         self
     }
 
@@ -564,6 +661,24 @@ impl HarnessSignal {
     pub fn with_truncated(mut self, truncated: bool) -> Self {
         self.truncated = truncated;
         self
+    }
+
+    /// Passed test cases with their originating target labels preserved.
+    #[must_use]
+    pub fn completed_cases(&self) -> &BTreeSet<TestCaseId> {
+        &self.completed_cases
+    }
+
+    /// Ignored test cases with their originating target labels preserved.
+    #[must_use]
+    pub fn ignored_cases(&self) -> &BTreeSet<TestCaseId> {
+        &self.ignored_cases
+    }
+
+    /// Failed test cases with their originating target labels preserved.
+    #[must_use]
+    pub fn failed_cases(&self) -> &BTreeSet<TestCaseId> {
+        &self.failed_cases
     }
 
     /// Invocation identity carried by this signal.
@@ -721,6 +836,20 @@ pub enum RejectionReason {
         target: TargetId,
         missing: BTreeSet<String>,
     },
+    /// Cargo artifact was recorded more than once for a target.
+    DuplicateArtifact { target: TargetId },
+    /// Required Cargo artifact was never bound before finalization.
+    MissingArtifact { target: TargetId },
+    /// Bound Cargo artifact did not match the expected artifact identity.
+    MismatchedArtifact { target: TargetId, detail: String },
+    /// Harness test case or supervisor record carried a different target label.
+    TargetLabelMismatch {
+        target: TargetId,
+        observed_label: String,
+        test_name: String,
+    },
+    /// Harness receipt counts were internally inconsistent or mismatched named tests.
+    InconsistentCounts { target: TargetId, detail: String },
 }
 
 impl fmt::Display for RejectionReason {
@@ -790,6 +919,26 @@ impl fmt::Display for RejectionReason {
             }
             Self::MissingExpectedTests { target, missing } => {
                 write!(f, "target '{target}' missing expected tests: {missing:?}")
+            }
+            Self::DuplicateArtifact { target } => {
+                write!(f, "duplicate Cargo artifact bound for target '{target}'")
+            }
+            Self::MissingArtifact { target } => {
+                write!(f, "target '{target}' missing required Cargo artifact")
+            }
+            Self::MismatchedArtifact { target, detail } => {
+                write!(f, "target '{target}' artifact mismatch: {detail}")
+            }
+            Self::TargetLabelMismatch {
+                target,
+                observed_label,
+                test_name,
+            } => write!(
+                f,
+                "target '{target}' rejected result '{test_name}' labeled '{observed_label}' (expected '{target}')"
+            ),
+            Self::InconsistentCounts { target, detail } => {
+                write!(f, "target '{target}' inconsistent counts: {detail}")
             }
         }
     }
@@ -1107,7 +1256,8 @@ impl CompletionTracker {
     /// Binds a Cargo [`ArtifactRecord`] to its expected target.
     ///
     /// # Errors
-    /// Rejects stale invocations and unexpected targets.
+    /// Rejects stale invocations, unexpected targets, duplicate artifacts, and
+    /// mismatched artifact identities.
     pub fn record_artifact(
         &mut self,
         invocation: &InvocationId,
@@ -1115,11 +1265,44 @@ impl CompletionTracker {
     ) -> Result<(), RejectionReason> {
         self.check_invocation(invocation)?;
         let target = artifact.target().clone();
-        let Some(slot) = self.slots.get_mut(&target) else {
+        let Some(slot) = self.slots.get(&target) else {
             let reason = RejectionReason::UnexpectedTarget { target };
             self.rejections.push(reason.clone());
             return Err(reason);
         };
+        if slot.artifact.is_some() {
+            let reason = RejectionReason::DuplicateArtifact {
+                target: target.clone(),
+            };
+            return Err(self.reject_target(&target, TargetEventKind::ArtifactBound, reason));
+        }
+        if artifact
+            .executable()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            let reason = RejectionReason::MismatchedArtifact {
+                target: target.clone(),
+                detail: "artifact executable path is empty".to_owned(),
+            };
+            return Err(self.reject_target(&target, TargetEventKind::ArtifactBound, reason));
+        }
+        if let Some(expected_artifact) = slot.expected.expected_artifact()
+            && expected_artifact != &artifact
+        {
+            let reason = RejectionReason::MismatchedArtifact {
+                target: target.clone(),
+                detail: format!(
+                    "expected executable {:?}, observed {:?}",
+                    expected_artifact.executable(),
+                    artifact.executable()
+                ),
+            };
+            return Err(self.reject_target(&target, TargetEventKind::ArtifactBound, reason));
+        }
+        let slot = self
+            .slots
+            .get_mut(&target)
+            .expect("target presence already verified");
         let from = slot.phase;
         slot.artifact = Some(artifact);
         self.transitions.push(TargetTransition {
@@ -1179,14 +1362,15 @@ impl CompletionTracker {
         self.record_supervisor_terminal(
             invocation,
             target,
-            SupervisorTerminal::from_outcome(outcome),
+            SupervisorTerminal::from_outcome(invocation.clone(), target.clone(), outcome),
         )
     }
 
     /// Records supervisor termination from [`SupervisorTerminal`].
     ///
     /// # Errors
-    /// Returns the specific [`RejectionReason`] if validation fails.
+    /// Returns the specific [`RejectionReason`] if validation fails, including
+    /// when `terminal` is bound to a different invocation or target.
     pub fn record_supervisor_terminal(
         &mut self,
         invocation: &InvocationId,
@@ -1194,6 +1378,7 @@ impl CompletionTracker {
         terminal: SupervisorTerminal,
     ) -> Result<TargetTransition, RejectionReason> {
         self.check_invocation(invocation)?;
+        self.check_invocation(terminal.invocation())?;
         let Some(slot) = self.slots.get(target) else {
             let reason = RejectionReason::UnexpectedTarget {
                 target: target.clone(),
@@ -1201,6 +1386,14 @@ impl CompletionTracker {
             self.rejections.push(reason.clone());
             return Err(reason);
         };
+        if terminal.target() != target {
+            let reason = RejectionReason::TargetLabelMismatch {
+                target: target.clone(),
+                observed_label: terminal.target().to_string(),
+                test_name: "<supervisor>".to_owned(),
+            };
+            return Err(self.reject_target(target, TargetEventKind::SupervisorTerminated, reason));
+        }
         if slot.phase == TargetPhase::Expected {
             let reason = RejectionReason::MissingStart {
                 target: target.clone(),
@@ -1338,7 +1531,7 @@ impl CompletionTracker {
                     });
                 }
                 TargetPhase::SupervisorFinished => {
-                    if slot.supervisor.and_then(|s| s.exit_code()) == Some(0) {
+                    if slot.supervisor.as_ref().and_then(|s| s.exit_code()) == Some(0) {
                         reasons.push(RejectionReason::DeceptiveZeroExit {
                             target: target.clone(),
                             detail: "process exited with status 0 without an independent harness completion signal".to_owned(),
@@ -1350,6 +1543,11 @@ impl CompletionTracker {
                     }
                 }
                 TargetPhase::Rejected => {}
+            }
+            if slot.expected.requires_artifact() && slot.artifact.is_none() {
+                reasons.push(RejectionReason::MissingArtifact {
+                    target: target.clone(),
+                });
             }
         }
 
@@ -1373,9 +1571,21 @@ impl CompletionTracker {
             let (receipt, completed_tests, ignored_tests, failed_tests) = match slot.harness {
                 Some(signal) => (
                     signal.receipt,
-                    signal.completed_tests,
-                    signal.ignored_tests,
-                    signal.failed_tests,
+                    signal
+                        .completed_cases
+                        .into_iter()
+                        .map(|case| case.name)
+                        .collect(),
+                    signal
+                        .ignored_cases
+                        .into_iter()
+                        .map(|case| case.name)
+                        .collect(),
+                    signal
+                        .failed_cases
+                        .into_iter()
+                        .map(|case| case.name)
+                        .collect(),
                 ),
                 None => (
                     Receipt::default(),
@@ -1556,12 +1766,30 @@ fn validate_harness_signal(
         }
     }
 
-    if signal.receipt.failed > 0 || !signal.failed_tests.is_empty() {
+    if signal.receipt.failed > 0 || !signal.failed_cases.is_empty() {
         return Err(RejectionReason::TargetFailed {
             target: target.clone(),
-            failed: signal.receipt.failed.max(signal.failed_tests.len() as u64),
+            failed: signal.receipt.failed.max(signal.failed_cases.len() as u64),
         });
     }
+
+    let expected_label = target.to_string();
+    for case in signal
+        .completed_cases
+        .iter()
+        .chain(&signal.ignored_cases)
+        .chain(&signal.failed_cases)
+    {
+        if case.target != expected_label {
+            return Err(RejectionReason::TargetLabelMismatch {
+                target: target.clone(),
+                observed_label: case.target.clone(),
+                test_name: case.name.clone(),
+            });
+        }
+    }
+
+    validate_receipt_counts(target, signal)?;
 
     if !expected.allows_zero_executed() && signal.receipt.executed == 0 {
         return Err(RejectionReason::DeceptiveZeroExit {
@@ -1571,9 +1799,19 @@ fn validate_harness_signal(
     }
 
     if let Some(expected_tests) = expected.expected_tests() {
+        let completed_names: BTreeSet<&str> = signal
+            .completed_cases
+            .iter()
+            .map(|case| case.name.as_str())
+            .collect();
+        let ignored_names: BTreeSet<&str> = signal
+            .ignored_cases
+            .iter()
+            .map(|case| case.name.as_str())
+            .collect();
         let mut missing = BTreeSet::new();
         for name in expected_tests {
-            if !signal.completed_tests.contains(name) && !signal.ignored_tests.contains(name) {
+            if !completed_names.contains(name.as_str()) && !ignored_names.contains(name.as_str()) {
                 missing.insert(name.clone());
             }
         }
@@ -1585,5 +1823,70 @@ fn validate_harness_signal(
         }
     }
 
+    Ok(())
+}
+
+fn validate_receipt_counts(
+    target: &TargetId,
+    signal: &HarnessSignal,
+) -> Result<(), RejectionReason> {
+    let receipt = signal.receipt;
+    if receipt.cached != 0 {
+        return Err(RejectionReason::InconsistentCounts {
+            target: target.clone(),
+            detail: format!(
+                "live harness signal cannot report cached={}",
+                receipt.cached
+            ),
+        });
+    }
+    if receipt.passed.checked_add(receipt.failed) != Some(receipt.executed) {
+        return Err(RejectionReason::InconsistentCounts {
+            target: target.clone(),
+            detail: format!("passed+failed does not equal executed ({receipt})"),
+        });
+    }
+    let accounted = receipt.executed.checked_add(receipt.skipped);
+    if accounted.is_none_or(|n| n > receipt.picked) || receipt.picked > receipt.listed {
+        return Err(RejectionReason::InconsistentCounts {
+            target: target.clone(),
+            detail: format!("executed/skipped/picked/listed counts are inconsistent ({receipt})"),
+        });
+    }
+    if !signal.completed_cases.is_empty() && signal.completed_cases.len() as u64 != receipt.passed {
+        return Err(RejectionReason::InconsistentCounts {
+            target: target.clone(),
+            detail: format!(
+                "{} named passed tests do not match receipt.passed={}",
+                signal.completed_cases.len(),
+                receipt.passed
+            ),
+        });
+    }
+    if signal.ignored_cases.len() as u64 > receipt.skipped {
+        return Err(RejectionReason::InconsistentCounts {
+            target: target.clone(),
+            detail: format!(
+                "{} named ignored tests exceed receipt.skipped={}",
+                signal.ignored_cases.len(),
+                receipt.skipped
+            ),
+        });
+    }
+    let completed_names: BTreeSet<&str> = signal
+        .completed_cases
+        .iter()
+        .map(|case| case.name.as_str())
+        .collect();
+    if signal
+        .ignored_cases
+        .iter()
+        .any(|case| completed_names.contains(case.name.as_str()))
+    {
+        return Err(RejectionReason::InconsistentCounts {
+            target: target.clone(),
+            detail: "same test reported as both passed and ignored".to_owned(),
+        });
+    }
     Ok(())
 }

@@ -4,4 +4,5 @@
 pub mod build;
 #[cfg(feature = "check")]
 pub mod check;
+pub mod project;
 pub mod sdk;

@@ -1,0 +1,873 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ruvek::project::manifests::{
+    LockState, ManifestIssueKind, ManifestOutcome, ReuseError, reconcile, reconcile_at_revision,
+};
+
+struct TempWorkspace(PathBuf);
+
+impl TempWorkspace {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        loop {
+            let path = base.join(format!(
+                "ruvek-manifests-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("failed to create temp workspace: {error}"),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write(&self, relative: &str, content: &str) -> PathBuf {
+        let path = self.0.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, content).unwrap();
+        path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_control_workspace(label: &str) -> TempWorkspace {
+    let ws = TempWorkspace::new(label);
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+resolver = "3"
+members = ["crates/*", "tools/cli"]
+exclude = ["crates/ignored-crate", "scratch"]
+
+[workspace.package]
+version = "0.4.2"
+edition = "2024"
+license = "Apache-2.0"
+description = "Inherited workspace package description"
+authors = ["Workspace Maintainers"]
+
+[workspace.dependencies]
+helper-lib = { path = "crates/helper" }
+"#,
+    );
+
+    ws.write(
+        "crates/helper/Cargo.toml",
+        r#"[package]
+name = "helper-lib"
+version.workspace = true
+edition.workspace = true
+"#,
+    );
+    ws.write("crates/helper/src/lib.rs", "pub fn help() {}\n");
+
+    // Escaped package name + dotted keys + workspace inheritance + dep: hidden optional dep
+    ws.write(
+        "crates/alpha/Cargo.toml",
+        r#"package.name = "pkg\u002dalpha"
+package.version.workspace = true
+package.edition = { workspace = true }
+package.license.workspace = true
+package.description.workspace = true
+package.authors.workspace = true
+
+dependencies.helper-lib.workspace = true
+dependencies.helper-lib.optional = true
+
+features.default = []
+features."extra-mode" = ["dep:helper-lib"]
+"#,
+    );
+    ws.write("crates/alpha/src/lib.rs", "pub fn alpha() {}\n");
+
+    // Second escaped package name + implicit optional dependency feature
+    ws.write(
+        "crates/beta/Cargo.toml",
+        r#"[package]
+"name" = "pkg\u005fbeta"
+version = { workspace = true }
+edition.workspace = true
+
+[dependencies]
+helper-lib = { workspace = true, optional = true }
+
+[features]
+fast = []
+"#,
+    );
+    ws.write("crates/beta/src/lib.rs", "pub fn beta() {}\n");
+
+    // Explicit literal member outside crates/*
+    ws.write(
+        "tools/cli/Cargo.toml",
+        r#"[package]
+name = "workspace-cli"
+version = "1.2.3"
+edition = "2024"
+"#,
+    );
+    ws.write("tools/cli/src/main.rs", "fn main() {}\n");
+
+    // Excluded crate with deliberately invalid TOML: must be skipped, not parsed.
+    ws.write("crates/ignored-crate/Cargo.toml", "[package\ntruncated");
+    ws.write("scratch/nested/Cargo.toml", "[package\ntruncated");
+
+    // Non-directory file under crates/: must be ignored cleanly by glob.
+    ws.write("crates/README.md", "Not a crate.\n");
+
+    ws
+}
+
+#[test]
+fn control_agrees_with_independent_cargo_metadata_oracle() {
+    let ws = build_control_workspace("oracle");
+    let inventory = reconcile(ws.path());
+
+    assert_eq!(inventory.outcome(), ManifestOutcome::Complete);
+    assert!(inventory.is_complete());
+    assert!(inventory.issues().is_empty());
+    assert!(inventory.missing_members().is_empty());
+    assert_eq!(
+        inventory.excluded_members(),
+        &[PathBuf::from("crates/ignored-crate")]
+    );
+
+    // 1 root + 4 member manifests, each read and parsed once.
+    assert_eq!(inventory.coverage().read_count(), 5);
+    assert_eq!(inventory.coverage().parsed_manifests(), 5);
+
+    let alpha = inventory.member_by_name("pkg-alpha").unwrap();
+    assert_eq!(alpha.manifest_path(), Path::new("crates/alpha/Cargo.toml"));
+    assert_eq!(alpha.version(), Some("0.4.2"));
+    assert_eq!(alpha.edition(), "2024");
+    assert_eq!(alpha.license(), Some("Apache-2.0"));
+    assert_eq!(
+        alpha.description(),
+        Some("Inherited workspace package description")
+    );
+    assert_eq!(alpha.authors(), &["Workspace Maintainers"]);
+    assert!(alpha.inherited_fields().contains("version"));
+    assert!(alpha.inherited_fields().contains("edition"));
+    assert!(alpha.inherited_fields().contains("license"));
+    assert!(alpha.inherited_fields().contains("description"));
+    assert!(alpha.inherited_fields().contains("authors"));
+    // Declared features stay separate from implicit optional deps.
+    assert_eq!(
+        alpha.declared_features().explicit().get("extra-mode"),
+        Some(&vec!["dep:helper-lib".to_owned()])
+    );
+    assert!(
+        alpha
+            .declared_features()
+            .optional_dependencies()
+            .contains("helper-lib")
+    );
+    assert!(alpha.declared_features().implicit_features().is_empty());
+
+    let beta = inventory.member_by_name("pkg_beta").unwrap();
+    assert!(
+        beta.declared_features()
+            .implicit_features()
+            .contains("helper-lib")
+    );
+    assert!(
+        beta.declared_features()
+            .effective_names()
+            .contains("helper-lib")
+    );
+    assert!(beta.declared_features().effective_names().contains("fast"));
+
+    // Run independent `cargo metadata --no-deps --format-version 1 --offline` on the same fixture.
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version=1",
+            "--no-deps",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(ws.path().join("Cargo.toml"))
+        .output()
+        .expect("cargo metadata failed to spawn");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("cargo metadata stdout must be UTF-8");
+    let oracle_packages = parse_cargo_metadata_packages(&stdout, ws.path());
+    assert_eq!(oracle_packages.len(), inventory.members().len());
+
+    for member in inventory.members() {
+        let oracle = oracle_packages
+            .get(member.declared_name())
+            .unwrap_or_else(|| {
+                panic!(
+                    "member '{}' missing from cargo metadata oracle",
+                    member.declared_name()
+                )
+            });
+        assert_eq!(member.manifest_path(), oracle.relative_manifest.as_path());
+        assert_eq!(member.version(), Some(oracle.version.as_str()));
+        assert_eq!(member.edition(), oracle.edition.as_str());
+        assert_eq!(member.license(), oracle.license.as_deref());
+        assert_eq!(member.description(), oracle.description.as_deref());
+        assert_eq!(member.authors(), oracle.authors.as_slice());
+        assert_eq!(
+            member.declared_features().effective_names(),
+            oracle.features
+        );
+    }
+}
+
+#[test]
+fn overlapping_globs_and_root_package_parse_each_manifest_once() {
+    let ws = TempWorkspace::new("single-parse");
+    ws.write(
+        "Cargo.toml",
+        r#"[package]
+name = "root-pkg"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = [".", "crates/*", "crates/one"]
+"#,
+    );
+    ws.write(
+        "crates/one/Cargo.toml",
+        r#"[package]
+name = "crate-one"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+
+    let inventory = reconcile(ws.path());
+    assert_eq!(inventory.outcome(), ManifestOutcome::Complete);
+    assert_eq!(inventory.members().len(), 2);
+    assert_eq!(inventory.coverage().read_count(), 2);
+    assert_eq!(inventory.coverage().parsed_manifests(), 2);
+}
+
+#[test]
+fn negative_truncated_manifest_returns_incomplete_without_inferring_name_and_control_recovers() {
+    let broken = TempWorkspace::new("truncated");
+    broken.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+    broken.write(
+        "crates/good/Cargo.toml",
+        r#"[package]
+name = "good-pkg"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    broken.write(
+        "crates/truncated-dir/Cargo.toml",
+        "[package]\nname = \"unterminated",
+    );
+
+    let failed = reconcile(broken.path());
+    assert_eq!(failed.outcome(), ManifestOutcome::Incomplete);
+    assert!(failed.member_by_name("truncated-dir").is_none());
+    assert!(
+        failed
+            .member_by_manifest(Path::new("crates/truncated-dir/Cargo.toml"))
+            .is_none()
+    );
+    assert!(failed.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::Parse
+            && issue.path() == Path::new("crates/truncated-dir/Cargo.toml")
+    }));
+
+    // Repeat the valid control immediately after failure to verify zero leaked state.
+    let control = build_control_workspace("post-failure-control");
+    let clean = reconcile(control.path());
+    assert_eq!(clean.outcome(), ManifestOutcome::Complete);
+    assert!(clean.issues().is_empty());
+    assert_eq!(clean.members().len(), 4);
+}
+
+#[test]
+fn negative_missing_package_name_never_infers_from_directory() {
+    let ws = TempWorkspace::new("missing-name");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/nameless"]
+"#,
+    );
+    ws.write(
+        "crates/nameless/Cargo.toml",
+        r#"[package]
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+
+    let inventory = reconcile(ws.path());
+    assert_eq!(inventory.outcome(), ManifestOutcome::Incomplete);
+    assert!(inventory.members().is_empty());
+    assert!(inventory.member_by_name("nameless").is_none());
+    assert!(inventory.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::InvalidManifest
+            && issue.path() == Path::new("crates/nameless/Cargo.toml")
+    }));
+}
+
+#[test]
+fn negative_missing_literal_member_and_missing_inheritance_fail_closed() {
+    let ws = TempWorkspace::new("missing-member-and-inherit");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/present", "crates/ghost"]
+
+[workspace.package]
+edition = "2024"
+"#,
+    );
+    ws.write(
+        "crates/present/Cargo.toml",
+        r#"[package]
+name = "present-pkg"
+version.workspace = true
+edition.workspace = true
+"#,
+    );
+
+    let inventory = reconcile(ws.path());
+    assert_eq!(inventory.outcome(), ManifestOutcome::Incomplete);
+    assert_eq!(
+        inventory.missing_members(),
+        &[PathBuf::from("crates/ghost/Cargo.toml")]
+    );
+    assert!(inventory.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::MissingMember
+            && issue.path() == Path::new("crates/ghost/Cargo.toml")
+    }));
+    assert!(inventory.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::Inheritance
+            && issue.path() == Path::new("crates/present/Cargo.toml")
+    }));
+}
+
+#[test]
+fn negative_glob_matched_directory_without_manifest_reports_missing_member() {
+    let ws = TempWorkspace::new("glob-missing-manifest");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+    ws.write(
+        "crates/valid/Cargo.toml",
+        r#"[package]
+name = "valid-pkg"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    ws.write("crates/empty-dir/README.md", "no Cargo.toml here\n");
+
+    let inventory = reconcile(ws.path());
+    assert_eq!(inventory.outcome(), ManifestOutcome::Incomplete);
+    assert_eq!(
+        inventory.missing_members(),
+        &[PathBuf::from("crates/empty-dir/Cargo.toml")]
+    );
+    assert!(inventory.issues().iter().any(|issue| {
+        issue.kind() == ManifestIssueKind::MissingMember
+            && issue.path() == Path::new("crates/empty-dir/Cargo.toml")
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn negative_unreadable_manifest_returns_incomplete_with_relative_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = TempWorkspace::new("unreadable");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/secret"]
+"#,
+    );
+    let secret_manifest = ws.write(
+        "crates/secret/Cargo.toml",
+        "[package]\nname = \"secret\"\nversion = \"0.1.0\"\n",
+    );
+
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    fs::set_permissions(&secret_manifest, fs::Permissions::from_mode(0o000)).unwrap();
+    let _guard = RestorePerms(secret_manifest.clone());
+
+    // Only assert read failure if the OS actually denies read (e.g. non-root user).
+    if fs::read(&secret_manifest).is_err() {
+        let inventory = reconcile(ws.path());
+        assert_eq!(inventory.outcome(), ManifestOutcome::Incomplete);
+        assert!(inventory.member_by_name("secret").is_none());
+        assert!(inventory.issues().iter().any(|issue| {
+            issue.kind() == ManifestIssueKind::Read
+                && issue.path() == Path::new("crates/secret/Cargo.toml")
+        }));
+    }
+}
+
+#[test]
+fn negative_escaping_member_path_is_rejected() {
+    let ws = TempWorkspace::new("escape");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["../outside"]
+"#,
+    );
+
+    let inventory = reconcile(ws.path());
+    assert_eq!(inventory.outcome(), ManifestOutcome::Incomplete);
+    assert!(
+        inventory
+            .issues()
+            .iter()
+            .any(|issue| issue.kind() == ManifestIssueKind::Boundary)
+    );
+}
+
+#[test]
+fn regression_rename_and_new_glob_member_invalidate_identity_lock_and_features() {
+    let ws = TempWorkspace::new("revision-invalidation");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+resolver = "3"
+members = ["crates/*"]
+"#,
+    );
+    ws.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+v1 = []
+"#,
+    );
+    ws.write("crates/alpha/src/lib.rs", "pub fn alpha() {}\n");
+    ws.write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+    );
+
+    let rev1 = reconcile_at_revision(ws.path(), "snap-1");
+    assert_eq!(rev1.outcome(), ManifestOutcome::Complete);
+    assert_eq!(rev1.revision().label(), Some("snap-1"));
+    assert!(rev1.lock_state().is_present());
+
+    let old_alpha = rev1.member_by_name("alpha").unwrap();
+    let old_identity = old_alpha.identity();
+    let old_lock = rev1.lock_state().clone();
+    let old_projection = rev1
+        .feature_projection(Path::new("crates/alpha/Cargo.toml"))
+        .unwrap();
+
+    // Reuse succeeds on the exact same snapshot.
+    assert!(rev1.validate_identity(&old_identity).is_ok());
+    assert!(rev1.validate_lock_state(&old_lock).is_ok());
+    assert!(rev1.validate_feature_projection(&old_projection).is_ok());
+
+    // Mutate snapshot: rename package, alter features, add a new glob member, update Cargo.lock.
+    ws.write(
+        "crates/alpha/Cargo.toml",
+        r#"[package]
+name = "alpha-renamed"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+v2 = []
+"#,
+    );
+    ws.write(
+        "crates/gamma/Cargo.toml",
+        r#"[package]
+name = "gamma"
+version = "0.1.0"
+edition = "2024"
+"#,
+    );
+    ws.write("crates/gamma/src/lib.rs", "pub fn gamma() {}\n");
+    ws.write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"alpha-renamed\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"gamma\"\nversion = \"0.1.0\"\n",
+    );
+
+    let rev2 = reconcile_at_revision(ws.path(), "snap-2");
+    assert_eq!(rev2.outcome(), ManifestOutcome::Complete);
+    assert_ne!(rev1.revision(), rev2.revision());
+    assert_ne!(rev1.revision().fingerprint(), rev2.revision().fingerprint());
+    assert_ne!(rev1.lock_state(), rev2.lock_state());
+    assert!(rev2.member_by_name("alpha").is_none());
+    assert!(rev2.member_by_name("alpha-renamed").is_some());
+    assert!(rev2.member_by_name("gamma").is_some());
+
+    // Old identity, lock state, and feature projection MUST NOT be reusable.
+    assert!(matches!(
+        rev2.validate_identity(&old_identity),
+        Err(ReuseError::RevisionMismatch { .. })
+    ));
+    assert_eq!(
+        rev2.validate_lock_state(&old_lock),
+        Err(ReuseError::LockStateChanged)
+    );
+    assert!(matches!(
+        rev2.validate_feature_projection(&old_projection),
+        Err(ReuseError::RevisionMismatch { .. })
+    ));
+
+    // Also verify content-addressed invalidation without explicit revision labels.
+    let unlabeled_after = reconcile(ws.path());
+    assert_ne!(
+        unlabeled_after.revision().fingerprint(),
+        rev1.revision().fingerprint()
+    );
+    assert!(matches!(
+        unlabeled_after.validate_identity(&old_identity),
+        Err(ReuseError::RevisionMismatch { .. })
+    ));
+
+    // Break a manifest and verify Incomplete inventory blocks all reuse.
+    ws.write("crates/gamma/Cargo.toml", "[package\ntruncated");
+    let broken = reconcile(ws.path());
+    assert_eq!(broken.outcome(), ManifestOutcome::Incomplete);
+    assert_eq!(
+        broken.validate_identity(&old_identity),
+        Err(ReuseError::IncompleteInventory)
+    );
+    assert_eq!(
+        broken.validate_lock_state(&LockState::Absent),
+        Err(ReuseError::IncompleteInventory)
+    );
+    assert_eq!(
+        broken.validate_feature_projection(&old_projection),
+        Err(ReuseError::IncompleteInventory)
+    );
+}
+
+// --- Minimal JSON extractor for the independent `cargo metadata` oracle ---
+
+struct OraclePackage {
+    relative_manifest: PathBuf,
+    version: String,
+    edition: String,
+    license: Option<String>,
+    description: Option<String>,
+    authors: Vec<String>,
+    features: BTreeSet<String>,
+}
+
+fn parse_cargo_metadata_packages(
+    json_text: &str,
+    workspace_root: &Path,
+) -> BTreeMap<String, OraclePackage> {
+    let canonical_root = workspace_root.canonicalize().unwrap();
+    let doc = Json::parse(json_text).expect("valid cargo metadata JSON");
+    let packages = doc
+        .field("packages")
+        .and_then(Json::as_array)
+        .expect("packages array");
+
+    let mut out = BTreeMap::new();
+    for pkg in packages {
+        let name = pkg.field("name").and_then(Json::as_str).unwrap().to_owned();
+        let version = pkg
+            .field("version")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_owned();
+        let edition = pkg
+            .field("edition")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_owned();
+        let license = pkg
+            .field("license")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        let description = pkg
+            .field("description")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
+        let authors = pkg
+            .field("authors")
+            .and_then(Json::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let manifest_path =
+            PathBuf::from(pkg.field("manifest_path").and_then(Json::as_str).unwrap())
+                .canonicalize()
+                .unwrap();
+        let relative_manifest = manifest_path
+            .strip_prefix(&canonical_root)
+            .unwrap()
+            .to_path_buf();
+        let features = pkg
+            .field("features")
+            .and_then(Json::as_object)
+            .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default();
+
+        out.insert(
+            name,
+            OraclePackage {
+                relative_manifest,
+                version,
+                edition,
+                license,
+                description,
+                authors,
+                features,
+            },
+        );
+    }
+    out
+}
+
+#[derive(Debug)]
+enum Json {
+    Null,
+    Bool,
+    Number,
+    Str(String),
+    Array(Vec<Self>),
+    Object(Vec<(String, Self)>),
+}
+
+impl Json {
+    fn parse(input: &str) -> Option<Self> {
+        let mut p = JsonParser {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let value = p.value()?;
+        p.ws();
+        (p.pos == p.bytes.len()).then_some(value)
+    }
+
+    fn field(&self, key: &str) -> Option<&Self> {
+        let Self::Object(entries) = self else {
+            return None;
+        };
+        entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Self]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_object(&self) -> Option<&[(String, Self)]> {
+        match self {
+            Self::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn value(&mut self) -> Option<Json> {
+        self.ws();
+        match *self.bytes.get(self.pos)? {
+            b'n' => {
+                self.pos += 4;
+                Some(Json::Null)
+            }
+            b't' => {
+                self.pos += 4;
+                Some(Json::Bool)
+            }
+            b'f' => {
+                self.pos += 5;
+                Some(Json::Bool)
+            }
+            b'"' => self.string().map(Json::Str),
+            b'[' => {
+                self.pos += 1;
+                self.ws();
+                let mut items = Vec::new();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Some(Json::Array(items));
+                }
+                loop {
+                    items.push(self.value()?);
+                    self.ws();
+                    match *self.bytes.get(self.pos)? {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            return Some(Json::Array(items));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                self.ws();
+                let mut entries = Vec::new();
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                    return Some(Json::Object(entries));
+                }
+                loop {
+                    self.ws();
+                    let key = self.string()?;
+                    self.ws();
+                    if *self.bytes.get(self.pos)? != b':' {
+                        return None;
+                    }
+                    self.pos += 1;
+                    let value = self.value()?;
+                    entries.push((key, value));
+                    self.ws();
+                    match *self.bytes.get(self.pos)? {
+                        b',' => self.pos += 1,
+                        b'}' => {
+                            self.pos += 1;
+                            return Some(Json::Object(entries));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                while matches!(
+                    self.bytes.get(self.pos),
+                    Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                ) {
+                    self.pos += 1;
+                }
+                Some(Json::Number)
+            }
+            _ => None,
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if *self.bytes.get(self.pos)? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self.input.get(self.pos..self.pos + 4)?;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            self.pos += 4;
+                            out.push(char::from_u32(code)?);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    let start = self.pos;
+                    self.pos += 1;
+                    while self
+                        .bytes
+                        .get(self.pos)
+                        .is_some_and(|byte| !matches!(byte, b'"' | b'\\'))
+                    {
+                        self.pos += 1;
+                    }
+                    out.push_str(self.input.get(start..self.pos)?);
+                }
+            }
+        }
+        None
+    }
+}

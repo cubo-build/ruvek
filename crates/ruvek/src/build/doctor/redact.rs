@@ -11,6 +11,13 @@ use crate::build::cargo::Features;
 /// deterministic fingerprint so equality can be explained without exposing
 /// absolute user paths.
 pub(super) fn path_label(path: &Path, workspace: &Path) -> String {
+    if path
+        .to_str()
+        .is_some_and(|raw| looks_like_windows_absolute(raw) || is_windows_verbatim(raw))
+        && let Some(rel) = strip_normalized_prefix(path, workspace)
+    {
+        return rel;
+    }
     if let Ok(rel) = path.strip_prefix(workspace) {
         return format_workspace_relative(rel);
     }
@@ -151,70 +158,233 @@ pub(super) fn wrapper_label(
     }
 }
 
-/// Normalizes occurrences of `workspace` (native or Windows verbatim form)
-/// inside a flag value to `<workspace>` only when they fall on path-component
-/// boundaries, leaving sibling external paths (such as `-L/tmp/a-sdk` under
-/// workspace `/tmp/a`) untouched.
+/// Normalizes occurrences of `workspace` (native or Windows verbatim form,
+/// across drive-letter case and `/` or `\` separators) inside a flag value to
+/// `<workspace>` only when they fall on path-component boundaries, leaving
+/// sibling external paths (such as `-L/tmp/a-sdk` under workspace `/tmp/a`)
+/// untouched.
 pub(super) fn normalize_flag_value(value: &str, workspace: &Path) -> String {
-    let Some(ws) = workspace.to_str() else {
+    let Some(ws) = workspace.to_str().filter(|s| !s.is_empty()) else {
         return value.to_owned();
     };
-    if ws.is_empty() {
-        return value.to_owned();
+
+    if let Some(win_ws) = parse_windows_workspace(ws) {
+        return replace_windows_workspace_at_boundaries(value, &win_ws);
     }
 
-    let mut prefixes: Vec<(String, bool)> = Vec::new();
-    let is_win_raw = looks_like_windows_absolute(ws) || ws.starts_with(r"\\?\");
-    push_workspace_prefix(&mut prefixes, ws, is_win_raw);
-
-    let stripped = strip_windows_verbatim(ws);
-    if stripped.as_ref() != ws {
-        push_workspace_prefix(&mut prefixes, stripped.as_ref(), true);
-    }
-    if looks_like_windows_absolute(stripped.as_ref()) {
-        let slashed = stripped.replace('\\', "/");
-        push_workspace_prefix(&mut prefixes, &slashed, true);
-    }
-    prefixes.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
-
-    let mut out = value.to_owned();
-    for (prefix, is_win) in &prefixes {
-        out = replace_workspace_at_boundaries(&out, prefix, *is_win);
-    }
-    out
-}
-
-fn push_workspace_prefix(prefixes: &mut Vec<(String, bool)>, raw: &str, is_win: bool) {
-    let mut trimmed = raw;
-    while trimmed.len() > 1 && (trimmed.ends_with('/') || (is_win && trimmed.ends_with('\\'))) {
-        if is_win && is_windows_drive_prefix(trimmed) && trimmed.len() <= 3 {
-            break;
-        }
+    let mut trimmed = ws;
+    while trimmed.len() > 1 && trimmed.ends_with('/') {
         trimmed = &trimmed[..trimmed.len() - 1];
     }
     if trimmed.is_empty() || trimmed == "/" {
-        return;
+        return value.to_owned();
     }
-    let add_unique = |list: &mut Vec<(String, bool)>, candidate: String| {
-        if !list.iter().any(|(existing, _)| existing == &candidate) {
-            list.push((candidate, is_win));
-        }
-    };
-    add_unique(prefixes, trimmed.to_owned());
-    if is_win && is_windows_drive_prefix(trimmed) {
-        let mut flipped = trimmed.as_bytes().to_vec();
-        flipped[0] = if flipped[0].is_ascii_uppercase() {
-            flipped[0].to_ascii_lowercase()
-        } else {
-            flipped[0].to_ascii_uppercase()
-        };
-        if let Ok(alt) = String::from_utf8(flipped) {
-            add_unique(prefixes, alt);
-        }
-    }
+    replace_unix_workspace_at_boundaries(value, trimmed)
 }
 
-fn replace_workspace_at_boundaries(input: &str, prefix: &str, is_win: bool) -> String {
+enum WindowsRoot<'a> {
+    Drive(u8),
+    Unc { server: &'a str, share: &'a str },
+}
+
+struct WindowsWorkspace<'a> {
+    root: WindowsRoot<'a>,
+    segments: Vec<&'a str>,
+}
+
+fn parse_windows_workspace(ws: &str) -> Option<WindowsWorkspace<'_>> {
+    let (is_verbatim, after_verbatim) =
+        if let Some(rest) = ws.strip_prefix(r"\\?\").or_else(|| ws.strip_prefix("//?/")) {
+            (true, rest)
+        } else {
+            (false, ws)
+        };
+
+    if is_verbatim
+        && after_verbatim.len() >= 4
+        && after_verbatim
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC"))
+        && is_win_sep(after_verbatim.as_bytes()[3])
+    {
+        return parse_unc_workspace(&after_verbatim[4..]);
+    }
+
+    if is_windows_drive_prefix(after_verbatim) {
+        let tail = &after_verbatim[2..];
+        if !tail.is_empty() && !is_win_sep(tail.as_bytes()[0]) {
+            return None;
+        }
+        let segments: Vec<&str> = tail
+            .split(['\\', '/'])
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return None;
+        }
+        return Some(WindowsWorkspace {
+            root: WindowsRoot::Drive(after_verbatim.as_bytes()[0].to_ascii_uppercase()),
+            segments,
+        });
+    }
+
+    if !is_verbatim && ws.starts_with(r"\\") {
+        return parse_unc_workspace(&ws[2..]);
+    }
+
+    None
+}
+
+fn parse_unc_workspace(raw: &str) -> Option<WindowsWorkspace<'_>> {
+    let mut iter = raw.split(['\\', '/']).filter(|seg| !seg.is_empty());
+    let server = iter.next()?;
+    let share = iter.next()?;
+    let segments = iter.collect();
+    Some(WindowsWorkspace {
+        root: WindowsRoot::Unc { server, share },
+        segments,
+    })
+}
+
+fn replace_windows_workspace_at_boundaries(input: &str, ws: &WindowsWorkspace<'_>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut copied_up_to = 0;
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        if has_valid_left_boundary(input, cursor)
+            && let Some(end) = match_windows_workspace_at(input, cursor, ws)
+            && has_valid_right_boundary(input, end, true)
+        {
+            out.push_str(&input[copied_up_to..cursor]);
+            out.push_str("<workspace>");
+            let tail_end = consume_windows_relative_tail(input, end, &mut out);
+            copied_up_to = tail_end;
+            cursor = tail_end;
+            continue;
+        }
+        let step = input[cursor..].chars().next().map_or(1, char::len_utf8);
+        cursor += step;
+    }
+
+    if copied_up_to == 0 {
+        return input.to_owned();
+    }
+    out.push_str(&input[copied_up_to..]);
+    out
+}
+
+fn match_windows_workspace_at(
+    input: &str,
+    start: usize,
+    ws: &WindowsWorkspace<'_>,
+) -> Option<usize> {
+    let s = &input[start..];
+    let bytes = s.as_bytes();
+    let mut pos = match &ws.root {
+        WindowsRoot::Drive(drive_upper) => {
+            if bytes.len() >= 6
+                && is_win_sep(bytes[0])
+                && is_win_sep(bytes[1])
+                && bytes[2] == b'?'
+                && is_win_sep(bytes[3])
+                && bytes[4].to_ascii_uppercase() == *drive_upper
+                && bytes[5] == b':'
+            {
+                6
+            } else if bytes.len() >= 2
+                && bytes[0].to_ascii_uppercase() == *drive_upper
+                && bytes[1] == b':'
+            {
+                2
+            } else {
+                return None;
+            }
+        }
+        WindowsRoot::Unc { server, share } => {
+            let unc_start = if bytes.len() >= 8
+                && is_win_sep(bytes[0])
+                && is_win_sep(bytes[1])
+                && bytes[2] == b'?'
+                && is_win_sep(bytes[3])
+                && s.get(4..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC"))
+                && is_win_sep(bytes[7])
+            {
+                8
+            } else if bytes.len() >= 2
+                && ((bytes[0] == b'\\' && bytes[1] == b'\\')
+                    || (bytes[0] == b'/' && bytes[1] == b'/'))
+                && bytes.get(2) != Some(&b'?')
+            {
+                2
+            } else {
+                return None;
+            };
+            let after_server = match_ascii_case_or_exact(s, unc_start, server)?;
+            let after_sep = consume_win_separators(bytes, after_server)?;
+            match_ascii_case_or_exact(s, after_sep, share)?
+        }
+    };
+
+    for seg in &ws.segments {
+        pos = consume_win_separators(bytes, pos)?;
+        pos = match_exact_segment(s, pos, seg)?;
+    }
+
+    Some(start + pos)
+}
+
+fn consume_win_separators(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    if !bytes.get(pos).copied().is_some_and(is_win_sep) {
+        return None;
+    }
+    while bytes.get(pos).copied().is_some_and(is_win_sep) {
+        pos += 1;
+    }
+    Some(pos)
+}
+
+fn match_exact_segment(s: &str, pos: usize, expected: &str) -> Option<usize> {
+    let end = pos + expected.len();
+    (s.get(pos..end) == Some(expected)).then_some(end)
+}
+
+fn match_ascii_case_or_exact(s: &str, pos: usize, expected: &str) -> Option<usize> {
+    let end = pos + expected.len();
+    let got = s.get(pos..end)?;
+    (got == expected || got.eq_ignore_ascii_case(expected)).then_some(end)
+}
+
+fn consume_windows_relative_tail(input: &str, end: usize, out: &mut String) -> usize {
+    if !input.as_bytes().get(end).copied().is_some_and(is_win_sep) {
+        return end;
+    }
+    let mut prev_was_sep = false;
+    let mut consumed = 0;
+    for (rel_idx, ch) in input[end..].char_indices() {
+        if ch == ':' || is_flag_delimiter(ch) {
+            return end + rel_idx;
+        }
+        if ch == '\\' || ch == '/' {
+            if !prev_was_sep {
+                out.push('/');
+                prev_was_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_was_sep = false;
+        }
+        consumed = rel_idx + ch.len_utf8();
+    }
+    end + consumed
+}
+
+fn is_win_sep(byte: u8) -> bool {
+    matches!(byte, b'\\' | b'/')
+}
+
+fn replace_unix_workspace_at_boundaries(input: &str, prefix: &str) -> String {
     if prefix.is_empty() || input.len() < prefix.len() {
         return input.to_owned();
     }
@@ -225,7 +395,7 @@ fn replace_workspace_at_boundaries(input: &str, prefix: &str, is_win: bool) -> S
     while let Some(rel_idx) = input[search_from..].find(prefix) {
         let start = search_from + rel_idx;
         let end = start + prefix.len();
-        if has_valid_left_boundary(input, start) && has_valid_right_boundary(input, end, is_win) {
+        if has_valid_left_boundary(input, start) && has_valid_right_boundary(input, end, false) {
             out.push_str(&input[copied_up_to..start]);
             out.push_str("<workspace>");
             copied_up_to = end;
@@ -346,11 +516,13 @@ fn strip_normalized_prefix(path: &Path, workspace: &Path) -> Option<String> {
 }
 
 fn strip_windows_verbatim(raw: &str) -> Cow<'_, str> {
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
-        {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        if rest.get(..4).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case(r"UNC\") || prefix.eq_ignore_ascii_case("UNC/")
+        }) {
             return Cow::Owned(format!(r"\\{}", &rest[4..]));
         }
         if is_windows_drive_prefix(rest) {
@@ -358,6 +530,10 @@ fn strip_windows_verbatim(raw: &str) -> Cow<'_, str> {
         }
     }
     Cow::Borrowed(raw)
+}
+
+fn is_windows_verbatim(raw: &str) -> bool {
+    raw.starts_with(r"\\?\") || raw.starts_with("//?/")
 }
 
 fn canonical_path_key(raw: &str) -> String {
@@ -573,16 +749,87 @@ mod tests {
             "--remap-path-prefix=/tmp/a-sdk=<workspace>"
         );
 
-        // Windows verbatim/native sibling paths respect component boundaries too.
-        let win_a = Path::new(r"\\?\C:\tmp\a");
-        let win_b = Path::new(r"\\?\C:\tmp\b");
-        assert_ne!(
-            normalize_flag_value(r"-LC:\tmp\a-sdk", win_a),
-            normalize_flag_value(r"-LC:\tmp\b-sdk", win_b)
+        // Windows verbatim/native/drive-case/separator combinations:
+        // `cargo metadata` yields non-verbatim `C:\tmp\a` while `canonicalize()`
+        // yields `\\?\C:\tmp\a`, and flags may mix `\\?\`, drive case, `/` and `\`.
+        let win_native_a = Path::new(r"C:\tmp\a");
+        let win_verbatim_b = Path::new(r"\\?\c:\tmp\b");
+
+        // Internal worktree paths normalize identically across drive case, `\\?\`, and `/` vs `\`.
+        assert_eq!(
+            normalize_flag_value(r"-L\\?\C:\tmp\a/sdk\lib", win_native_a),
+            "-L<workspace>/sdk/lib"
         );
         assert_eq!(
-            normalize_flag_value(r"-LC:\tmp\a\sdk", win_a),
-            normalize_flag_value(r"-LC:\tmp\b\sdk", win_b)
+            normalize_flag_value(r"-L\\?\c:\tmp\a\sdk\lib", win_native_a),
+            "-L<workspace>/sdk/lib"
+        );
+        assert_eq!(
+            normalize_flag_value("-Lc:/tmp/b/sdk/lib", win_verbatim_b),
+            "-L<workspace>/sdk/lib"
+        );
+        assert_eq!(
+            normalize_flag_value(r"-LC:\tmp/b\sdk/lib", win_verbatim_b),
+            "-L<workspace>/sdk/lib"
+        );
+        assert_eq!(
+            normalize_flag_value(
+                r"--remap-path-prefix=\\?\C:\tmp\a\src=C:\virtual",
+                win_native_a
+            ),
+            r"--remap-path-prefix=<workspace>/src=C:\virtual"
+        );
+        assert_eq!(
+            normalize_flag_value(
+                r"--remap-path-prefix=c:/tmp/b/src=C:\virtual",
+                win_verbatim_b
+            ),
+            r"--remap-path-prefix=<workspace>/src=C:\virtual"
+        );
+
+        // UNC native vs `\\?\UNC\` internal worktree paths normalize identically too.
+        let unc_native_a = Path::new(r"\\fileserver\builds\a");
+        let unc_verbatim_b = Path::new(r"\\?\UNC\fileserver\builds\b");
+        assert_eq!(
+            normalize_flag_value(r"-L\\?\UNC\FILESERVER\builds\a/sdk\lib", unc_native_a),
+            "-L<workspace>/sdk/lib"
+        );
+        assert_eq!(
+            normalize_flag_value(r"-L\\fileserver\builds\b\sdk/lib", unc_verbatim_b),
+            "-L<workspace>/sdk/lib"
+        );
+
+        // Inverse control A: different internal subpaths (`v1` vs `v2`) remain distinct.
+        assert_ne!(
+            normalize_flag_value(r"-L\\?\C:\tmp\a/sdk\v1", win_native_a),
+            normalize_flag_value("-Lc:/tmp/b/sdk/v2", win_verbatim_b)
+        );
+
+        // Inverse control B: sibling external paths `a-sdk` and `b-sdk` never collapse
+        // across any combination of `\\?\`, drive case, or `/` vs `\`.
+        for flag_a in [
+            r"-L\\?\C:\tmp\a-sdk",
+            r"-LC:\tmp\a-sdk",
+            "-Lc:/tmp/a-sdk",
+            r"-L\\?\C:\tmp\a-sdk\lib",
+        ] {
+            assert_eq!(normalize_flag_value(flag_a, win_native_a), flag_a);
+        }
+        for flag_b in [
+            r"-L\\?\C:\tmp\b-sdk",
+            r"-LC:\tmp\b-sdk",
+            "-Lc:/tmp/b-sdk",
+            r"-L\\?\C:\tmp\b-sdk\lib",
+        ] {
+            assert_eq!(normalize_flag_value(flag_b, win_verbatim_b), flag_b);
+        }
+        assert_ne!(
+            normalize_flag_value(r"-L\\?\C:\tmp\a-sdk", win_native_a),
+            normalize_flag_value(r"-L\\?\C:\tmp\b-sdk", win_verbatim_b)
+        );
+        assert_ne!(
+            normalize_flag_value(r"-L\\?\UNC\fileserver\builds\a-sdk", unc_native_a),
+            normalize_flag_value(r"-L\\fileserver\builds\b-sdk", unc_verbatim_b)
         );
 
         // Summaries never leak the private external paths.

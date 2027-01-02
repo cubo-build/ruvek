@@ -654,6 +654,7 @@ fn private_profile_and_features_are_redacted_while_preserving_mismatch() {
     assert!(!features_report.to_string().contains("secret-internal-flag"));
 }
 
+#[track_caller]
 fn assert_no_incompatible_fields(report: &Report) {
     assert!(
         report.incompatible().is_empty(),
@@ -844,7 +845,8 @@ fn external_sibling_sdk_flags_under_worktrees_a_and_b_respect_components_and_red
     assert_no_incompatible_fields(&same_ext_report);
     assert!(!same_ext_report.to_string().contains("a-sdk"));
 
-    // Inverse control 2: workspace-internal child paths `-L<root>/a/sdk` and `-L<root>/b/sdk` normalize and match.
+    // Inverse control 2: workspace-internal child paths `-L<root>/a/sdk` and `-L<root>/b/sdk`
+    // normalize and match across native, extended-verbatim, drive-case, and mixed-separator forms.
     let flag_a_child = format!("-L{}/sdk", wt_a.display());
     let flag_b_child = format!("-L{}/sdk", wt_b.display());
     let left_child = fixture.plan(
@@ -862,6 +864,102 @@ fn external_sibling_sdk_flags_under_worktrees_a_and_b_respect_components_and_red
     let child_report = compare(&left_child, &right_child);
     fixture.assert_redacted(&child_report);
     assert_no_incompatible_fields(&child_report);
+
+    // Cross-representation internal equivalence: native `Path::join` on `wt_a` vs
+    // non-verbatim, flipped-drive-case, forward-slash representation on `wt_b`.
+    let alt_wt_b = alternate_platform_path_form(&wt_b);
+    let flag_a_nested = format!("-L{}", wt_a.join("sdk").join("v1").display());
+    let flag_b_nested_same = format!("-L{alt_wt_b}/sdk/v1");
+    let left_nested = fixture.plan(
+        &wt_a,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_a_nested))],
+    );
+    let right_nested_same = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_b_nested_same))],
+    );
+    let nested_same_report = compare(&left_nested, &right_nested_same);
+    fixture.assert_redacted(&nested_same_report);
+    assert_no_incompatible_fields(&nested_same_report);
+
+    // Inverse control 3: differing internal subpaths (`sdk/v1` vs `sdk/v2`) must be Incompatible
+    // and redact private subpath segments.
+    let flag_b_nested_diff = format!("-L{alt_wt_b}/sdk/v2-private");
+    let right_nested_diff = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_b_nested_diff))],
+    );
+    let nested_diff_report = compare(&left_nested, &right_nested_diff);
+    fixture.assert_redacted(&nested_diff_report);
+    assert_eq!(
+        nested_diff_report.compatibility(),
+        Compatibility::Incompatible
+    );
+    assert!(
+        nested_diff_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    assert!(!nested_diff_report.to_string().contains("v2-private"));
+
+    // Inverse control 4: sibling external paths `a-sdk` vs `b-sdk` in alternate
+    // non-verbatim / flipped-drive / forward-slash form still report Incompatible and redact.
+    let alt_root = alternate_platform_path_form(&fixture.root);
+    let flag_b_alt_sdk = format!("-L{alt_root}/b-sdk");
+    let right_alt_ext = fixture.plan(
+        &wt_b,
+        Mode::Check,
+        &["--offline"],
+        &[("RUSTFLAGS", OsString::from(&flag_b_alt_sdk))],
+    );
+    let alt_ext_report = compare(&left_ext, &right_alt_ext);
+    fixture.assert_redacted(&alt_ext_report);
+    assert_eq!(alt_ext_report.compatibility(), Compatibility::Incompatible);
+    assert!(
+        alt_ext_report
+            .incompatible()
+            .iter()
+            .any(|m| m.field() == Field::Flags)
+    );
+    let alt_rendered = alt_ext_report.to_string();
+    assert!(!alt_rendered.contains("a-sdk"));
+    assert!(!alt_rendered.contains("b-sdk"));
+    assert!(!alt_rendered.contains(&alt_root));
+}
+
+fn alternate_platform_path_form(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            format!(r"\\{}", &rest[4..])
+        } else {
+            rest.to_owned()
+        }
+    } else {
+        raw.into_owned()
+    };
+    let mut slashed = stripped.replace('\\', "/");
+    let bytes = slashed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let mut owned = slashed.into_bytes();
+        owned[0] = if owned[0].is_ascii_uppercase() {
+            owned[0].to_ascii_lowercase()
+        } else {
+            owned[0].to_ascii_uppercase()
+        };
+        slashed = String::from_utf8(owned).expect("ASCII drive letter");
+    }
+    slashed
 }
 
 #[test]

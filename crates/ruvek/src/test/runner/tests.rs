@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::discover::{extract_target_artifact, parse_compiled_targets};
-use super::execute::parse_nextest_output;
+use super::execute::{build_doctest_filter_args, parse_nextest_output};
 use super::{
     CatalogBuilder, CompletionProof, DiscoveryError, NormalizedOutcome, ObservedOutcome,
     ObservedTest, OutcomeCounts, Phase, ReconciliationIssue, ReconciliationPolicy, RunStatus,
@@ -1095,6 +1095,32 @@ fn artifact_extraction_scopes_by_package_and_target_and_rejects_ambiguity() {
         r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"alpha","doctest":true},"executable":"/ws/target/alpha-2","fresh":false}"#
     );
     assert!(extract_target_artifact(&ambiguous, &alpha_lib).is_none());
+
+    // Whitespace-free doctest filter synthesis avoids rustdoc `--test-args` word splitting.
+    let add_doc = "src/lib.rs - add (line 3)".to_owned();
+    let sub_doc = "src/lib.rs - sub (line 12)".to_owned();
+    assert_eq!(
+        build_doctest_filter_args(
+            &BTreeSet::from([add_doc.clone(), sub_doc.clone()]),
+            &BTreeSet::new(),
+        )
+        .unwrap(),
+        Vec::<String>::new()
+    );
+    let partial_args =
+        build_doctest_filter_args(&BTreeSet::from([add_doc]), &BTreeSet::from([sub_doc])).unwrap();
+    assert!(!partial_args.is_empty());
+    assert!(
+        partial_args
+            .iter()
+            .all(|arg| !arg.chars().any(char::is_whitespace))
+    );
+    let suffix_line_args = build_doctest_filter_args(
+        &BTreeSet::from(["src/lib.rs - add (line 112)".to_owned()]),
+        &BTreeSet::from(["src/lib.rs - add (line 12)".to_owned()]),
+    )
+    .unwrap();
+    assert_eq!(suffix_line_args, vec!["112)".to_owned()]);
 }
 
 #[test]

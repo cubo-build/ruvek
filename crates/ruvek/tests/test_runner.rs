@@ -468,7 +468,13 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
     control_opts.target_dir = Some(fixture.target_dir().to_path_buf());
     control_opts.runner = RunnerKind::Cargo;
     let control = execute_plan(&full_plan, &env, &control_opts, &cancel).expect("execute control");
-    assert_eq!(control.summary().status(), RunStatus::Passed);
+    assert_eq!(
+        control.summary().status(),
+        RunStatus::Passed,
+        "summary={:?} rejection={:?}",
+        control.summary(),
+        control.completion_rejection()
+    );
     assert!(control.summary().issues().is_empty());
     assert_eq!(control.summary().counts().selected, 7);
     assert_eq!(control.summary().counts().completed, 7);

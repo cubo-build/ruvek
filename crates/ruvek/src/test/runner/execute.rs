@@ -220,10 +220,11 @@ pub fn execute_plan(
             }
             Phase::Doctest { targets, .. } => {
                 for target in targets {
-                    let selected_names: Vec<String> = expected_by_target
+                    let selected_set = expected_by_target.get(target).unwrap_or(&empty_names);
+                    let filtered_siblings = filtered_siblings_by_target
                         .get(target)
-                        .map_or_else(Vec::new, |set| set.iter().cloned().collect());
-                    run_doctest_target(&mut ctx, target, &selected_names)?;
+                        .unwrap_or(&empty_names);
+                    run_doctest_target(&mut ctx, target, selected_set, filtered_siblings)?;
                 }
             }
         }
@@ -389,8 +390,29 @@ fn run_cargo_libtest_target(
 fn run_doctest_target(
     ctx: &mut ExecutionContext<'_>,
     target: &TargetId,
-    selected_names: &[String],
+    selected_set: &BTreeSet<String>,
+    filtered_siblings: &BTreeSet<String>,
 ) -> Result<(), ExecutionError> {
+    let filter_args = match build_doctest_filter_args(selected_set, filtered_siblings) {
+        Ok(args) => args,
+        Err(detail) => {
+            ctx.target_states.insert(
+                target.clone(),
+                TargetExecutionState {
+                    target: target.clone(),
+                    runner: RunnerKind::Cargo,
+                    executable: None,
+                    exit_code: None,
+                    clean_termination: false,
+                    harness_corroborated: false,
+                    certified_outcomes: BTreeMap::new(),
+                    detail: Some(detail),
+                },
+            );
+            return Ok(());
+        }
+    };
+
     let ct = target.to_completion_target();
     if let Some(tracker) = ctx.tracker.as_mut() {
         let _ = tracker.record_supervisor_start(&ctx.options.invocation_id, &ct);
@@ -407,9 +429,8 @@ fn run_doctest_target(
             "--offline",
             "--",
             "--test-threads=1",
-            "--exact",
         ])
-        .args(selected_names)
+        .args(&filter_args)
         .args(&ctx.options.extra_harness_args)
         .env("CARGO_TERM_PROGRESS_WHEN", "never");
     if let Some(dir) = &ctx.options.target_dir {
@@ -430,6 +451,79 @@ fn run_doctest_target(
 
     record_libtest_bound(ctx, target, &ct, RunnerKind::Cargo, None, &bound);
     Ok(())
+}
+
+/// Builds whitespace-free libtest filter arguments for `cargo test --doc`.
+///
+/// `rustdoc` splits `--test-args` values on whitespace, so `--exact` cannot match
+/// doctest names (which always contain spaces, e.g. `src/lib.rs - add (line 3)`).
+/// When `filtered_siblings` is empty, no filter arguments are needed; otherwise we
+/// select whitespace-free `--skip` and/or substring tokens and verify that they
+/// partition `selected_set` from `filtered_siblings` without overlap.
+pub(super) fn build_doctest_filter_args(
+    selected_set: &BTreeSet<String>,
+    filtered_siblings: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    if filtered_siblings.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut skip_tokens = BTreeSet::new();
+    let mut unskipped_siblings = Vec::new();
+
+    for excluded in filtered_siblings {
+        let token = excluded
+            .split_whitespace()
+            .find(|tok| !tok.is_empty() && selected_set.iter().all(|sel| !sel.contains(tok)));
+        if let Some(tok) = token {
+            skip_tokens.insert(tok.to_owned());
+        } else {
+            unskipped_siblings.push(excluded.as_str());
+        }
+    }
+
+    let mut positive_tokens = BTreeSet::new();
+    if !unskipped_siblings.is_empty() {
+        for selected in selected_set {
+            let token = selected.split_whitespace().find(|tok| {
+                !tok.is_empty() && unskipped_siblings.iter().all(|sib| !sib.contains(tok))
+            });
+            let Some(tok) = token else {
+                return Err(format!(
+                    "cannot isolate doctest '{selected}' from sibling doctests with whitespace-free rustdoc arguments"
+                ));
+            };
+            positive_tokens.insert(tok.to_owned());
+        }
+    }
+
+    let matches_predicate = |name: &str| {
+        (positive_tokens.is_empty() || positive_tokens.iter().any(|tok| name.contains(tok)))
+            && !skip_tokens.iter().any(|tok| name.contains(tok))
+    };
+
+    for selected in selected_set {
+        if !matches_predicate(selected) {
+            return Err(format!(
+                "doctest filter predicate unexpectedly excluded selected doctest '{selected}'"
+            ));
+        }
+    }
+    for excluded in filtered_siblings {
+        if matches_predicate(excluded) {
+            return Err(format!(
+                "doctest filter predicate could not exclude sibling doctest '{excluded}'"
+            ));
+        }
+    }
+
+    let mut args = Vec::new();
+    for tok in &skip_tokens {
+        args.push("--skip".to_owned());
+        args.push(tok.clone());
+    }
+    args.extend(positive_tokens);
+    Ok(args)
 }
 
 fn record_libtest_bound(

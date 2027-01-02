@@ -269,10 +269,7 @@ fn verify_disk_relative_path(
                 }
             }
             PathStep::Normal(part) => {
-                if current_is_non_dir {
-                    return Err("cannot verify source path origin");
-                }
-                if !missing_tail.is_empty() {
+                if current_is_non_dir || !missing_tail.is_empty() {
                     missing_tail.push(part);
                     continue;
                 }

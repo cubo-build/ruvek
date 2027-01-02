@@ -928,30 +928,34 @@ fn resolve_external_mods(
         let raw_mod_dir = search_dir.join(&ext.ident);
         let raw_mod_candidate = raw_mod_dir.join("mod.rs");
 
-        let file_verified = verify_relative_path(file_root, known_dirs, &raw_file_candidate);
-        let mod_verified = verify_relative_path(file_root, known_dirs, &raw_mod_candidate);
-
-        if let Some((raw_bad, issue)) = [
-            (&raw_file_candidate, file_verified.err()),
-            (&raw_mod_candidate, mod_verified.err()),
-        ]
-        .into_iter()
-        .find_map(|(raw_cand, err)| err.map(|issue| (raw_cand, issue)))
-        {
-            report.record_for_rule(
-                RULE_ID,
-                &host.path,
-                Some((&snapshots[ext.file_idx], ext.site.bytes.clone())),
-                Some(CheckErrorKind::Discovery),
-                format!("{issue}: {}", wire_path(raw_bad)),
-            );
-            continue;
-        }
-
         let verified_file_cand =
-            file_verified.unwrap_or_else(|_| normalize_relative(&raw_file_candidate));
+            match verify_relative_path(file_root, known_dirs, &raw_file_candidate) {
+                Ok(verified) => verified,
+                Err(issue) => {
+                    report.record_for_rule(
+                        RULE_ID,
+                        &host.path,
+                        Some((&snapshots[ext.file_idx], ext.site.bytes.clone())),
+                        Some(CheckErrorKind::Discovery),
+                        format!("{issue}: {}", wire_path(&raw_file_candidate)),
+                    );
+                    continue;
+                }
+            };
         let verified_mod_cand =
-            mod_verified.unwrap_or_else(|_| normalize_relative(&raw_mod_candidate));
+            match verify_relative_path(file_root, known_dirs, &raw_mod_candidate) {
+                Ok(verified) => verified,
+                Err(issue) => {
+                    report.record_for_rule(
+                        RULE_ID,
+                        &host.path,
+                        Some((&snapshots[ext.file_idx], ext.site.bytes.clone())),
+                        Some(CheckErrorKind::Discovery),
+                        format!("{issue}: {}", wire_path(&raw_mod_candidate)),
+                    );
+                    continue;
+                }
+            };
         let verified_search_dir = verified_file_cand
             .parent()
             .unwrap_or_else(|| Path::new(""))

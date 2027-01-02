@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -76,17 +78,21 @@ impl ModDir {
         &self.dir_path
     }
 
+    pub(super) fn lexical_depth(&self) -> usize {
+        normalize_relative(&self.dir_path).components().count()
+    }
+
     pub(super) fn child_search_dir(&self) -> PathBuf {
         match &self.ownership {
             DirOwnership::Owned => self.dir_path.clone(),
-            DirOwnership::UnownedViaMod { sub } => normalize_relative(&self.dir_path.join(sub)),
+            DirOwnership::UnownedViaMod { sub } => self.dir_path.join(sub),
         }
     }
 
     pub(super) fn enter_inline(&self, ident: &str, path_attr: Option<&str>) -> Self {
         let dir_path = match path_attr {
-            Some(raw) => normalize_relative(&self.dir_path.join(raw.replace('\\', "/"))),
-            None => normalize_relative(&self.child_search_dir().join(ident)),
+            Some(raw) => self.dir_path.join(raw.replace('\\', "/")),
+            None => self.child_search_dir().join(ident),
         };
         Self {
             dir_path,
@@ -152,38 +158,206 @@ pub(super) fn path_escapes_root(value: &str, mut depth: usize) -> bool {
     false
 }
 
-pub(super) fn escaping_symlink_issue(root: &Path, relative: &Path) -> Option<&'static str> {
-    let mut probe = root.to_path_buf();
-    let mut has_symlink = false;
-    for component in relative.components() {
+enum PathStep {
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+pub(super) fn verify_relative_path(
+    root: Option<&Path>,
+    known_dirs: &BTreeSet<PathBuf>,
+    raw_relative: &Path,
+) -> Result<PathBuf, &'static str> {
+    match root {
+        Some(root_dir) => verify_disk_relative_path(root_dir, raw_relative),
+        None => verify_in_memory_relative_path(known_dirs, raw_relative),
+    }
+}
+
+fn verify_in_memory_relative_path(
+    known_dirs: &BTreeSet<PathBuf>,
+    raw_relative: &Path,
+) -> Result<PathBuf, &'static str> {
+    let mut resolved = PathBuf::new();
+    let mut unverified_depth: usize = 0;
+    for component in raw_relative.components() {
         match component {
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("source path escapes the scan root");
+            }
             Component::Normal(part) => {
-                probe.push(part);
-                match fs::symlink_metadata(&probe) {
-                    Ok(meta) if meta.is_symlink() => {
-                        has_symlink = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(_) => return None,
+                resolved.push(part);
+                if unverified_depth > 0 {
+                    unverified_depth += 1;
+                } else if !known_dirs.contains(&resolved) {
+                    unverified_depth = 1;
                 }
             }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Some("source path escapes the scan root");
+            Component::ParentDir => {
+                if unverified_depth > 0 {
+                    return Err("cannot verify source path origin before `..`");
+                }
+                if !resolved.pop() {
+                    return Err("source path escapes the scan root");
+                }
             }
         }
     }
-    if !has_symlink {
-        return None;
+    Ok(resolved)
+}
+
+fn verify_disk_relative_path(
+    root_dir: &Path,
+    raw_relative: &Path,
+) -> Result<PathBuf, &'static str> {
+    let Ok(canonical_root) = fs::canonicalize(root_dir) else {
+        return Err("cannot verify scan root origin");
+    };
+
+    let mut pending: VecDeque<PathStep> = VecDeque::new();
+    for component in raw_relative.components() {
+        match component {
+            Component::CurDir => pending.push_back(PathStep::CurDir),
+            Component::ParentDir => pending.push_back(PathStep::ParentDir),
+            Component::Normal(part) => pending.push_back(PathStep::Normal(part.to_os_string())),
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("source path escapes the scan root");
+            }
+        }
     }
-    let Ok(canonical_root) = fs::canonicalize(root) else {
-        return Some("cannot resolve source symlink");
+
+    let mut current = canonical_root.clone();
+    let mut current_is_non_dir = false;
+    let mut missing_tail: Vec<OsString> = Vec::new();
+    let mut hops: usize = 0;
+    let mut saw_symlink = false;
+
+    while let Some(step) = pending.pop_front() {
+        match step {
+            PathStep::CurDir => {
+                if current_is_non_dir {
+                    return Err("cannot verify source path origin");
+                }
+            }
+            PathStep::ParentDir => {
+                if !missing_tail.is_empty() {
+                    return Err(if saw_symlink {
+                        "cannot resolve source symlink"
+                    } else {
+                        "cannot verify source path origin before `..`"
+                    });
+                }
+                if current_is_non_dir {
+                    return Err("cannot verify source path origin before `..`");
+                }
+                if current == canonical_root || !current.starts_with(&canonical_root) {
+                    return Err(if saw_symlink {
+                        "source symlink escapes the scan root"
+                    } else {
+                        "source path escapes the scan root"
+                    });
+                }
+                current.pop();
+                if !current.starts_with(&canonical_root) {
+                    return Err(if saw_symlink {
+                        "source symlink escapes the scan root"
+                    } else {
+                        "source path escapes the scan root"
+                    });
+                }
+            }
+            PathStep::Normal(part) => {
+                if current_is_non_dir {
+                    return Err("cannot verify source path origin");
+                }
+                if !missing_tail.is_empty() {
+                    missing_tail.push(part);
+                    continue;
+                }
+                let probe = current.join(&part);
+                match fs::symlink_metadata(&probe) {
+                    Ok(meta) if meta.is_symlink() => {
+                        saw_symlink = true;
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err("cannot resolve source symlink");
+                        }
+                        let Ok(link_dest) = fs::read_link(&probe) else {
+                            return Err("cannot resolve source symlink");
+                        };
+                        let is_rooted = link_dest.is_absolute()
+                            || link_dest.components().any(|comp| {
+                                matches!(comp, Component::Prefix(_) | Component::RootDir)
+                            });
+                        if !is_rooted {
+                            let mut link_steps = Vec::new();
+                            for comp in link_dest.components() {
+                                match comp {
+                                    Component::CurDir => link_steps.push(PathStep::CurDir),
+                                    Component::ParentDir => link_steps.push(PathStep::ParentDir),
+                                    Component::Normal(seg) => {
+                                        link_steps.push(PathStep::Normal(seg.to_os_string()))
+                                    }
+                                    Component::Prefix(_) | Component::RootDir => {
+                                        return Err("cannot resolve source symlink");
+                                    }
+                                }
+                            }
+                            for link_step in link_steps.into_iter().rev() {
+                                pending.push_front(link_step);
+                            }
+                        } else {
+                            let Some(resolved_dest) = link_target(&link_dest) else {
+                                return Err("cannot resolve source symlink");
+                            };
+                            if !resolved_dest.starts_with(&canonical_root) {
+                                return Err("source symlink escapes the scan root");
+                            }
+                            let Ok(rel_inside) = resolved_dest.strip_prefix(&canonical_root) else {
+                                return Err("source symlink escapes the scan root");
+                            };
+                            current = canonical_root.clone();
+                            current_is_non_dir = false;
+                            let mut rel_steps = Vec::new();
+                            for comp in rel_inside.components() {
+                                if let Component::Normal(seg) = comp {
+                                    rel_steps.push(PathStep::Normal(seg.to_os_string()));
+                                }
+                            }
+                            for rel_step in rel_steps.into_iter().rev() {
+                                pending.push_front(rel_step);
+                            }
+                        }
+                    }
+                    Ok(meta) => {
+                        current = probe;
+                        current_is_non_dir = !meta.is_dir();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        missing_tail.push(part);
+                    }
+                    Err(_) => {
+                        return Err("cannot verify source path origin");
+                    }
+                }
+            }
+        }
+    }
+
+    let Ok(rel_current) = current.strip_prefix(&canonical_root) else {
+        return Err("source symlink escapes the scan root");
     };
-    let Some(target) = link_target(&canonical_root.join(relative)) else {
-        return Some("cannot resolve source symlink");
-    };
-    (!target.starts_with(&canonical_root)).then_some("source symlink escapes the scan root")
+    let mut final_rel = rel_current.to_path_buf();
+    for part in missing_tail {
+        final_rel.push(part);
+    }
+    Ok(final_rel)
+}
+
+pub(super) fn escaping_symlink_issue(root: &Path, relative: &Path) -> Option<&'static str> {
+    verify_disk_relative_path(root, relative).err()
 }
 
 fn link_target(link: &Path) -> Option<PathBuf> {
@@ -398,7 +572,7 @@ impl<'ast> Visit<'ast> for EscapeScan {
         if is_test_only(&node.attrs) {
             return;
         }
-        let mod_depth = self.mod_dir.path_attr_base().components().count();
+        let mod_depth = self.mod_dir.lexical_depth();
         let path_attrs = path_attr_values(&node.attrs);
         let mut escaped = false;
         for (value, span) in &path_attrs {
@@ -452,7 +626,7 @@ impl<'ast> Visit<'ast> for EscapeScan {
     fn visit_item_extern_crate(&mut self, _: &'ast syn::ItemExternCrate) {}
 
     fn visit_attribute(&mut self, node: &'ast Attribute) {
-        let mod_depth = self.mod_dir.path_attr_base().components().count();
+        let mod_depth = self.mod_dir.lexical_depth();
         let mut values = Vec::new();
         collect_path_meta(&node.meta, &mut values);
         for (value, span) in values {

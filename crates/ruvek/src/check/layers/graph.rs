@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use syn::visit::{self, Visit};
 use syn::{Expr, ImplItem, Item, Stmt, TraitItem, Visibility};
@@ -12,7 +13,7 @@ use super::RULE_ID;
 use super::escape::{
     ModDir, collect_escape_findings, collect_include_paths, escaping_symlink_issue, expr_attrs,
     impl_item_attrs, is_test_only, item_attrs, normalize_relative, path_attr_values,
-    path_escapes_root, stmt_attrs, trait_item_attrs, wire_path,
+    path_escapes_root, stmt_attrs, trait_item_attrs, verify_relative_path, wire_path,
 };
 use super::policy::LayerPolicy;
 use super::uses::leaves_of;
@@ -40,10 +41,18 @@ struct UseRef {
     site: EdgeSite,
 }
 
+#[derive(Clone, Debug, Default)]
+struct BlockScope {
+    aliases: BTreeMap<String, Vec<String>>,
+    shadowed_non_aliases: BTreeSet<String>,
+}
+
 #[derive(Clone, Debug)]
 struct PathRef {
     segments: Vec<String>,
     site: EdgeSite,
+    lexical_scopes: Vec<Arc<BlockScope>>,
+    self_binding: Option<(usize, String)>,
 }
 
 #[derive(Default)]
@@ -129,8 +138,18 @@ fn analyze_root_group(
     let src_prefix = detect_src_prefix(indices, parsed);
 
     let mut path_to_idx: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut known_dirs: BTreeSet<PathBuf> = BTreeSet::from([PathBuf::new()]);
     for &idx in indices {
-        path_to_idx.insert(normalize_relative(&parsed[idx].root_relative), idx);
+        let norm_rel = normalize_relative(&parsed[idx].root_relative);
+        let mut cursor = norm_rel.parent();
+        while let Some(dir) = cursor {
+            known_dirs.insert(dir.to_path_buf());
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            cursor = dir.parent();
+        }
+        path_to_idx.insert(norm_rel, idx);
     }
 
     // First pass: collect external modules declared exclusively under #[cfg(test)] so their
@@ -192,6 +211,7 @@ fn analyze_root_group(
         parsed,
         snapshots,
         &path_to_idx,
+        &known_dirs,
         &mut queue,
         &mut state,
         &mut test_only_modules,
@@ -250,6 +270,7 @@ fn analyze_root_group(
                 parsed,
                 snapshots,
                 &path_to_idx,
+                &known_dirs,
                 &mut queue,
                 &mut state,
                 &mut test_only_modules,
@@ -340,6 +361,7 @@ fn drain_worklist(
     parsed: &[ParsedFile],
     snapshots: &[Snapshot<'_>],
     path_to_idx: &BTreeMap<PathBuf, usize>,
+    known_dirs: &BTreeSet<PathBuf>,
     queue: &mut VecDeque<WorkItem>,
     state: &mut WalkState,
     test_only_modules: &mut BTreeSet<String>,
@@ -379,19 +401,20 @@ fn drain_worklist(
             }
         }
 
-        if first_include_check && let Some(root_dir) = file.root.as_deref().or(root) {
+        if first_include_check {
+            let root_dir = file.root.as_deref().or(root);
             for (span, raw_path) in collect_include_paths(&file.ast) {
                 if path_escapes_root(&raw_path, file_depth) {
                     continue;
                 }
-                let target = normalize_relative(&rel_base_dir.join(raw_path.replace('\\', "/")));
-                if let Some(issue) = escaping_symlink_issue(root_dir, &target) {
+                let raw_target = rel_base_dir.join(raw_path.replace('\\', "/"));
+                if let Err(issue) = verify_relative_path(root_dir, known_dirs, &raw_target) {
                     report.record_for_rule(
                         RULE_ID,
                         &file.path,
                         Some((&snapshots[item.file_idx], original_bytes(span, file.prefix))),
                         Some(CheckErrorKind::Discovery),
-                        format!("{issue}: {}", wire_path(&target)),
+                        format!("{issue}: {}", wire_path(&raw_target)),
                     );
                 }
             }
@@ -414,6 +437,7 @@ fn drain_worklist(
             parsed,
             snapshots,
             path_to_idx,
+            known_dirs,
             &external_mods,
             queue,
             state,
@@ -436,7 +460,7 @@ fn collect_test_only_mods(
         let ident = item_mod.ident.to_string();
         let child_module = format!("{module_name}::{ident}");
         let path_attrs = path_attr_values(&item_mod.attrs);
-        let mod_depth = mod_dir.path_attr_base().components().count();
+        let mod_depth = mod_dir.lexical_depth();
         if is_test_only(&item_mod.attrs) {
             if item_mod.content.is_none() {
                 test_only_modules.insert(child_module);
@@ -563,7 +587,7 @@ fn collect_module_items(
                 let child_module = format!("{module_name}::{ident}");
                 let path_attrs = path_attr_values(&item_mod.attrs);
                 if let Some((_, inline_items)) = &item_mod.content {
-                    let mod_depth = mod_dir.path_attr_base().components().count();
+                    let mod_depth = mod_dir.lexical_depth();
                     let escaped = path_attrs
                         .iter()
                         .any(|(value, _)| path_escapes_root(value, mod_depth));
@@ -599,7 +623,7 @@ fn collect_module_items(
             }
             Item::Use(item_use) => {
                 let data = modules.entry(module_name.to_owned()).or_default();
-                record_use_item(item_use, file_idx, prefix, true, data);
+                record_use_item(item_use, file_idx, prefix, true, &[], data);
             }
             _ => {
                 let data = modules.entry(module_name.to_owned()).or_default();
@@ -607,6 +631,7 @@ fn collect_module_items(
                     file_idx,
                     prefix,
                     data,
+                    lexical_scopes: Vec::new(),
                 };
                 collector.visit_item(item);
             }
@@ -619,6 +644,7 @@ fn record_use_item(
     file_idx: usize,
     prefix: usize,
     module_level: bool,
+    lexical_scopes: &[Arc<BlockScope>],
     data: &mut ModuleData,
 ) {
     if item_use.leading_colon.is_some() {
@@ -646,6 +672,13 @@ fn record_use_item(
                 data.glob_reexports.push(use_ref);
             }
         }
+        let self_binding = if module_level || lexical_scopes.is_empty() {
+            None
+        } else {
+            alias
+                .as_ref()
+                .map(|name| (lexical_scopes.len(), name.clone()))
+        };
         if module_level && let Some(name) = alias {
             data.local_aliases.insert(
                 name,
@@ -658,7 +691,50 @@ fn record_use_item(
         data.references.push(PathRef {
             segments,
             site: site.clone(),
+            lexical_scopes: lexical_scopes.to_vec(),
+            self_binding,
         });
+    }
+}
+
+fn collect_block_scope(block: &syn::Block) -> BlockScope {
+    let mut scope = BlockScope::default();
+    for stmt in &block.stmts {
+        if is_test_only(stmt_attrs(stmt)) {
+            continue;
+        }
+        let Stmt::Item(item) = stmt else {
+            continue;
+        };
+        match item {
+            Item::Use(item_use) if item_use.leading_colon.is_none() => {
+                let mut leaves = Vec::new();
+                leaves_of(&item_use.tree, &[], &mut leaves);
+                for (alias, segments) in leaves {
+                    if !segments.is_empty()
+                        && let Some(name) = alias
+                    {
+                        scope.shadowed_non_aliases.remove(&name);
+                        scope.aliases.insert(name, segments);
+                    }
+                }
+            }
+            Item::Enum(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
+            Item::Mod(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
+            Item::Struct(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
+            Item::Trait(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
+            Item::TraitAlias(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
+            Item::Type(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
+            Item::Union(node) => record_type_shadow(&mut scope, &node.ident.to_string()),
+            _ => {}
+        }
+    }
+    scope
+}
+
+fn record_type_shadow(scope: &mut BlockScope, name: &str) {
+    if !scope.aliases.contains_key(name) {
+        scope.shadowed_non_aliases.insert(name.to_owned());
     }
 }
 
@@ -666,9 +742,21 @@ struct PathCollector<'a> {
     file_idx: usize,
     prefix: usize,
     data: &'a mut ModuleData,
+    lexical_scopes: Vec<Arc<BlockScope>>,
 }
 
 impl<'ast> Visit<'ast> for PathCollector<'_> {
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        let scope = collect_block_scope(node);
+        if scope.aliases.is_empty() && scope.shadowed_non_aliases.is_empty() {
+            visit::visit_block(self, node);
+        } else {
+            self.lexical_scopes.push(Arc::new(scope));
+            visit::visit_block(self, node);
+            self.lexical_scopes.pop();
+        }
+    }
+
     fn visit_item(&mut self, node: &'ast Item) {
         if is_test_only(item_attrs(node)) {
             return;
@@ -704,7 +792,14 @@ impl<'ast> Visit<'ast> for PathCollector<'_> {
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        record_use_item(node, self.file_idx, self.prefix, false, self.data);
+        record_use_item(
+            node,
+            self.file_idx,
+            self.prefix,
+            false,
+            &self.lexical_scopes,
+            self.data,
+        );
     }
 
     fn visit_item_extern_crate(&mut self, _: &'ast syn::ItemExternCrate) {}
@@ -727,6 +822,8 @@ impl<'ast> Visit<'ast> for PathCollector<'_> {
                     file_idx: self.file_idx,
                     bytes: original_bytes(first.ident.span(), self.prefix),
                 },
+                lexical_scopes: self.lexical_scopes.clone(),
+                self_binding: None,
             });
         }
         visit::visit_path(self, path);
@@ -759,6 +856,7 @@ fn resolve_external_mods(
     parsed: &[ParsedFile],
     snapshots: &[Snapshot<'_>],
     path_to_idx: &BTreeMap<PathBuf, usize>,
+    known_dirs: &BTreeSet<PathBuf>,
     external_mods: &[ExternalMod],
     queue: &mut VecDeque<WorkItem>,
     state: &mut WalkState,
@@ -770,25 +868,26 @@ fn resolve_external_mods(
 
         if !ext.path_attrs.is_empty() {
             let base_dir = ext.parent_mod_dir.path_attr_base();
-            let depth = base_dir.components().count();
+            let depth = ext.parent_mod_dir.lexical_depth();
             for (raw_path, span) in &ext.path_attrs {
                 if path_escapes_root(raw_path, depth) {
                     // Already recorded by collect_escape_findings.
                     continue;
                 }
-                let target = normalize_relative(&base_dir.join(raw_path.replace('\\', "/")));
-                if let Some(root_dir) = file_root
-                    && let Some(issue) = escaping_symlink_issue(root_dir, &target)
-                {
-                    report.record_for_rule(
-                        RULE_ID,
-                        &host.path,
-                        Some((&snapshots[ext.file_idx], original_bytes(*span, host.prefix))),
-                        Some(CheckErrorKind::Discovery),
-                        format!("{issue}: {}", wire_path(&target)),
-                    );
-                    continue;
-                }
+                let raw_target = base_dir.join(raw_path.replace('\\', "/"));
+                let target = match verify_relative_path(file_root, known_dirs, &raw_target) {
+                    Ok(verified) => verified,
+                    Err(issue) => {
+                        report.record_for_rule(
+                            RULE_ID,
+                            &host.path,
+                            Some((&snapshots[ext.file_idx], original_bytes(*span, host.prefix))),
+                            Some(CheckErrorKind::Discovery),
+                            format!("{issue}: {}", wire_path(&raw_target)),
+                        );
+                        continue;
+                    }
+                };
                 if let Some(&target_idx) = path_to_idx.get(&target) {
                     state.reached_files.insert(target_idx);
                     state.modules.entry(ext.child_module.clone()).or_default();
@@ -825,31 +924,53 @@ fn resolve_external_mods(
         }
 
         let search_dir = ext.parent_mod_dir.child_search_dir();
-        let file_candidate = (
-            normalize_relative(&search_dir.join(format!("{}.rs", ext.ident))),
-            ModDir::for_unowned_mod_file(&search_dir, &ext.ident),
-        );
-        let mod_dir_path = normalize_relative(&search_dir.join(&ext.ident));
-        let mod_candidate = (
-            normalize_relative(&mod_dir_path.join("mod.rs")),
-            ModDir::for_owned_mod_dir(&mod_dir_path),
-        );
-        let candidates = [file_candidate, mod_candidate];
+        let raw_file_candidate = search_dir.join(format!("{}.rs", ext.ident));
+        let raw_mod_dir = search_dir.join(&ext.ident);
+        let raw_mod_candidate = raw_mod_dir.join("mod.rs");
 
-        if let Some(root_dir) = file_root
-            && let Some((candidate, issue)) = candidates.iter().find_map(|(candidate, _)| {
-                escaping_symlink_issue(root_dir, candidate).map(|issue| (candidate, issue))
-            })
+        let file_verified = verify_relative_path(file_root, known_dirs, &raw_file_candidate);
+        let mod_verified = verify_relative_path(file_root, known_dirs, &raw_mod_candidate);
+
+        if let Some((raw_bad, issue)) = [
+            (&raw_file_candidate, file_verified.err()),
+            (&raw_mod_candidate, mod_verified.err()),
+        ]
+        .into_iter()
+        .find_map(|(raw_cand, err)| err.map(|issue| (raw_cand, issue)))
         {
             report.record_for_rule(
                 RULE_ID,
                 &host.path,
                 Some((&snapshots[ext.file_idx], ext.site.bytes.clone())),
                 Some(CheckErrorKind::Discovery),
-                format!("{issue}: {}", wire_path(candidate)),
+                format!("{issue}: {}", wire_path(raw_bad)),
             );
             continue;
         }
+
+        let verified_file_cand =
+            file_verified.unwrap_or_else(|_| normalize_relative(&raw_file_candidate));
+        let verified_mod_cand =
+            mod_verified.unwrap_or_else(|_| normalize_relative(&raw_mod_candidate));
+        let verified_search_dir = verified_file_cand
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+        let verified_mod_dir = verified_mod_cand
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .to_path_buf();
+
+        let candidates = [
+            (
+                verified_file_cand,
+                ModDir::for_unowned_mod_file(&verified_search_dir, &ext.ident),
+            ),
+            (
+                verified_mod_cand,
+                ModDir::for_owned_mod_dir(&verified_mod_dir),
+            ),
+        ];
 
         let mut found = false;
         for (candidate, child_mod_dir) in &candidates {
@@ -1008,7 +1129,13 @@ fn resolve_reference(
     let mut expanded_aliases: BTreeSet<(String, String)> = BTreeSet::new();
     let mut expanded_globs: BTreeSet<(String, usize)> = BTreeSet::new();
 
-    match anchor_in_module(origin_module, &reference.segments, modules) {
+    match anchor_in_module(
+        origin_module,
+        &reference.segments,
+        &reference.lexical_scopes,
+        reference.self_binding.as_ref(),
+        modules,
+    ) {
         AnchorResult::Anchored(start_mod, tail) => {
             queue.push_back(ResolveStep {
                 cur: start_mod,
@@ -1092,7 +1219,7 @@ fn resolve_reference(
             for reexp in reexports {
                 let mut combined = reexp.segments.clone();
                 combined.extend_from_slice(tail);
-                match anchor_in_module(&cur, &combined, modules) {
+                match anchor_in_module(&cur, &combined, &[], None, modules) {
                     AnchorResult::Anchored(start_mod, next_tail) => {
                         queue.push_back(ResolveStep {
                             cur: start_mod,
@@ -1124,7 +1251,7 @@ fn resolve_reference(
             }
             let mut combined = alias.segments.clone();
             combined.extend_from_slice(tail);
-            match anchor_in_module(&cur, &combined, modules) {
+            match anchor_in_module(&cur, &combined, &[], None, modules) {
                 AnchorResult::Anchored(start_mod, next_tail) => {
                     queue.push_back(ResolveStep {
                         cur: start_mod,
@@ -1171,7 +1298,7 @@ fn resolve_reference(
                 }
                 let mut combined = glob.segments.clone();
                 combined.extend_from_slice(&remaining);
-                match anchor_in_module(&cur, &combined, modules) {
+                match anchor_in_module(&cur, &combined, &[], None, modules) {
                     AnchorResult::Anchored(start_mod, next_tail) => {
                         queue.push_back(ResolveStep {
                             cur: start_mod,
@@ -1257,16 +1384,47 @@ enum AliasExpansion {
     Cycle,
 }
 
+fn lookup_scoped_alias<'a>(
+    name: &str,
+    max_level: usize,
+    skip_exact_level: Option<usize>,
+    lexical_scopes: &'a [Arc<BlockScope>],
+    module_data: Option<&'a ModuleData>,
+) -> Option<(usize, &'a [String])> {
+    for level in (0..=max_level).rev() {
+        if skip_exact_level == Some(level) {
+            continue;
+        }
+        if level >= 1 {
+            let scope = &lexical_scopes[level - 1];
+            if let Some(segments) = scope.aliases.get(name) {
+                return Some((level, segments.as_slice()));
+            }
+            if scope.shadowed_non_aliases.contains(name) {
+                return None;
+            }
+        } else if let Some(alias) = module_data.and_then(|data| data.local_aliases.get(name)) {
+            return Some((0, alias.segments.as_slice()));
+        }
+    }
+    None
+}
+
 fn expand_chained_aliases(
     module: &str,
     segments: &[String],
+    lexical_scopes: &[Arc<BlockScope>],
+    self_binding: Option<&(usize, String)>,
     modules: &BTreeMap<String, ModuleData>,
 ) -> AliasExpansion {
-    let Some(local_aliases) = modules.get(module).map(|data| &data.local_aliases) else {
+    let module_data = modules.get(module);
+    if module_data.is_none() && lexical_scopes.is_empty() {
         return AliasExpansion::Expanded(segments.to_vec());
-    };
+    }
     let mut current = segments.to_vec();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut max_level = lexical_scopes.len();
+    let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut last_expanded: Option<(usize, String)> = self_binding.cloned();
     let mut anchored_self = false;
 
     loop {
@@ -1275,6 +1433,7 @@ fn expand_chained_aliases(
                 return AliasExpansion::Expanded(current);
             }
             anchored_self = true;
+            max_level = 0;
             current.remove(0);
         }
 
@@ -1284,13 +1443,39 @@ fn expand_chained_aliases(
         if matches!(first.as_str(), "crate" | "super") {
             break;
         }
-        let Some(alias) = local_aliases.get(first) else {
+
+        let skip_self_binding = last_expanded
+            .as_ref()
+            .filter(|(lvl, prev_name)| *lvl >= 1 && prev_name == first)
+            .map(|(lvl, _)| *lvl);
+
+        let found = if let Some(skip_lvl) = skip_self_binding {
+            if let Some(outer) = lookup_scoped_alias(
+                first,
+                max_level,
+                Some(skip_lvl),
+                lexical_scopes,
+                module_data,
+            ) {
+                Some(outer)
+            } else if modules.contains_key(&format!("{module}::{first}")) {
+                None
+            } else {
+                return AliasExpansion::Cycle;
+            }
+        } else {
+            lookup_scoped_alias(first, max_level, None, lexical_scopes, module_data)
+        };
+
+        let Some((found_level, alias_segments)) = found else {
             break;
         };
-        if !seen.insert(first.clone()) {
+        if !seen.insert((found_level, first.clone())) {
             return AliasExpansion::Cycle;
         }
-        let mut next = alias.segments.clone();
+        max_level = found_level;
+        last_expanded = Some((found_level, first.clone()));
+        let mut next = alias_segments.to_vec();
         next.extend_from_slice(rest);
         current = next;
     }
@@ -1313,12 +1498,15 @@ fn expand_chained_aliases(
 fn anchor_in_module(
     module: &str,
     segments: &[String],
+    lexical_scopes: &[Arc<BlockScope>],
+    self_binding: Option<&(usize, String)>,
     modules: &BTreeMap<String, ModuleData>,
 ) -> AnchorResult {
-    let expanded = match expand_chained_aliases(module, segments, modules) {
-        AliasExpansion::Expanded(segs) => segs,
-        AliasExpansion::Cycle => return AnchorResult::Unresolved,
-    };
+    let expanded =
+        match expand_chained_aliases(module, segments, lexical_scopes, self_binding, modules) {
+            AliasExpansion::Expanded(segs) => segs,
+            AliasExpansion::Cycle => return AnchorResult::Unresolved,
+        };
     let Some((first, rest)) = expanded.split_first() else {
         return AnchorResult::External;
     };

@@ -1486,3 +1486,334 @@ fn parse_discovered_files_does_not_recanonicalize_roots_when_layers_off_and_asse
         TEST_CONDITIONAL_ASSERTION_ID
     );
 }
+
+#[test]
+fn chained_local_aliases_resolve_in_function_bodies_with_lexical_scope_shadowing_and_cycles() {
+    assert_eq!(RULE_DESCRIPTOR.default_state(), RuleState::Off);
+    let policy = LayerPolicy::new()
+        .with_layer("domain", ["domain", "domain_outer"], Vec::<&str>::new())
+        .with_layer(
+            "infra",
+            ["outer::inner::infra", "domain_outer::inner::inner"],
+            ["domain"],
+        );
+
+    // 1. Chained local imports inside function bodies (including out-of-order block `use` items,
+    //    expression paths, and inner shadowing of an outer allowed alias) resolve and block.
+    for fn_body in [
+        concat!(
+            "pub fn run() {\n",
+            "    use crate::outer as o;\n",
+            "    use o::inner as i;\n",
+            "    use i::infra::Db;\n",
+            "    let _ = Db;\n",
+            "}\n",
+        ),
+        concat!(
+            "pub fn run() {\n",
+            "    use crate::outer as o;\n",
+            "    use o::inner as i;\n",
+            "    let _ = i::infra::Db;\n",
+            "}\n",
+        ),
+        concat!(
+            "pub fn run() {\n",
+            "    use o::inner as i;\n",
+            "    use crate::outer as o;\n",
+            "    let _ = i::infra::Db;\n",
+            "}\n",
+        ),
+        concat!(
+            "use crate::domain_outer as o;\n",
+            "pub fn run() {\n",
+            "    {\n",
+            "        use crate::outer as o;\n",
+            "        use o::inner as i;\n",
+            "        let _ = i::infra::Db;\n",
+            "    }\n",
+            "    let _ = o::inner::allowed::Order;\n",
+            "}\n",
+        ),
+        concat!(
+            "use crate::outer as o;\n",
+            "pub fn run() {\n",
+            "    use o::inner as o;\n",
+            "    let _ = o::infra::Db;\n",
+            "}\n",
+        ),
+    ] {
+        let files = sources(&[
+            (
+                "src/lib.rs",
+                "pub mod domain;\npub mod domain_outer;\npub mod outer;\n",
+            ),
+            ("src/domain.rs", fn_body),
+            (
+                "src/domain_outer.rs",
+                "pub mod inner { pub mod allowed { pub struct Order; } }\n",
+            ),
+            (
+                "src/outer.rs",
+                "pub mod inner { pub mod infra { pub struct Db; } }\n",
+            ),
+        ]);
+        let report = check_sources(&files, &policy);
+        assert_eq!(
+            report.outcome(),
+            CheckOutcome::Violation,
+            "expected violation for `{fn_body}`, got {:?}",
+            report.diagnostics()
+        );
+        assert!(
+            report.diagnostics()[0]
+                .message()
+                .contains("crate::outer::inner::infra")
+        );
+    }
+
+    // 2. Inverse controls: inner-scope clean shadowing of unlayered outer alias, local type
+    //    declaration shadowing (`enum o`), lexical closure of module-level aliases, and sibling
+    //    function scope non-leakage all pass cleanly.
+    let inverse_control = sources(&[
+        (
+            "src/lib.rs",
+            "pub mod domain;\npub mod domain_outer;\npub mod outer;\n",
+        ),
+        (
+            "src/domain.rs",
+            concat!(
+                "use crate::domain_outer as safe_root;\n",
+                "use safe_root::inner as closed_safe;\n",
+                "use crate::outer as o;\n",
+                "pub fn clean_shadow() {\n",
+                "    use crate::domain_outer as o;\n",
+                "    use o::inner as i;\n",
+                "    use i::allowed::Order;\n",
+                "    let _ = Order;\n",
+                "}\n",
+                "pub fn self_shadow_allowed() {\n",
+                "    use safe_root::inner as safe_root;\n",
+                "    let _ = safe_root::allowed::Order;\n",
+                "}\n",
+                "pub fn type_item_shadow() {\n",
+                "    enum o { Variant }\n",
+                "    let _ = o::Variant;\n",
+                "}\n",
+                "pub fn lexical_closure_kept() {\n",
+                "    use crate::outer as safe_root;\n",
+                "    let _ = safe_root;\n",
+                "    let _ = closed_safe::allowed::Order;\n",
+                "}\n",
+                "pub fn scope_a() {\n",
+                "    use crate::domain_outer as scoped_only;\n",
+                "    let _ = scoped_only::inner::allowed::Order;\n",
+                "}\n",
+                "pub fn scope_b(_: scoped_only::ExternalType) {}\n",
+            ),
+        ),
+        (
+            "src/domain_outer.rs",
+            "pub mod inner { pub mod allowed { pub struct Order; } pub mod inner { pub struct Forbidden; } }\n",
+        ),
+        (
+            "src/outer.rs",
+            "pub mod inner { pub mod infra { pub struct Db; } }\n",
+        ),
+    ]);
+    let control_rep = check_sources(&inverse_control, &policy);
+    assert_eq!(
+        control_rep.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        control_rep.diagnostics()
+    );
+
+    // 3. Direct, mutual, and nested-block alias cycles inside function bodies fail closed.
+    for cyclic_fn in [
+        "pub fn f() { use a as a; use a::Db; }\n",
+        "use crate::domain_outer as a;\npub fn f() { use b::x as a; use a::y as b; use a::Db; }\n",
+        "pub fn f() { use b::x as a; { use a::y as b; use b::Db; } }\n",
+    ] {
+        let cyclic_files = sources(&[
+            ("src/lib.rs", "pub mod domain;\npub mod domain_outer;\n"),
+            ("src/domain.rs", cyclic_fn),
+            ("src/domain_outer.rs", "pub struct Order;\n"),
+        ]);
+        let cyclic_rep = check_sources(&cyclic_files, &policy);
+        assert_eq!(
+            cyclic_rep.outcome(),
+            CheckOutcome::Incomplete,
+            "expected Incomplete for `{cyclic_fn}`"
+        );
+        assert!(cyclic_rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item.message().contains("unresolved module reference")
+        }));
+    }
+}
+
+#[test]
+fn unreduced_parent_traversal_checks_intermediate_components_and_unproven_origins() {
+    let policy = standard_policy();
+
+    // 1. Unprovable intermediate directory before `..` in memory (`check_sources`) returns Incomplete
+    //    even if the lexically reduced target `src/outside.rs` exists in the source set.
+    for lib_src in [
+        "include!(\"link/../outside.rs\");\npub mod domain { pub struct Order; }\n",
+        "#[path = \"link/../outside.rs\"] pub mod domain;\n",
+    ] {
+        let unprovable = sources(&[
+            ("src/lib.rs", lib_src),
+            ("src/outside.rs", "pub struct Decoy;\n"),
+        ]);
+        let rep = check_sources(&unprovable, &policy);
+        assert_eq!(rep.outcome(), CheckOutcome::Incomplete, "{lib_src}");
+        assert!(rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item.message().contains("cannot verify source path origin")
+        }));
+    }
+
+    // In-memory inverse control: when `src/real_sub/peer.rs` proves `src/real_sub` is an in-tree
+    // directory, `real_sub/../inside.rs` resolves cleanly to `src/inside.rs`.
+    let mem_control = sources(&[
+        (
+            "src/lib.rs",
+            "#[path = \"real_sub/../inside.rs\"] pub mod domain;\npub mod real_sub;\n",
+        ),
+        ("src/real_sub/mod.rs", "pub struct Peer;\n"),
+        ("src/inside.rs", "pub struct Order;\n"),
+    ]);
+    let mem_control_rep = check_sources(&mem_control, &policy);
+    assert_eq!(
+        mem_control_rep.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        mem_control_rep.diagnostics()
+    );
+
+    // 2. Filesystem disposable tree: missing intermediate directory or regular file before `..`
+    //    cannot prove origin and returns Incomplete even when decoy `src/outside.rs` exists.
+    let ws = TempWorkspace::new("unproven-parent");
+    ws.write("src/outside.rs", "pub struct Decoy;\n");
+    ws.write("src/not_dir.rs", "pub struct FileNotDir;\n");
+    for lib_src in [
+        "include!(\"missing_dir/../outside.rs\");\n",
+        "#[path = \"missing_dir/../outside.rs\"] pub mod domain;\n",
+        "#[path = \"not_dir.rs/../outside.rs\"] pub mod domain;\n",
+    ] {
+        ws.write("src/lib.rs", lib_src);
+        let rep = check(ws.path(), &policy);
+        assert_eq!(rep.outcome(), CheckOutcome::Incomplete, "{lib_src}");
+        assert!(rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item.message().contains("cannot verify source path origin")
+        }));
+    }
+
+    // Filesystem inverse control: real directory `src/real_sub` inside workspace allows
+    // `real_sub/../inside.rs` for both `#[path]` and `include_str!`.
+    let ws_ok = TempWorkspace::new("verified-parent-control");
+    ws_ok.write("src/real_sub/marker.txt", "ok\n");
+    ws_ok.write("src/inside.rs", "pub struct Order;\n");
+    ws_ok.write(
+        "src/lib.rs",
+        "#[path = \"real_sub/../inside.rs\"] pub mod domain;\nconst _: &str = include_str!(\"real_sub/../inside.rs\");\n",
+    );
+    let ws_ok_rep = check(ws_ok.path(), &policy);
+    assert_eq!(
+        ws_ok_rep.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        ws_ok_rep.diagnostics()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_followed_by_parent_dir_cannot_escape_root_while_in_root_symlink_control_passes() {
+    use std::os::unix::fs::symlink;
+
+    let policy = standard_policy();
+    let outside = TempWorkspace::new("link-parent-outside");
+    outside.write("sub/marker.txt", "ext\n");
+    outside.write("outside.rs", "invalid rust syntax ((((\n");
+
+    let ws = TempWorkspace::new("link-parent-ws");
+    ws.write("src/outside.rs", "pub struct DecoyInsideWorkspace;\n");
+    symlink(outside.path().join("sub"), ws.path().join("src/link")).unwrap();
+
+    // 1. `link/../outside.rs` via `include!`, `#[path]` on external mod, and `#[path]` on inline mod
+    //    must inspect `src/link` BEFORE reducing `..` and report Incomplete without reading outside.rs.
+    for lib_src in [
+        "include!(\"link/../outside.rs\");\npub mod domain { pub struct Order; }\n",
+        "#[path = \"link/../outside.rs\"] pub mod domain;\n",
+        "#[path = \"link\"] pub mod domain { #[path = \"../outside.rs\"] pub mod child; }\n",
+        "#[path = \"link/..\"] pub mod domain { pub mod outside; }\n",
+    ] {
+        ws.write("src/lib.rs", lib_src);
+        let rep = check(ws.path(), &policy);
+        assert_eq!(rep.outcome(), CheckOutcome::Incomplete, "{lib_src}");
+        assert!(rep.diagnostics().iter().any(|item| {
+            item.error_kind() == Some(CheckErrorKind::Discovery)
+                && item
+                    .message()
+                    .contains("source symlink escapes the scan root")
+        }));
+    }
+
+    // 2. Relative symlink pointing to scan root (`src/deep/root_link -> ../..`) followed by
+    //    `../outside.rs` climbs out of scan root after symlink resolution and must return Incomplete.
+    let ws_bounce = TempWorkspace::new("link-bounce-ws");
+    ws_bounce.write("src/lib.rs", "pub mod deep;\n");
+    ws_bounce.write(
+        "src/deep/mod.rs",
+        "include!(\"root_link/../outside.rs\");\n",
+    );
+    symlink(
+        Path::new("../.."),
+        ws_bounce.path().join("src/deep/root_link"),
+    )
+    .unwrap();
+    let bounce_rep = check(ws_bounce.path(), &policy);
+    assert_eq!(bounce_rep.outcome(), CheckOutcome::Incomplete);
+    assert!(bounce_rep.diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::Discovery)
+            && item
+                .message()
+                .contains("source symlink escapes the scan root")
+    }));
+
+    // 3. Inverse control: symlink whose target and subsequent `..` stay strictly inside the scan
+    //    root (`src/inner_link -> real_sub`, `inner_link/../inside.rs` -> `src/inside.rs`) passes
+    //    when clean and blocks when `src/inside.rs` violates layer direction.
+    let ws_in_root = TempWorkspace::new("link-in-root-control");
+    ws_in_root.write("src/real_sub/keep.txt", "in-root\n");
+    ws_in_root.write("src/inside.rs", "pub struct Order;\n");
+    ws_in_root.write("src/infra.rs", "pub struct Db;\n");
+    ws_in_root.write(
+        "src/lib.rs",
+        "#[path = \"inner_link/../inside.rs\"] pub mod domain;\npub mod infra;\nconst _: &str = include_str!(\"inner_link/../inside.rs\");\n",
+    );
+    symlink(
+        Path::new("real_sub"),
+        ws_in_root.path().join("src/inner_link"),
+    )
+    .unwrap();
+
+    let clean_in_root = check(ws_in_root.path(), &policy);
+    assert_eq!(
+        clean_in_root.outcome(),
+        CheckOutcome::Passed,
+        "{:?}",
+        clean_in_root.diagnostics()
+    );
+
+    ws_in_root.write(
+        "src/inside.rs",
+        "use crate::infra::Db;\npub fn bad(_: Db) {}\n",
+    );
+    let viol_in_root = check(ws_in_root.path(), &policy);
+    assert_eq!(viol_in_root.outcome(), CheckOutcome::Violation);
+    assert_eq!(viol_in_root.diagnostics().len(), 1);
+}

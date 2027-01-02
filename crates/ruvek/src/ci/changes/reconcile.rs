@@ -145,6 +145,18 @@ pub enum IncompleteReason {
         /// Pinned head revision absent from the commit set.
         expected_head: Revision,
     },
+    /// The commit inventory included the pinned base commit, which is excluded from `base..head`.
+    BaseCommitIncluded {
+        /// Pinned base revision that appeared in the commit set.
+        base: Revision,
+    },
+    /// Event metadata declared positive changes for an identical base and head revision.
+    EmptyRangeDeclaredNonEmpty {
+        /// Identical base and head revision.
+        revision: Revision,
+        /// Positive total declared by the pull request event.
+        declared_total: usize,
+    },
     /// Pagination emitted a continuation cursor that was already visited.
     RepeatedCursor {
         /// Repeated cursor token.
@@ -616,6 +628,20 @@ impl Reconciler {
         git: Option<&dyn LocalGitOracle>,
     ) -> InventoryStatus<ReconciledFiles> {
         let declared_total = scope.declared_files();
+        if scope.base() == scope.head() && declared_total > 0 {
+            return InventoryStatus::Incomplete(IncompleteInventory {
+                kind: InventoryKind::Files,
+                pages_fetched: 0,
+                observed_unique: 0,
+                declared_total,
+                reasons: vec![IncompleteReason::EmptyRangeDeclaredNonEmpty {
+                    revision: scope.base().clone(),
+                    declared_total,
+                }],
+                requires_local_comparison: false,
+            });
+        }
+
         let paged = page_inventory(
             scope,
             declared_total,
@@ -700,6 +726,19 @@ impl Reconciler {
         git: Option<&dyn LocalGitOracle>,
     ) -> InventoryStatus<ReconciledCommits> {
         let declared_total = scope.declared_commits();
+        if scope.base() == scope.head() && declared_total > 0 {
+            return InventoryStatus::Incomplete(IncompleteInventory {
+                kind: InventoryKind::Commits,
+                pages_fetched: 0,
+                observed_unique: 0,
+                declared_total,
+                reasons: vec![IncompleteReason::EmptyRangeDeclaredNonEmpty {
+                    revision: scope.base().clone(),
+                    declared_total,
+                }],
+                requires_local_comparison: false,
+            });
+        }
         if declared_total == 0 && scope.base() != scope.head() {
             return InventoryStatus::Incomplete(IncompleteInventory {
                 kind: InventoryKind::Commits,
@@ -727,6 +766,13 @@ impl Reconciler {
 
         let mut reasons = paged.reasons;
         let observed_unique = paged.items.len();
+        let base_included = paged.items.contains_key(scope.base().as_str());
+        if base_included {
+            reasons.push(IncompleteReason::BaseCommitIncluded {
+                base: scope.base().clone(),
+            });
+        }
+        let corrupted = paged.corrupted || base_included;
 
         if observed_unique != declared_total && !paged.truncated && !paged.hard_stopped {
             reasons.push(IncompleteReason::CountMismatch {
@@ -744,7 +790,7 @@ impl Reconciler {
             });
         }
 
-        if paged.truncated && !paged.corrupted {
+        if paged.truncated && !corrupted {
             if let Some(oracle) = git {
                 return self.complete_commits_with_local_git(
                     scope,

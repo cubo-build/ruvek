@@ -717,14 +717,14 @@ fn regression_service_cap_requests_local_comparison_or_reconciles_locally() {
     let scope = event.scope();
     let oracle = GitCommandOracle::new(event.repo.path());
 
-    // Simulate a 2-file and 1-commit remote API cap.
+    // Control A: configured service-cap limits halt pagination before fetching page 2.
     let capped_reconciler = Reconciler::with_limits(
         ReconcileLimits::new()
             .with_file_service_cap(Some(2))
             .with_commit_service_cap(Some(1)),
     );
 
-    let capped_adapter = StubAdapter::new()
+    let limit_capped_adapter = StubAdapter::new()
         .with_file_page(
             None,
             Ok(Page::new(
@@ -750,14 +750,21 @@ fn regression_service_cap_requests_local_comparison_or_reconciles_locally() {
         )
         .with_commit_page(
             Some("c-2"),
-            Err(AdapterError::service_cap_reached(
-                1,
-                "commit endpoint capped at 1",
-            )),
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![CommitRecord::new(event.commits[1].clone())],
+            )
+            .with_declared_total(2)),
         );
 
-    // Without local Git: stops incomplete and requests a complete local comparison.
-    let without_git = capped_reconciler.reconcile(&scope, &capped_adapter);
+    let without_git = capped_reconciler.reconcile(&scope, &limit_capped_adapter);
+    assert_eq!(limit_capped_adapter.file_calls(), 1);
+    assert_eq!(
+        limit_capped_adapter.commit_calls(),
+        1,
+        "configured commit_service_cap(1) must stop after page 1"
+    );
     let report = without_git
         .incomplete()
         .expect("service cap without local Git must stop incomplete");
@@ -773,19 +780,15 @@ fn regression_service_cap_requests_local_comparison_or_reconciles_locally() {
             .commits_incomplete()
             .unwrap()
             .reasons()
-            .iter()
-            .any(|reason| matches!(
-                reason,
-                IncompleteReason::ServiceCapReached {
-                    observed_unique: 1,
-                    cap: 1,
-                    declared_total: Some(2),
-                }
-            ))
+            .contains(&IncompleteReason::ServiceCapReached {
+                observed_unique: 1,
+                cap: 1,
+                declared_total: Some(2),
+            })
     );
 
-    // With local Git: completes the truncated comparison and reconciles both sets.
-    let with_git = capped_reconciler.reconcile_with_local_git(&scope, &capped_adapter, &oracle);
+    let with_git =
+        capped_reconciler.reconcile_with_local_git(&scope, &limit_capped_adapter, &oracle);
     let verified = with_git
         .verified()
         .expect("local Git fallback must reconcile capped inventories");
@@ -794,6 +797,313 @@ fn regression_service_cap_requests_local_comparison_or_reconciles_locally() {
     assert_eq!(verified.files().files().len(), 4);
     assert_eq!(verified.commits().commits().len(), 2);
     assert_eq!(verified.policy(), &event.policy);
+
+    // Control B: adapter-returned AdapterError::ServiceCapReached is genuinely invoked on page 2.
+    let default_reconciler = Reconciler::new();
+    let adapter_error_capped = StubAdapter::new()
+        .with_file_page(
+            None,
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![
+                    FileChange::new("src/added.rs", FileChangeKind::Added).unwrap(),
+                    FileChange::new("src/lib.rs", FileChangeKind::Modified).unwrap(),
+                ],
+            )
+            .with_declared_total(4)
+            .with_next_cursor(Cursor::new("f-2").unwrap())),
+        )
+        .with_file_page(
+            Some("f-2"),
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![
+                    FileChange::new("src/obsolete.rs", FileChangeKind::Removed).unwrap(),
+                    FileChange::renamed("src/legacy.rs", "src/renamed.rs").unwrap(),
+                ],
+            )
+            .with_declared_total(4)),
+        )
+        .with_commit_page(
+            None,
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![CommitRecord::new(event.commits[0].clone())],
+            )
+            .with_declared_total(2)
+            .with_next_cursor(Cursor::new("c-2").unwrap())),
+        )
+        .with_commit_page(
+            Some("c-2"),
+            Err(AdapterError::service_cap_reached(
+                1,
+                "commit endpoint capped at 1",
+            )),
+        );
+
+    let adapter_cap_without_git = default_reconciler.reconcile(&scope, &adapter_error_capped);
+    assert_eq!(
+        adapter_error_capped.commit_calls(),
+        2,
+        "adapter page 2 returning AdapterError::ServiceCapReached must be called"
+    );
+    let adapter_cap_report = adapter_cap_without_git
+        .incomplete()
+        .expect("adapter ServiceCapReached without local Git must stop incomplete");
+    assert!(adapter_cap_report.requires_local_comparison());
+    assert_eq!(
+        adapter_cap_report.incomplete_kinds(),
+        vec![InventoryKind::Commits]
+    );
+    assert!(adapter_cap_report.files_complete().is_some());
+    let commit_diag = adapter_cap_report.commits_incomplete().unwrap();
+    assert_eq!(commit_diag.pages_fetched(), 1);
+    assert_eq!(commit_diag.observed_unique(), 1);
+    assert_eq!(commit_diag.missing_count(), 1);
+    assert!(
+        commit_diag
+            .reasons()
+            .contains(&IncompleteReason::ServiceCapReached {
+                observed_unique: 1,
+                cap: 1,
+                declared_total: Some(2),
+            })
+    );
+
+    let adapter_cap_with_git =
+        default_reconciler.reconcile_with_local_git(&scope, &adapter_error_capped, &oracle);
+    assert_eq!(
+        adapter_error_capped.commit_calls(),
+        4,
+        "second run must also invoke page 2 before falling back to local Git"
+    );
+    let adapter_cap_verified = adapter_cap_with_git
+        .verified()
+        .expect("local Git fallback must reconcile adapter ServiceCapReached");
+    assert!(adapter_cap_verified.commits().verified_with_local_git());
+    assert_eq!(adapter_cap_verified.commits().commits().len(), 2);
+}
+
+#[test]
+fn regression_base_commit_substitution_fails_closed_without_git_and_control_repeats() {
+    let event = RenameDeletionEvent::build("base-substitution");
+    let scope = event.scope();
+    let oracle = GitCommandOracle::new(event.repo.path());
+    let reconciler = Reconciler::new();
+
+    // Control without Git: complete two-page event passes.
+    let before = reconciler.reconcile(&scope, &event.complete_two_page_adapter());
+    let before_verified = before
+        .verified()
+        .expect("complete two-page control without Git must pass")
+        .clone();
+    assert!(!before_verified.commits().verified_with_local_git());
+
+    // Negative case: [base, head] paged across 2 pages substitutes [c1, head] at declared total 2.
+    let substituted_paged = StubAdapter::new()
+        .with_file_page(
+            None,
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![
+                    FileChange::new("src/added.rs", FileChangeKind::Added).unwrap(),
+                    FileChange::new("src/lib.rs", FileChangeKind::Modified).unwrap(),
+                ],
+            )
+            .with_declared_total(4)
+            .with_next_cursor(Cursor::new("files-page-2").unwrap())),
+        )
+        .with_file_page(
+            Some("files-page-2"),
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![
+                    FileChange::new("src/obsolete.rs", FileChangeKind::Removed).unwrap(),
+                    FileChange::renamed("src/legacy.rs", "src/renamed.rs").unwrap(),
+                ],
+            )
+            .with_declared_total(4)),
+        )
+        .with_commit_page(
+            None,
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![CommitRecord::new(event.base.clone())],
+            )
+            .with_declared_total(2)
+            .with_next_cursor(Cursor::new("commits-page-2").unwrap())),
+        )
+        .with_commit_page(
+            Some("commits-page-2"),
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![CommitRecord::new(event.head.clone())],
+            )
+            .with_declared_total(2)),
+        );
+
+    let substituted_decision = reconciler.reconcile(&scope, &substituted_paged);
+    assert_eq!(substituted_paged.commit_calls(), 2);
+    assert!(substituted_decision.should_skip_content_decisions());
+    let report = substituted_decision
+        .incomplete()
+        .expect("commit list containing base must fail closed without Git");
+    assert_eq!(report.incomplete_kinds(), vec![InventoryKind::Commits]);
+    assert!(report.files_complete().is_some());
+    let diag = report.commits_incomplete().unwrap();
+    assert_eq!(diag.pages_fetched(), 2);
+    assert_eq!(diag.observed_unique(), 2);
+    assert_eq!(diag.declared_total(), 2);
+    let expected_base = IncompleteReason::BaseCommitIncluded {
+        base: event.base.clone(),
+    };
+    assert!(diag.reasons().contains(&expected_base));
+
+    // Even when marked truncated with a local Git oracle, a corrupted commit listing containing
+    // base must fail closed rather than silently falling back to local Git.
+    let truncated_with_base = StubAdapter::new()
+        .with_file_page(
+            None,
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![
+                    FileChange::new("src/added.rs", FileChangeKind::Added).unwrap(),
+                    FileChange::new("src/lib.rs", FileChangeKind::Modified).unwrap(),
+                    FileChange::new("src/obsolete.rs", FileChangeKind::Removed).unwrap(),
+                    FileChange::renamed("src/legacy.rs", "src/renamed.rs").unwrap(),
+                ],
+            )
+            .with_declared_total(4)),
+        )
+        .with_commit_page(
+            None,
+            Ok(Page::new(
+                event.base.clone(),
+                event.head.clone(),
+                vec![CommitRecord::new(event.base.clone())],
+            )
+            .with_declared_total(2)
+            .with_truncated(true)),
+        );
+    let truncated_base_decision =
+        reconciler.reconcile_with_local_git(&scope, &truncated_with_base, &oracle);
+    let truncated_base_report = truncated_base_decision
+        .incomplete()
+        .expect("truncated listing containing base must still fail closed");
+    let truncated_reasons = truncated_base_report
+        .commits_incomplete()
+        .unwrap()
+        .reasons();
+    assert!(truncated_reasons.contains(&expected_base));
+
+    // Repeat complete control after failures to verify zero leaked state.
+    let after = reconciler.reconcile(&scope, &event.complete_two_page_adapter());
+    let after_verified = after
+        .verified()
+        .expect("repeated control after base-substitution failure must pass");
+    assert_eq!(after_verified, &before_verified);
+}
+
+#[test]
+fn regression_identical_base_and_head_rejects_positive_totals_and_accepts_zero() {
+    let event = RenameDeletionEvent::build("base-equals-head");
+    let oracle = GitCommandOracle::new(event.repo.path());
+    let reconciler = Reconciler::new();
+
+    // Zero totals with base == head: valid empty range (both without and with local Git).
+    let zero_scope = PullRequestScope::new(
+        event.base.clone(),
+        event.base.clone(),
+        0,
+        0,
+        event.policy.clone(),
+    )
+    .unwrap();
+    let empty_adapter = StubAdapter::new()
+        .with_file_page(
+            None,
+            Ok(Page::new(event.base.clone(), event.base.clone(), vec![]).with_declared_total(0)),
+        )
+        .with_commit_page(
+            None,
+            Ok(Page::new(event.base.clone(), event.base.clone(), vec![]).with_declared_total(0)),
+        );
+
+    let zero_without_git = reconciler.reconcile(&zero_scope, &empty_adapter);
+    let zero_verified = zero_without_git
+        .verified()
+        .expect("base == head with zero declared totals must reconcile cleanly")
+        .clone();
+    assert!(zero_verified.files().files().is_empty());
+    assert!(zero_verified.commits().commits().is_empty());
+    assert_eq!(empty_adapter.file_calls(), 1);
+    assert_eq!(empty_adapter.commit_calls(), 1);
+
+    let zero_with_git = reconciler.reconcile_with_local_git(&zero_scope, &empty_adapter, &oracle);
+    let zero_git_verified = zero_with_git
+        .verified()
+        .expect("base == head with zero declared totals must reconcile with local Git");
+    assert!(zero_git_verified.files().verified_with_local_git());
+    assert!(zero_git_verified.commits().verified_with_local_git());
+
+    // Positive totals with base == head: must fail closed before querying the adapter.
+    let positive_scope = PullRequestScope::new(
+        event.base.clone(),
+        event.base.clone(),
+        2,
+        1,
+        event.policy.clone(),
+    )
+    .unwrap();
+    let never_called_adapter = StubAdapter::new();
+    let positive_decision = reconciler.reconcile(&positive_scope, &never_called_adapter);
+    assert_eq!(never_called_adapter.file_calls(), 0);
+    assert_eq!(never_called_adapter.commit_calls(), 0);
+    let positive_report = positive_decision
+        .incomplete()
+        .expect("base == head with positive totals must fail closed");
+    assert_eq!(
+        positive_report.incomplete_kinds(),
+        vec![InventoryKind::Files, InventoryKind::Commits]
+    );
+    assert!(positive_report.skip_content_decisions());
+    assert!(
+        positive_report
+            .files_incomplete()
+            .unwrap()
+            .reasons()
+            .contains(&IncompleteReason::EmptyRangeDeclaredNonEmpty {
+                revision: event.base.clone(),
+                declared_total: 2,
+            })
+    );
+    assert!(
+        positive_report
+            .commits_incomplete()
+            .unwrap()
+            .reasons()
+            .contains(&IncompleteReason::EmptyRangeDeclaredNonEmpty {
+                revision: event.base.clone(),
+                declared_total: 1,
+            })
+    );
+
+    // Repeat zero-total control after failure to detect leaked state.
+    let repeated_zero = reconciler.reconcile(&zero_scope, &empty_adapter);
+    assert_eq!(
+        repeated_zero
+            .verified()
+            .expect("repeated zero-total control after failure must pass"),
+        &zero_verified
+    );
 }
 
 #[test]

@@ -3111,7 +3111,10 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
         "{viol_text}"
     );
     assert!(viol_text.contains("  tool: rustfmt\n"), "{viol_text}");
-    assert!(viol_text.contains("  invocation: rustfmt:0:all\n"), "{viol_text}");
+    assert!(
+        viol_text.contains("  invocation: rustfmt:0:all\n"),
+        "{viol_text}"
+    );
 
     let mut viol_sum_out = Vec::new();
     let mut viol_sum_err = Vec::new();
@@ -3124,7 +3127,10 @@ fn report_preserves_coexistence_of_policy_summary_and_tool_evidence_across_all_f
         "violation [rustfmt::format] {}:1:1 — file is not formatted according to rustfmt\n",
         native_rel.display()
     );
-    assert!(viol_sum_err.contains(&expected_sum_headline), "{viol_sum_err}");
+    assert!(
+        viol_sum_err.contains(&expected_sum_headline),
+        "{viol_sum_err}"
+    );
     assert!(
         viol_sum_err.contains("  tool: rustfmt, invocation: rustfmt:0:all\n"),
         "{viol_sum_err}"

@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::loader::normalize_local_reference;
+use super::loader::{has_workflow_extension, normalize_local_reference};
+use super::rules::is_valid_external_reusable_workflow_path;
 use super::yaml::Node;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,6 +81,62 @@ impl Gate {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JobUses {
+    Local(PathBuf),
+    External(String),
+}
+
+pub(crate) fn is_local_workflow_path(path: &Path) -> bool {
+    path.parent() == Some(Path::new(".github/workflows"))
+        && path
+            .file_stem()
+            .is_some_and(|stem| !stem.is_empty() && stem != ".")
+        && has_workflow_extension(path)
+}
+
+pub(crate) fn parse_job_uses(uses_node: &Node) -> Result<JobUses, String> {
+    let Some(raw) = uses_node.text() else {
+        return Err("`uses` must be a reusable workflow reference string".to_owned());
+    };
+    let uses_ref = raw.trim();
+    if uses_ref.is_empty()
+        || uses_ref.chars().any(char::is_whitespace)
+        || uses_ref.starts_with("docker://")
+    {
+        return Err(format!(
+            "`uses` `{uses_ref}` is not a valid reusable workflow reference"
+        ));
+    }
+    if uses_ref.starts_with("./") || uses_ref.starts_with("$/") {
+        let Some(callee) = normalize_local_reference(uses_ref) else {
+            return Err(format!(
+                "`uses` `{uses_ref}` is not a valid local reusable workflow reference"
+            ));
+        };
+        if !is_local_workflow_path(&callee) {
+            return Err(format!(
+                "`uses` `{uses_ref}` is not a valid reusable workflow reference"
+            ));
+        }
+        return Ok(JobUses::Local(callee));
+    }
+    let Some((workflow_path, git_ref)) = uses_ref.split_once('@') else {
+        return Err(format!(
+            "`uses` `{uses_ref}` is not a valid reusable workflow reference"
+        ));
+    };
+    if git_ref.is_empty()
+        || git_ref.contains('@')
+        || !is_valid_external_reusable_workflow_path(workflow_path)
+    {
+        return Err(format!(
+            "`uses` `{uses_ref}` is not a valid reusable workflow reference"
+        ));
+    }
+    Ok(JobUses::External(uses_ref.to_owned()))
+}
+
 #[derive(Debug)]
 pub(crate) struct WorkflowSummary {
     pub(crate) callable_only: bool,
@@ -89,7 +146,7 @@ pub(crate) struct WorkflowSummary {
 #[derive(Debug)]
 pub(crate) struct JobSummary {
     pub(crate) name: String,
-    pub(crate) uses: Option<String>,
+    pub(crate) local_callee: Option<PathBuf>,
     pub(crate) needs: Vec<String>,
     pub(crate) gate: Gate,
 }
@@ -105,7 +162,16 @@ impl WorkflowSummary {
                     .iter()
                     .map(|(name, job_node)| JobSummary {
                         name: name.clone(),
-                        uses: job_node.get("uses").and_then(Node::text).map(str::to_owned),
+                        local_callee: if job_node.get("steps").is_none() {
+                            job_node.get("uses").and_then(|uses_node| {
+                                match parse_job_uses(uses_node) {
+                                    Ok(JobUses::Local(callee)) => Some(callee),
+                                    Ok(JobUses::External(_)) | Err(_) => None,
+                                }
+                            })
+                        } else {
+                            None
+                        },
                         needs: parse_needs(job_node.get("needs")),
                         gate: Gate::from_node(job_node),
                     })
@@ -119,9 +185,13 @@ impl WorkflowSummary {
     }
 }
 
-pub(crate) fn job_reaches(
-    files: &BTreeMap<PathBuf, WorkflowSummary>,
-) -> BTreeMap<&Path, Vec<Reach>> {
+#[derive(Debug)]
+pub(crate) struct ReachPlan<'a> {
+    pub(crate) workflows: BTreeMap<&'a Path, Reach>,
+    pub(crate) jobs: BTreeMap<&'a Path, Vec<Reach>>,
+}
+
+pub(crate) fn job_reaches(files: &BTreeMap<PathBuf, WorkflowSummary>) -> ReachPlan<'_> {
     let mut workflow_reach: BTreeMap<&Path, Reach> = files
         .iter()
         .map(|(path, workflow)| {
@@ -138,7 +208,7 @@ pub(crate) fn job_reaches(
             break;
         }
     }
-    files
+    let jobs = files
         .iter()
         .map(|(path, workflow)| {
             let reach = workflow_reach
@@ -147,11 +217,11 @@ pub(crate) fn job_reaches(
                 .unwrap_or(Reach::Never);
             (path.as_path(), within(workflow, reach))
         })
-        .collect()
-}
-
-pub(crate) fn same_commit_workflow(reference: &str) -> Option<PathBuf> {
-    normalize_local_reference(reference)
+        .collect();
+    ReachPlan {
+        workflows: workflow_reach,
+        jobs,
+    }
 }
 
 fn is_callable_only(doc: &Node) -> bool {
@@ -202,8 +272,9 @@ fn widen_callees(
             continue;
         };
         for (job, job_reach) in workflow.jobs.iter().zip(within(workflow, reach)) {
-            let callee = job.uses.as_deref().and_then(same_commit_workflow);
-            if let Some(entry) = callee.and_then(|callee| workflow_reach.get_mut(callee.as_path()))
+            if let Some(callee) = job.local_callee.as_deref()
+                && callee != path.as_path()
+                && let Some(entry) = workflow_reach.get_mut(callee)
                 && *entry < job_reach
             {
                 *entry = job_reach;

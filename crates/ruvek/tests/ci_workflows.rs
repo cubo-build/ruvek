@@ -638,9 +638,64 @@ jobs:
     ));
 
     // 1c. Inverse control: discovered `.yml` and `.yaml` local callees are effectively analyzed
-    //     (violations inside the callee block as `Violation`; clean callees pass).
-    let analyzed_violation_repo = TempRepo::new("reusable-analyzed-violation");
-    analyzed_violation_repo.write(
+    //     across inline, literal-with-newline (`|`), and literal-without-newline (`|-`) `job.uses`
+    //     forms (violations inside the callee block as `Violation`; multi-line/unmatched literal
+    //     forms fail closed as `Incomplete`).
+    for (label, uses_block) in [
+        ("inline", "    uses: ./.github/workflows/reusable.yaml"),
+        (
+            "literal-with-newline",
+            "    uses: |\n      ./.github/workflows/reusable.yaml",
+        ),
+        (
+            "literal-without-newline",
+            "    uses: |-\n      ./.github/workflows/reusable.yaml",
+        ),
+    ] {
+        let analyzed_violation_repo = TempRepo::new(&format!("reusable-violation-{label}"));
+        analyzed_violation_repo.write(
+            ".github/workflows/caller.yml",
+            &format!(
+                "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  call:
+{uses_block}
+"
+            ),
+        );
+        analyzed_violation_repo.write(
+            ".github/workflows/reusable.yaml",
+            "\
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  exec:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ${{ github.event.issue.title }}
+",
+        );
+        let analyzed_violation = checker.check_repository(analyzed_violation_repo.path());
+        assert_eq!(
+            analyzed_violation.outcome(),
+            Outcome::Violation,
+            "{label}: {:?}",
+            analyzed_violation.findings()
+        );
+        assert_eq!(analyzed_violation.reachable_steps(), 1, "{label}");
+        assert_eq!(
+            analyzed_violation.findings()[0].rule(),
+            Some(Rule::UntrustedExpressions),
+            "{label}"
+        );
+    }
+
+    let multiline_literal_repo = TempRepo::new("reusable-multiline-literal");
+    multiline_literal_repo.write(
         ".github/workflows/caller.yml",
         "\
 on: issues
@@ -648,10 +703,12 @@ permissions:
   contents: read
 jobs:
   call:
-    uses: ./.github/workflows/reusable.yaml
+    uses: |
+      ./.github/workflows/reusable.yaml
+      ./.github/workflows/extra.yaml
 ",
     );
-    analyzed_violation_repo.write(
+    multiline_literal_repo.write(
         ".github/workflows/reusable.yaml",
         "\
 on: workflow_call
@@ -664,12 +721,8 @@ jobs:
       - run: echo ${{ github.event.issue.title }}
 ",
     );
-    let analyzed_violation = checker.check_repository(analyzed_violation_repo.path());
-    assert_eq!(analyzed_violation.outcome(), Outcome::Violation);
-    assert_eq!(
-        analyzed_violation.findings()[0].rule(),
-        Some(Rule::UntrustedExpressions)
-    );
+    let multiline_report = checker.check_repository(multiline_literal_repo.path());
+    assert_eq!(multiline_report.outcome(), Outcome::Incomplete);
 
     // 2. `owner/repo/foo.yml@SHA40` is rejected as `Incomplete` on a job, whereas
     //    `owner/repo/.github/workflows/foo.{yml,yaml}@SHA40` on jobs and standard

@@ -22,13 +22,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use loader::{
-    ReadOutcome, discover_workflows, has_workflow_extension, normalize_local_reference,
-    read_bounded, resolve_local_action,
+    ReadOutcome, discover_workflows, normalize_local_reference, read_bounded, resolve_local_action,
 };
-use reach::{Gate, Reach, WorkflowSummary, job_reaches, same_commit_workflow};
+use reach::{
+    Gate, JobUses, Reach, ReachPlan, WorkflowSummary, is_local_workflow_path, job_reaches,
+    parse_job_uses,
+};
 use rules::{
     StepContext, check_checkout_credentials, check_job_uses_pin, check_permissions,
-    check_run_script, check_uses_pin, collect_env, is_valid_external_reusable_workflow_path,
+    check_run_script, check_uses_pin, collect_env,
 };
 use shell::{RunnerOs, classify_shell};
 use yaml::{Node, Value, YamlError};
@@ -547,14 +549,19 @@ impl WorkflowChecker {
             findings,
             checked_actions: BTreeSet::new(),
         };
-        let reaches = job_reaches(&summaries);
+        let reach_plan = job_reaches(&summaries);
+        let wf_ctx = WorkflowContext {
+            parsed_workflows: &parsed_workflows,
+            reach_plan: &reach_plan,
+        };
         for (path, doc) in &parsed_workflows {
-            let job_reach = reaches
+            let job_reach = reach_plan
+                .jobs
                 .get(path.as_path())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             self.evaluate_workflow(path, doc, job_reach, &mut state, &mut |call, state| {
-                self.resolve_memory_local(&by_path, &parsed_workflows, path, call, state);
+                self.resolve_memory_local(&by_path, wf_ctx, path, call, state);
             });
         }
 
@@ -659,14 +666,19 @@ impl WorkflowChecker {
             findings,
             checked_actions: BTreeSet::new(),
         };
-        let reaches = job_reaches(&summaries);
+        let reach_plan = job_reaches(&summaries);
+        let wf_ctx = WorkflowContext {
+            parsed_workflows: &parsed_workflows,
+            reach_plan: &reach_plan,
+        };
         for (rel_path, doc) in &parsed_workflows {
-            let job_reach = reaches
+            let job_reach = reach_plan
+                .jobs
                 .get(rel_path.as_path())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             self.evaluate_workflow(rel_path, doc, job_reach, &mut state, &mut |call, state| {
-                self.resolve_disk_local(root, &parsed_workflows, rel_path, call, state);
+                self.resolve_disk_local(root, wf_ctx, rel_path, call, state);
             });
         }
 
@@ -733,6 +745,7 @@ impl WorkflowChecker {
         }
 
         let mut reachable_jobs: Vec<(String, &Node)> = Vec::new();
+        let mut reachable_with_reach: Vec<(String, &Node, Reach)> = Vec::new();
         for (idx, (job_name, job_node)) in jobs.iter().enumerate() {
             if !matches!(job_node.value, Value::Map(_)) {
                 state.findings.push(Finding::incomplete(
@@ -752,6 +765,7 @@ impl WorkflowChecker {
                 continue;
             }
             reachable_jobs.push((job_name.clone(), job_node));
+            reachable_with_reach.push((job_name.clone(), job_node, reach));
         }
 
         check_permissions(
@@ -762,7 +776,7 @@ impl WorkflowChecker {
             &mut state.findings,
         );
 
-        for (job_name, job_node) in reachable_jobs {
+        for (job_name, job_node, job_reach) in reachable_with_reach {
             let uses_node = job_node.get("uses");
             let steps_node = job_node.get("steps");
             if uses_node.is_some() && steps_node.is_some() {
@@ -777,54 +791,42 @@ impl WorkflowChecker {
             }
 
             if let Some(uses_node) = uses_node {
-                let Some(uses_ref) = uses_node.text().map(str::trim) else {
-                    state.findings.push(Finding::incomplete(
-                        Location::new(path, uses_node.line, Some(job_name.clone()), None),
-                        IncompleteKind::ParseError {
-                            message: format!(
-                                "job `{job_name}` `uses` must be a reusable workflow reference string"
-                            ),
-                        },
-                        format!(
-                            "job `{job_name}` `uses` must be a reusable workflow reference string"
-                        ),
-                    ));
-                    continue;
-                };
-                if !is_valid_job_workflow_uses(uses_ref) {
-                    state.findings.push(Finding::incomplete(
-                        Location::new(path, uses_node.line, Some(job_name.clone()), None),
-                        IncompleteKind::ParseError {
-                            message: format!(
-                                "job `{job_name}` `uses` `{uses_ref}` is not a valid reusable workflow reference"
-                            ),
-                        },
-                        format!(
-                            "job `{job_name}` `uses` `{uses_ref}` is not a valid reusable workflow reference"
-                        ),
-                    ));
-                    continue;
-                }
-                if uses_ref.starts_with("./") || uses_ref.starts_with("$/") {
-                    resolve_local(
-                        LocalUse {
-                            kind: LocalUseKind::JobWorkflow,
-                            reference: uses_ref,
-                            line: uses_node.line,
-                            job: Some(&job_name),
-                            step: None,
-                        },
-                        state,
-                    );
-                } else {
-                    check_job_uses_pin(
-                        path,
-                        uses_node.line,
-                        &job_name,
-                        uses_ref,
-                        &self.policy,
-                        &mut state.findings,
-                    );
+                match parse_job_uses(uses_node) {
+                    Ok(JobUses::Local(callee)) => {
+                        let raw_ref = uses_node.text().map_or("", str::trim);
+                        resolve_local(
+                            LocalUse {
+                                kind: LocalUseKind::JobWorkflow {
+                                    callee: &callee,
+                                    caller_reach: job_reach,
+                                },
+                                reference: raw_ref,
+                                line: uses_node.line,
+                                job: Some(&job_name),
+                                step: None,
+                            },
+                            state,
+                        );
+                    }
+                    Ok(JobUses::External(uses_ref)) => {
+                        check_job_uses_pin(
+                            path,
+                            uses_node.line,
+                            &job_name,
+                            &uses_ref,
+                            &self.policy,
+                            &mut state.findings,
+                        );
+                    }
+                    Err(detail) => {
+                        state.findings.push(Finding::incomplete(
+                            Location::new(path, uses_node.line, Some(job_name.clone()), None),
+                            IncompleteKind::ParseError {
+                                message: format!("job `{job_name}` {detail}"),
+                            },
+                            format!("job `{job_name}` {detail}"),
+                        ));
+                    }
                 }
                 continue;
             }
@@ -1082,15 +1084,17 @@ impl WorkflowChecker {
     fn resolve_memory_local(
         &self,
         by_path: &BTreeMap<PathBuf, &str>,
-        parsed_workflows: &BTreeMap<PathBuf, Node>,
+        wf_ctx: WorkflowContext<'_, '_>,
         caller_path: &Path,
         call: LocalUse<'_>,
         state: &mut EvalState,
     ) {
-        if call.kind == LocalUseKind::JobWorkflow {
-            if same_commit_workflow(call.reference).is_some_and(|callee| {
-                is_local_workflow_path(&callee) && parsed_workflows.contains_key(&callee)
-            }) {
+        if let LocalUseKind::JobWorkflow {
+            callee,
+            caller_reach,
+        } = call.kind
+        {
+            if has_proven_local_workflow_match(caller_path, callee, caller_reach, wf_ctx) {
                 return;
             }
             state.findings.push(Finding::incomplete(
@@ -1168,7 +1172,7 @@ impl WorkflowChecker {
                     &mut |nested_call, state| {
                         self.resolve_memory_local(
                             by_path,
-                            parsed_workflows,
+                            wf_ctx,
                             &action_path,
                             nested_call,
                             state,
@@ -1190,15 +1194,17 @@ impl WorkflowChecker {
     fn resolve_disk_local(
         &self,
         root: &Path,
-        parsed_workflows: &BTreeMap<PathBuf, Node>,
+        wf_ctx: WorkflowContext<'_, '_>,
         caller_path: &Path,
         call: LocalUse<'_>,
         state: &mut EvalState,
     ) {
-        if call.kind == LocalUseKind::JobWorkflow {
-            if same_commit_workflow(call.reference).is_some_and(|callee| {
-                is_local_workflow_path(&callee) && parsed_workflows.contains_key(&callee)
-            }) {
+        if let LocalUseKind::JobWorkflow {
+            callee,
+            caller_reach,
+        } = call.kind
+        {
+            if has_proven_local_workflow_match(caller_path, callee, caller_reach, wf_ctx) {
                 return;
             }
             state.findings.push(Finding::incomplete(
@@ -1257,13 +1263,7 @@ impl WorkflowChecker {
                         steps,
                         state,
                         &mut |nested_call, state| {
-                            self.resolve_disk_local(
-                                root,
-                                parsed_workflows,
-                                &rel_action,
-                                nested_call,
-                                state,
-                            );
+                            self.resolve_disk_local(root, wf_ctx, &rel_action, nested_call, state);
                         },
                     );
                 }
@@ -1332,30 +1332,29 @@ fn default_run_shell(node: &Node) -> Option<&str> {
         .filter(|shell| !shell.is_empty())
 }
 
-fn is_local_workflow_path(path: &Path) -> bool {
-    path.parent() == Some(Path::new(".github/workflows"))
-        && path
-            .file_stem()
-            .is_some_and(|stem| !stem.is_empty() && stem != ".")
-        && has_workflow_extension(path)
+#[derive(Clone, Copy)]
+struct WorkflowContext<'a, 'b> {
+    parsed_workflows: &'a BTreeMap<PathBuf, Node>,
+    reach_plan: &'a ReachPlan<'b>,
 }
 
-fn is_valid_job_workflow_uses(reference: &str) -> bool {
-    if reference.is_empty()
-        || reference.chars().any(char::is_whitespace)
-        || reference.starts_with("docker://")
-    {
-        return false;
-    }
-    if reference.starts_with("./") || reference.starts_with("$/") {
-        return same_commit_workflow(reference).is_some_and(|path| is_local_workflow_path(&path));
-    }
-    let Some((workflow_path, git_ref)) = reference.split_once('@') else {
-        return false;
-    };
-    !git_ref.is_empty()
-        && !git_ref.contains('@')
-        && is_valid_external_reusable_workflow_path(workflow_path)
+fn has_proven_local_workflow_match(
+    caller_path: &Path,
+    callee: &Path,
+    caller_reach: Reach,
+    wf_ctx: WorkflowContext<'_, '_>,
+) -> bool {
+    callee != caller_path
+        && is_local_workflow_path(callee)
+        && wf_ctx.parsed_workflows.contains_key(callee)
+        && wf_ctx
+            .reach_plan
+            .workflows
+            .get(callee)
+            .copied()
+            .is_some_and(|callee_reach| {
+                callee_reach != Reach::Never && callee_reach >= caller_reach
+            })
 }
 
 fn extract_composite_action_steps<'a>(
@@ -1582,14 +1581,17 @@ fn expand_single_matrix_placeholder(label: &str, job_node: &Node) -> Option<Vec<
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LocalUseKind {
-    JobWorkflow,
+enum LocalUseKind<'a> {
+    JobWorkflow {
+        callee: &'a Path,
+        caller_reach: Reach,
+    },
     StepAction,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct LocalUse<'a> {
-    kind: LocalUseKind,
+    kind: LocalUseKind<'a>,
     reference: &'a str,
     line: usize,
     job: Option<&'a str>,

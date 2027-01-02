@@ -15,6 +15,7 @@ pub(super) struct Inspection {
     pub(super) target_dir: Option<TargetDirEntry>,
     pub(super) build_table_end: Option<usize>,
     pub(super) build_inline_table: Option<InlineTableSpan>,
+    pub(super) root_build_dotted_end: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
     let mut build_section_count = 0usize;
     let mut build_table_end: Option<usize> = None;
     let mut build_inline_table: Option<InlineTableSpan> = None;
+    let mut root_build_dotted_end: Option<usize> = None;
     let mut in_build_section = false;
     let mut target_dir: Option<TargetDirEntry> = None;
 
@@ -87,6 +89,9 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                     return Err(
                         "both inline `build = { ... }` and `[build]` table exist".to_owned()
                     );
+                }
+                if root_build_dotted_end.is_some() {
+                    return Err("both dotted `build.*` key and `[build]` table exist".to_owned());
                 }
                 in_build_section = true;
             }
@@ -113,6 +118,17 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
             );
         }
 
+        let is_root_build_dotted =
+            current_section.is_empty() && key_path.len() >= 2 && key_path[0] == "build";
+        if is_root_build_dotted {
+            if build_inline_table.is_some() {
+                return Err(
+                    "both inline `build = { ... }` and dotted `build.*` key exist".to_owned(),
+                );
+            }
+            root_build_dotted_end = Some(stmt_line_end);
+        }
+
         let mut full_path = current_section.clone();
         full_path.extend(key_path);
 
@@ -131,7 +147,10 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                 },
             });
         } else if full_path.len() == 1 && full_path[0] == "build" {
-            if build_section_count > 0 || build_inline_table.is_some() {
+            if build_section_count > 0
+                || build_inline_table.is_some()
+                || root_build_dotted_end.is_some()
+            {
                 return Err("duplicate `build` table declaration".to_owned());
             }
             let (open_tok, close_tok, inner) = expect_inline_table(val_tokens)?;
@@ -180,6 +199,7 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
         target_dir,
         build_table_end,
         build_inline_table,
+        root_build_dotted_end,
     })
 }
 
@@ -287,6 +307,20 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
                     out.push_str(eol);
                 }
                 out.push_str("target-dir = ");
+                out.push_str(&encoded);
+                out.push_str(eol);
+                out.push_str(&text[insert_at..]);
+                return Ok(out);
+            }
+
+            if let Some(insert_at) = info.root_build_dotted_end {
+                let mut out = String::with_capacity(text.len() + encoded.len() + 30);
+                let prefix = &text[..insert_at];
+                out.push_str(prefix);
+                if !prefix.is_empty() && !prefix.ends_with('\n') {
+                    out.push_str(eol);
+                }
+                out.push_str("build.target-dir = ");
                 out.push_str(&encoded);
                 out.push_str(eol);
                 out.push_str(&text[insert_at..]);

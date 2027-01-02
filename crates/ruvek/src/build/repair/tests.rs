@@ -492,3 +492,220 @@ fn readonly_dot_cargo_dir_preserves_original_and_recovers_on_retry() {
     let after = fx.request(TargetDirRepair::Remove).preview().unwrap();
     assert!(after.is_empty());
 }
+
+#[test]
+fn local_config_overlapping_cargo_home_is_refused() {
+    let fx = SyntheticEnv::new("cargo-home-overlap");
+    let original = b"[build]\ntarget-dir = \"alt\"\n";
+    let local_path = fx.write_local_config("config.toml", original);
+    let dot_cargo = fx.workspace.join(".cargo");
+
+    // Direct explicit cargo_home overlapping `<workspace>/.cargo`.
+    let req_explicit = RepairRequest::new(&fx.workspace, TargetDirRepair::Remove)
+        .with_environment(Vec::<(&str, &str)>::new())
+        .with_cargo_home(&dot_cargo)
+        .with_ancestor_stop(&fx.root);
+    assert!(matches!(
+        req_explicit.preview(),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&local_path).unwrap(), original);
+
+    // Environment CARGO_HOME overlapping `<workspace>/.cargo`.
+    let req_env = RepairRequest::new(&fx.workspace, TargetDirRepair::Remove)
+        .with_environment([("CARGO_HOME", dot_cargo.as_os_str())])
+        .with_ancestor_stop(&fx.root);
+    assert!(matches!(
+        req_env.preview(),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&local_path).unwrap(), original);
+}
+
+#[test]
+fn revalidation_refuses_parallel_file_inherited_change_and_chmod_before_apply_and_restore() {
+    let fx = SyntheticEnv::new("revalidate-apply-restore");
+    let original = b"[build]\njobs = 2\ntarget-dir = \"alt\"\n";
+    let config_path = fx.write_local_config("config.toml", original);
+    let dot_cargo = fx.workspace.join(".cargo");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+
+    // 1. Parallel `.cargo/config` created after preview refuses apply.
+    let sibling = dot_cargo.join("config");
+    fs::write(&sibling, b"[net]\noffline = true\n").unwrap();
+    assert!(matches!(
+        plan.apply(Confirmation::Apply),
+        Err(Error::AmbiguousLocalConfig { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), original);
+    fs::remove_file(&sibling).unwrap();
+
+    // 2. Inherited CARGO_HOME target-dir added after preview refuses apply.
+    let global_path = fx.write_global_config(b"[build]\ntarget-dir = \"global-alt\"\n");
+    assert!(matches!(
+        plan.apply(Confirmation::Apply),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), original);
+    fs::remove_file(&global_path).unwrap();
+
+    // 3. Mode change (chmod) after preview refuses apply without reverting chmod.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            plan.apply(Confirmation::Apply),
+            Err(Error::ConcurrentModification { .. })
+        ));
+        assert_eq!(fs::read(&config_path).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    // Apply succeeds once interfering changes are gone.
+    plan.apply(Confirmation::Apply).unwrap();
+    let expected_after = b"[build]\njobs = 2\n";
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after);
+
+    // 4. Parallel file, inherited change, and chmod also refuse restore_rollback.
+    fs::write(&sibling, b"[net]\noffline = true\n").unwrap();
+    assert!(matches!(
+        plan.restore_rollback(Confirmation::Apply),
+        Err(Error::AmbiguousLocalConfig { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after);
+    fs::remove_file(&sibling).unwrap();
+
+    fs::write(&global_path, b"[build]\ntarget-dir = \"global-alt\"\n").unwrap();
+    assert!(matches!(
+        plan.restore_rollback(Confirmation::Apply),
+        Err(Error::AmbiguousInherited { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), expected_after);
+    fs::remove_file(&global_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            plan.restore_rollback(Confirmation::Apply),
+            Err(Error::ConcurrentModification { .. })
+        ));
+        assert_eq!(fs::read(&config_path).unwrap(), expected_after);
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    // Restore succeeds cleanly once state matches.
+    assert_eq!(
+        plan.restore_rollback(Confirmation::Apply).unwrap(),
+        RestoreOutcome::Restored {
+            path: config_path.clone()
+        }
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), original);
+}
+
+#[test]
+fn set_target_dir_preserves_dotted_build_keys_without_invalid_table_header() {
+    let fx = SyntheticEnv::new("dotted-build-key");
+    let original = "build.jobs = 2\n[net]\noffline = true\n";
+    let config_path = fx.write_local_config("config.toml", original.as_bytes());
+
+    let plan = fx
+        .request(TargetDirRepair::Set("target/custom".to_owned()))
+        .preview()
+        .unwrap();
+    assert!(!plan.is_empty());
+    plan.apply(Confirmation::Apply).unwrap();
+
+    let updated = fs::read_to_string(&config_path).unwrap();
+    assert_eq!(
+        updated,
+        "build.jobs = 2\nbuild.target-dir = \"target/custom\"\n[net]\noffline = true\n"
+    );
+    assert!(!updated.contains("[build]"));
+
+    // Second preview confirms valid TOML and idempotency.
+    let second = fx
+        .request(TargetDirRepair::Set("target/custom".to_owned()))
+        .preview()
+        .unwrap();
+    assert!(second.is_empty());
+    assert!(second.diff().is_empty());
+
+    // Combining dotted `build.*` with `[build]` fails closed.
+    fs::write(
+        &config_path,
+        "build.jobs = 2\n[build]\ntarget-dir = \"a\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        fx.request(TargetDirRepair::Remove).preview(),
+        Err(Error::AmbiguousLocalConfig { .. })
+    ));
+}
+
+#[test]
+fn diff_preview_and_debug_redact_adjacent_values_and_environment() {
+    let fx = SyntheticEnv::new("redact-debug-diff");
+    let original = concat!(
+        "[env]\n",
+        "SYNTH_TOKEN_BEFORE = \"fictional-secret-before\"\n",
+        "[build]\n",
+        "target-dir = \"alt-target\"\n",
+        "[registries.synth]\n",
+        "token = \"fictional-secret-after\"\n",
+    );
+    let config_path = fx.write_local_config("config.toml", original.as_bytes());
+
+    let req = RepairRequest::new(&fx.workspace, TargetDirRepair::Remove)
+        .with_environment([("SYNTH_ENV_SECRET", "fictional-env-value")])
+        .with_cargo_home(&fx.cargo_home)
+        .with_ancestor_stop(&fx.root);
+
+    let req_debug = format!("{req:?}");
+    assert!(!req_debug.contains("fictional-env-value"));
+    assert!(!req_debug.contains("SYNTH_ENV_SECRET"));
+
+    let plan = req.preview().unwrap();
+    let diff_text = plan.diff().to_string();
+    let diff_debug = format!("{:?}", plan.diff());
+    let plan_debug = format!("{plan:?}");
+    let mut preview_buf = Vec::new();
+    plan.write_preview(&mut preview_buf).unwrap();
+    let preview_text = String::from_utf8(preview_buf).unwrap();
+
+    for rendered in [&diff_text, &diff_debug, &plan_debug, &preview_text] {
+        assert!(!rendered.contains("fictional-secret-before"));
+        assert!(!rendered.contains("fictional-secret-after"));
+        assert!(!rendered.contains("fictional-env-value"));
+        assert!(!rendered.contains("SYNTH_ENV_SECRET"));
+    }
+    assert!(preview_text.contains("-target-dir = \"alt-target\""));
+
+    let outcome = plan.apply(Confirmation::Apply).unwrap();
+    let outcome_debug = format!("{outcome:?}");
+    assert!(!outcome_debug.contains("fictional-secret-before"));
+    assert!(!outcome_debug.contains("fictional-secret-after"));
+
+    // Unrelated adjacent values are preserved intact on disk.
+    let on_disk = fs::read_to_string(&config_path).unwrap();
+    assert!(on_disk.contains("SYNTH_TOKEN_BEFORE = \"fictional-secret-before\""));
+    assert!(on_disk.contains("token = \"fictional-secret-after\""));
+}

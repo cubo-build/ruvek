@@ -71,14 +71,10 @@ impl ConfigDiff {
         let old_mid_end = old_lines.len() - suffix;
         let new_mid_end = new_lines.len() - suffix;
 
+        // Emit only the changed lines; never copy unrelated adjacent lines into
+        // the diff so neighboring settings or secrets cannot leak into previews
+        // or Debug output.
         let mut lines = Vec::new();
-        let ctx_before_start = prefix.saturating_sub(1);
-        for &line in &old_lines[ctx_before_start..prefix] {
-            lines.push(DiffLine {
-                kind: DiffKind::Context,
-                text: line.to_owned(),
-            });
-        }
         for &line in &old_lines[prefix..old_mid_end] {
             lines.push(DiffLine {
                 kind: DiffKind::Removed,
@@ -88,13 +84,6 @@ impl ConfigDiff {
         for &line in &new_lines[prefix..new_mid_end] {
             lines.push(DiffLine {
                 kind: DiffKind::Added,
-                text: line.to_owned(),
-            });
-        }
-        let ctx_after_end = (old_mid_end + 1).min(old_lines.len());
-        for &line in &old_lines[old_mid_end..ctx_after_end] {
-            lines.push(DiffLine {
-                kind: DiffKind::Context,
                 text: line.to_owned(),
             });
         }

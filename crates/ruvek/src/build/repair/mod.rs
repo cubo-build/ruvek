@@ -20,12 +20,13 @@ mod tests;
 
 use std::env;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::Permissions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use atomic::{ExpectedState, recheck_target, replace_atomically};
-use discover::capture_local_and_check_inherited;
+use discover::{capture_local_and_check_inherited, revalidate_sources};
 use toml_edit::apply_edit;
 
 pub use diff::{ConfigDiff, DiffKind, DiffLine};
@@ -55,7 +56,7 @@ pub enum Confirmation {
 }
 
 /// Result of applying a [`RepairPlan`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyOutcome {
     /// The local config already satisfied the repair; no file was written.
@@ -69,6 +70,25 @@ pub enum ApplyOutcome {
     },
 }
 
+impl fmt::Debug for ApplyOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unchanged => f.write_str("ApplyOutcome::Unchanged"),
+            Self::Applied {
+                path,
+                rollback_bytes,
+            } => f
+                .debug_struct("ApplyOutcome::Applied")
+                .field("path", path)
+                .field(
+                    "rollback_bytes",
+                    &format_args!("<redacted: {} bytes>", rollback_bytes.len()),
+                )
+                .finish(),
+        }
+    }
+}
+
 /// Result of restoring original bytes via [`RepairPlan::restore_rollback`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -80,13 +100,31 @@ pub enum RestoreOutcome {
 }
 
 /// Request describing a local `build.target-dir` repair preview.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RepairRequest {
     workspace_root: PathBuf,
     action: TargetDirRepair,
     environment: Option<Vec<(OsString, OsString)>>,
     cargo_home: Option<PathBuf>,
     ancestor_stop: Option<PathBuf>,
+}
+
+impl fmt::Debug for RepairRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("RepairRequest");
+        s.field("workspace_root", &self.workspace_root)
+            .field("action", &self.action);
+        match &self.environment {
+            Some(vars) => s.field(
+                "environment",
+                &format_args!("<redacted: {} vars>", vars.len()),
+            ),
+            None => s.field("environment", &"<process-env>"),
+        };
+        s.field("cargo_home", &self.cargo_home.is_some())
+            .field("ancestor_stop", &self.ancestor_stop.is_some())
+            .finish()
+    }
 }
 
 impl RepairRequest {
@@ -143,8 +181,16 @@ impl RepairRequest {
     }
 }
 
+#[derive(Clone)]
+struct CapturedSources {
+    environment: Vec<(OsString, OsString)>,
+    explicit_cargo_home: Option<PathBuf>,
+    system_home: Option<PathBuf>,
+    ancestor_stop: Option<PathBuf>,
+}
+
 /// Read-only preview of a reversible local Cargo `build.target-dir` repair.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RepairPlan {
     workspace_root: PathBuf,
     config_path: PathBuf,
@@ -155,6 +201,26 @@ pub struct RepairPlan {
     #[cfg(unix)]
     file_identity: (u64, u64),
     diff: ConfigDiff,
+    sources: CapturedSources,
+}
+
+impl fmt::Debug for RepairPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepairPlan")
+            .field("config_path", &self.redacted_config_label())
+            .field("action", &self.action)
+            .field("is_empty", &self.is_empty())
+            .field(
+                "original_bytes",
+                &format_args!("<redacted: {} bytes>", self.original_bytes.len()),
+            )
+            .field(
+                "proposed_bytes",
+                &format_args!("<redacted: {} bytes>", self.proposed_bytes.len()),
+            )
+            .field("diff", &self.diff)
+            .finish()
+    }
 }
 
 impl RepairPlan {
@@ -200,40 +266,62 @@ impl RepairPlan {
     ///
     /// Propagates any write error from `out`.
     pub fn write_preview(&self, out: &mut dyn Write) -> io::Result<()> {
+        let label = self.redacted_config_label();
         if self.is_empty() {
             writeln!(
                 out,
-                "Preview: no repair needed ({} already matches requested target-dir state).",
-                self.config_path.display()
+                "Preview: no repair needed ({label} already matches requested target-dir state).",
             )?;
             return Ok(());
         }
         writeln!(
             out,
-            "Preview: proposed repair for {} (not applied; pass Confirmation::Apply to write):",
-            self.config_path.display()
+            "Preview: proposed repair for {label} (not applied; pass Confirmation::Apply to write):",
         )?;
         write!(out, "{}", self.diff)
     }
 
-    /// Atomically applies the previewed repair after rechecking original bytes.
+    fn redacted_config_label(&self) -> String {
+        let name = self
+            .config_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        format!("<workspace>/.cargo/{name}")
+    }
+
+    fn revalidate(&self) -> Result<(), Error> {
+        revalidate_sources(
+            &self.workspace_root,
+            &self.config_path,
+            &self.sources.environment,
+            self.sources.explicit_cargo_home.as_deref(),
+            self.sources.system_home.as_deref(),
+            self.sources.ancestor_stop.as_deref(),
+        )
+    }
+
+    /// Atomically applies the previewed repair after rechecking sources,
+    /// original bytes, and file permissions.
     ///
     /// # Errors
     ///
     /// Returns [`Error::ConfirmationRequired`] unless `confirmation` is
     /// [`Confirmation::Apply`], [`Error::ConcurrentModification`] if the file
-    /// changed since preview, or [`Error::Write`] if staging or atomic
-    /// replacement fails (leaving the original file untouched).
+    /// or its permissions changed since preview, [`Error::AmbiguousInherited`]
+    /// or [`Error::AmbiguousLocalConfig`] if parallel/inherited config changed,
+    /// or [`Error::Write`] if staging or atomic replacement fails.
     pub fn apply(&self, confirmation: Confirmation) -> Result<ApplyOutcome, Error> {
         if confirmation != Confirmation::Apply {
             return Err(Error::ConfirmationRequired);
         }
         let expected = self.expected_original();
         if self.is_empty() {
+            self.revalidate()?;
             let _ = recheck_target(&expected)?;
             return Ok(ApplyOutcome::Unchanged);
         }
-        replace_atomically(&expected, &self.proposed_bytes)?;
+        replace_atomically(&expected, &self.proposed_bytes, || self.revalidate())?;
         Ok(ApplyOutcome::Applied {
             path: self.config_path.clone(),
             rollback_bytes: self.original_bytes.clone(),
@@ -241,18 +329,22 @@ impl RepairPlan {
     }
 
     /// Atomically restores the captured [`Self::rollback_bytes`] after verifying
-    /// the on-disk file still matches [`Self::proposed_bytes`].
+    /// sources, permissions, and that the on-disk file still matches
+    /// [`Self::proposed_bytes`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::ConfirmationRequired`] unless `confirmation` is
     /// [`Confirmation::Apply`], [`Error::ConcurrentModification`] if the file
-    /// was edited after apply, or [`Error::Write`] if atomic restore fails.
+    /// or its permissions changed after apply, [`Error::AmbiguousInherited`] or
+    /// [`Error::AmbiguousLocalConfig`] if parallel/inherited config changed, or
+    /// [`Error::Write`] if atomic restore fails.
     pub fn restore_rollback(&self, confirmation: Confirmation) -> Result<RestoreOutcome, Error> {
         if confirmation != Confirmation::Apply {
             return Err(Error::ConfirmationRequired);
         }
         if self.is_empty() {
+            self.revalidate()?;
             let expected = self.expected_original();
             let _ = recheck_target(&expected)?;
             return Ok(RestoreOutcome::AlreadyOriginal);
@@ -265,7 +357,9 @@ impl RepairPlan {
             #[cfg(unix)]
             expected_identity: None,
         };
-        replace_atomically(&expected_after_apply, &self.original_bytes)?;
+        replace_atomically(&expected_after_apply, &self.original_bytes, || {
+            self.revalidate()
+        })?;
         Ok(RestoreOutcome::Restored {
             path: self.config_path.clone(),
         })
@@ -293,10 +387,16 @@ impl RepairPlan {
         }
         let expected = self.expected_original();
         if self.is_empty() {
+            self.revalidate()?;
             let _ = recheck_target(&expected)?;
             return Ok(ApplyOutcome::Unchanged);
         }
-        atomic::replace_atomically_with_fault(&expected, &self.proposed_bytes, fault)?;
+        atomic::replace_atomically_with_fault(
+            &expected,
+            &self.proposed_bytes,
+            || self.revalidate(),
+            fault,
+        )?;
         Ok(ApplyOutcome::Applied {
             path: self.config_path.clone(),
             rollback_bytes: self.original_bytes.clone(),
@@ -356,5 +456,11 @@ pub fn plan_target_dir_repair(request: &RepairRequest) -> Result<RepairPlan, Err
         #[cfg(unix)]
         file_identity: captured.file_identity,
         diff,
+        sources: CapturedSources {
+            environment,
+            explicit_cargo_home: request.cargo_home.clone(),
+            system_home,
+            ancestor_stop: request.ancestor_stop.clone(),
+        },
     })
 }

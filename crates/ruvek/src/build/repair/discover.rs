@@ -79,9 +79,13 @@ pub(super) fn capture_local_and_check_inherited(
         explicit_cargo_home,
         system_home,
     );
-    if let Some(home_dir) = cargo_home
-        && !same_dir(&home_dir, &dot_cargo)
-    {
+    if let Some(home_dir) = cargo_home {
+        if same_dir(&home_dir, &dot_cargo) {
+            return Err(Error::AmbiguousInherited {
+                source: "global CARGO_HOME".to_owned(),
+                reason: "local `.cargo` directory overlaps with `CARGO_HOME`; refusing to edit global Cargo configuration".to_owned(),
+            });
+        }
         check_inherited_dir(&home_dir, "global CARGO_HOME")?;
     }
 
@@ -126,6 +130,52 @@ pub(super) fn capture_local_and_check_inherited(
         #[cfg(unix)]
         file_identity,
     })
+}
+
+/// Revalidates that environment overrides, local `.cargo` directory, sibling
+/// config files, ancestor configs, and `CARGO_HOME` overlap/inheritance remain
+/// unambiguous immediately before mutating or restoring `expected_config`.
+pub(super) fn revalidate_sources(
+    abs_workspace: &Path,
+    expected_config: &Path,
+    environment: &[(OsString, OsString)],
+    explicit_cargo_home: Option<&Path>,
+    system_home: Option<&Path>,
+    ancestor_stop: Option<&Path>,
+) -> Result<(), Error> {
+    check_env_overrides(environment)?;
+
+    let dot_cargo = abs_workspace.join(".cargo");
+    check_local_dot_cargo(&dot_cargo, abs_workspace)?;
+    let selected = select_local_config_file(&dot_cargo, abs_workspace)?;
+    if selected != expected_config {
+        return Err(Error::ConcurrentModification {
+            path: expected_config.to_path_buf(),
+        });
+    }
+
+    let abs_stop = match ancestor_stop {
+        Some(stop) => Some(fs::canonicalize(stop).map_err(|source| Error::Read {
+            path: stop.to_path_buf(),
+            source,
+        })?),
+        None => None,
+    };
+    check_ancestor_configs(abs_workspace, abs_stop.as_deref())?;
+
+    let cargo_home =
+        resolve_cargo_home(abs_workspace, environment, explicit_cargo_home, system_home);
+    if let Some(home_dir) = cargo_home {
+        if same_dir(&home_dir, &dot_cargo) {
+            return Err(Error::AmbiguousInherited {
+                source: "global CARGO_HOME".to_owned(),
+                reason: "local `.cargo` directory overlaps with `CARGO_HOME`; refusing to edit global Cargo configuration".to_owned(),
+            });
+        }
+        check_inherited_dir(&home_dir, "global CARGO_HOME")?;
+    }
+
+    Ok(())
 }
 
 fn check_env_overrides(environment: &[(OsString, OsString)]) -> Result<(), Error> {

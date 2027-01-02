@@ -97,6 +97,14 @@ pub(super) fn recheck_target(expected: &ExpectedState<'_>) -> Result<Permissions
         }
     }
 
+    if let Some(expected_perms) = expected.expected_permissions
+        && meta.permissions() != *expected_perms
+    {
+        return Err(Error::ConcurrentModification {
+            path: expected.config_path.to_path_buf(),
+        });
+    }
+
     let current = fs::read(expected.config_path).map_err(|source| Error::Read {
         path: expected.config_path.to_path_buf(),
         source,
@@ -107,40 +115,51 @@ pub(super) fn recheck_target(expected: &ExpectedState<'_>) -> Result<Permissions
         });
     }
 
-    Ok(expected
-        .expected_permissions
-        .cloned()
-        .unwrap_or_else(|| meta.permissions()))
+    Ok(meta.permissions())
 }
 
 /// Atomically replaces `expected.config_path` with `new_bytes` after rechecking
-/// original bytes and preserving file permissions.
-pub(super) fn replace_atomically(
+/// sources, original bytes, and file permissions.
+pub(super) fn replace_atomically<F>(
     expected: &ExpectedState<'_>,
     new_bytes: &[u8],
-) -> Result<(), Error> {
+    revalidate: F,
+) -> Result<(), Error>
+where
+    F: Fn() -> Result<(), Error>,
+{
     replace_atomically_inner(
         expected,
         new_bytes,
+        revalidate,
         #[cfg(test)]
         None,
     )
 }
 
 #[cfg(test)]
-pub(super) fn replace_atomically_with_fault(
+pub(super) fn replace_atomically_with_fault<F>(
     expected: &ExpectedState<'_>,
     new_bytes: &[u8],
+    revalidate: F,
     fault: Option<WriteFault>,
-) -> Result<(), Error> {
-    replace_atomically_inner(expected, new_bytes, fault)
+) -> Result<(), Error>
+where
+    F: Fn() -> Result<(), Error>,
+{
+    replace_atomically_inner(expected, new_bytes, revalidate, fault)
 }
 
-fn replace_atomically_inner(
+fn replace_atomically_inner<F>(
     expected: &ExpectedState<'_>,
     new_bytes: &[u8],
+    revalidate: F,
     #[cfg(test)] fault: Option<WriteFault>,
-) -> Result<(), Error> {
+) -> Result<(), Error>
+where
+    F: Fn() -> Result<(), Error>,
+{
+    revalidate()?;
     let permissions = recheck_target(expected)?;
     let parent = expected
         .config_path
@@ -219,7 +238,8 @@ fn replace_atomically_inner(
     })?;
     drop(tmp_file);
 
-    // Recheck again immediately before rename to narrow the concurrent-edit window.
+    // Recheck sources, bytes, identity, and permissions immediately before rename.
+    revalidate()?;
     let _ = recheck_target(expected)?;
 
     #[cfg(test)]

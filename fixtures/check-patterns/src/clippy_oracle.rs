@@ -179,47 +179,19 @@ impl ClippyStableOracle {
 
         let default_mode = self.run_clippy(&src_path, &safe_name, needs_external, "-W")?;
         let deny_mode = self.run_clippy(&src_path, &safe_name, needs_external, "-D")?;
-
-        if !default_mode.unrelated_errors.is_empty() {
-            return Err(format!(
-                "scenario `{scenario_id}` emitted unrelated errors under -W: {:?}",
-                default_mode.unrelated_errors
-            ));
-        }
-        if !deny_mode.unrelated_errors.is_empty() {
-            return Err(format!(
-                "scenario `{scenario_id}` emitted unrelated errors under -D: {:?}",
-                deny_mode.unrelated_errors
-            ));
-        }
+        let (verdict, unrelated_lints) = classify_modes(scenario_id, &default_mode, &deny_mode)?;
 
         let elapsed_micros = start.elapsed().as_micros();
-        let verdict = match (
-            default_mode.exit_code,
-            default_mode.await_holding_lock_level.as_deref(),
-            deny_mode.exit_code,
-            deny_mode.await_holding_lock_level.as_deref(),
-        ) {
-            (0, None, 0, None) => Verdict::Clean,
-            (0, Some("warning"), deny_rc, Some("error")) if deny_rc != 0 => Verdict::Detected {
-                await_line: 0,
-                binding: "clippy::await_holding_lock".to_owned(),
-                reason: format!("default=\"warning\"(rc=0), deny=error(rc={deny_rc})"),
-            },
-            (def_rc, def_sev, deny_rc, deny_sev) => {
-                return Err(format!(
-                    "incoherent clippy-driver outcome on `{scenario_id}`: -W=(rc={def_rc}, sev={def_sev:?}), -D=(rc={deny_rc}, sev={deny_sev:?})"
-                ));
-            }
-        };
+        let default_exit_code = default_mode.exit_code.expect("validated exit code");
+        let deny_exit_code = deny_mode.exit_code.expect("validated exit code");
 
         Ok(ClippyRun {
             verdict,
             default_severity: default_mode.await_holding_lock_level,
-            default_exit_code: default_mode.exit_code,
+            default_exit_code,
             deny_severity: deny_mode.await_holding_lock_level,
-            deny_exit_code: deny_mode.exit_code,
-            unrelated_lints: default_mode.unrelated_lints,
+            deny_exit_code,
+            unrelated_lints,
             elapsed_micros,
         })
     }
@@ -259,7 +231,7 @@ impl ClippyStableOracle {
         let output = cmd
             .output()
             .map_err(|err| format!("failed to run clippy-driver: {err}"))?;
-        let exit_code = output.status.code().unwrap_or(-1);
+        let exit_code = output.status.code();
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         let mut await_holding_lock_level: Option<String> = None;
@@ -302,11 +274,66 @@ impl ClippyStableOracle {
     }
 }
 
-struct ModeOutput {
-    exit_code: i32,
-    await_holding_lock_level: Option<String>,
-    unrelated_lints: Vec<String>,
-    unrelated_errors: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeOutput {
+    pub exit_code: Option<i32>,
+    pub await_holding_lock_level: Option<String>,
+    pub unrelated_lints: Vec<String>,
+    pub unrelated_errors: Vec<String>,
+}
+
+/// Validates `-W` and `-D` outputs strictly:
+/// - Clean requires normal exit `Some(0)` with no target diagnostic in both modes.
+/// - Detected requires `-W` normal exit `Some(0)` with `"warning"` and `-D` normal exit
+///   `Some(1)` with `"error"` on `clippy::await_holding_lock`.
+/// - Signals (`None`), ICEs (`Some(101)`), unexpected exit codes, or unrelated errors
+///   always fail closed with `Err`.
+/// - Unrelated warnings from both `-W` and `-D` are preserved (deduplicated).
+pub fn classify_modes(
+    scenario_id: &str,
+    default_mode: &ModeOutput,
+    deny_mode: &ModeOutput,
+) -> Result<(Verdict, Vec<String>), String> {
+    if !default_mode.unrelated_errors.is_empty() {
+        return Err(format!(
+            "scenario `{scenario_id}` emitted unrelated errors under -W: {:?}",
+            default_mode.unrelated_errors
+        ));
+    }
+    if !deny_mode.unrelated_errors.is_empty() {
+        return Err(format!(
+            "scenario `{scenario_id}` emitted unrelated errors under -D: {:?}",
+            deny_mode.unrelated_errors
+        ));
+    }
+
+    let mut unrelated_lints = default_mode.unrelated_lints.clone();
+    for lint in &deny_mode.unrelated_lints {
+        if !unrelated_lints.contains(lint) {
+            unrelated_lints.push(lint.clone());
+        }
+    }
+
+    let verdict = match (
+        default_mode.exit_code,
+        default_mode.await_holding_lock_level.as_deref(),
+        deny_mode.exit_code,
+        deny_mode.await_holding_lock_level.as_deref(),
+    ) {
+        (Some(0), None, Some(0), None) => Verdict::Clean,
+        (Some(0), Some("warning"), Some(1), Some("error")) => Verdict::Detected {
+            await_line: 0,
+            binding: "clippy::await_holding_lock".to_owned(),
+            reason: "default=\"warning\"(rc=0), deny=error(rc=1)".to_owned(),
+        },
+        (def_rc, def_sev, deny_rc, deny_sev) => {
+            return Err(format!(
+                "incoherent clippy-driver outcome on `{scenario_id}`: -W=(rc={def_rc:?}, sev={def_sev:?}), -D=(rc={deny_rc:?}, sev={deny_sev:?})"
+            ));
+        }
+    };
+
+    Ok((verdict, unrelated_lints))
 }
 
 impl Drop for ClippyStableOracle {
@@ -327,4 +354,54 @@ fn extract_json_string(haystack: &str, key: &str) -> Option<String> {
     let rest = &haystack[start..];
     let end = rest.find('"')?;
     Some(rest[..end].to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModeOutput, classify_modes};
+    use crate::Verdict;
+
+    fn warn_mode() -> ModeOutput {
+        ModeOutput {
+            exit_code: Some(0),
+            await_holding_lock_level: Some("warning".to_owned()),
+            unrelated_lints: vec![],
+            unrelated_errors: vec![],
+        }
+    }
+
+    #[test]
+    fn deny_mode_rejects_signal_ice_and_unexpected_exit_codes_even_with_target_error() {
+        let def = warn_mode();
+        for bad_exit in [None, Some(101), Some(2), Some(0)] {
+            let deny = ModeOutput {
+                exit_code: bad_exit,
+                await_holding_lock_level: Some("error".to_owned()),
+                unrelated_lints: vec![],
+                unrelated_errors: vec![],
+            };
+            let err = classify_modes("synthetic", &def, &deny)
+                .expect_err("non-1 or signal exit must never be accepted as Detected");
+            assert!(err.contains("incoherent"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn deny_mode_preserves_unrelated_warnings() {
+        let def = ModeOutput {
+            exit_code: Some(0),
+            await_holding_lock_level: Some("warning".to_owned()),
+            unrelated_lints: vec!["dead_code".to_owned()],
+            unrelated_errors: vec![],
+        };
+        let deny = ModeOutput {
+            exit_code: Some(1),
+            await_holding_lock_level: Some("error".to_owned()),
+            unrelated_lints: vec!["dead_code".to_owned(), "unused_mut".to_owned()],
+            unrelated_errors: vec![],
+        };
+        let (verdict, unrelated) = classify_modes("synthetic", &def, &deny).expect("coherent");
+        assert!(matches!(verdict, Verdict::Detected { .. }));
+        assert_eq!(unrelated, vec!["dead_code", "unused_mut"]);
+    }
 }

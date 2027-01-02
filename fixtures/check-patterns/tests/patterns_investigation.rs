@@ -90,7 +90,7 @@ fn negative_identifiable_guard_live_over_await_detected_independently_of_spellin
             Some("error"),
             "clippy deny error on {id}"
         );
-        assert_ne!(clp.deny_exit_code, 0, "clippy deny rc on {id}");
+        assert_eq!(clp.deny_exit_code, 1, "clippy deny rc on {id}");
     }
 
     // Legacy misses renamed UFCS `Gate::lock(m)` because owner ident != "Mutex".
@@ -260,7 +260,7 @@ pub async fn broken() {
     );
 
     let denied_unrelated = r#"
-#![deny(unused_variables)]
+#[deny(unused_variables)]
 pub async fn denied() {
     let unused = 1_i32;
     yield_now().await;
@@ -272,8 +272,8 @@ pub async fn denied() {
             "denied unrelated lint must fail ClippyStableOracle instead of returning Clean",
         );
     assert!(
-        err.contains("unrelated errors") || err.contains("incoherent"),
-        "unexpected error message: {err}"
+        err.contains("unused_variables"),
+        "expected unused_variables diagnostic (not syntax error), got: {err}"
     );
 }
 

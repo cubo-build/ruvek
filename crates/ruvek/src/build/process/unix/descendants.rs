@@ -25,6 +25,13 @@ pub(super) type StartTime = u64;
 #[cfg(not(target_os = "linux"))]
 pub(super) type StartTime = String;
 
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "StartTime is String on non-Linux Unix targets"
+    )
+)]
 fn clone_start_time(started: &StartTime) -> StartTime {
     #[cfg(target_os = "linux")]
     {
@@ -130,6 +137,13 @@ impl Descendants {
         Ok(())
     }
 
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "StartTime is String on non-Linux Unix targets"
+        )
+    )]
     fn started_not_before(child: &StartTime, ancestor: &StartTime) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -142,6 +156,13 @@ impl Descendants {
         }
     }
 
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "StartTime is String on non-Linux Unix targets"
+        )
+    )]
     fn started_not_before_leader(&self, started: &StartTime) -> bool {
         match &self.leader_started {
             Some(leader_started) => Self::started_not_before(started, leader_started),

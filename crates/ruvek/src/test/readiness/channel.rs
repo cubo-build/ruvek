@@ -209,7 +209,7 @@ impl ReadinessChannel {
                     .inner
                     .wake
                     .wait_timeout(state, timeout)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let polled = Self::scan_events(&state, expected, cursor, stale_count);
                 if wait_result.timed_out() && matches!(polled, PollEvent::Pending) {
                     PollEvent::Pending
@@ -251,6 +251,6 @@ impl ReadinessChannel {
         self.inner
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

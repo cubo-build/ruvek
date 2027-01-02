@@ -706,6 +706,11 @@ fn checks_the_ruvek_workspace() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = command().current_dir(workspace).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(stdout(&output).starts_with("passed [test-conditional-assertion] — examined "));
+    assert!(
+        stdout(&output)
+            .starts_with("passed [arch-layer-direction, test-conditional-assertion] — examined "),
+        "unexpected stdout: {}",
+        stdout(&output)
+    );
     assert!(stderr(&output).is_empty());
 }

@@ -350,7 +350,7 @@ fn read_settings(
                     );
                 }
                 (Some("env"), [_], [name, ..]) | (Some("env"), [], [_, Token::Dot, name, ..]) => {
-                    check_env_key(name)?
+                    check_env_key(name)?;
                 }
                 (Some("env"), [], [_]) => {
                     for (key, _) in inline_assignments(value) {

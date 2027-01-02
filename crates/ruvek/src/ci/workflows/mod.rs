@@ -558,8 +558,7 @@ impl WorkflowChecker {
             let job_reach = reach_plan
                 .jobs
                 .get(path.as_path())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+                .map_or(&[][..], Vec::as_slice);
             self.evaluate_workflow(path, doc, job_reach, &mut state, &mut |call, state| {
                 self.resolve_memory_local(&by_path, wf_ctx, path, call, state);
             });
@@ -675,8 +674,7 @@ impl WorkflowChecker {
             let job_reach = reach_plan
                 .jobs
                 .get(rel_path.as_path())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+                .map_or(&[][..], Vec::as_slice);
             self.evaluate_workflow(rel_path, doc, job_reach, &mut state, &mut |call, state| {
                 self.resolve_disk_local(root, wf_ctx, rel_path, call, state);
             });

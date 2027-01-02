@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ruvek::sdk::init::cli::run_args;
 use ruvek::sdk::init::{
     ApplyOutcome, CONFIG_FILE_NAME, Confirmation, InitError, InitRequest, InvocationOverrides,
-    Module, Preset, ValueSource, load_project, plan_init, resolve_effective,
+    Module, Preset, ProjectConfig, ValueSource, load_project, plan_init, resolve_effective,
 };
 
 struct Project(PathBuf);
@@ -471,6 +471,24 @@ fn generated_and_patched_configs_parse_with_independent_toml_oracle() {
     .proposed_text()
     .to_owned();
 
+    project.write(
+        CONFIG_FILE_NAME,
+        "version = 1\n\n[modules]\ncheck = true\n\n[rules]\ntest-conditional-assertion = \"off\"\n",
+    );
+    let modules_before_rules = plan_init(
+        &project.0,
+        &InitRequest::new().enable_module(Module::Bench).unwrap(),
+    )
+    .unwrap()
+    .proposed_text()
+    .to_owned();
+
+    let canonical_subtable = ProjectConfig::parse(
+        "version = 1\n\n[rules.arch-layer-boundaries]\nstate = \"blocking\"\nlayers_map = \"domain -> \\\"app\\\"\\ncore -> infra\\\\db\"\n",
+    )
+    .unwrap()
+    .render_canonical();
+
     let Some(python) = python else {
         return;
     };
@@ -489,7 +507,13 @@ fn generated_and_patched_configs_parse_with_independent_toml_oracle() {
         child.wait().unwrap().success()
     };
 
-    for valid in [&canonical, &dotted, &spaced] {
+    for valid in [
+        &canonical,
+        &dotted,
+        &spaced,
+        &modules_before_rules,
+        &canonical_subtable,
+    ] {
         assert!(
             run_oracle(valid),
             "independent TOML oracle rejected:\n{valid}"
@@ -500,12 +524,58 @@ fn generated_and_patched_configs_parse_with_independent_toml_oracle() {
         "version = 1_\n",
         "version = 01\n",
         "version = 1\nmodules.bench = false\n[modules]\ncheck = true\n",
+        "version = 1\n[rules]\narch-layer-boundaries = \"blocking\"\n[rules.arch-layer-boundaries]\nlayers_map = \"domain -> app\"\n",
+        "version = 1\n[rules.arch-layer-boundaries]\nlayers_map = \"domain -> app\"\n[rules]\narch-layer-boundaries = \"blocking\"\n",
     ] {
         assert!(
             !run_oracle(invalid),
             "independent TOML oracle unexpectedly accepted:\n{invalid}"
         );
     }
+}
+
+#[test]
+fn cli_init_inserts_module_before_rules_section_and_preserves_rule_entries() {
+    let project = Project::new("modules-then-rules");
+    project.write(
+        CONFIG_FILE_NAME,
+        concat!(
+            "version = 1\n\n",
+            "[modules]\n",
+            "check = true\n\n",
+            "[rules]\n",
+            "test-conditional-assertion = \"off\"\n\n",
+            "[rules.arch-layer-boundaries]\n",
+            "state = \"blocking\"\n",
+            "layers_map = \"domain -> app\"\n",
+        ),
+    );
+
+    let (code, _stdout, stderr) = project.run_cli(&["--module", "bench", "--confirm"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let persisted = project.read(CONFIG_FILE_NAME);
+    assert_eq!(
+        persisted,
+        concat!(
+            "version = 1\n\n",
+            "[modules]\n",
+            "check = true\n",
+            "bench = true\n\n",
+            "[rules]\n",
+            "test-conditional-assertion = \"off\"\n\n",
+            "[rules.arch-layer-boundaries]\n",
+            "state = \"blocking\"\n",
+            "layers_map = \"domain -> app\"\n",
+        )
+    );
+
+    let (repeat_code, repeat_stdout, repeat_stderr) = project.run_cli(&["--module", "bench"]);
+    assert_eq!(repeat_code, 0, "stderr: {repeat_stderr}");
+    assert!(
+        repeat_stdout.contains("already up to date"),
+        "stdout: {repeat_stdout}"
+    );
 }
 
 #[test]

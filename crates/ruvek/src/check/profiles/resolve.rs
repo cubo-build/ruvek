@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::sdk::init::{
@@ -151,9 +151,15 @@ fn resolve_internal(
         drafts: &mut drafts,
         errors: &mut errors,
     };
-    state.apply_layer(Precedence::Project, &project.rules, &project.settings);
+    state.apply_layer(
+        Precedence::Project,
+        &project.rule_tables,
+        &project.rules,
+        &project.settings,
+    );
     state.apply_layer(
         Precedence::Invocation,
+        &[],
         &invocation.rules,
         &invocation.settings,
     );
@@ -233,19 +239,64 @@ impl ResolutionState<'_> {
     fn apply_layer(
         &mut self,
         layer: Precedence,
+        rule_tables: &[String],
         rule_overrides: &[RuleOverride],
         setting_overrides: &[SettingOverride],
     ) {
         let layer_can_override_state = self
             .disabled_module_source
             .is_none_or(|module_source| layer > module_source);
-        let mut seen_rules: BTreeMap<&'static str, String> = BTreeMap::new();
-        for entry in rule_overrides {
-            let Some(canonical) =
-                resolve_rule_id(self.registry, self.aliases, layer, &entry.rule, self.errors)
-            else {
+        let mut reported_invalid_ids: BTreeSet<String> = BTreeSet::new();
+        let mut seen_tables: BTreeMap<&'static str, String> = BTreeMap::new();
+
+        for table_rule in rule_tables {
+            let Some(canonical) = resolve_rule_id(
+                self.registry,
+                self.aliases,
+                layer,
+                table_rule,
+                &mut reported_invalid_ids,
+                self.errors,
+            ) else {
                 continue;
             };
+            if let Some(first) = seen_tables.get(canonical) {
+                if first != table_rule {
+                    self.errors.push(ProfileError::ConflictingOverride {
+                        layer,
+                        rule: canonical,
+                        first: first.clone(),
+                        second: table_rule.clone(),
+                    });
+                }
+            } else {
+                seen_tables.insert(canonical, table_rule.clone());
+            }
+        }
+
+        let mut seen_rules: BTreeMap<&'static str, String> = BTreeMap::new();
+        for entry in rule_overrides {
+            let Some(canonical) = resolve_rule_id(
+                self.registry,
+                self.aliases,
+                layer,
+                &entry.rule,
+                &mut reported_invalid_ids,
+                self.errors,
+            ) else {
+                continue;
+            };
+            if let Some(table_spelling) = seen_tables.get(canonical)
+                && table_spelling != &entry.rule
+            {
+                self.errors.push(ProfileError::ConflictingOverride {
+                    layer,
+                    rule: canonical,
+                    first: table_spelling.clone(),
+                    second: entry.rule.clone(),
+                });
+                continue;
+            }
             if let Some(first) = seen_rules.get(canonical) {
                 self.errors.push(ProfileError::ConflictingOverride {
                     layer,
@@ -264,9 +315,14 @@ impl ResolutionState<'_> {
 
         let mut seen_settings: BTreeMap<(&'static str, String), String> = BTreeMap::new();
         for entry in setting_overrides {
-            let Some(canonical) =
-                resolve_rule_id(self.registry, self.aliases, layer, &entry.rule, self.errors)
-            else {
+            let Some(canonical) = resolve_rule_id(
+                self.registry,
+                self.aliases,
+                layer,
+                &entry.rule,
+                &mut reported_invalid_ids,
+                self.errors,
+            ) else {
                 continue;
             };
             let Some(draft) = self.drafts.get_mut(canonical) else {
@@ -308,6 +364,7 @@ fn resolve_rule_id(
     aliases: &super::aliases::RuleAliases,
     layer: Precedence,
     raw_id: &str,
+    reported_invalid_ids: &mut BTreeSet<String>,
     errors: &mut Vec<ProfileError>,
 ) -> Option<&'static str> {
     match registry.lookup(raw_id) {
@@ -317,18 +374,22 @@ fn resolve_rule_id(
             Some(alias.canonical)
         }
         LookupOutcome::Ambiguous(candidates) => {
-            errors.push(ProfileError::AmbiguousAlias {
-                layer,
-                alias: raw_id.to_owned(),
-                candidates,
-            });
+            if reported_invalid_ids.insert(raw_id.to_owned()) {
+                errors.push(ProfileError::AmbiguousAlias {
+                    layer,
+                    alias: raw_id.to_owned(),
+                    candidates,
+                });
+            }
             None
         }
         LookupOutcome::Unknown => {
-            errors.push(ProfileError::UnknownRule {
-                layer,
-                id: raw_id.to_owned(),
-            });
+            if reported_invalid_ids.insert(raw_id.to_owned()) {
+                errors.push(ProfileError::UnknownRule {
+                    layer,
+                    id: raw_id.to_owned(),
+                });
+            }
             None
         }
     }

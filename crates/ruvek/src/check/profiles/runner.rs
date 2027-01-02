@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use crate::check::report::PolicySummary;
+use crate::check::sources::collect_verifiable_sources;
 use crate::check::{CheckOutcome, CheckReport};
 use crate::sdk::init::{
     EffectiveConfig, InitError, InvocationOverrides as ConfigInvocationOverrides, LoadedProject,
@@ -276,6 +278,7 @@ pub fn check_project(
     let has_explicit_overrides = config_overrides.preset().is_some()
         || !config_overrides.modules().is_empty()
         || project_rules.preset.is_some()
+        || !project_rules.rule_tables.is_empty()
         || !project_rules.rules.is_empty()
         || !project_rules.settings.is_empty()
         || invocation_rules.preset.is_some()
@@ -370,13 +373,149 @@ fn is_root_discovery_error(error: &InitError, root: &Path) -> bool {
     }
 }
 
-/// Incremental planner that compares new plans against the last valid plan, discards stale
-/// per-rule outcomes on changes or removals, recomputes only affected rules, and never retains
-/// cached state after an invalid or conflicting override.
+/// Explicit, content-verified identity of a project root and rule inputs.
+///
+/// [`PlanCache`] reuses cached per-rule [`CheckOutcome`] values only when an
+/// [`AnalysisIdentity`] is supplied (or derived from verified project sources by
+/// [`PlanCache::run_project`]) and both the canonical project root and the rule's
+/// input content digest match the cached run. When identity is absent or cannot be
+/// established reliably, [`PlanCache`] preserves plan-resolution caching while
+/// re-executing blocking rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalysisIdentity {
+    canonical_root: PathBuf,
+    workspace_digest: Option<[u8; 32]>,
+    rule_digests: BTreeMap<&'static str, [u8; 32]>,
+}
+
+impl AnalysisIdentity {
+    /// Builds an identity by validating `root` and hashing all discovered regular Rust (`.rs`)
+    /// source files under `root` using the same scope rules as `ruvek check`.
+    ///
+    /// Returns `None` if `root` is missing, is not a directory, traverses symbolic links or
+    /// excluded scope directories, or contains unreadable/non-regular `.rs` entries.
+    #[must_use]
+    pub fn from_rust_sources(root: impl AsRef<Path>) -> Option<Self> {
+        let root = root.as_ref();
+        let normalized_root: PathBuf = root.components().collect();
+        let (canonical_root, files) = collect_verifiable_sources(root)?;
+        let digest =
+            hash_relative_files(&normalized_root, &canonical_root, b"rust-sources", &files)?;
+        Some(Self {
+            canonical_root,
+            workspace_digest: Some(digest),
+            rule_digests: BTreeMap::new(),
+        })
+    }
+
+    /// Builds an identity from an explicit set of relative regular input files under `root`.
+    ///
+    /// Returns `None` if `root` is not a readable directory or if any path is absolute, traverses
+    /// `..`, is a symlink or directory, or cannot be read.
+    #[must_use]
+    pub fn from_input_files<I, P>(root: impl AsRef<Path>, relative_files: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let canonical_root = canonical_directory(root.as_ref())?;
+        let files = normalize_relative_file_list(relative_files)?;
+        let digest = hash_relative_files(&canonical_root, &canonical_root, b"input-files", &files)?;
+        Some(Self {
+            canonical_root,
+            workspace_digest: Some(digest),
+            rule_digests: BTreeMap::new(),
+        })
+    }
+
+    /// Builds an identity from a verified project directory `root` and an explicit in-memory
+    /// input payload.
+    ///
+    /// Returns `None` if `root` is empty, missing, a symbolic link, or not a directory.
+    #[must_use]
+    pub fn from_root_and_bytes(root: impl AsRef<Path>, input_bytes: &[u8]) -> Option<Self> {
+        let canonical_root = canonical_directory(root.as_ref())?;
+        let digest = hash_root_and_bytes(&canonical_root, b"workspace-bytes", input_bytes);
+        Some(Self {
+            canonical_root,
+            workspace_digest: Some(digest),
+            rule_digests: BTreeMap::new(),
+        })
+    }
+
+    /// Attaches a rule-specific content digest computed from relative regular input files under
+    /// [`Self::canonical_root`].
+    ///
+    /// Returns `None` if any specified file is missing, unreadable, non-regular, or escapes root.
+    #[must_use]
+    pub fn with_rule_input_files<I, P>(
+        mut self,
+        rule_id: &'static str,
+        relative_files: I,
+    ) -> Option<Self>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let files = normalize_relative_file_list(relative_files)?;
+        let digest = hash_relative_files(
+            &self.canonical_root,
+            &self.canonical_root,
+            rule_id.as_bytes(),
+            &files,
+        )?;
+        self.rule_digests.insert(rule_id, digest);
+        Some(self)
+    }
+
+    /// Attaches a rule-specific content digest computed from an explicit in-memory payload bound
+    /// to [`Self::canonical_root`].
+    #[must_use]
+    pub fn with_rule_bytes(mut self, rule_id: &'static str, input_bytes: &[u8]) -> Self {
+        let digest = hash_root_and_bytes(&self.canonical_root, rule_id.as_bytes(), input_bytes);
+        self.rule_digests.insert(rule_id, digest);
+        self
+    }
+
+    /// Canonical project root bound to this identity.
+    #[must_use]
+    pub fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    fn digest_for_rule(&self, rule_id: &str) -> Option<[u8; 32]> {
+        self.rule_digests
+            .get(rule_id)
+            .copied()
+            .or(self.workspace_digest)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanResolutionKey {
+    registry: RuleRegistry,
+    effective_config: Option<EffectiveConfig>,
+    project: ProjectProfile,
+    invocation: InvocationOverrides,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedRuleOutcome {
+    input_digest: [u8; 32],
+    outcome: CheckOutcome,
+}
+
+/// Incremental planner that caches resolved plans, computes rule-level diffs, and reuses per-rule
+/// analysis outcomes only when both the canonical root and rule input digests are explicitly
+/// verified and unchanged.
+///
+/// Any invalid or conflicting configuration clears all cached plan and analysis state.
 #[derive(Clone, Debug, Default)]
 pub struct PlanCache {
+    last_plan_key: Option<PlanResolutionKey>,
     last_plan: Option<EffectivePlan>,
-    rule_outcomes: BTreeMap<&'static str, CheckOutcome>,
+    last_root: Option<PathBuf>,
+    rule_outcomes: BTreeMap<&'static str, CachedRuleOutcome>,
 }
 
 impl PlanCache {
@@ -392,25 +531,33 @@ impl PlanCache {
         self.last_plan.as_ref()
     }
 
-    /// Aggregated cached outcome across the blocking rules of the last valid plan, or `None`
-    /// if no valid run is cached or if any blocking rule is not yet cached.
+    /// Aggregated cached outcome across the blocking rules of the last valid plan when backed by a
+    /// verified root and per-rule input digests, or `None` if no verified run is cached or if any
+    /// blocking rule lacks a verified cached outcome.
     #[must_use]
     pub fn cached_outcome(&self) -> Option<CheckOutcome> {
         let plan = self.last_plan.as_ref()?;
+        self.last_root.as_ref()?;
         let mut outcome = CheckOutcome::Passed;
         for rule in plan.blocking_rules() {
-            let &rule_outcome = self.rule_outcomes.get(rule.id())?;
-            outcome = combine_outcome(outcome, rule_outcome);
+            let entry = self.rule_outcomes.get(rule.id())?;
+            outcome = combine_outcome(outcome, entry.outcome);
         }
         Some(outcome)
     }
 
     fn invalidate_all(&mut self) {
+        self.last_plan_key = None;
         self.last_plan = None;
+        self.last_root = None;
         self.rule_outcomes.clear();
     }
 
-    fn apply_plan(&mut self, plan: EffectivePlan) -> (&EffectivePlan, PlanDiff) {
+    fn apply_plan(
+        &mut self,
+        key: PlanResolutionKey,
+        plan: EffectivePlan,
+    ) -> (&EffectivePlan, PlanDiff) {
         let diff = diff_plans(self.last_plan.as_ref(), &plan);
         for &removed in diff.removed_rules() {
             self.rule_outcomes.remove(removed);
@@ -421,8 +568,47 @@ impl PlanCache {
         for off_rule in plan.off_rules() {
             self.rule_outcomes.remove(off_rule.id());
         }
+        self.last_plan_key = Some(key);
         self.last_plan = Some(plan);
         (self.last_plan.as_ref().expect("just populated"), diff)
+    }
+
+    fn resolve_cached(
+        &mut self,
+        registry: &RuleRegistry,
+        effective_config: Option<&EffectiveConfig>,
+        project: &ProjectProfile,
+        invocation: &InvocationOverrides,
+    ) -> Result<(&EffectivePlan, PlanDiff), ResolutionError> {
+        let key = PlanResolutionKey {
+            registry: registry.clone(),
+            effective_config: effective_config.cloned(),
+            project: project.clone(),
+            invocation: invocation.clone(),
+        };
+        if self.last_plan_key.as_ref() == Some(&key)
+            && let Some(plan) = self.last_plan.as_ref()
+        {
+            let unchanged_rules = plan.rules().iter().map(EffectiveRule::id).collect();
+            let diff = PlanDiff {
+                preset_changed: false,
+                changed_rules: Vec::new(),
+                removed_rules: Vec::new(),
+                unchanged_rules,
+            };
+            return Ok((plan, diff));
+        }
+        let resolved = match effective_config {
+            Some(config) => resolve_with_config(registry, config, project, invocation),
+            None => resolve(registry, project, invocation),
+        };
+        match resolved {
+            Ok(plan) => Ok(self.apply_plan(key, plan)),
+            Err(error) => {
+                self.invalidate_all();
+                Err(error)
+            }
+        }
     }
 
     /// Recomputes the effective plan and returns the affected scope diff.
@@ -437,13 +623,7 @@ impl PlanCache {
         project: &ProjectProfile,
         invocation: &InvocationOverrides,
     ) -> Result<(&EffectivePlan, PlanDiff), ResolutionError> {
-        match resolve(registry, project, invocation) {
-            Ok(plan) => Ok(self.apply_plan(plan)),
-            Err(error) => {
-                self.invalidate_all();
-                Err(error)
-            }
-        }
+        self.resolve_cached(registry, None, project, invocation)
     }
 
     /// Recomputes the effective plan against a shared [`EffectiveConfig`] from `sdk::init`.
@@ -457,34 +637,61 @@ impl PlanCache {
         project: &ProjectProfile,
         invocation: &InvocationOverrides,
     ) -> Result<(&EffectivePlan, PlanDiff), ResolutionError> {
-        match resolve_with_config(registry, effective_config, project, invocation) {
-            Ok(plan) => Ok(self.apply_plan(plan)),
-            Err(error) => {
-                self.invalidate_all();
-                Err(error)
-            }
-        }
+        self.resolve_cached(registry, Some(effective_config), project, invocation)
     }
 
     fn execute_cached<F>(
         &mut self,
         plan: EffectivePlan,
         diff: PlanDiff,
+        identity: Option<&AnalysisIdentity>,
         mut run_rule: F,
     ) -> (ExecutionResult, PlanDiff)
     where
         F: FnMut(&EffectiveRule) -> CheckOutcome,
     {
+        match identity {
+            Some(id) => {
+                if self.last_root.as_deref() != Some(id.canonical_root()) {
+                    self.last_root = Some(id.canonical_root().to_path_buf());
+                    self.rule_outcomes.clear();
+                }
+            }
+            None => {
+                self.last_root = None;
+                self.rule_outcomes.clear();
+            }
+        }
+
         let mut executed_rules = Vec::new();
         let mut outcome = CheckOutcome::Passed;
 
         for rule in plan.blocking_rules() {
-            let rule_outcome = if let Some(&cached) = self.rule_outcomes.get(rule.id()) {
-                cached
+            let expected_digest = identity.and_then(|id| id.digest_for_rule(rule.id()));
+            let cached = expected_digest.and_then(|digest| {
+                self.rule_outcomes
+                    .get(rule.id())
+                    .filter(|entry| entry.input_digest == digest)
+                    .map(|entry| entry.outcome)
+            });
+
+            let rule_outcome = if let Some(cached_outcome) = cached {
+                cached_outcome
             } else {
+                self.rule_outcomes.remove(rule.id());
                 executed_rules.push(rule.id());
                 let computed = run_rule(rule);
-                self.rule_outcomes.insert(rule.id(), computed);
+                if let Some(digest) = expected_digest
+                    && computed != CheckOutcome::Incomplete
+                {
+                    self.rule_outcomes.insert(
+                        rule.id(),
+                        CachedRuleOutcome {
+                            input_digest: digest,
+                            outcome: computed,
+                        },
+                    );
+                }
                 computed
             };
             outcome = combine_outcome(outcome, rule_outcome);
@@ -500,7 +707,11 @@ impl PlanCache {
         )
     }
 
-    /// Recomputes the plan and executes only affected or uncached blocking rules.
+    /// Recomputes (or reuses) the plan without root/input identity and executes all blocking rules.
+    ///
+    /// Because no [`AnalysisIdentity`] is supplied, analysis outcomes are never reused across calls;
+    /// use [`Self::run_with_identity`], [`Self::run_project`], or [`Self::run_identified_project`]
+    /// when verified root and input digests are available.
     ///
     /// # Errors
     /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
@@ -514,13 +725,34 @@ impl PlanCache {
     where
         F: FnMut(&EffectiveRule) -> CheckOutcome,
     {
-        let (plan, diff) = self.recompute(registry, project, invocation)?;
-        let plan = plan.clone();
-        Ok(self.execute_cached(plan, diff, run_rule))
+        self.run_with_identity(registry, None, project, invocation, run_rule)
     }
 
-    /// Recomputes against a shared [`EffectiveConfig`] and executes only affected or uncached
-    /// blocking rules.
+    /// Recomputes (or reuses) the plan and reuses per-rule outcomes only when `identity` is
+    /// present and matches both the canonical project root and each blocking rule's input digest.
+    ///
+    /// When `identity` is `None`, plan resolution remains cached while all blocking rules execute.
+    ///
+    /// # Errors
+    /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
+    pub fn run_with_identity<F>(
+        &mut self,
+        registry: &RuleRegistry,
+        identity: Option<&AnalysisIdentity>,
+        project: &ProjectProfile,
+        invocation: &InvocationOverrides,
+        run_rule: F,
+    ) -> Result<(ExecutionResult, PlanDiff), ResolutionError>
+    where
+        F: FnMut(&EffectiveRule) -> CheckOutcome,
+    {
+        let (plan, diff) = self.recompute(registry, project, invocation)?;
+        let plan = plan.clone();
+        Ok(self.execute_cached(plan, diff, identity, run_rule))
+    }
+
+    /// Recomputes (or reuses) against a shared [`EffectiveConfig`] without root/input identity and
+    /// executes all blocking rules.
     ///
     /// # Errors
     /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
@@ -535,14 +767,74 @@ impl PlanCache {
     where
         F: FnMut(&EffectiveRule) -> CheckOutcome,
     {
+        self.run_with_config_and_identity(
+            registry,
+            effective_config,
+            None,
+            project,
+            invocation,
+            run_rule,
+        )
+    }
+
+    /// Recomputes (or reuses) against a shared [`EffectiveConfig`] and reuses per-rule outcomes
+    /// only when `identity` is present and matches both canonical root and input digests.
+    ///
+    /// # Errors
+    /// Returns [`ResolutionError`] (exit code 2) before executing any rule and clears cached state.
+    pub fn run_with_config_and_identity<F>(
+        &mut self,
+        registry: &RuleRegistry,
+        effective_config: &EffectiveConfig,
+        identity: Option<&AnalysisIdentity>,
+        project: &ProjectProfile,
+        invocation: &InvocationOverrides,
+        run_rule: F,
+    ) -> Result<(ExecutionResult, PlanDiff), ResolutionError>
+    where
+        F: FnMut(&EffectiveRule) -> CheckOutcome,
+    {
         let (plan, diff) =
             self.recompute_with_config(registry, effective_config, project, invocation)?;
         let plan = plan.clone();
-        Ok(self.execute_cached(plan, diff, run_rule))
+        Ok(self.execute_cached(plan, diff, identity, run_rule))
     }
 
-    /// Loads `ruvek.toml` via `sdk::init`, recomputes against `registry`, and executes only
-    /// affected or uncached blocking rules.
+    fn load_and_recompute_project(
+        &mut self,
+        root: &Path,
+        registry: &RuleRegistry,
+        config_overrides: &ConfigInvocationOverrides,
+        project_rules: &ProjectProfile,
+        invocation_rules: &InvocationOverrides,
+    ) -> Result<(LoadedProject, EffectiveConfig, EffectivePlan, PlanDiff), ProjectCheckError> {
+        let loaded = match load_project(root) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.invalidate_all();
+                return Err(ProjectCheckError::Config(error));
+            }
+        };
+        let config = resolve_effective(project_config_ref(&loaded), config_overrides);
+        let combined_project = match combine_project_rules(&loaded, project_rules) {
+            Ok(combined) => combined,
+            Err(error) => {
+                self.invalidate_all();
+                return Err(ProjectCheckError::Profile(error));
+            }
+        };
+        let (plan, diff) =
+            self.recompute_with_config(registry, &config, &combined_project, invocation_rules)?;
+        let plan = plan.clone();
+        Ok((loaded, config, plan, diff))
+    }
+
+    /// Loads `ruvek.toml` via `sdk::init`, recomputes against `registry`, derives a verified
+    /// root and source-content identity for blocking built-in rules (performing zero source reads
+    /// when disabled), and executes affected or unverified blocking rules.
+    ///
+    /// Custom rules without a built-in source digest re-execute unless explicit input identity is
+    /// supplied via [`Self::run_identified_project`].
     ///
     /// # Errors
     /// Returns [`ProjectCheckError`] (exit code 2) before executing any rule and clears cached state.
@@ -558,23 +850,348 @@ impl PlanCache {
     where
         F: FnMut(&EffectiveRule) -> CheckOutcome,
     {
-        let (loaded, config, plan) = match load_and_resolve(
+        let (loaded, config, plan, diff) = self.load_and_recompute_project(
             root,
             registry,
             config_overrides,
             project_rules,
             invocation_rules,
-        ) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                self.invalidate_all();
-                return Err(error);
-            }
-        };
-        let (stored_plan, diff) = self.apply_plan(plan);
-        let stored_plan = stored_plan.clone();
-        let (execution, diff) = self.execute_cached(stored_plan, diff, run_rule);
+        )?;
+        let derived_identity = derive_builtin_project_identity(root, &loaded, &plan);
+        let (execution, diff) =
+            self.execute_cached(plan, diff, derived_identity.as_ref(), run_rule);
         Ok((loaded, config, execution, diff))
+    }
+
+    /// Loads `ruvek.toml` from `identity.canonical_root()`, recomputes against `registry`, and
+    /// executes only affected or uncached blocking rules using the caller-verified `identity`.
+    ///
+    /// # Errors
+    /// Returns [`ProjectCheckError`] (exit code 2) before executing any rule and clears cached state.
+    pub fn run_identified_project<F>(
+        &mut self,
+        identity: &AnalysisIdentity,
+        registry: &RuleRegistry,
+        config_overrides: &ConfigInvocationOverrides,
+        project_rules: &ProjectProfile,
+        invocation_rules: &InvocationOverrides,
+        run_rule: F,
+    ) -> Result<(LoadedProject, EffectiveConfig, ExecutionResult, PlanDiff), ProjectCheckError>
+    where
+        F: FnMut(&EffectiveRule) -> CheckOutcome,
+    {
+        let (loaded, config, plan, diff) = self.load_and_recompute_project(
+            identity.canonical_root(),
+            registry,
+            config_overrides,
+            project_rules,
+            invocation_rules,
+        )?;
+        let verified_identity =
+            (Some(identity.canonical_root()) == loaded.path().parent()).then_some(identity);
+        let (execution, diff) = self.execute_cached(plan, diff, verified_identity, run_rule);
+        Ok((loaded, config, execution, diff))
+    }
+}
+
+fn derive_builtin_project_identity(
+    root: &Path,
+    loaded: &LoadedProject,
+    plan: &EffectivePlan,
+) -> Option<AnalysisIdentity> {
+    let canonical_root = loaded.path().parent()?.to_path_buf();
+    let mut rule_digests = BTreeMap::new();
+    if plan
+        .rule(TEST_CONDITIONAL_ASSERTION_ID)
+        .is_some_and(EffectiveRule::is_blocking)
+        && let Some(rust_identity) = AnalysisIdentity::from_rust_sources(root)
+        && rust_identity.canonical_root == canonical_root
+        && let Some(digest) = rust_identity.workspace_digest
+    {
+        rule_digests.insert(TEST_CONDITIONAL_ASSERTION_ID, digest);
+    }
+    Some(AnalysisIdentity {
+        canonical_root,
+        workspace_digest: None,
+        rule_digests,
+    })
+}
+
+fn canonical_directory(root: &Path) -> Option<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    if !fs::symlink_metadata(root).ok()?.is_dir() {
+        return None;
+    }
+    fs::canonicalize(root).ok()
+}
+
+fn normalize_relative_file_list<I, P>(relative_files: I) -> Option<Vec<PathBuf>>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut files = Vec::new();
+    for raw in relative_files {
+        let path = raw.as_ref();
+        if path.as_os_str().is_empty() || path.is_absolute() {
+            return None;
+        }
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => normalized.push(part),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        if normalized.as_os_str().is_empty() {
+            return None;
+        }
+        files.push(normalized);
+    }
+    files.sort();
+    files.dedup();
+    Some(files)
+}
+
+fn hash_relative_files(
+    read_root: &Path,
+    canonical_root: &Path,
+    domain: &[u8],
+    files: &[PathBuf],
+) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ruvek:analysis-identity:v1\0");
+    hasher.update_framed(domain);
+    hasher.update_framed(canonical_root.as_os_str().as_encoded_bytes());
+    hasher.update_u64(files.len() as u64);
+    for rel_path in files {
+        let mut cursor = read_root.to_path_buf();
+        if let Some(parent) = rel_path.parent() {
+            for component in parent.components() {
+                cursor.push(component);
+                if !fs::symlink_metadata(&cursor).ok()?.is_dir() {
+                    return None;
+                }
+            }
+        }
+        let full_path = read_root.join(rel_path);
+        if !fs::symlink_metadata(&full_path).ok()?.is_file() {
+            return None;
+        }
+        let bytes = fs::read(&full_path).ok()?;
+        hasher.update_framed(rel_path.as_os_str().as_encoded_bytes());
+        hasher.update_framed(&bytes);
+    }
+    Some(hasher.finalize())
+}
+
+fn hash_root_and_bytes(canonical_root: &Path, domain: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ruvek:analysis-bytes:v1\0");
+    hasher.update_framed(domain);
+    hasher.update_framed(canonical_root.as_os_str().as_encoded_bytes());
+    hasher.update_framed(payload);
+    hasher.finalize()
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const INITIAL_STATE: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    const fn new() -> Self {
+        Self {
+            state: Self::INITIAL_STATE,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update_u64(&mut self, value: u64) {
+        self.update(&value.to_be_bytes());
+    }
+
+    fn update_framed(&mut self, bytes: &[u8]) {
+        self.update_u64(bytes.len() as u64);
+        self.update(bytes);
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        if self.buffer_len > 0 {
+            let needed = 64 - self.buffer_len;
+            if bytes.len() < needed {
+                self.buffer[self.buffer_len..self.buffer_len + bytes.len()].copy_from_slice(bytes);
+                self.buffer_len += bytes.len();
+                return;
+            }
+            self.buffer[self.buffer_len..64].copy_from_slice(&bytes[..needed]);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buffer_len = 0;
+            bytes = &bytes[needed..];
+        }
+        while bytes.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&bytes[..64]);
+            self.compress(&block);
+            bytes = &bytes[64..];
+        }
+        if !bytes.is_empty() {
+            self.buffer[..bytes.len()].copy_from_slice(bytes);
+            self.buffer_len = bytes.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..64].fill(0);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buffer_len = 0;
+        }
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (slot, word_bytes) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
+            *slot =
+                u32::from_be_bytes([word_bytes[0], word_bytes[1], word_bytes[2], word_bytes[3]]);
+        }
+        for idx in 16..64 {
+            let s0 =
+                w[idx - 15].rotate_right(7) ^ w[idx - 15].rotate_right(18) ^ (w[idx - 15] >> 3);
+            let s1 = w[idx - 2].rotate_right(17) ^ w[idx - 2].rotate_right(19) ^ (w[idx - 2] >> 10);
+            w[idx] = w[idx - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[idx - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k, &word) in Self::K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
     }
 }
 

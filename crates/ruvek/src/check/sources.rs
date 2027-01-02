@@ -86,6 +86,48 @@ pub(super) fn discover(root: &Path, report: &mut CheckReport) -> Vec<PathBuf> {
     files
 }
 
+pub(crate) fn collect_verifiable_sources(root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let root: PathBuf = root.components().collect();
+    validate_root(&root).ok()?;
+    let canonical_root = root.canonicalize().ok()?;
+
+    let mut pending = vec![PathBuf::from(".")];
+    let mut files = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(root.join(&directory)).ok()?;
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if excluded(&name) {
+                continue;
+            }
+            let path = if directory == Path::new(".") {
+                PathBuf::from(name)
+            } else {
+                directory.join(name)
+            };
+            let kind = entry.file_type().ok()?;
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                pending.push(path);
+            } else if path.extension() == Some(OsStr::new("rs")) {
+                if kind.is_file() {
+                    files.push(path);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    files.sort();
+    Some((canonical_root, files))
+}
+
 fn validate_root(root: &Path) -> std::io::Result<()> {
     let ancestors: Vec<_> = root.ancestors().collect();
     for path in ancestors

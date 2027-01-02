@@ -95,6 +95,8 @@ impl SettingOverride {
 pub struct ProjectProfile {
     /// Optional preset selected by the project.
     pub preset: Option<Preset>,
+    /// Explicit `[rules.<id>]` subtables declared in the project configuration, even when empty.
+    pub rule_tables: Vec<String>,
     /// Explicit per-rule state overrides from the project.
     pub rules: Vec<RuleOverride>,
     /// Explicit per-rule settings from the project.
@@ -109,12 +111,16 @@ impl ProjectProfile {
     }
 
     /// Builds a [`ProjectProfile`] from persisted `[rules]` and `[rules.<id>]` entries in
-    /// [`ProjectConfig`], validating that every persisted rule state is `blocking` or `off`.
+    /// [`ProjectConfig`], retaining empty `[rules.<id>]` subtables for rule ID validation and
+    /// validating that every persisted rule state is `blocking` or `off`.
     ///
     /// # Errors
     /// Returns [`ResolutionError`] (exit code 2) if any persisted rule state is not `blocking` or `off`.
     pub fn from_project_config(config: &ProjectConfig) -> Result<Self, ResolutionError> {
         let mut profile = Self::new();
+        profile
+            .rule_tables
+            .extend(config.rule_tables().iter().cloned());
         let mut errors = Vec::new();
         for (rule, raw_state) in config.rules() {
             match raw_state.parse::<RuleState>() {
@@ -146,6 +152,13 @@ impl ProjectProfile {
         self
     }
 
+    /// Appends a declared `[rules.<id>]` subtable name for validation even when empty.
+    #[must_use]
+    pub fn with_rule_table(mut self, rule: impl Into<String>) -> Self {
+        self.rule_tables.push(rule.into());
+        self
+    }
+
     /// Appends a project rule state override.
     #[must_use]
     pub fn with_rule(mut self, rule: impl Into<String>, state: RuleState) -> Self {
@@ -170,6 +183,9 @@ impl ProjectProfile {
         if extra.preset.is_some() {
             combined.preset = extra.preset;
         }
+        combined
+            .rule_tables
+            .extend(extra.rule_tables.iter().cloned());
         combined.rules.extend(extra.rules.iter().cloned());
         combined.settings.extend(extra.settings.iter().cloned());
         combined

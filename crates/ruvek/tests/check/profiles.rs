@@ -5,12 +5,15 @@ use std::fs;
 
 use ruvek::check::CheckOutcome;
 use ruvek::check::profiles::{
-    DuplicateRuleError, InvocationOverrides as RuleInvocationOverrides, PlanCache, Precedence,
-    ProfileError, ProjectCheckError, ProjectProfile, RuleAlias, RuleDescriptor, RuleExamples,
-    RuleModule, RuleRegistry, RuleState, SetupRequirement, TEST_CONDITIONAL_ASSERTION_ID,
-    check_project, load_and_resolve, load_and_run, resolve_with_config,
+    AnalysisIdentity, DuplicateRuleError, InvocationOverrides as RuleInvocationOverrides,
+    PlanCache, Precedence, ProfileError, ProjectCheckError, ProjectProfile, RuleAlias,
+    RuleDescriptor, RuleExamples, RuleModule, RuleRegistry, RuleState, SetupRequirement,
+    TEST_CONDITIONAL_ASSERTION_ID, check_project, load_and_resolve, load_and_run,
+    resolve_with_config,
 };
-use ruvek::sdk::init::{InvocationOverrides as ConfigInvocationOverrides, Preset, ValueSource};
+use ruvek::sdk::init::{
+    InvocationOverrides as ConfigInvocationOverrides, Preset, ProjectConfig, ValueSource,
+};
 
 use super::{BYPASS, Project, command, stderr, stdout};
 
@@ -502,4 +505,235 @@ fn disabled_fake_sql_rule_reads_no_files_even_after_shared_project_load() {
     assert_eq!(exec.exit_code(), 0);
     assert_eq!(sql_reads, 0);
     assert_eq!(exec.executed_rules(), &[TEST_CONDITIONAL_ASSERTION_ID]);
+}
+
+#[test]
+fn empty_unknown_rule_subtable_and_scalar_table_conflicts_exit_2_and_layer_subtable_round_trips() {
+    let project = Project::new();
+    project.write("src/lib.rs", "fn clean() {}\n");
+
+    // 1. Empty `[rules.typo]` exits with code 2 in both SDK and CLI, even when check module is off.
+    for config_text in [
+        "version = 1\n\n[rules.typo]\n",
+        "version = 1\n\n[modules]\ncheck = false\n\n[rules.typo]\n",
+    ] {
+        project.write("ruvek.toml", config_text);
+        let sdk_err = check_project(
+            &project.0,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+        )
+        .unwrap_err();
+        assert_eq!(sdk_err.exit_code(), 2);
+        assert!(matches!(sdk_err, ProjectCheckError::Profile(_)));
+
+        let cli_typo = project.check();
+        assert_eq!(cli_typo.status.code(), Some(2), "{cli_typo:?}");
+        assert!(
+            stderr(&cli_typo).contains("unknown rule `typo`"),
+            "{cli_typo:?}"
+        );
+    }
+
+    // 2. Scalar + subtable conflict on the same rule exits with code 2 before discovery.
+    project.write(
+        "ruvek.toml",
+        "version = 1\n\n[rules]\ntest-conditional-assertion = \"off\"\n\n[rules.test-conditional-assertion]\n",
+    );
+    let cli_scalar_table = project.check();
+    assert_eq!(
+        cli_scalar_table.status.code(),
+        Some(2),
+        "{cli_scalar_table:?}"
+    );
+    assert!(
+        stderr(&cli_scalar_table).contains("duplicate setting `rules.test-conditional-assertion`"),
+        "{cli_scalar_table:?}"
+    );
+
+    // 3. Round-trip proof of `[rules.arch-layer-boundaries]` with `state` and escaped `layers_map`.
+    let subtable_toml = concat!(
+        "version = 1\n",
+        "preset = \"recommended\"\n\n",
+        "[rules.arch-layer-boundaries]\n",
+        "state = \"blocking\"\n",
+        "layers_map = \"domain -> \\\"app\\\"\\ncore -> infra\\\\db\\tports\"\n",
+    );
+    let parsed = ProjectConfig::parse(subtable_toml).unwrap();
+    let canonical = parsed.render_canonical();
+    assert_eq!(canonical, subtable_toml);
+    let reparsed = ProjectConfig::parse(&canonical).unwrap();
+    assert_eq!(reparsed, parsed);
+
+    project.write("ruvek.toml", &canonical);
+    let mut registry = RuleRegistry::builtin();
+    registry.register_module(&StubLayersModule).unwrap();
+    let (_, _, plan) = load_and_resolve(
+        &project.0,
+        &registry,
+        &ConfigInvocationOverrides::new(),
+        &ProjectProfile::new(),
+        &RuleInvocationOverrides::new(),
+    )
+    .unwrap();
+    let layers_rule = plan.rule(STUB_LAYERS_RULE_ID).unwrap();
+    assert!(layers_rule.is_blocking());
+    assert_eq!(layers_rule.state_source(), Precedence::Project);
+    assert_eq!(
+        layers_rule
+            .setting("layers_map")
+            .map(|setting| (setting.value(), setting.source())),
+        Some((
+            "domain -> \"app\"\ncore -> infra\\db\tports",
+            Precedence::Project
+        ))
+    );
+}
+
+#[test]
+fn plan_cache_revalidates_across_projects_and_source_edits_while_preserving_selective_runs() {
+    let project_a = Project::new();
+    let project_b = Project::new();
+    project_a.write("ruvek.toml", "version = 1\npreset = \"recommended\"\n");
+    project_a.write(
+        "src/lib.rs",
+        "#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n",
+    );
+    project_b.write("ruvek.toml", "version = 1\npreset = \"recommended\"\n");
+    project_b.write("src/lib.rs", BYPASS);
+
+    let mut registry = RuleRegistry::builtin();
+    registry.register_module(&StubLayersModule).unwrap();
+
+    let mut cache = PlanCache::new();
+    let mut builtin_runs = 0usize;
+    let mut layer_runs = 0usize;
+
+    // 1. Clean Project A with layers rule off runs built-in rule once.
+    let (_, _, exec_a, _) = cache
+        .run_project(
+            &project_a.0,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |rule| {
+                assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
+                builtin_runs += 1;
+                ruvek::check::check(&project_a.0).outcome()
+            },
+        )
+        .unwrap();
+    assert_eq!(exec_a.exit_code(), 0);
+    assert_eq!(builtin_runs, 1);
+
+    // 2. Unchanged Project A control executes 0 callbacks.
+    let (_, _, exec_a_cached, diff_a_cached) = cache
+        .run_project(
+            &project_a.0,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                builtin_runs += 1;
+                CheckOutcome::Incomplete
+            },
+        )
+        .unwrap();
+    assert!(diff_a_cached.is_empty());
+    assert!(exec_a_cached.executed_rules().is_empty());
+    assert_eq!(exec_a_cached.exit_code(), 0);
+    assert_eq!(builtin_runs, 1);
+
+    // 3. Switching to violating Project B with identical plan runs callback and returns exit 1.
+    let (_, _, exec_b, diff_b) = cache
+        .run_project(
+            &project_b.0,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |rule| {
+                assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
+                builtin_runs += 1;
+                ruvek::check::check(&project_b.0).outcome()
+            },
+        )
+        .unwrap();
+    assert!(diff_b.is_empty());
+    assert_eq!(exec_b.exit_code(), 1);
+    assert_eq!(builtin_runs, 2);
+
+    // 4. Selective recomputation on Project A via `run_identified_project`: enabling
+    //    `arch-layer-boundaries` after caching Project A runs ONLY `arch-layer-boundaries`.
+    let id_a_clean = AnalysisIdentity::from_rust_sources(&project_a.0)
+        .unwrap()
+        .with_rule_bytes(STUB_LAYERS_RULE_ID, b"domain -> app");
+    let (_, _, exec_a_identified, _) = cache
+        .run_identified_project(
+            &id_a_clean,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &RuleInvocationOverrides::new(),
+            |_| {
+                builtin_runs += 1;
+                ruvek::check::check(&project_a.0).outcome()
+            },
+        )
+        .unwrap();
+    assert_eq!(exec_a_identified.exit_code(), 0);
+    assert_eq!(builtin_runs, 3);
+
+    let enable_layers = RuleInvocationOverrides::new()
+        .with_rule(STUB_LAYERS_RULE_ID, RuleState::Blocking)
+        .with_setting(STUB_LAYERS_RULE_ID, "layers_map", "domain -> app");
+    let (_, _, exec_selective, diff_selective) = cache
+        .run_identified_project(
+            &id_a_clean,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &enable_layers,
+            |rule| {
+                assert_eq!(rule.id(), STUB_LAYERS_RULE_ID);
+                layer_runs += 1;
+                CheckOutcome::Passed
+            },
+        )
+        .unwrap();
+    assert_eq!(diff_selective.changed_rules(), &[STUB_LAYERS_RULE_ID]);
+    assert_eq!(exec_selective.executed_rules(), &[STUB_LAYERS_RULE_ID]);
+    assert_eq!(builtin_runs, 3);
+    assert_eq!(layer_runs, 1);
+
+    // 5. Editing Project A's Rust source with the exact same plan invalidates the built-in rule.
+    project_a.write("src/lib.rs", BYPASS);
+    let id_a_edited = AnalysisIdentity::from_rust_sources(&project_a.0)
+        .unwrap()
+        .with_rule_bytes(STUB_LAYERS_RULE_ID, b"domain -> app");
+    let (_, _, exec_after_edit, diff_after_edit) = cache
+        .run_identified_project(
+            &id_a_edited,
+            &registry,
+            &ConfigInvocationOverrides::new(),
+            &ProjectProfile::new(),
+            &enable_layers,
+            |rule| {
+                assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
+                builtin_runs += 1;
+                ruvek::check::check(&project_a.0).outcome()
+            },
+        )
+        .unwrap();
+    assert!(diff_after_edit.is_empty());
+    assert_eq!(
+        exec_after_edit.executed_rules(),
+        &[TEST_CONDITIONAL_ASSERTION_ID]
+    );
+    assert_eq!(exec_after_edit.exit_code(), 1);
+    assert_eq!(builtin_runs, 4);
+    assert_eq!(layer_runs, 1);
 }

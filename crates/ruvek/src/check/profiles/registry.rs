@@ -369,7 +369,7 @@ pub trait RuleModule {
 }
 
 /// Registry of known rules, canonical IDs, and aliases (including ambiguity tracking).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleRegistry {
     rules: BTreeMap<&'static str, RuleDescriptor>,
     aliases: BTreeMap<&'static str, Vec<&'static str>>,

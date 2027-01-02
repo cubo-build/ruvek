@@ -6,12 +6,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::check::CheckOutcome;
+use crate::sdk::init::{
+    InvocationOverrides as ConfigInvocationOverrides, ProjectConfig, resolve_effective,
+};
 
 use super::{
-    DuplicateRuleError, InvocationOverrides, PlanCache, Precedence, Preset, ProfileError,
-    ProjectProfile, RuleAlias, RuleAvailability, RuleDescriptor, RuleExamples, RuleRegistry,
-    RuleState, SetupRequirement, TEST_CONDITIONAL_ASSERTION, TEST_CONDITIONAL_ASSERTION_ID,
-    check_with_profile, resolve, resolve_and_run,
+    AnalysisIdentity, DuplicateRuleError, InvocationOverrides, PlanCache, Precedence, Preset,
+    ProfileError, ProjectProfile, RuleAlias, RuleAvailability, RuleDescriptor, RuleExamples,
+    RuleRegistry, RuleState, SetupRequirement, TEST_CONDITIONAL_ASSERTION,
+    TEST_CONDITIONAL_ASSERTION_ID, check_with_profile, resolve, resolve_and_run,
 };
 
 const FAKE_SQL_RULE_ID: &str = "fake-sql-migration";
@@ -483,23 +486,63 @@ fn precedence_applies_default_preset_project_and_invocation_in_order() {
 
 #[test]
 fn conflicting_overrides_return_exit_2_without_retaining_cached_pass_or_running_disabled_rules() {
+    let workspace = TempDir::new("conflict-cache");
+    workspace.write(
+        "src/lib.rs",
+        "#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n",
+    );
+    let identity = AnalysisIdentity::from_rust_sources(&workspace.0).unwrap();
+
     let registry = registry_with_fake_sql();
     let mut cache = PlanCache::new();
 
     let valid_project = ProjectProfile::new().with_rule(FAKE_SQL_RULE_ID, RuleState::Off);
     let valid_invocation = InvocationOverrides::new();
 
-    let (first, first_diff) = cache
+    // Without explicit identity, outcomes are not retained for reuse across invocations.
+    let mut unverified_calls = 0usize;
+    let (unverified, unverified_diff) = cache
         .run(&registry, &valid_project, &valid_invocation, |rule| {
+            unverified_calls += 1;
             assert_ne!(rule.id(), FAKE_SQL_RULE_ID);
             CheckOutcome::Passed
         })
         .unwrap();
+    assert_eq!(unverified.exit_code(), 0);
+    assert!(!unverified_diff.is_empty());
+    assert_eq!(unverified_calls, 1);
+    assert_eq!(cache.cached_outcome(), None);
+
+    let (unverified_repeat, unverified_repeat_diff) = cache
+        .run(&registry, &valid_project, &valid_invocation, |rule| {
+            unverified_calls += 1;
+            assert_ne!(rule.id(), FAKE_SQL_RULE_ID);
+            CheckOutcome::Passed
+        })
+        .unwrap();
+    assert_eq!(unverified_repeat.exit_code(), 0);
+    assert!(unverified_repeat_diff.is_empty());
+    assert_eq!(unverified_calls, 2);
+    assert_eq!(cache.cached_outcome(), None);
+
+    // With verified root and input identity, the clean outcome is cached until invalidated.
+    let (first, first_diff) = cache
+        .run_with_identity(
+            &registry,
+            Some(&identity),
+            &valid_project,
+            &valid_invocation,
+            |rule| {
+                assert_ne!(rule.id(), FAKE_SQL_RULE_ID);
+                CheckOutcome::Passed
+            },
+        )
+        .unwrap();
     assert_eq!(first.exit_code(), 0);
-    assert!(!first_diff.is_empty());
+    assert!(first_diff.is_empty());
     assert_eq!(cache.cached_outcome(), Some(CheckOutcome::Passed));
 
-    // Conflict between alias and canonical ID in the same project layer.
+    // Conflict between alias and canonical ID in the same project layer clears all cached state.
     let conflicting_project = ProjectProfile::new()
         .with_rule("conditional-only-assertion", RuleState::Off)
         .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Blocking)
@@ -507,10 +550,16 @@ fn conflicting_overrides_return_exit_2_without_retaining_cached_pass_or_running_
 
     let mut runs_after_conflict = 0usize;
     let err = cache
-        .run(&registry, &conflicting_project, &valid_invocation, |_| {
-            runs_after_conflict += 1;
-            CheckOutcome::Passed
-        })
+        .run_with_identity(
+            &registry,
+            Some(&identity),
+            &conflicting_project,
+            &valid_invocation,
+            |_| {
+                runs_after_conflict += 1;
+                CheckOutcome::Passed
+            },
+        )
         .unwrap_err();
     assert_eq!(err.exit_code(), 2);
     assert_eq!(runs_after_conflict, 0);
@@ -529,6 +578,15 @@ fn conflicting_overrides_return_exit_2_without_retaining_cached_pass_or_running_
 
 #[test]
 fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_removed_rules() {
+    let workspace = TempDir::new("incremental-selective");
+    workspace.write(
+        "src/lib.rs",
+        "#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n",
+    );
+    // Malformed SQL stays unread while FAKE_SQL_RULE_ID is off.
+    workspace.write("migrations/001_broken.sql", [0xff, 0xfe, 0x00]);
+    let identity = AnalysisIdentity::from_rust_sources(&workspace.0).unwrap();
+
     let registry = registry_with_fake_sql();
     let base_project = ProjectProfile::new().with_rule(FAKE_SQL_RULE_ID, RuleState::Off);
     let base_invocation =
@@ -538,14 +596,21 @@ fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_remove
     let mut cache = PlanCache::new();
     let mut total_calls = 0usize;
     let (first_run, _) = cache
-        .run(&registry, &base_project, &base_invocation, |rule| {
-            total_calls += 1;
-            if rule.id() == FAKE_STYLE_RULE_ID {
-                CheckOutcome::Violation
-            } else {
-                CheckOutcome::Passed
-            }
-        })
+        .run_with_identity(
+            &registry,
+            Some(&identity),
+            &base_project,
+            &base_invocation,
+            |rule| {
+                total_calls += 1;
+                assert_ne!(rule.id(), FAKE_SQL_RULE_ID);
+                if rule.id() == FAKE_STYLE_RULE_ID {
+                    CheckOutcome::Violation
+                } else {
+                    CheckOutcome::Passed
+                }
+            },
+        )
         .unwrap();
     assert_eq!(&cold, first_run.plan());
     assert_eq!(total_calls, 2);
@@ -556,12 +621,18 @@ fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_remove
     assert_eq!(first_run.outcome(), CheckOutcome::Violation);
     let first_snapshot = first_run.plan().snapshot();
 
-    // Repeat run is idempotent, reuses cached outcomes, and executes 0 rules.
+    // Control: repeat run on unchanged root, sources, and plan reuses cached outcomes (0 callbacks).
     let (repeat_run, repeat_diff) = cache
-        .run(&registry, &base_project, &base_invocation, |_| {
-            total_calls += 1;
-            CheckOutcome::Incomplete
-        })
+        .run_with_identity(
+            &registry,
+            Some(&identity),
+            &base_project,
+            &base_invocation,
+            |_| {
+                total_calls += 1;
+                CheckOutcome::Incomplete
+            },
+        )
         .unwrap();
     assert!(repeat_diff.is_empty());
     assert_eq!(repeat_run.plan().snapshot(), first_snapshot);
@@ -572,10 +643,16 @@ fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_remove
     // Turning FAKE_STYLE_RULE_ID off discards its stale Violation without re-running unchanged rules.
     let off_invocation = InvocationOverrides::new().with_rule(FAKE_STYLE_RULE_ID, RuleState::Off);
     let (off_run, off_diff) = cache
-        .run(&registry, &base_project, &off_invocation, |_| {
-            total_calls += 1;
-            CheckOutcome::Incomplete
-        })
+        .run_with_identity(
+            &registry,
+            Some(&identity),
+            &base_project,
+            &off_invocation,
+            |_| {
+                total_calls += 1;
+                CheckOutcome::Incomplete
+            },
+        )
         .unwrap();
     assert_eq!(off_diff.changed_rules(), &[FAKE_STYLE_RULE_ID]);
     assert!(off_diff.removed_rules().is_empty());
@@ -593,11 +670,17 @@ fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_remove
 
     // Re-enabling FAKE_STYLE_RULE_ID recomputes ONLY FAKE_STYLE_RULE_ID, not TEST_CONDITIONAL_ASSERTION_ID.
     let (reenabled_run, _) = cache
-        .run(&registry, &base_project, &base_invocation, |rule| {
-            total_calls += 1;
-            assert_eq!(rule.id(), FAKE_STYLE_RULE_ID);
-            CheckOutcome::Violation
-        })
+        .run_with_identity(
+            &registry,
+            Some(&identity),
+            &base_project,
+            &base_invocation,
+            |rule| {
+                total_calls += 1;
+                assert_eq!(rule.id(), FAKE_STYLE_RULE_ID);
+                CheckOutcome::Violation
+            },
+        )
         .unwrap();
     assert_eq!(reenabled_run.executed_rules(), &[FAKE_STYLE_RULE_ID]);
     assert_eq!(total_calls, 3);
@@ -609,8 +692,9 @@ fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_remove
     reduced_registry.register(FAKE_SQL_RULE).unwrap();
     reduced_registry.register(FAKE_NEIGHBOR_RULE).unwrap();
     let (removed_run, removed_diff) = cache
-        .run(
+        .run_with_identity(
             &reduced_registry,
+            Some(&identity),
             &base_project,
             &InvocationOverrides::new(),
             |_| {
@@ -623,4 +707,219 @@ fn cold_and_incremental_plans_match_and_cache_recomputes_only_affected_or_remove
     assert!(removed_run.executed_rules().is_empty());
     assert_eq!(total_calls, 3);
     assert_eq!(removed_run.outcome(), CheckOutcome::Passed);
+}
+
+#[test]
+fn plan_cache_invalidates_between_project_a_and_b_and_after_source_edits_with_same_plan() {
+    let project_a = TempDir::new("cache-project-a");
+    let project_b = TempDir::new("cache-project-b");
+    let clean = "#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n";
+    let bypass = "#[test]\nfn bypass() {\n    if std::env::var_os(\"X\").is_some() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n";
+
+    project_a.write("ruvek.toml", "version = 1\npreset = \"recommended\"\n");
+    project_a.write("src/lib.rs", clean);
+    project_a.write("migrations/001_broken.sql", [0xff, 0xfe, 0x00]);
+
+    project_b.write("ruvek.toml", "version = 1\npreset = \"recommended\"\n");
+    project_b.write("src/lib.rs", bypass);
+
+    let registry = registry_with_fake_sql();
+    let config_overrides = ConfigInvocationOverrides::new();
+    let project_rules = ProjectProfile::new().with_rule(FAKE_SQL_RULE_ID, RuleState::Off);
+    let invocation_rules = InvocationOverrides::new();
+
+    let mut cache = PlanCache::new();
+    let mut callbacks = 0usize;
+
+    // 1. Clean Project A runs once and returns Passed (exit 0), reading 0 disabled SQL files.
+    let (_, _, run_a1, diff_a1) = cache
+        .run_project(
+            &project_a.0,
+            &registry,
+            &config_overrides,
+            &project_rules,
+            &invocation_rules,
+            |rule| {
+                callbacks += 1;
+                assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
+                crate::check::check(&project_a.0).outcome()
+            },
+        )
+        .unwrap();
+    assert!(!diff_a1.is_empty());
+    assert_eq!(run_a1.exit_code(), 0);
+    assert_eq!(callbacks, 1);
+
+    // 2. Control: repeating unchanged Project A with the same plan reuses cached outcome (0 callbacks).
+    let (_, _, run_a_repeat, diff_a_repeat) = cache
+        .run_project(
+            &project_a.0,
+            &registry,
+            &config_overrides,
+            &project_rules,
+            &invocation_rules,
+            |_| {
+                callbacks += 1;
+                CheckOutcome::Incomplete
+            },
+        )
+        .unwrap();
+    assert!(diff_a_repeat.is_empty());
+    assert!(run_a_repeat.executed_rules().is_empty());
+    assert_eq!(run_a_repeat.exit_code(), 0);
+    assert_eq!(callbacks, 1);
+
+    // 3. Reusing the same PlanCache on Project B (identical plan, violating source) MUST invoke callback.
+    let (_, _, run_b, diff_b) = cache
+        .run_project(
+            &project_b.0,
+            &registry,
+            &config_overrides,
+            &project_rules,
+            &invocation_rules,
+            |rule| {
+                callbacks += 1;
+                assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
+                crate::check::check(&project_b.0).outcome()
+            },
+        )
+        .unwrap();
+    assert!(diff_b.is_empty());
+    assert_eq!(run_b.executed_rules(), &[TEST_CONDITIONAL_ASSERTION_ID]);
+    assert_eq!(run_b.outcome(), CheckOutcome::Violation);
+    assert_eq!(run_b.exit_code(), 1);
+    assert_eq!(callbacks, 2);
+
+    // 4. Returning to clean Project A re-executes once, then modifying Project A's source with the
+    //    exact same plan invalidates the cached pass and reports the new violation.
+    let (_, _, run_a_back, diff_a_back) = cache
+        .run_project(
+            &project_a.0,
+            &registry,
+            &config_overrides,
+            &project_rules,
+            &invocation_rules,
+            |_| {
+                callbacks += 1;
+                crate::check::check(&project_a.0).outcome()
+            },
+        )
+        .unwrap();
+    assert!(diff_a_back.is_empty());
+    assert_eq!(run_a_back.exit_code(), 0);
+    assert_eq!(callbacks, 3);
+
+    project_a.write("src/lib.rs", bypass);
+    let (_, _, run_a_edited, diff_a_edited) = cache
+        .run_project(
+            &project_a.0,
+            &registry,
+            &config_overrides,
+            &project_rules,
+            &invocation_rules,
+            |rule| {
+                callbacks += 1;
+                assert_eq!(rule.id(), TEST_CONDITIONAL_ASSERTION_ID);
+                crate::check::check(&project_a.0).outcome()
+            },
+        )
+        .unwrap();
+    assert!(diff_a_edited.is_empty());
+    assert_eq!(
+        run_a_edited.executed_rules(),
+        &[TEST_CONDITIONAL_ASSERTION_ID]
+    );
+    assert_eq!(run_a_edited.outcome(), CheckOutcome::Violation);
+    assert_eq!(run_a_edited.exit_code(), 1);
+    assert_eq!(callbacks, 4);
+
+    // 5. Explicit file/byte identities and `run_with_config` without identity also behave soundly.
+    let effective = resolve_effective(None, &config_overrides);
+    let mut unverified_cfg_runs = 0usize;
+    let _ = cache
+        .run_with_config(
+            &registry,
+            &effective,
+            &project_rules,
+            &invocation_rules,
+            |_| {
+                unverified_cfg_runs += 1;
+                CheckOutcome::Passed
+            },
+        )
+        .unwrap();
+    let _ = cache
+        .run_with_config(
+            &registry,
+            &effective,
+            &project_rules,
+            &invocation_rules,
+            |_| {
+                unverified_cfg_runs += 1;
+                CheckOutcome::Passed
+            },
+        )
+        .unwrap();
+    assert_eq!(unverified_cfg_runs, 2);
+    assert_eq!(cache.cached_outcome(), None);
+
+    let file_identity = AnalysisIdentity::from_input_files(&project_a.0, ["src/lib.rs"])
+        .unwrap()
+        .with_rule_input_files(TEST_CONDITIONAL_ASSERTION_ID, ["src/lib.rs"])
+        .unwrap();
+    let bytes_identity = AnalysisIdentity::from_root_and_bytes(&project_a.0, b"v1").unwrap();
+    assert_eq!(
+        file_identity.canonical_root(),
+        bytes_identity.canonical_root()
+    );
+    assert!(AnalysisIdentity::from_input_files(&project_a.0, ["../escape.rs"]).is_none());
+}
+
+#[test]
+fn empty_rule_subtables_validate_ids_and_detect_alias_conflicts_with_exit_2() {
+    let registry = RuleRegistry::builtin();
+
+    let typo_cfg = ProjectConfig::parse("version = 1\n\n[rules.typo]\n").unwrap();
+    let typo_profile = ProjectProfile::from_project_config(&typo_cfg).unwrap();
+    let typo_err = resolve(&registry, &typo_profile, &InvocationOverrides::new()).unwrap_err();
+    assert_eq!(typo_err.exit_code(), 2);
+    assert_eq!(
+        typo_err.errors(),
+        &[ProfileError::UnknownRule {
+            layer: Precedence::Project,
+            id: "typo".to_owned(),
+        }]
+    );
+
+    // Known alias in an empty subtable is accepted and tracked as a deprecated alias.
+    let alias_cfg =
+        ProjectConfig::parse("version = 1\n\n[rules.conditional-only-assertion]\n").unwrap();
+    let alias_profile = ProjectProfile::from_project_config(&alias_cfg).unwrap();
+    let alias_plan = resolve(&registry, &alias_profile, &InvocationOverrides::new()).unwrap();
+    assert_eq!(
+        alias_plan.used_aliases(),
+        &[RuleAlias::new(
+            "conditional-only-assertion",
+            TEST_CONDITIONAL_ASSERTION_ID
+        )]
+    );
+
+    // Empty alias subtable colliding with canonical rule entry in `[rules]` stops with exit 2.
+    let colliding_cfg = ProjectConfig::parse(
+        "version = 1\n\n[rules]\ntest-conditional-assertion = \"off\"\n\n[rules.conditional-only-assertion]\n",
+    )
+    .unwrap();
+    let colliding_profile = ProjectProfile::from_project_config(&colliding_cfg).unwrap();
+    let colliding_err =
+        resolve(&registry, &colliding_profile, &InvocationOverrides::new()).unwrap_err();
+    assert_eq!(colliding_err.exit_code(), 2);
+    assert_eq!(
+        colliding_err.errors(),
+        &[ProfileError::ConflictingOverride {
+            layer: Precedence::Project,
+            rule: TEST_CONDITIONAL_ASSERTION_ID,
+            first: "conditional-only-assertion".to_owned(),
+            second: TEST_CONDITIONAL_ASSERTION_ID.to_owned(),
+        }]
+    );
 }

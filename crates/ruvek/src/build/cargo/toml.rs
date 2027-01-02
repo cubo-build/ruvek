@@ -96,8 +96,12 @@ impl Lexer {
         let triple: String = [quote; 3].iter().collect();
         let multi = self.starts_with(&triple);
         self.at += if multi { 3 } else { 1 };
-        if multi && self.peek(0) == Some('\n') {
-            self.at += 1;
+        if multi {
+            if self.starts_with("\r\n") {
+                self.at += 2;
+            } else if self.peek(0) == Some('\n') {
+                self.at += 1;
+            }
         }
         let mut text = String::new();
         loop {
@@ -190,5 +194,18 @@ mod tests {
         assert!(tokens("a = \"open\n\"").is_err());
         assert!(tokens("a = \"\\q\"").is_err());
         assert!(tokens("a = 'never closed").is_err());
+    }
+
+    #[test]
+    fn trims_opening_crlf_in_multiline_strings_without_rewriting_body() {
+        let lf = "a = \"\"\"\ntarget out\"\"\"\nb = '''\ntarget out'''\n";
+        let crlf = "a = \"\"\"\r\ntarget out\"\"\"\r\nb = '''\r\ntarget out'''\r\n";
+        assert_eq!(strings(lf), ["target out", "target out"]);
+        assert_eq!(strings(crlf), strings(lf));
+        let preserved = "a = \"\"\"\r\n\r\nkeep\"\"\"\r\nb = \"\"\" \r\nspace\"\"\"\r\nc = '''line1\r\nline2'''\r\nd = \"\"\"\r\na\\rb\"\"\"\r\n";
+        assert_eq!(
+            strings(preserved),
+            ["\r\nkeep", " \r\nspace", "line1\r\nline2", "a\rb"]
+        );
     }
 }

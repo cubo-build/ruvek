@@ -63,24 +63,39 @@ pub(super) fn check_target_overrides(choices: &[(&str, PathBuf)]) -> Result<(), 
 }
 
 #[cfg(windows)]
-fn same_target(first: &Path, second: &Path) -> bool {
+pub(super) fn same_target(first: &Path, second: &Path) -> bool {
     first == second || super::windows::same_target(first, second)
 }
 
 #[cfg(not(windows))]
-fn same_target(first: &Path, second: &Path) -> bool {
+pub(super) fn same_target(first: &Path, second: &Path) -> bool {
     first == second
 }
 
 pub(super) fn path_identity(path: &Path) -> PathBuf {
+    resolve_identity(path, 0)
+}
+
+fn resolve_identity(path: &Path, links: usize) -> PathBuf {
+    const MAX_LINKS: usize = 40;
+
     // New targets may not exist yet. Resolve symlinks in the existing prefix.
     if let Ok(resolved) = fs::canonicalize(path) {
         return resolved;
     }
+    if links < MAX_LINKS
+        && let Ok(target) = fs::read_link(path)
+    {
+        let next = match path.parent() {
+            Some(parent) => parent.join(target),
+            None => target,
+        };
+        return resolve_identity(&next, links + 1);
+    }
     let Some(parent) = path.parent() else {
         return path.to_path_buf();
     };
-    let mut prefix = path_identity(parent);
+    let mut prefix = resolve_identity(parent, links);
     match path.components().next_back() {
         Some(std::path::Component::ParentDir) => {
             prefix.pop();

@@ -14,6 +14,7 @@ const FLAGS: [&str; 4] = ["--offline", "--jobs", "1", "--quiet"];
 struct Fixture {
     root: PathBuf,
     project: PathBuf,
+    system_home: PathBuf,
     environment: Environment,
 }
 
@@ -34,9 +35,11 @@ impl Fixture {
             }
         };
         let project = root.join("standalone crate");
+        let system_home = root.join("system home");
         let mut fixture = Self {
             root,
             project,
+            system_home,
             environment: env::vars_os().collect(),
         };
         fixture.environment.retain(|(name, _)| {
@@ -68,7 +71,7 @@ impl Fixture {
     fn plan(&self, path: &Path, mode: Mode, args: &[&str]) -> Result<Plan, Error> {
         Request::new(path, mode)
             .args(args.iter().copied())
-            .resolve(self.environment.clone())
+            .resolve(self.environment.clone(), Some(self.system_home.clone()))
     }
 
     fn git(&self, args: &[&str]) {
@@ -628,4 +631,194 @@ fn accepts_cargo_metadata_nested_beyond_the_old_limit() {
         &format!("{MANIFEST}\n[package.metadata.{dotted}]\nvalue = true\n"),
     );
     fixture.plan(&fixture.project, Mode::Check, &FLAGS).unwrap();
+}
+
+#[test]
+fn discovers_system_home_fallback_when_home_and_cargo_home_are_absent() {
+    let mut fixture = Fixture::new();
+    assert!(!fixture.project.starts_with(&fixture.system_home));
+    let home_cargo = fixture.system_home.join(".cargo");
+    fs::create_dir_all(&home_cargo).unwrap();
+    fs::write(
+        home_cargo.join("config.toml"),
+        "[build]\ntarget-dir = 'system target'\n",
+    )
+    .unwrap();
+    fixture.environment.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case(OsStr::new("CARGO_HOME"))
+            && !name.eq_ignore_ascii_case(OsStr::new("HOME"))
+            && !name.eq_ignore_ascii_case(OsStr::new("USERPROFILE"))
+    });
+
+    let conflict = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &["--target-dir", "explicit target"],
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(conflict, Error::ConflictingTarget(_)),
+        "{conflict}"
+    );
+
+    let settings = Settings::read(
+        &fixture.project,
+        &fixture.environment,
+        Some(&fixture.system_home),
+        &[],
+    )
+    .unwrap();
+    let agreed_flag = [OsStr::new("../system home/system target")];
+    let choices = settings
+        .target_overrides(&fixture.project, &fixture.environment, &agreed_flag)
+        .unwrap();
+    assert_eq!(choices.len(), 2);
+    check_target_overrides(&choices).unwrap();
+
+    for empty in ["CARGO_HOME", "HOME", "USERPROFILE"] {
+        fixture.set(empty, "");
+    }
+    let empty_conflict = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &["--target-dir", "explicit target"],
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(empty_conflict, Error::ConflictingTarget(_)),
+        "{empty_conflict}"
+    );
+}
+
+#[cfg(unix)]
+fn link_directory(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(unix)]
+fn remove_directory_link(link: &Path) {
+    fs::remove_file(link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_directory(target: &Path, link: &Path) {
+    use std::os::windows::process::CommandExt;
+
+    match std::os::windows::fs::symlink_dir(target, link) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            let mut command = Command::new("cmd");
+            command
+                .current_dir(link.parent().unwrap())
+                .args(["/d", "/c"])
+                .raw_arg("mklink /J \"%RUVEK_LINK%\" \"%RUVEK_TARGET%\"")
+                .env("RUVEK_LINK", link.file_name().unwrap())
+                .env("RUVEK_TARGET", target);
+            success(&mut command);
+        }
+        Err(error) => panic!("create directory symlink: {error}"),
+    }
+}
+
+#[cfg(windows)]
+fn remove_directory_link(link: &Path) {
+    fs::remove_dir(link).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn revalidates_target_link_identity_and_conflicts_before_launch() {
+    let mut fixture = Fixture::new();
+    let target_a = fixture.root.join("target a");
+    let target_b = fixture.root.join("target b");
+    fs::create_dir(&target_a).unwrap();
+    fs::create_dir(&target_b).unwrap();
+    let relative_a = Path::new("..").join("target a");
+    let relative_b = Path::new("..").join("target b");
+    let link = fixture.project.join("target link");
+    link_directory(&relative_a, &link);
+
+    let baseline = fixture.plan(&fixture.project, Mode::Check, &FLAGS).unwrap();
+    let normal_a = baseline.workspace().parent().unwrap().join("target a");
+    fixture.set("CARGO_TARGET_DIR", &normal_a);
+
+    let args = [
+        "--target-dir",
+        "target link",
+        "--offline",
+        "--jobs",
+        "1",
+        "--quiet",
+    ];
+    let positive = fixture.plan(&fixture.project, Mode::Check, &args).unwrap();
+    assert_eq!(positive.target_directory(), target_a);
+    run(&positive);
+    assert!(target_a.join("debug").is_dir());
+    assert!(!target_b.join("debug").exists());
+
+    let redirected_conflict = fixture.plan(&fixture.project, Mode::Check, &args).unwrap();
+    assert_eq!(redirected_conflict.target_directory(), target_a);
+    remove_directory_link(&link);
+    link_directory(&relative_b, &link);
+    let error = redirected_conflict.execute().err().unwrap();
+    assert!(matches!(error, Error::ConflictingTarget(_)), "{error}");
+    assert!(!target_b.join("debug").exists());
+
+    fixture
+        .environment
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(OsStr::new("CARGO_TARGET_DIR")));
+    remove_directory_link(&link);
+    link_directory(&relative_a, &link);
+    let stale = fixture.plan(&fixture.project, Mode::Check, &args).unwrap();
+    assert_eq!(stale.target_directory(), target_a);
+    remove_directory_link(&link);
+    link_directory(&relative_b, &link);
+    let error = stale.execute().err().unwrap();
+    assert!(matches!(error, Error::Configuration(_)), "{error}");
+    assert!(!target_b.join("debug").exists());
+    #[cfg(unix)]
+    {
+        let dangling = fixture.project.join("dangling link");
+        link_directory(&Path::new("..").join("uncreated target"), &dangling);
+        assert_eq!(
+            directories::path_identity(&dangling),
+            fixture.root.join("uncreated target")
+        );
+    }
+}
+
+#[test]
+fn normalizes_opening_crlf_in_multiline_target_dir_config() {
+    let fixture = Fixture::new();
+    fixture.write(
+        ".cargo/config.toml",
+        "[build]\r\ntarget-dir = \"\"\"\r\nmultiline output\"\"\"\r\n",
+    );
+    let args = ["--config", "build.target-dir = '''\nmultiline output'''"];
+    let planned = fixture.plan(&fixture.project, Mode::Check, &args).unwrap();
+    assert_eq!(
+        directories::path_identity(planned.target_directory()),
+        directories::path_identity(&fixture.project.join("multiline output")),
+    );
+    assert_cargo_target(&fixture, &planned, &args);
+
+    let crlf_conflict = fixture
+        .plan(
+            &fixture.project,
+            Mode::Check,
+            &[
+                "--config",
+                "build.target-dir = \"\"\"\r\nother output\"\"\"",
+            ],
+        )
+        .err()
+        .unwrap();
+    assert!(
+        matches!(crlf_conflict, Error::ConflictingTarget(_)),
+        "{crlf_conflict}"
+    );
 }

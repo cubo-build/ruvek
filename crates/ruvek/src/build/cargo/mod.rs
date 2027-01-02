@@ -84,14 +84,23 @@ impl Request {
 
     /// Resolves the request using the current process environment.
     pub fn plan(self) -> Result<Plan, Error> {
-        self.resolve(env::vars_os().collect())
+        self.resolve(env::vars_os().collect(), env::home_dir())
     }
 
-    fn resolve(self, environment: Environment) -> Result<Plan, Error> {
+    fn resolve(
+        self,
+        environment: Environment,
+        system_home: Option<PathBuf>,
+    ) -> Result<Plan, Error> {
         let directory = self.directory.canonicalize()?;
         let mode = self.mode;
         let options = CargoOptions::new(&self.args).inspect()?;
-        let config = Settings::read(&directory, &environment, &options.config)?;
+        let config = Settings::read(
+            &directory,
+            &environment,
+            system_home.as_deref(),
+            &options.config,
+        )?;
         let targets = config.target_overrides(&directory, &environment, &options.targets)?;
         check_target_overrides(&targets)?;
         if options.targets.len() > 1 {
@@ -116,9 +125,13 @@ impl Request {
             None => locate_manifest(command())?,
         };
         let workspace = Workspace::discover(command(), &options.metadata_args)?;
-        let target_directory = options.targets.last().map_or(workspace.target_dir, |path| {
-            directories::path_identity(&directory.join(path))
-        });
+        let selected_target = options.targets.last().map(|&path| path.to_os_string());
+        let target_directory = selected_target
+            .as_deref()
+            .map_or(workspace.target_dir, |path| {
+                directories::path_identity(&directory.join(path))
+            });
+        let target_identity = directories::path_identity(&target_directory);
         let profile = if options.release {
             OsStr::new("release")
         } else {
@@ -165,12 +178,15 @@ impl Request {
             manifest,
             workspace: workspace.root,
             target_directory,
+            target_identity,
+            selected_target,
             profile,
             features,
             arguments,
             config,
             config_args,
             environment,
+            system_home,
         })
     }
 }
@@ -194,12 +210,15 @@ pub struct Plan {
     manifest: PathBuf,
     workspace: PathBuf,
     target_directory: PathBuf,
+    target_identity: PathBuf,
+    selected_target: Option<OsString>,
     profile: String,
     features: Features,
     arguments: Vec<OsString>,
     config: Settings,
     config_args: Vec<OsString>,
     environment: Environment,
+    system_home: Option<PathBuf>,
 }
 
 impl Plan {
@@ -250,13 +269,39 @@ impl Plan {
 
     /// Executes Cargo and captures its process result, including failed builds.
     pub fn execute(&self) -> Result<Outcome, Error> {
-        // Recheck the relevant settings before launching a previously resolved plan.
+        // Recheck the relevant settings and target identity before launching Cargo.
+        if self.directory.canonicalize()? != self.directory {
+            return Err(Error::Configuration(
+                "Cargo working directory changed; resolve a new plan".into(),
+            ));
+        }
         let config_args: Vec<_> = self.config_args.iter().map(OsString::as_os_str).collect();
-        let config = Settings::read(&self.directory, &self.environment, &config_args)?;
+        let config = Settings::read(
+            &self.directory,
+            &self.environment,
+            self.system_home.as_deref(),
+            &config_args,
+        )?;
         config.check_wrappers(&self.directory, &self.environment, &self.launcher)?;
+        let target_flags: Vec<_> = self
+            .selected_target
+            .iter()
+            .map(OsString::as_os_str)
+            .collect();
+        let targets = config.target_overrides(&self.directory, &self.environment, &target_flags)?;
+        check_target_overrides(&targets)?;
         if config != self.config {
             return Err(Error::Configuration(
                 "Cargo configuration changed; resolve a new plan".into(),
+            ));
+        }
+        let current_target = match &self.selected_target {
+            Some(path) => directories::path_identity(&self.directory.join(path)),
+            None => directories::path_identity(&self.target_directory),
+        };
+        if !directories::same_target(&self.target_identity, &current_target) {
+            return Err(Error::Configuration(
+                "Cargo target directory changed; resolve a new plan".into(),
             ));
         }
         let output = cargo_command(&self.launcher, &self.directory, &self.environment)

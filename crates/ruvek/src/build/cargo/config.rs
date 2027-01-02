@@ -48,14 +48,11 @@ impl Settings {
     pub(super) fn read(
         cwd: &Path,
         environment: &Environment,
+        system_home: Option<&Path>,
         overrides: &[&OsStr],
     ) -> Result<Self, Error> {
         let mut settings = Self::default();
-        let home = var(environment, "CARGO_HOME").filter(|path| !path.is_empty());
-        let home = home.map(|path| cwd.join(path)).or_else(|| {
-            let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-            var(environment, key).map(|path| Path::new(path).join(".cargo"))
-        });
+        let home = cargo_home(cwd, environment, system_home);
         let dirs: Vec<_> = cwd.ancestors().map(|dir| dir.join(".cargo")).collect();
         for dir in home.iter().chain(dirs.iter().rev()) {
             for filename in ["config", "config.toml"] {
@@ -220,6 +217,22 @@ impl Settings {
             .or_else(|| var(environment, variable).map(|value| (value, None)))
             .or_else(|| entry(&self.files))
     }
+}
+
+fn cargo_home(
+    cwd: &Path,
+    environment: &Environment,
+    system_home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = var(environment, "CARGO_HOME").filter(|path| !path.is_empty()) {
+        return Some(cwd.join(path));
+    }
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = match var(environment, key).filter(|path| !path.is_empty()) {
+        Some(path) => Path::new(path),
+        None => system_home?,
+    };
+    Some(cwd.join(home).join(".cargo"))
 }
 
 #[cfg(unix)]

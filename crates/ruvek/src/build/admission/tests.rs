@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unit tests for `ruvek::build::admission`.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use super::{AdmissionGate, AdmissionGranularity, AdmissionRequest, Budget, Error};
+use crate::build::process::CancellationToken;
+
+const MIB: u64 = 1024 * 1024;
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempState {
+    path: PathBuf,
+}
+
+impl TempState {
+    fn new(label: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "ruvek-admission-unit-{label}-{}-{id}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempState {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn rejects_zero_budget_and_request_parameters() {
+    assert!(matches!(
+        Budget::new(0, 64 * MIB, 1),
+        Err(Error::InvalidBudget { .. })
+    ));
+    assert!(matches!(
+        Budget::new(2, 0, 1),
+        Err(Error::InvalidBudget { .. })
+    ));
+    assert!(matches!(
+        AdmissionRequest::new(0, 16 * MIB),
+        Err(Error::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        AdmissionRequest::new(1, 0),
+        Err(Error::InvalidRequest { .. })
+    ));
+}
+
+#[test]
+fn rejects_parent_traversal_and_symlinked_state_dir() {
+    let budget = Budget::new(2, 64 * MIB, 1).unwrap();
+    let traversal = PathBuf::from("relative/../escape");
+    assert!(matches!(
+        AdmissionGate::open(traversal, budget),
+        Err(Error::UnsafePath { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let tmp = TempState::new("symlink");
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        fs::create_dir_all(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        assert!(matches!(
+            AdmissionGate::open(&link, budget),
+            Err(Error::UnsafePath { .. })
+        ));
+    }
+}
+
+#[test]
+fn request_above_cpu_or_memory_capacity_fails_explicitly() {
+    let tmp = TempState::new("over-capacity");
+    let budget = Budget::new(2, 64 * MIB, 2).unwrap();
+    let gate = AdmissionGate::open(tmp.path().join("state"), budget).unwrap();
+    let cancel = CancellationToken::new();
+
+    let too_much_cpu = AdmissionRequest::new(3, 16 * MIB).unwrap();
+    assert!(matches!(
+        gate.acquire(too_much_cpu, &cancel),
+        Err(Error::ExceedsCapacity {
+            requested_cpu: 3,
+            max_cpu: 2,
+            ..
+        })
+    ));
+
+    let too_much_mem = AdmissionRequest::new(1, 65 * MIB).unwrap();
+    assert!(matches!(
+        gate.acquire(too_much_mem, &cancel),
+        Err(Error::ExceedsCapacity {
+            requested_memory,
+            max_memory,
+            ..
+        }) if requested_memory == 65 * MIB && max_memory == 64 * MIB
+    ));
+
+    let snap = gate.snapshot().unwrap();
+    assert_eq!(snap.active_holders(), 0);
+    assert_eq!(snap.queued_waiters(), 0);
+    assert_eq!(snap.granularity(), AdmissionGranularity::CommandInvocation);
+}
+
+#[test]
+fn unlocked_holder_with_live_owner_pid_is_not_reclaimed() {
+    let tmp = TempState::new("live-owner-fail-closed");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(2, 64 * MIB, 0).unwrap();
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    // Synthesize an unlocked holder file whose recorded PID is our own live process.
+    let holders = gate.store.root().join("holders");
+    let meta = holders.join("00000000000000000001.meta");
+    let lock = holders.join("00000000000000000001.lock");
+    fs::write(
+        &meta,
+        format!(
+            "version=1\nid=1\npid={}\ncpu=2\nmemory={}\n",
+            process::id(),
+            64 * MIB
+        ),
+    )
+    .unwrap();
+    fs::write(&lock, b"").unwrap();
+
+    let report = gate.reclaim_stale().unwrap();
+    assert_eq!(report.reclaimed_holders(), 0);
+    assert_eq!(report.unresolved_holders(), 1);
+    assert!(meta.exists(), "live owner holder metadata must remain");
+
+    // Because ownership is unresolved, the gate fails closed and refuses new admission.
+    let req = AdmissionRequest::new(1, 16 * MIB).unwrap();
+    assert!(gate.try_acquire(req).unwrap().is_none());
+
+    let snap = gate.snapshot().unwrap();
+    assert_eq!(snap.active_holders(), 1);
+    assert_eq!(snap.reserved_cpu(), 2);
+    assert_eq!(snap.reserved_memory(), 64 * MIB);
+    assert_eq!(snap.unresolved_holders(), 1);
+}
+
+#[test]
+fn corrupt_holder_metadata_fails_closed() {
+    let tmp = TempState::new("corrupt-meta");
+    let state_dir = tmp.path().join("state");
+    let budget = Budget::new(2, 64 * MIB, 1).unwrap();
+    let gate = AdmissionGate::open(&state_dir, budget).unwrap();
+
+    let meta = gate.store.root().join("holders/00000000000000000009.meta");
+    fs::write(&meta, "version=99\nbogus=true\n").unwrap();
+
+    assert!(matches!(gate.snapshot(), Err(Error::CorruptState { .. })));
+}
+
+#[test]
+fn pre_cancelled_token_returns_cancelled_without_reserving() {
+    let tmp = TempState::new("pre-cancel");
+    let budget = Budget::new(2, 64 * MIB, 1)
+        .unwrap()
+        .with_poll_interval(Duration::from_millis(5));
+    let gate = AdmissionGate::open(tmp.path().join("state"), budget).unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let req = AdmissionRequest::new(1, 16 * MIB).unwrap();
+    assert!(matches!(
+        gate.acquire(req, &cancel),
+        Err(Error::Cancelled { .. })
+    ));
+
+    let snap = gate.snapshot().unwrap();
+    assert_eq!(snap.active_holders(), 0);
+    assert_eq!(snap.queued_waiters(), 0);
+}

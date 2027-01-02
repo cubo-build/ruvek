@@ -586,9 +586,8 @@ impl PlanCache {
             project: project.clone(),
             invocation: invocation.clone(),
         };
-        if self.last_plan_key.as_ref() == Some(&key)
-            && let Some(plan) = self.last_plan.as_ref()
-        {
+        if self.last_plan_key.as_ref() == Some(&key) && self.last_plan.is_some() {
+            let plan = self.last_plan.as_ref().expect("checked is_some");
             let unchanged_rules = plan.rules().iter().map(EffectiveRule::id).collect();
             let diff = PlanDiff {
                 preset_changed: false,

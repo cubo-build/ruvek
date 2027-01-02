@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::windows::io::AsRawHandle as _;
+use std::os::windows::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus};
 use std::ptr;
 use std::thread;
@@ -20,6 +21,10 @@ use super::{
 type Handle = *mut c_void;
 type Bool = i32;
 
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+const INVALID_HANDLE_VALUE: Handle = ptr::without_provenance_mut(usize::MAX);
 const JOB_OBJECT_BASIC_PROCESS_ID_LIST: u32 = 3;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
 const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
@@ -69,6 +74,17 @@ struct JobObjectBasicProcessIdList {
     process_id_list: [usize; 1],
 }
 
+#[repr(C)]
+struct ThreadEntry32 {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_thread_id: u32,
+    th32_owner_process_id: u32,
+    tp_base_pri: i32,
+    tp_delta_pri: i32,
+    dw_flags: u32,
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> Handle;
@@ -87,6 +103,11 @@ unsafe extern "system" {
         info_length: u32,
         return_length: *mut u32,
     ) -> Bool;
+    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+    fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
+    fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> Bool;
+    fn OpenThread(desired_access: u32, inherit_handle: Bool, thread_id: u32) -> Handle;
+    fn ResumeThread(thread: Handle) -> u32;
     fn CloseHandle(handle: Handle) -> Bool;
 }
 
@@ -198,12 +219,17 @@ pub(super) struct WindowsSupervisor {
 
 impl WindowsSupervisor {
     pub(super) fn spawn(mut command: Command, policy: ProcessPolicy) -> io::Result<Self> {
-        let job = if policy.containment() == ContainmentMode::Isolated {
+        let isolate = policy.containment() == ContainmentMode::Isolated;
+        let job = if isolate {
             JobHandle::create(policy.allow_breakaway()).ok()
         } else {
             None
         };
-        let child = command.spawn()?;
+        let suspended = isolate && job.is_some();
+        if suspended {
+            command.creation_flags(CREATE_SUSPENDED);
+        }
+        let mut child = command.spawn()?;
         let containment = match (policy.containment(), job) {
             (ContainmentMode::Uncontained, _) => Containment::Unsupported,
             (ContainmentMode::Isolated, Some(job)) => match job.assign(&child) {
@@ -212,6 +238,11 @@ impl WindowsSupervisor {
             },
             (ContainmentMode::Isolated, None) => Containment::SetupFailed,
         };
+        if suspended && let Err(error) = resume_process_threads(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         Ok(Self { child, containment })
     }
 
@@ -367,4 +398,69 @@ fn wait_child_until(child: &mut Child, budget: Duration) -> Option<ExitStatus> {
         }
         thread::sleep(REAP_POLL_INTERVAL.min(remaining));
     }
+}
+
+struct SnapshotHandle(Handle);
+
+impl Drop for SnapshotHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.0` is owned exclusively by `SnapshotHandle` and closed once on drop.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn resume_process_threads(pid: u32) -> io::Result<()> {
+    // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPTHREAD` enumerates system threads.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = SnapshotHandle(raw);
+
+    let entry_size = u32::try_from(mem::size_of::<ThreadEntry32>())
+        .map_err(|_| io::Error::other("thread entry struct size overflow"))?;
+    let mut entry = ThreadEntry32 {
+        dw_size: entry_size,
+        cnt_usage: 0,
+        th32_thread_id: 0,
+        th32_owner_process_id: 0,
+        tp_base_pri: 0,
+        tp_delta_pri: 0,
+        dw_flags: 0,
+    };
+
+    let mut resumed = 0_usize;
+    // SAFETY: `snapshot.0` is a valid snapshot handle and `entry.dw_size` is initialized.
+    let mut has_entry = unsafe { Thread32First(snapshot.0, &raw mut entry) } != 0;
+    while has_entry {
+        if entry.th32_owner_process_id == pid {
+            // SAFETY: Opening a thread owned by the freshly spawned suspended child to resume it.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+            if !thread.is_null() {
+                // SAFETY: `thread` is a valid handle opened with `THREAD_SUSPEND_RESUME`.
+                let prev = unsafe { ResumeThread(thread) };
+                // SAFETY: `thread` is closed immediately after resuming.
+                unsafe {
+                    CloseHandle(thread);
+                }
+                if prev != u32::MAX {
+                    resumed += 1;
+                }
+            }
+        }
+        entry.dw_size = entry_size;
+        // SAFETY: `snapshot.0` is valid and `entry.dw_size` is reset before `Thread32Next`.
+        has_entry = unsafe { Thread32Next(snapshot.0, &raw mut entry) } != 0;
+    }
+
+    if resumed == 0 {
+        return Err(io::Error::other(
+            "could not resume suspended child thread after job assignment",
+        ));
+    }
+    Ok(())
 }

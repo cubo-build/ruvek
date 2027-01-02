@@ -3,6 +3,8 @@
 
 //! Integration tests for `ruvek::build::process` using an isolated self-invoking fixture.
 
+#![cfg(feature = "build")]
+
 use std::env;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};

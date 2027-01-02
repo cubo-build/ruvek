@@ -353,6 +353,7 @@ pub enum TerminationProof {
 /// Compact terminal proof record produced by the supervisor for downstream consumers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalRecord {
+    pid: Option<u32>,
     started_at: SystemTime,
     finished_at: SystemTime,
     reason: TerminationReason,
@@ -366,6 +367,11 @@ pub struct TerminalRecord {
 }
 
 impl TerminalRecord {
+    /// OS process identifier of the direct child, when a child was spawned.
+    pub fn pid(self) -> Option<u32> {
+        self.pid
+    }
+
     /// Wall-clock timestamp recorded when supervision started.
     pub fn started_at(self) -> SystemTime {
         self.started_at
@@ -440,6 +446,7 @@ impl TerminalRecord {
 /// Full outcome of a supervised process run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessOutcome {
+    pid: Option<u32>,
     started_at: SystemTime,
     finished_at: SystemTime,
     reason: TerminationReason,
@@ -453,6 +460,11 @@ pub struct ProcessOutcome {
 }
 
 impl ProcessOutcome {
+    /// OS process identifier of the direct child, when a child was spawned.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
     /// Primary reason the run ended.
     pub fn reason(&self) -> TerminationReason {
         self.reason
@@ -502,6 +514,7 @@ impl ProcessOutcome {
     /// Compact terminal record for downstream completion-evidence consumers.
     pub fn terminal_record(&self) -> TerminalRecord {
         TerminalRecord {
+            pid: self.pid,
             started_at: self.started_at,
             finished_at: self.finished_at,
             reason: self.reason,
@@ -714,6 +727,7 @@ where
     if cancel.is_cancelled() {
         let _ = state.apply(ProcessEvent::Cancel);
         return Ok(ProcessOutcome {
+            pid: None,
             started_at,
             finished_at: SystemTime::now(),
             reason: TerminationReason::Cancelled,
@@ -735,9 +749,10 @@ where
     let supervisor =
         PlatformSupervisor::spawn(command, *policy).map_err(SupervisedRunError::SpawnFailed)?;
     let mut guard = ArmedSupervisor::new(supervisor, policy.reap_grace());
+    let child_pid = guard.supervisor_mut().child_mut().id();
+    let pid = Some(child_pid);
     let _ = state.apply(ProcessEvent::Start);
 
-    let child_pid = guard.supervisor_mut().child_mut().id();
     if let Err(error) = on_spawn(child_pid) {
         guard.abort_and_reap(policy.grace_period(), policy.reap_grace());
         return Err(SupervisedRunError::PostSpawnFailed(error));
@@ -887,6 +902,7 @@ where
     });
 
     Ok(ProcessOutcome {
+        pid,
         started_at,
         finished_at: SystemTime::now(),
         reason: final_reason,
@@ -1069,6 +1085,7 @@ mod tests {
     fn truncated_success_prefix_never_counts_as_success() {
         let now = SystemTime::now();
         let outcome = ProcessOutcome {
+            pid: None,
             started_at: now,
             finished_at: now,
             reason: TerminationReason::OutputLimitExceeded,
@@ -1089,6 +1106,7 @@ mod tests {
     fn incomplete_proof_prevents_success_even_with_exit_zero() {
         let now = SystemTime::now();
         let outcome = ProcessOutcome {
+            pid: None,
             started_at: now,
             finished_at: now,
             reason: TerminationReason::Exited,
@@ -1172,6 +1190,7 @@ mod tests {
 
         let now = SystemTime::now();
         let breakaway_outcome = ProcessOutcome {
+            pid: None,
             started_at: now,
             finished_at: now,
             reason: TerminationReason::Exited,

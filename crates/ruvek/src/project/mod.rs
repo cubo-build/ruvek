@@ -4,3 +4,5 @@
 //! Workspace discovery and offline project inventory.
 
 pub mod manifests;
+#[cfg(feature = "check")]
+pub mod symbols;

@@ -10,11 +10,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use proc_macro2::Span;
 use ruvek::check::{CheckOutcome, CheckReport, SCHEMA_VERSION, check};
+use syn::visit::Visit;
+use syn::{
+    Attribute, Fields, Item, ItemFn, ItemMod, ItemStruct, Macro, Safety, Signature, Visibility,
+};
 
 const RULE_ID: &str = "test-conditional-assertion";
 const POLICY_FILE: &str = ".ruvek-policy.toml";
@@ -241,6 +247,10 @@ enum CoverageGap {
         base_paths: Vec<String>,
         head_path: String,
     },
+    UnresolvedOccurrenceContext {
+        path: String,
+        line: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -248,6 +258,8 @@ struct OccurrenceKey {
     rule: String,
     path: String,
     enclosing_modules: Vec<String>,
+    enclosing_items: Vec<String>,
+    resolved_context: bool,
     excerpt: String,
     message: String,
 }
@@ -361,43 +373,367 @@ fn detect_ambiguous_origins(
     gaps
 }
 
-fn enclosing_modules(source: &str, target_line: usize) -> Vec<String> {
-    let mut stack: Vec<(String, usize)> = Vec::new();
-    let mut depth = 0usize;
-    for (idx, line) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        if line_no == target_line {
-            return stack.into_iter().map(|(name, _)| name).collect();
-        }
-        let trimmed = line.trim();
-        let mod_rest = trimmed
-            .strip_prefix("pub mod ")
-            .or_else(|| trimmed.strip_prefix("mod "));
-        if let Some(rest) = mod_rest
-            && let Some((name, after)) = rest.split_once('{')
-        {
-            let name = name.trim();
-            if !name.is_empty() && !after.contains('}') {
-                stack.push((name.to_owned(), depth + 1));
-            }
-        }
-        for ch in line.chars() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth = depth.saturating_sub(1);
-                    while stack
-                        .last()
-                        .is_some_and(|(_, open_depth)| depth < *open_depth)
-                    {
-                        stack.pop();
-                    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyntacticContext {
+    enclosing_modules: Vec<String>,
+    enclosing_items: Vec<String>,
+}
+
+enum ParsedSource {
+    Parsed {
+        prefix: usize,
+        len: usize,
+        file: syn::File,
+    },
+    Unresolved,
+}
+
+impl ParsedSource {
+    fn load(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::Unresolved;
+        };
+        let without_bom = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let bom_len = text.len() - without_bom.len();
+        match syn::parse_file(&text) {
+            Ok(file) => {
+                let prefix = bom_len + file.shebang.as_ref().map_or(0, String::len);
+                Self::Parsed {
+                    prefix,
+                    len: text.len(),
+                    file,
                 }
-                _ => {}
             }
+            Err(_) => Self::Unresolved,
         }
     }
-    Vec::new()
+
+    fn resolve(&self, raw_bytes: Option<Range<usize>>) -> Option<SyntacticContext> {
+        let Self::Parsed { prefix, len, file } = self else {
+            return None;
+        };
+        let raw_bytes = raw_bytes?;
+        if raw_bytes.start < *prefix || raw_bytes.end < raw_bytes.start || raw_bytes.end > *len {
+            return None;
+        }
+        let target = (raw_bytes.start - *prefix)..(raw_bytes.end - *prefix);
+        let mut enclosing_modules = Vec::new();
+        let enclosing_items = resolve_in_items(&file.items, &target, &mut enclosing_modules)?;
+        if enclosing_items.is_empty() {
+            return None;
+        }
+        Some(SyntacticContext {
+            enclosing_modules,
+            enclosing_items,
+        })
+    }
+}
+
+fn unraw_ident(ident: &proc_macro2::Ident) -> String {
+    let text = ident.to_string();
+    if let Some(stripped) = text.strip_prefix("r#") {
+        stripped.to_owned()
+    } else {
+        text
+    }
+}
+
+fn earliest_byte(attrs: &[Attribute], vis: Option<&Visibility>, anchors: &[Span]) -> usize {
+    let attr = attrs.first().map(|attr| attr.pound_token.span);
+    let vis = vis.and_then(|vis| match vis {
+        Visibility::Public(token) => Some(token.span),
+        Visibility::Restricted(restricted) => Some(restricted.pub_token.span),
+        Visibility::Inherited => None,
+    });
+    attr.into_iter()
+        .chain(vis)
+        .chain(anchors.iter().copied())
+        .map(|span| span.byte_range().start)
+        .min()
+        .unwrap_or(0)
+}
+
+fn fn_signature_spans(sig: &Signature) -> Vec<Span> {
+    let constness = sig.constness.as_ref().map(|token| token.span);
+    let asyncness = sig.asyncness.as_ref().map(|token| token.span);
+    let safety = match &sig.safety {
+        Safety::Safe(token) => Some(token.span),
+        Safety::Unsafe(token) => Some(token.span),
+        Safety::Default => None,
+    };
+    let abi = sig.abi.as_ref().map(|abi| abi.extern_token.span);
+    constness
+        .into_iter()
+        .chain(asyncness)
+        .chain(safety)
+        .chain(abi)
+        .chain([sig.fn_token.span])
+        .collect()
+}
+
+fn macro_start(mac: &Macro) -> Span {
+    mac.path
+        .segments
+        .first()
+        .map_or(mac.bang_token.span, |segment| segment.ident.span())
+}
+
+fn macro_byte_range(attrs: &[Attribute], mac: &Macro, semi: Option<Span>) -> Range<usize> {
+    let start = earliest_byte(attrs, None, &[macro_start(mac)]);
+    let end = semi
+        .unwrap_or_else(|| mac.delimiter.span().close())
+        .byte_range()
+        .end;
+    start..end
+}
+
+fn struct_end(item: &ItemStruct) -> Span {
+    match (&item.semi_token, &item.fields) {
+        (Some(semi), _) => semi.span,
+        (None, Fields::Named(fields)) => fields.brace_token.span.close(),
+        (None, Fields::Unnamed(fields)) => fields.paren_token.span.close(),
+        (None, Fields::Unit) => item.ident.span(),
+    }
+}
+
+fn item_byte_range(item: &Item) -> Option<Range<usize>> {
+    match item {
+        Item::Mod(it) => {
+            let anchors: Vec<Span> = it
+                .unsafety
+                .as_ref()
+                .map(|token| token.span)
+                .into_iter()
+                .chain([it.mod_token.span])
+                .collect();
+            let start = earliest_byte(&it.attrs, Some(&it.vis), &anchors);
+            let end = match (&it.content, &it.semi) {
+                (Some((brace, _)), _) => brace.span.close(),
+                (None, Some(semi)) => semi.span,
+                (None, None) => it.ident.span(),
+            }
+            .byte_range()
+            .end;
+            Some(start..end)
+        }
+        Item::Fn(it) => {
+            let mut anchors = fn_signature_spans(&it.sig);
+            if let Some(defaultness) = &it.modifiers.defaultness {
+                anchors.push(defaultness.span);
+            }
+            let start = earliest_byte(&it.attrs, Some(&it.vis), &anchors);
+            let end = it.block.brace_token.span.close().byte_range().end;
+            Some(start..end)
+        }
+        Item::Const(it) => {
+            let anchors: Vec<Span> = it
+                .modifiers
+                .defaultness
+                .as_ref()
+                .map(|token| token.span)
+                .into_iter()
+                .chain([it.const_token.span])
+                .collect();
+            Some(
+                earliest_byte(&it.attrs, Some(&it.vis), &anchors)
+                    ..it.semi_token.span.byte_range().end,
+            )
+        }
+        Item::Static(it) => Some(
+            earliest_byte(&it.attrs, Some(&it.vis), &[it.static_token.span])
+                ..it.semi_token.span.byte_range().end,
+        ),
+        Item::Struct(it) => Some(
+            earliest_byte(&it.attrs, Some(&it.vis), &[it.struct_token.span])
+                ..struct_end(it).byte_range().end,
+        ),
+        Item::Enum(it) => Some(
+            earliest_byte(&it.attrs, Some(&it.vis), &[it.enum_token.span])
+                ..it.brace_token.span.close().byte_range().end,
+        ),
+        Item::Union(it) => Some(
+            earliest_byte(&it.attrs, Some(&it.vis), &[it.union_token.span])
+                ..it.fields.brace_token.span.close().byte_range().end,
+        ),
+        Item::Type(it) => {
+            let anchors: Vec<Span> = it
+                .modifiers
+                .defaultness
+                .as_ref()
+                .map(|token| token.span)
+                .into_iter()
+                .chain([it.type_token.span])
+                .collect();
+            Some(
+                earliest_byte(&it.attrs, Some(&it.vis), &anchors)
+                    ..it.semi_token.span.byte_range().end,
+            )
+        }
+        Item::Trait(it) => {
+            let anchors: Vec<Span> = it
+                .unsafety
+                .as_ref()
+                .map(|token| token.span)
+                .into_iter()
+                .chain(it.modifiers.auto_token.as_ref().map(|token| token.span))
+                .chain([it.trait_token.span])
+                .collect();
+            Some(
+                earliest_byte(&it.attrs, Some(&it.vis), &anchors)
+                    ..it.brace_token.span.close().byte_range().end,
+            )
+        }
+        Item::TraitAlias(it) => Some(
+            earliest_byte(&it.attrs, Some(&it.vis), &[it.trait_token.span])
+                ..it.semi_token.span.byte_range().end,
+        ),
+        Item::Impl(it) => {
+            let anchors: Vec<Span> = it
+                .modifiers
+                .defaultness
+                .as_ref()
+                .map(|token| token.span)
+                .into_iter()
+                .chain(it.unsafety.as_ref().map(|token| token.span))
+                .chain([it.impl_token.span])
+                .collect();
+            Some(
+                earliest_byte(&it.attrs, None, &anchors)
+                    ..it.brace_token.span.close().byte_range().end,
+            )
+        }
+        Item::Macro(it) => Some(macro_byte_range(
+            &it.attrs,
+            &it.mac,
+            it.semi_token.as_ref().map(|semi| semi.span),
+        )),
+        Item::ForeignMod(it) => {
+            let anchors: Vec<Span> = it
+                .unsafety
+                .as_ref()
+                .map(|token| token.span)
+                .into_iter()
+                .chain([it.abi.extern_token.span])
+                .collect();
+            Some(
+                earliest_byte(&it.attrs, None, &anchors)
+                    ..it.brace_token.span.close().byte_range().end,
+            )
+        }
+        Item::Use(it) => Some(
+            earliest_byte(&it.attrs, Some(&it.vis), &[it.use_token.span])
+                ..it.semi_token.span.byte_range().end,
+        ),
+        Item::ExternCrate(it) => Some(
+            earliest_byte(&it.attrs, Some(&it.vis), &[it.extern_token.span])
+                ..it.semi_token.span.byte_range().end,
+        ),
+        Item::Verbatim(tokens) => {
+            let mut iter = tokens.clone().into_iter();
+            let first = iter.next()?;
+            let first_range = first.span().byte_range();
+            let end = iter
+                .last()
+                .map_or(first_range.end, |last| last.span().byte_range().end);
+            Some(first_range.start..end)
+        }
+        _ => None,
+    }
+}
+
+fn ranges_contain(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn ranges_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
+    left.start < right.end && right.start < left.end
+}
+
+struct BlockHazardVisitor<'a> {
+    target: &'a Range<usize>,
+    uncertain: bool,
+}
+
+impl<'ast> Visit<'ast> for BlockHazardVisitor<'_> {
+    fn visit_item(&mut self, nested: &'ast Item) {
+        if item_byte_range(nested).is_none_or(|range| ranges_overlap(&range, self.target)) {
+            self.uncertain = true;
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        let range = macro_byte_range(&[], mac, None);
+        if ranges_overlap(&range, self.target) {
+            self.uncertain = true;
+        }
+    }
+}
+
+fn resolve_in_mod(
+    siblings: &[Item],
+    item_mod: &ItemMod,
+    target: &Range<usize>,
+    modules: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let (_, child_items) = item_mod.content.as_ref()?;
+    let mod_name = unraw_ident(&item_mod.ident);
+    let same_name_mods = siblings
+        .iter()
+        .filter(|it| matches!(it, Item::Mod(other) if unraw_ident(&other.ident) == mod_name))
+        .count();
+    if same_name_mods != 1 {
+        return None;
+    }
+    modules.push(mod_name);
+    resolve_in_items(child_items, target, modules)
+}
+
+fn resolve_in_fn(
+    siblings: &[Item],
+    item_fn: &ItemFn,
+    target: &Range<usize>,
+) -> Option<Vec<String>> {
+    let fn_name = unraw_ident(&item_fn.sig.ident);
+    let same_name_fns = siblings
+        .iter()
+        .filter(|it| matches!(it, Item::Fn(other) if unraw_ident(&other.sig.ident) == fn_name))
+        .count();
+    if same_name_fns != 1 {
+        return None;
+    }
+    let mut visitor = BlockHazardVisitor {
+        target,
+        uncertain: false,
+    };
+    visitor.visit_block(&item_fn.block);
+    if visitor.uncertain {
+        return None;
+    }
+    Some(vec![fn_name])
+}
+
+fn resolve_in_items(
+    items: &[Item],
+    target: &Range<usize>,
+    modules: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let mut containing = Vec::new();
+    for item in items {
+        let range = item_byte_range(item)?;
+        if ranges_contain(&range, target) {
+            containing.push(item);
+        } else if ranges_overlap(&range, target) {
+            return None;
+        }
+    }
+    let [item] = containing.as_slice() else {
+        return None;
+    };
+    match item {
+        Item::Mod(item_mod) => resolve_in_mod(items, item_mod, target, modules),
+        Item::Fn(item_fn) => resolve_in_fn(items, item_fn, target),
+        _ => None,
+    }
 }
 
 fn report_records(
@@ -405,9 +741,10 @@ fn report_records(
     report: &CheckReport,
     required_rules: &BTreeSet<String>,
     renames: Option<&BTreeMap<String, String>>,
-) -> Vec<OccurrenceRecord> {
-    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+) -> (Vec<OccurrenceRecord>, Vec<CoverageGap>) {
+    let mut sources: BTreeMap<String, ParsedSource> = BTreeMap::new();
     let mut records = Vec::new();
+    let mut gaps = Vec::new();
     for diag in report.diagnostics() {
         if !diag.is_violation() || !required_rules.contains(diag.rule()) {
             continue;
@@ -418,19 +755,28 @@ fn report_records(
             .cloned()
             .unwrap_or_else(|| raw_path.clone());
         let line = diag.location().position().map(|(line, _)| line);
-        let modules = line.map_or_else(Vec::new, |target_line| {
-            let source = sources.entry(raw_path.clone()).or_insert_with(|| {
-                fs::read_to_string(tree_root.join(diag.location().path())).unwrap_or_default()
-            });
-            enclosing_modules(source, target_line)
-        });
+        let parsed = sources
+            .entry(raw_path.clone())
+            .or_insert_with(|| ParsedSource::load(&tree_root.join(diag.location().path())));
+        let (enclosing_modules, enclosing_items, resolved_context) =
+            if let Some(ctx) = parsed.resolve(diag.location().byte_range()) {
+                (ctx.enclosing_modules, ctx.enclosing_items, true)
+            } else {
+                gaps.push(CoverageGap::UnresolvedOccurrenceContext {
+                    path: raw_path.clone(),
+                    line,
+                });
+                (Vec::new(), Vec::new(), false)
+            };
         let excerpt = diag
             .excerpt()
             .map_or_else(String::new, |item| item.text().trim().to_owned());
         let key = OccurrenceKey {
             rule: diag.rule().to_owned(),
             path: mapped_path,
-            enclosing_modules: modules,
+            enclosing_modules,
+            enclosing_items,
+            resolved_context,
             excerpt,
             message: diag.message().to_owned(),
         };
@@ -440,15 +786,54 @@ fn report_records(
             line,
         });
     }
-    records
+    (records, gaps)
 }
 
-fn evaluate_count_only_control(repo: &GitFixture, base_ref: &str, head_ref: &str) -> CheckOutcome {
+#[derive(Debug, PartialEq, Eq)]
+struct HeadScanControl {
+    outcome: CheckOutcome,
+    violation_count: usize,
+}
+
+fn evaluate_head_full_scan_control(repo: &GitFixture, head_ref: &str) -> HeadScanControl {
+    let head_commit = repo
+        .resolve_commit(head_ref)
+        .expect("head revision must resolve");
+    let head_blobs = repo.snapshot_blobs(&head_commit);
+    let head_tree = repo.materialize_tree(&head_commit, &head_blobs);
+    let head_report = check(head_tree.path());
+    let violation_count = head_report
+        .diagnostics()
+        .iter()
+        .filter(|diag| diag.is_violation())
+        .count();
+    HeadScanControl {
+        outcome: head_report.outcome(),
+        violation_count,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CountControlReport {
+    outcome: CheckOutcome,
+    base_counts: BTreeMap<(String, String), usize>,
+    head_counts: BTreeMap<(String, String), usize>,
+}
+
+fn evaluate_count_only_control_details(
+    repo: &GitFixture,
+    base_ref: &str,
+    head_ref: &str,
+) -> CountControlReport {
     let head_commit = repo
         .resolve_commit(head_ref)
         .expect("head revision must resolve");
     let Some(base_commit) = repo.resolve_commit(base_ref) else {
-        return CheckOutcome::Incomplete;
+        return CountControlReport {
+            outcome: CheckOutcome::Incomplete,
+            base_counts: BTreeMap::new(),
+            head_counts: BTreeMap::new(),
+        };
     };
     let base_blobs = repo.snapshot_blobs(&base_commit);
     let head_blobs = repo.snapshot_blobs(&head_commit);
@@ -457,10 +842,18 @@ fn evaluate_count_only_control(repo: &GitFixture, base_ref: &str, head_ref: &str
     let base_report = check(base_tree.path());
     let head_report = check(head_tree.path());
     if !base_report.is_complete() || !head_report.is_complete() {
-        return CheckOutcome::Incomplete;
+        return CountControlReport {
+            outcome: CheckOutcome::Incomplete,
+            base_counts: BTreeMap::new(),
+            head_counts: BTreeMap::new(),
+        };
     }
     let Ok(base_rules) = load_policy_rules(&base_tree.path().join(POLICY_FILE)) else {
-        return CheckOutcome::Incomplete;
+        return CountControlReport {
+            outcome: CheckOutcome::Incomplete,
+            base_counts: BTreeMap::new(),
+            head_counts: BTreeMap::new(),
+        };
     };
     let mut base_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     for diag in base_report.diagnostics() {
@@ -481,11 +874,20 @@ fn evaluate_count_only_control(repo: &GitFixture, base_ref: &str, head_ref: &str
     let exceeded = head_counts
         .iter()
         .any(|(key, count)| *count > base_counts.get(key).copied().unwrap_or(0));
-    if exceeded {
+    let outcome = if exceeded {
         CheckOutcome::Violation
     } else {
         CheckOutcome::Passed
+    };
+    CountControlReport {
+        outcome,
+        base_counts,
+        head_counts,
     }
+}
+
+fn evaluate_count_only_control(repo: &GitFixture, base_ref: &str, head_ref: &str) -> CheckOutcome {
+    evaluate_count_only_control_details(repo, base_ref, head_ref).outcome
 }
 
 fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> ComparisonDecision {
@@ -503,7 +905,10 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
             .filter(|diag| diag.is_violation())
             .map(|diag| diag.rule().to_owned())
             .collect();
-        let introduced_records = report_records(head_tree.path(), &head_report, &all_rules, None);
+        let (introduced_records, context_gaps) =
+            report_records(head_tree.path(), &head_report, &all_rules, None);
+        let mut coverage_gaps = vec![CoverageGap::MissingBaseRevision];
+        coverage_gaps.extend(context_gaps);
         return ComparisonDecision {
             schema_version: head_report.schema_version(),
             base_revision: None,
@@ -517,7 +922,7 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
             introduced_records,
             unmatched_base_records: Vec::new(),
             weakened_policy_rules: Vec::new(),
-            coverage_gaps: vec![CoverageGap::MissingBaseRevision],
+            coverage_gaps,
         };
     };
 
@@ -541,8 +946,9 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
                 .filter(|diag| diag.is_violation())
                 .map(|diag| diag.rule().to_owned())
                 .collect();
-            let introduced_records =
+            let (introduced_records, context_gaps) =
                 report_records(head_tree.path(), &head_report, &all_rules, None);
+            coverage_gaps.extend(context_gaps);
             return ComparisonDecision {
                 schema_version: head_report.schema_version(),
                 base_revision: Some(base_commit),
@@ -569,16 +975,26 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
     };
 
     // Always evaluate both snapshots under the protected base policy, preserving
-    // full records and both revisions.
-    let base_records = report_records(base_tree.path(), &base_report, &base_rules, Some(&renames));
-    let head_records = report_records(head_tree.path(), &head_report, &base_rules, None);
+    // full records and both revisions. Any unresolved syntactic context fails
+    // closed with Incomplete and never matches another unresolved occurrence.
+    let (base_records, base_context_gaps) =
+        report_records(base_tree.path(), &base_report, &base_rules, Some(&renames));
+    let (head_records, head_context_gaps) =
+        report_records(head_tree.path(), &head_report, &base_rules, None);
+    coverage_gaps.extend(base_context_gaps);
+    coverage_gaps.extend(head_context_gaps);
 
     let mut base_buckets: BTreeMap<OccurrenceKey, Vec<OccurrenceRecord>> = BTreeMap::new();
+    let mut unmatched_base_records = Vec::new();
     for record in base_records {
-        base_buckets
-            .entry(record.key.clone())
-            .or_default()
-            .push(record);
+        if record.key.resolved_context {
+            base_buckets
+                .entry(record.key.clone())
+                .or_default()
+                .push(record);
+        } else {
+            unmatched_base_records.push(record);
+        }
     }
     for bucket in base_buckets.values_mut() {
         bucket.reverse();
@@ -587,23 +1003,21 @@ fn evaluate_git_revisions(repo: &GitFixture, base_ref: &str, head_ref: &str) -> 
     let mut existing_records = Vec::new();
     let mut introduced_records = Vec::new();
     for record in head_records {
-        if base_buckets
-            .get_mut(&record.key)
-            .and_then(Vec::pop)
-            .is_some()
+        if record.key.resolved_context
+            && base_buckets
+                .get_mut(&record.key)
+                .and_then(Vec::pop)
+                .is_some()
         {
             existing_records.push(record);
         } else {
             introduced_records.push(record);
         }
     }
-    let mut unmatched_base_records: Vec<OccurrenceRecord> = base_buckets
-        .into_values()
-        .flat_map(|mut bucket| {
-            bucket.reverse();
-            bucket
-        })
-        .collect();
+    unmatched_base_records.extend(base_buckets.into_values().flat_map(|mut bucket| {
+        bucket.reverse();
+        bucket
+    }));
     unmatched_base_records.sort_by(|a, b| a.key.cmp(&b.key));
 
     let existing_debt = existing_records.len();
@@ -650,6 +1064,28 @@ fn unambiguous_rename_control_preserves_existing_debt() {
     repo.write("src/new_mod.rs", source);
     let head = repo.commit("rename");
 
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &head),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 1,
+        }
+    );
+    let count_control = evaluate_count_only_control_details(&repo, &base, &head);
+    assert_eq!(count_control.outcome, CheckOutcome::Violation);
+    assert_eq!(
+        count_control
+            .base_counts
+            .get(&(RULE_ID.to_owned(), "src/old_mod.rs".to_owned())),
+        Some(&1)
+    );
+    assert_eq!(
+        count_control
+            .head_counts
+            .get(&(RULE_ID.to_owned(), "src/new_mod.rs".to_owned())),
+        Some(&1)
+    );
+
     let decision = evaluate_git_revisions(&repo, &base, &head);
     assert_eq!(decision.schema_version, SCHEMA_VERSION);
     assert_eq!(decision.outcome, CheckOutcome::Passed);
@@ -675,6 +1111,22 @@ fn duplicate_content_origins_reject_arbitrary_git_rename() {
     repo.write("src/lib.rs", "mod merged;\n");
     repo.write("src/merged.rs", identical);
     let head = repo.commit("collapse");
+
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &head),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 1,
+        }
+    );
+    let count_control = evaluate_count_only_control_details(&repo, &base, &head);
+    assert_eq!(count_control.outcome, CheckOutcome::Violation);
+    assert_eq!(
+        count_control
+            .head_counts
+            .get(&(RULE_ID.to_owned(), "src/merged.rs".to_owned())),
+        Some(&1)
+    );
 
     let decision = evaluate_git_revisions(&repo, &base, &head);
     assert_eq!(decision.schema_version, SCHEMA_VERSION);
@@ -709,6 +1161,18 @@ fn remove_and_add_flat_count_with_head_policy_edit_still_blocks() {
     repo.write(POLICY_FILE, "required_rules = []\n");
     let head = repo.commit("swap and weaken");
 
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &head),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 1,
+        }
+    );
+    assert_eq!(
+        evaluate_count_only_control(&repo, &base, &head),
+        CheckOutcome::Passed
+    );
+
     let decision = evaluate_git_revisions(&repo, &base, &head);
     assert_eq!(decision.outcome, CheckOutcome::Violation);
     assert!(decision.complete);
@@ -716,6 +1180,61 @@ fn remove_and_add_flat_count_with_head_policy_edit_still_blocks() {
     assert_eq!(decision.introduced, 1);
     assert_eq!(decision.fixed_count, 1);
     assert_eq!(decision.weakened_policy_rules, vec![RULE_ID.to_owned()]);
+}
+
+#[test]
+fn same_path_multiplicity_two_to_three_executes_controls_and_preserves_existing_debt() {
+    let repo = GitFixture::new("same-path-mult");
+    repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         mod m1 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n\
+         mod m2 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n",
+    );
+    let base = repo.commit("base two modules");
+
+    repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         mod m1 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n\
+         mod m2 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n\
+         mod m3 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n",
+    );
+    let head = repo.commit("head three modules");
+
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &head),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 3,
+        }
+    );
+    let count_control = evaluate_count_only_control_details(&repo, &base, &head);
+    assert_eq!(count_control.outcome, CheckOutcome::Violation);
+    assert_eq!(
+        count_control
+            .base_counts
+            .get(&(RULE_ID.to_owned(), "src/lib.rs".to_owned())),
+        Some(&2)
+    );
+    assert_eq!(
+        count_control
+            .head_counts
+            .get(&(RULE_ID.to_owned(), "src/lib.rs".to_owned())),
+        Some(&3)
+    );
+
+    let decision = evaluate_git_revisions(&repo, &base, &head);
+    assert_eq!(decision.outcome, CheckOutcome::Violation);
+    assert!(decision.complete);
+    assert_eq!(decision.existing_debt, 2);
+    assert_eq!(decision.introduced, 1);
+    assert_eq!(decision.fixed_count, 0);
+    assert!(decision.weakened_policy_rules.is_empty());
+    assert_eq!(
+        decision.introduced_records[0].key.enclosing_modules,
+        vec!["m3".to_owned()]
+    );
 }
 
 #[test]
@@ -738,6 +1257,36 @@ fn multiplicity_and_moved_duplicate_with_weakened_policy_preserve_debt_and_block
     repo.write(POLICY_FILE, "required_rules = []\n");
     let head = repo.commit("rename add weaken");
 
+    // Real HEAD scan via `ruvek::check::check` ignores `.ruvek-policy.toml` and finds 3 violations.
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &head),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 3,
+        }
+    );
+    // Path-keyed count control under base policy sees `0 -> 3` on `src/modern.rs` (no rename map).
+    let count_control = evaluate_count_only_control_details(&repo, &base, &head);
+    assert_eq!(count_control.outcome, CheckOutcome::Violation);
+    assert_eq!(
+        count_control
+            .base_counts
+            .get(&(RULE_ID.to_owned(), "src/legacy.rs".to_owned())),
+        Some(&2)
+    );
+    assert_eq!(
+        count_control
+            .base_counts
+            .get(&(RULE_ID.to_owned(), "src/modern.rs".to_owned())),
+        None
+    );
+    assert_eq!(
+        count_control
+            .head_counts
+            .get(&(RULE_ID.to_owned(), "src/modern.rs".to_owned())),
+        Some(&3)
+    );
+
     let decision = evaluate_git_revisions(&repo, &base, &head);
     assert_eq!(decision.outcome, CheckOutcome::Violation);
     assert!(decision.complete);
@@ -758,6 +1307,17 @@ fn missing_base_reports_incomplete_and_deletion_records_fixed_debt() {
     );
     let base = repo.commit("base");
 
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &base),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 1,
+        }
+    );
+    assert_eq!(
+        evaluate_count_only_control(&repo, "refs/heads/does-not-exist", &base),
+        CheckOutcome::Incomplete
+    );
     let missing = evaluate_git_revisions(&repo, "refs/heads/does-not-exist", &base);
     assert_eq!(missing.outcome, CheckOutcome::Incomplete);
     assert!(!missing.complete);
@@ -770,6 +1330,17 @@ fn missing_base_reports_incomplete_and_deletion_records_fixed_debt() {
     repo.write("src/lib.rs", "fn clean() {}\n");
     let head = repo.commit("delete");
 
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &head),
+        HeadScanControl {
+            outcome: CheckOutcome::Passed,
+            violation_count: 0,
+        }
+    );
+    assert_eq!(
+        evaluate_count_only_control(&repo, &base, &head),
+        CheckOutcome::Passed
+    );
     let deleted = evaluate_git_revisions(&repo, &base, &head);
     assert_eq!(deleted.outcome, CheckOutcome::Passed);
     assert!(deleted.complete);
@@ -788,6 +1359,17 @@ fn missing_invalid_or_unreadable_base_policy_reports_incomplete() {
     missing_repo.write("src/lib.rs", source);
     missing_repo.remove(POLICY_FILE);
     let base = missing_repo.commit("base without policy");
+    assert_eq!(
+        evaluate_head_full_scan_control(&missing_repo, &base),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 1,
+        }
+    );
+    assert_eq!(
+        evaluate_count_only_control(&missing_repo, &base, &base),
+        CheckOutcome::Incomplete
+    );
     let missing = evaluate_git_revisions(&missing_repo, &base, &base);
     assert_eq!(missing.outcome, CheckOutcome::Incomplete);
     assert!(!missing.complete);
@@ -833,6 +1415,17 @@ fn partial_scan_with_syntax_error_reports_incomplete() {
     repo.write("src/broken.rs", "fn broken(\n");
     let head = repo.commit("head syntax error");
 
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &head),
+        HeadScanControl {
+            outcome: CheckOutcome::Incomplete,
+            violation_count: 0,
+        }
+    );
+    assert_eq!(
+        evaluate_count_only_control(&repo, &base, &head),
+        CheckOutcome::Incomplete
+    );
     let decision = evaluate_git_revisions(&repo, &base, &head);
     assert_eq!(decision.outcome, CheckOutcome::Incomplete);
     assert!(!decision.complete);
@@ -885,6 +1478,13 @@ fn moving_violation_from_m1_to_m2_with_flat_count_and_intact_policy_blocks() {
     );
     let head = repo.commit("head m2 violation");
 
+    assert_eq!(
+        evaluate_head_full_scan_control(&repo, &head),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 1,
+        }
+    );
     // Control (count-only baseline) on identical inputs falsely passes (1 <= 1).
     assert_eq!(
         evaluate_count_only_control(&repo, &base, &head),
@@ -908,6 +1508,10 @@ fn moving_violation_from_m1_to_m2_with_flat_count_and_intact_policy_blocks() {
         decision.introduced_records[0].key.enclosing_modules,
         vec!["m2".to_owned()]
     );
+    assert_eq!(
+        decision.introduced_records[0].key.enclosing_items,
+        vec!["dup".to_owned()]
+    );
     assert_eq!(decision.introduced_records[0].raw_path, "src/lib.rs");
     assert_eq!(decision.introduced_records[0].line, Some(9));
     assert_eq!(decision.unmatched_base_records.len(), 1);
@@ -915,6 +1519,207 @@ fn moving_violation_from_m1_to_m2_with_flat_count_and_intact_policy_blocks() {
         decision.unmatched_base_records[0].key.enclosing_modules,
         vec!["m1".to_owned()]
     );
+    assert_eq!(
+        decision.unmatched_base_records[0].key.enclosing_items,
+        vec!["dup".to_owned()]
+    );
     assert_eq!(decision.unmatched_base_records[0].raw_path, "src/lib.rs");
     assert_eq!(decision.unmatched_base_records[0].line, Some(5));
+}
+
+#[test]
+fn restricted_visibility_and_nested_modules_block_moved_dup_and_uncertain_context_is_incomplete() {
+    // 1. Restricted visibility (`pub(crate) mod`) unchanged control vs. flat-count move.
+    let restricted_repo = GitFixture::new("pub-crate-m1-to-m2");
+    restricted_repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         pub(crate) mod m1 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n\
+         pub(crate) mod m2 {\n    #[test]\n    fn dup() { assert!(true); }\n}\n",
+    );
+    let restricted_base = restricted_repo.commit("base pub(crate) m1 violation");
+
+    let unchanged_control =
+        evaluate_git_revisions(&restricted_repo, &restricted_base, &restricted_base);
+    assert_eq!(unchanged_control.outcome, CheckOutcome::Passed);
+    assert!(unchanged_control.complete);
+    assert_eq!(unchanged_control.existing_debt, 1);
+    assert_eq!(unchanged_control.introduced, 0);
+    assert_eq!(
+        unchanged_control.existing_records[0].key.enclosing_modules,
+        vec!["m1".to_owned()]
+    );
+
+    restricted_repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         pub(crate) mod m1 {\n    #[test]\n    fn dup() { assert!(true); }\n}\n\
+         pub(crate) mod m2 {\n    use super::ready;\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n}\n",
+    );
+    let restricted_head = restricted_repo.commit("head pub(crate) m2 violation");
+
+    assert_eq!(
+        evaluate_head_full_scan_control(&restricted_repo, &restricted_head),
+        HeadScanControl {
+            outcome: CheckOutcome::Violation,
+            violation_count: 1,
+        }
+    );
+    assert_eq!(
+        evaluate_count_only_control(&restricted_repo, &restricted_base, &restricted_head),
+        CheckOutcome::Passed
+    );
+
+    let restricted_decision =
+        evaluate_git_revisions(&restricted_repo, &restricted_base, &restricted_head);
+    assert_eq!(restricted_decision.outcome, CheckOutcome::Violation);
+    assert!(restricted_decision.complete);
+    assert_eq!(restricted_decision.existing_debt, 0);
+    assert_eq!(restricted_decision.introduced, 1);
+    assert_eq!(restricted_decision.fixed_count, 1);
+    assert_eq!(
+        restricted_decision.introduced_records[0]
+            .key
+            .enclosing_modules,
+        vec!["m2".to_owned()]
+    );
+    assert_eq!(
+        restricted_decision.introduced_records[0]
+            .key
+            .enclosing_items,
+        vec!["dup".to_owned()]
+    );
+    assert_eq!(
+        restricted_decision.unmatched_base_records[0]
+            .key
+            .enclosing_modules,
+        vec!["m1".to_owned()]
+    );
+    assert_eq!(
+        restricted_decision.unmatched_base_records[0]
+            .key
+            .enclosing_items,
+        vec!["dup".to_owned()]
+    );
+
+    // 2. Nested modules with restricted visibilities (`pub(crate)`, `pub(super)`, `pub(in ...)`).
+    let nested_repo = GitFixture::new("nested-restricted-swap");
+    nested_repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         pub(crate) mod left {\n    pub(super) mod nested {\n        #[test]\n        fn dup() { if crate::ready() { assert!(true); } }\n    }\n}\n\
+         pub(crate) mod right {\n    pub(in crate::right) mod nested {\n        #[test]\n        fn dup() { assert!(true); }\n    }\n}\n",
+    );
+    let nested_base = nested_repo.commit("base left::nested::dup");
+
+    let nested_unchanged = evaluate_git_revisions(&nested_repo, &nested_base, &nested_base);
+    assert_eq!(nested_unchanged.outcome, CheckOutcome::Passed);
+    assert!(nested_unchanged.complete);
+    assert_eq!(nested_unchanged.existing_debt, 1);
+
+    nested_repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         pub(crate) mod left {\n    pub(super) mod nested {\n        #[test]\n        fn dup() { assert!(true); }\n    }\n}\n\
+         pub(crate) mod right {\n    pub(in crate::right) mod nested {\n        #[test]\n        fn dup() { if crate::ready() { assert!(true); } }\n    }\n}\n",
+    );
+    let nested_head = nested_repo.commit("head right::nested::dup");
+
+    assert_eq!(
+        evaluate_count_only_control(&nested_repo, &nested_base, &nested_head),
+        CheckOutcome::Passed
+    );
+    let nested_decision = evaluate_git_revisions(&nested_repo, &nested_base, &nested_head);
+    assert_eq!(nested_decision.outcome, CheckOutcome::Violation);
+    assert!(nested_decision.complete);
+    assert_eq!(nested_decision.existing_debt, 0);
+    assert_eq!(nested_decision.introduced, 1);
+    assert_eq!(nested_decision.fixed_count, 1);
+    assert_eq!(
+        nested_decision.introduced_records[0].key.enclosing_modules,
+        vec!["right".to_owned(), "nested".to_owned()]
+    );
+    assert_eq!(
+        nested_decision.unmatched_base_records[0]
+            .key
+            .enclosing_modules,
+        vec!["left".to_owned(), "nested".to_owned()]
+    );
+
+    // 3. Uncertain syntactic contexts (unnamed `const _:` containers and duplicate
+    // conditional sibling modules) fail closed with `Incomplete` rather than `Passed`.
+    let uncertain_repo = GitFixture::new("uncertain-anon-const");
+    uncertain_repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         const _: () = {\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n};\n\
+         const _: () = {\n    #[test]\n    fn dup() { assert!(true); }\n};\n",
+    );
+    let uncertain_base = uncertain_repo.commit("base first const block");
+    uncertain_repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         const _: () = {\n    #[test]\n    fn dup() { assert!(true); }\n};\n\
+         const _: () = {\n    #[test]\n    fn dup() { if ready() { assert!(true); } }\n};\n",
+    );
+    let uncertain_head = uncertain_repo.commit("head second const block");
+
+    assert_eq!(
+        evaluate_count_only_control(&uncertain_repo, &uncertain_base, &uncertain_head),
+        CheckOutcome::Passed
+    );
+    let uncertain_decision =
+        evaluate_git_revisions(&uncertain_repo, &uncertain_base, &uncertain_head);
+    assert_eq!(uncertain_decision.outcome, CheckOutcome::Incomplete);
+    assert!(!uncertain_decision.complete);
+    assert_eq!(uncertain_decision.existing_debt, 0);
+    assert_eq!(uncertain_decision.introduced, 1);
+    assert_eq!(
+        uncertain_decision.coverage_gaps,
+        vec![
+            CoverageGap::UnresolvedOccurrenceContext {
+                path: "src/lib.rs".to_owned(),
+                line: Some(4),
+            },
+            CoverageGap::UnresolvedOccurrenceContext {
+                path: "src/lib.rs".to_owned(),
+                line: Some(8),
+            },
+        ]
+    );
+
+    let dup_mod_repo = GitFixture::new("uncertain-dup-cfg-mod");
+    dup_mod_repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         #[cfg(unix)]\nmod plat {\n    #[test]\n    fn dup() { if crate::ready() { assert!(true); } }\n}\n\
+         #[cfg(windows)]\nmod plat {\n    #[test]\n    fn dup() { assert!(true); }\n}\n",
+    );
+    let dup_mod_base = dup_mod_repo.commit("base unix mod violation");
+    dup_mod_repo.write(
+        "src/lib.rs",
+        "fn ready() -> bool { std::env::var_os(\"R\").is_some() }\n\
+         #[cfg(unix)]\nmod plat {\n    #[test]\n    fn dup() { assert!(true); }\n}\n\
+         #[cfg(windows)]\nmod plat {\n    #[test]\n    fn dup() { if crate::ready() { assert!(true); } }\n}\n",
+    );
+    let dup_mod_head = dup_mod_repo.commit("head windows mod violation");
+
+    let dup_mod_decision = evaluate_git_revisions(&dup_mod_repo, &dup_mod_base, &dup_mod_head);
+    assert_eq!(dup_mod_decision.outcome, CheckOutcome::Incomplete);
+    assert!(!dup_mod_decision.complete);
+    assert_eq!(dup_mod_decision.existing_debt, 0);
+    assert_eq!(dup_mod_decision.introduced, 1);
+    assert_eq!(
+        dup_mod_decision.coverage_gaps,
+        vec![
+            CoverageGap::UnresolvedOccurrenceContext {
+                path: "src/lib.rs".to_owned(),
+                line: Some(5),
+            },
+            CoverageGap::UnresolvedOccurrenceContext {
+                path: "src/lib.rs".to_owned(),
+                line: Some(10),
+            },
+        ]
+    );
 }

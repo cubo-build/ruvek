@@ -16,7 +16,7 @@ use crate::cache::completion::{
     HarnessSignal, InvocationId, RejectionReason, TargetId as CompletionTargetId, run_bound_target,
 };
 
-use super::discover::extract_target_executable;
+use super::discover::extract_target_artifact;
 use super::identity::{TargetId, TargetKind, TestId};
 use super::reconcile::{
     CompletionProof, NormalizedOutcome, ObservedOutcome, ObservedTest, ReconciliationPolicy,
@@ -166,10 +166,9 @@ pub fn execute_plan(
                 .with_require_artifact(false)
                 .with_expected_tests(names)
         } else if options.runner == RunnerKind::Nextest {
-            // Nextest supervisor exit is tracked here; non-zero execution, observed binary
-            // identity, raw summary counts, and expected test coverage are enforced strictly
-            // before allowing any CompletionReceipt to be published.
-            ExpectedTarget::supervisor_only(ct).with_require_artifact(false)
+            // Nextest targets require a bound compiler-artifact executable in CompletionTracker
+            // plus strict binary-label, raw summary, and non-zero execution validation below.
+            ExpectedTarget::supervisor_only(ct).with_require_artifact(true)
         } else {
             ExpectedTarget::test(ct).with_expected_tests(names)
         };
@@ -520,6 +519,7 @@ fn run_nextest_target(
         "-p",
         target.package(),
         "--cargo-message-format=json",
+        "--status-level=all",
         "--no-fail-fast",
         "--color=never",
         "--offline",
@@ -562,7 +562,17 @@ fn run_nextest_target(
         source,
     })?;
 
+    let stdout = String::from_utf8_lossy(bound.outcome().stdout().bytes());
+    let observed_artifact = extract_target_artifact(&stdout, target);
+    let observed_executable = observed_artifact
+        .as_ref()
+        .and_then(|artifact| artifact.executable().map(std::path::Path::to_path_buf));
+
     if let Some(tracker) = ctx.tracker.as_mut() {
+        if let Some(artifact) = &observed_artifact {
+            let _ =
+                tracker.record_artifact(&ctx.options.invocation_id, artifact.to_artifact_record());
+        }
         let _ = tracker.record_supervisor_outcome(&ct, &bound);
     }
 
@@ -574,13 +584,15 @@ fn run_nextest_target(
         && record.stdout_eof_reached()
         && record.stderr_eof_reached();
 
-    let stdout = String::from_utf8_lossy(bound.outcome().stdout().bytes());
-    let observed_executable = extract_target_executable(&stdout, target);
-
     let stderr = String::from_utf8_lossy(bound.outcome().stderr().bytes());
     let parsed = parse_nextest_output(target, &stderr);
-    let detail = parsed.validation_error(selected_names.len());
-    let summary_seen = parsed.summary_seen;
+    let mut detail = parsed.validation_error(selected_names.len());
+    if detail.is_none() && observed_executable.is_none() {
+        detail = Some(format!(
+            "nextest did not emit a unique compiler-artifact executable for target '{target}'"
+        ));
+    }
+    let summary_seen = parsed.summary_count == 1;
 
     let mut certified_outcomes = BTreeMap::new();
     for obs in &parsed.observations {
@@ -633,7 +645,8 @@ const NEXTEST_FAILURE_STATUSES: [&str; 9] = [
 
 pub(super) struct ParsedNextest {
     pub(super) observations: Vec<ObservedTest>,
-    pub(super) summary_seen: bool,
+    pub(super) summary_count: usize,
+    pub(super) malformed_summary: Option<String>,
     pub(super) raw_executed: Option<u64>,
     pub(super) raw_passed: u64,
     pub(super) raw_failed: u64,
@@ -649,8 +662,17 @@ impl ParsedNextest {
         if let Some(mismatch) = &self.binary_mismatch {
             return Some(mismatch.clone());
         }
-        if !self.summary_seen {
+        if let Some(malformed) = &self.malformed_summary {
+            return Some(malformed.clone());
+        }
+        if self.summary_count == 0 {
             return Some("nextest output ended without a Summary line".to_owned());
+        }
+        if self.summary_count > 1 {
+            return Some(format!(
+                "nextest emitted {} Summary lines; expected exactly 1",
+                self.summary_count
+            ));
         }
         let Some(raw_executed) = self.raw_executed else {
             return Some("nextest Summary line had an unparseable executed count".to_owned());
@@ -668,17 +690,27 @@ impl ParsedNextest {
         }
         if self.observed_passed != self.raw_passed
             || self.observed_failed != self.raw_failed
-            || self.observed_skipped != self.raw_skipped
             || self.observed_passed.saturating_add(self.observed_failed) != raw_executed
         {
             return Some(format!(
-                "nextest summary (executed={raw_executed}, passed={}, failed={}, skipped={}) disagreed with observed lines (passed={}, failed={}, skipped={})",
-                self.raw_passed,
-                self.raw_failed,
-                self.raw_skipped,
-                self.observed_passed,
-                self.observed_failed,
-                self.observed_skipped
+                "nextest summary (executed={raw_executed}, passed={}, failed={}) disagreed with observed lines (passed={}, failed={})",
+                self.raw_passed, self.raw_failed, self.observed_passed, self.observed_failed
+            ));
+        }
+        // Nextest 0.9.155 may omit SKIP lines for filtered-out siblings while still reporting
+        // them in Summary's `skipped` count. Allow `raw_skipped >= observed_skipped` only when
+        // every expected test was accounted for by observed lines, and reject `observed_skipped > raw_skipped`.
+        let expected_u64 = u64::try_from(expected_count).unwrap_or(u64::MAX);
+        let observed_total = self
+            .observed_passed
+            .saturating_add(self.observed_failed)
+            .saturating_add(self.observed_skipped);
+        if self.observed_skipped > self.raw_skipped
+            || (self.raw_skipped > self.observed_skipped && observed_total < expected_u64)
+        {
+            return Some(format!(
+                "nextest summary skipped count ({}) disagreed with observed SKIP lines ({})",
+                self.raw_skipped, self.observed_skipped
             ));
         }
         None
@@ -687,8 +719,9 @@ impl ParsedNextest {
 
 pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNextest {
     let mut observations = Vec::new();
-    let mut summary_seen = false;
-    let mut raw_executed = None;
+    let mut summary_count = 0usize;
+    let mut malformed_summary = None;
+    let mut raw_executed: Option<u64> = None;
     let mut raw_passed = 0u64;
     let mut raw_failed = 0u64;
     let mut raw_skipped = 0u64;
@@ -700,14 +733,20 @@ pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNex
     for raw_line in stderr.lines() {
         let line = raw_line.trim_start();
         if let Some(summary) = line.strip_prefix("Summary [") {
-            summary_seen = true;
-            if let Some((executed, passed, failed, skipped)) = parse_raw_nextest_summary(summary) {
-                raw_executed = Some(raw_executed.unwrap_or(0).saturating_add(executed));
-                raw_passed = raw_passed.saturating_add(passed);
-                raw_failed = raw_failed.saturating_add(failed);
-                raw_skipped = raw_skipped.saturating_add(skipped);
-            } else {
-                raw_executed = None;
+            summary_count += 1;
+            if summary_count == 1 {
+                match parse_raw_nextest_summary(summary) {
+                    Some((executed, passed, failed, skipped)) => {
+                        raw_executed = Some(executed);
+                        raw_passed = passed;
+                        raw_failed = failed;
+                        raw_skipped = skipped;
+                    }
+                    None => {
+                        malformed_summary =
+                            Some(format!("malformed nextest Summary line: {line:?}"));
+                    }
+                }
             }
             continue;
         }
@@ -766,7 +805,8 @@ pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNex
 
     ParsedNextest {
         observations,
-        summary_seen,
+        summary_count,
+        malformed_summary,
         raw_executed,
         raw_passed,
         raw_failed,
@@ -779,38 +819,46 @@ pub(super) fn parse_nextest_output(target: &TargetId, stderr: &str) -> ParsedNex
 }
 
 /// Parses a raw nextest summary tail (`0.071s] 3 tests run: 2 passed, 1 failed, 1 skipped`)
-/// without clamping `executed` upward to `passed`.
+/// without clamping `executed` upward to `passed`, rejecting malformed segments.
 fn parse_raw_nextest_summary(summary: &str) -> Option<(u64, u64, u64, u64)> {
     let (_, rest) = summary.split_once("] ")?;
     let (run_part, counts_part) = rest.split_once(':')?;
+    let run_part = run_part.trim();
+    if !run_part.ends_with("test run") && !run_part.ends_with("tests run") {
+        return None;
+    }
     let executed = run_part
         .split(['/', ' '])
         .next()?
         .trim()
         .parse::<u64>()
         .ok()?;
+    let counts_part = counts_part.trim();
+    if counts_part.is_empty() {
+        return None;
+    }
     let mut passed = 0u64;
     let mut failed = 0u64;
     let mut skipped = 0u64;
+    let mut seen_any = false;
     for segment in counts_part.split(',') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return None;
+        }
         let mut words = segment.split_whitespace();
-        let Some(count_str) = words.next() else {
-            continue;
-        };
-        let Some(word) = words.next() else {
-            continue;
-        };
-        let Ok(count) = count_str.parse::<u64>() else {
-            continue;
-        };
+        let count = words.next()?.parse::<u64>().ok()?;
+        let word = words.next()?;
+        seen_any = true;
         match word {
             "passed" => passed = passed.saturating_add(count),
             "failed" => failed = failed.saturating_add(count),
             "skipped" => skipped = skipped.saturating_add(count),
-            _ => {}
+            "leaky" | "flaky" | "timed" => {}
+            _ => return None,
         }
     }
-    Some((executed, passed, failed, skipped))
+    seen_any.then_some((executed, passed, failed, skipped))
 }
 
 fn non_failure_rejection_for_target<'a>(

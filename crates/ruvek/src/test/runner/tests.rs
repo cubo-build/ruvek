@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
+use super::discover::extract_target_artifact;
 use super::execute::parse_nextest_output;
 use super::{
     CatalogBuilder, CompletionProof, NormalizedOutcome, ObservedOutcome, ObservedTest,
@@ -45,6 +47,8 @@ fn verified_receipt_with(
         .iter()
         .map(|&(name, outcome)| (name.to_owned(), outcome))
         .collect();
+    let executable =
+        (!target.is_doctest()).then(|| PathBuf::from(format!("/fake/bin/{}", target.package())));
     TargetReceipt {
         target: target.clone(),
         runner,
@@ -53,7 +57,7 @@ fn verified_receipt_with(
             invocation.to_owned(),
             target,
             runner,
-            None,
+            executable,
             Some(exit_code),
             outcomes,
             true,
@@ -371,7 +375,7 @@ fn opaque_proof_rejects_missing_mixed_invocation_wrong_route_and_outcome_tamperi
                 "proof-1".to_owned(),
                 it.clone(),
                 RunnerKind::Nextest,
-                None,
+                Some(PathBuf::from("/fake/bin/core")),
                 Some(101),
                 BTreeMap::from([("smoke".to_owned(), NormalizedOutcome::Failed)]),
                 true,
@@ -714,6 +718,50 @@ fn nextest_parser_validates_binary_raw_counts_only_skip_and_zero_executed() {
         "        PASS [   0.012s] (1/2) core::it smoke\n     Summary [   0.015s] 2 tests run: 2 passed, 0 skipped\n",
     );
     assert!(bad_counts.validation_error(2).is_some());
+
+    // Repeated Summary lines must be rejected.
+    let repeated_summary = parse_nextest_output(
+        &it,
+        "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: 1 passed, 0 skipped\n     Summary [   0.016s] 1 test run: 1 passed, 0 skipped\n",
+    );
+    assert!(repeated_summary.validation_error(1).is_some());
+
+    // Malformed Summary line must be rejected.
+    let malformed_summary = parse_nextest_output(
+        &it,
+        "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: bogus\n",
+    );
+    assert!(malformed_summary.validation_error(1).is_some());
+
+    // Partial selection with a filtered-out sibling (nextest omits SKIP line by default)
+    // remains valid when every expected test ran and was observed.
+    let filtered_sibling = parse_nextest_output(
+        &it,
+        "        PASS [   0.012s] (1/1) core::it smoke\n     Summary [   0.015s] 1 test run: 1 passed, 1 skipped\n",
+    );
+    assert!(filtered_sibling.validation_error(1).is_none());
+}
+
+#[test]
+fn artifact_extraction_scopes_by_package_and_target_and_rejects_ambiguity() {
+    let alpha_lib = TargetId::lib("alpha").unwrap();
+    let stdout = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/beta#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"beta","doctest":true},"executable":"/ws/target/beta-1","fresh":true}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"alpha","doctest":true},"executable":"/ws/target/alpha-1","fresh":true}"#,
+        "\n",
+    );
+    let extracted = extract_target_artifact(stdout, &alpha_lib).expect("unique alpha lib");
+    assert_eq!(
+        extracted.executable(),
+        Some(std::path::Path::new("/ws/target/alpha-1"))
+    );
+
+    let ambiguous = format!(
+        "{stdout}{}\n",
+        r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","profile":{"test":true},"target":{"kind":["lib"],"name":"alpha","doctest":true},"executable":"/ws/target/alpha-2","fresh":false}"#
+    );
+    assert!(extract_target_artifact(&ambiguous, &alpha_lib).is_none());
 }
 
 #[test]

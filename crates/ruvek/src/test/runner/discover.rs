@@ -265,9 +265,13 @@ pub fn discover_catalog(
     Ok(builder.build())
 }
 
-/// Extracts the actual compiled executable path for `target` from Cargo JSON artifact lines
-/// emitted on stdout (for example, by `cargo nextest run --cargo-message-format=json`).
-pub(super) fn extract_target_executable(stdout: &str, target: &TargetId) -> Option<PathBuf> {
+/// Extracts the unique compiled artifact metadata for `target` (keyed by both package
+/// name and target kind) from Cargo JSON artifact lines emitted on stdout.
+///
+/// Returns `None` if no matching artifact was emitted or if multiple distinct executables
+/// matched the same `(package, target)` pair.
+pub(super) fn extract_target_artifact(stdout: &str, target: &TargetId) -> Option<DiscoveredTarget> {
+    let mut matched: Option<DiscoveredTarget> = None;
     for line in stdout.lines() {
         let Some(value) = parse_json(line) else {
             continue;
@@ -281,6 +285,12 @@ pub(super) fn extract_target_executable(stdout: &str, target: &TargetId) -> Opti
             .and_then(Json::as_bool)
             .unwrap_or(false);
         if !is_test_profile {
+            continue;
+        }
+        let Some(package_id) = value.field("package_id").and_then(Json::as_str) else {
+            continue;
+        };
+        if package_name_from_id(package_id) != Some(target.package()) {
             continue;
         }
         let Some(executable) = value.field("executable").and_then(Json::as_str) else {
@@ -298,11 +308,43 @@ pub(super) fn extract_target_executable(stdout: &str, target: &TargetId) -> Opti
         let Some(kind) = map_target_kind(kinds, target_name) else {
             continue;
         };
-        if &kind == target.kind() {
-            return Some(PathBuf::from(executable));
+        if &kind != target.kind() {
+            continue;
+        }
+        let fresh = value
+            .field("fresh")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let has_doctests = target_obj
+            .field("doctest")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let candidate = DiscoveredTarget::new(
+            target.clone(),
+            Some(PathBuf::from(executable)),
+            fresh,
+            has_doctests,
+        );
+        match &matched {
+            None => matched = Some(candidate),
+            Some(existing) if existing.executable() == candidate.executable() => {}
+            Some(_) => return None,
         }
     }
-    None
+    matched
+}
+
+fn package_name_from_id(package_id: &str) -> Option<&str> {
+    if let Some((prefix, fragment)) = package_id.split_once('#') {
+        if let Some((name, _version)) = fragment.split_once('@') {
+            return (!name.is_empty()).then_some(name);
+        }
+        let path_part = prefix.trim_end_matches('/');
+        let name = path_part.rsplit('/').next()?;
+        return (!name.is_empty()).then_some(name);
+    }
+    let name = package_id.split_whitespace().next()?;
+    (!name.is_empty()).then_some(name)
 }
 
 fn load_workspace_info(

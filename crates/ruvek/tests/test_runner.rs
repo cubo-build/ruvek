@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ruvek::build::process::{CancellationToken, ProcessPolicy};
 use ruvek::cache::completion::InvocationId;
 use ruvek::test::runner::{
-    ExecutionOptions, NormalizedOutcome, Phase, ReconciliationIssue, ReconciliationPolicy,
-    RunStatus, RunnerAvailability, RunnerEnvironment, RunnerKind, SelectionSpec, TargetId, TestId,
-    discover_catalog, execute_plan,
+    CompletionProof, ExecutionOptions, NormalizedOutcome, ObservedOutcome, ObservedTest, Phase,
+    ReconciliationIssue, ReconciliationPolicy, RunStatus, RunnerAvailability, RunnerEnvironment,
+    RunnerKind, SelectionSpec, TargetId, TargetReceipt, TestId, discover_catalog, execute_plan,
+    reconcile,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -224,6 +225,50 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
     assert!(control.completion_receipt().is_some());
     assert!(control.completion_rejection().is_none());
 
+    // Reconstruct real TargetReceipts directly from the immutable CompletionReceipt and
+    // re-run reconcile, confirming round-trip revalidation and rejecting Cargo->Nextest relabeling.
+    let real_receipt = control
+        .completion_receipt()
+        .expect("verified completion receipt");
+    assert_eq!(real_receipt.invocation().as_str(), "control-1");
+    assert!(
+        !CompletionProof::from_completion_receipt(real_receipt, &lib, RunnerKind::Nextest)
+            .is_verified(),
+        "must reject relabeling a Cargo libtest receipt as Nextest"
+    );
+    let reconstructed_receipts: Vec<TargetReceipt> = [lib.clone(), bin.clone(), it.clone(), doc]
+        .into_iter()
+        .map(|target| {
+            let proof =
+                CompletionProof::from_completion_receipt(real_receipt, &target, RunnerKind::Cargo);
+            assert!(proof.is_verified(), "expected verified proof for {target}");
+            TargetReceipt {
+                target,
+                runner: RunnerKind::Cargo,
+                exit_code: Some(0),
+                completion: proof,
+            }
+        })
+        .collect();
+    let reconstructed_obs: Vec<ObservedTest> = full_plan
+        .selected()
+        .iter()
+        .cloned()
+        .map(|id| ObservedTest {
+            id,
+            outcome: ObservedOutcome::Completed,
+        })
+        .collect();
+    let revalidated = reconcile(
+        &full_plan,
+        control.routing(),
+        &reconstructed_receipts,
+        &reconstructed_obs,
+        ReconciliationPolicy::default(),
+    );
+    assert_eq!(revalidated.status(), RunStatus::Passed);
+    assert!(revalidated.issues().is_empty());
+
     // 2. Partial selection: selecting ONLY `lib::tests::alpha` executes ONLY `alpha` (not `smoke`).
     let partial_plan = SelectionSpec::all()
         .with_tests([lib_alpha.clone()])
@@ -363,7 +408,18 @@ fn control_partial_selection_two_doctests_homonym_total_filter_and_nextest() {
         ));
         assert_eq!(nextest.summary().status(), RunStatus::Passed);
         assert_eq!(nextest.summary().counts().completed, 7);
-        assert!(nextest.completion_receipt().is_some());
+        let nextest_receipt = nextest
+            .completion_receipt()
+            .expect("verified nextest completion receipt");
+        assert!(
+            CompletionProof::from_completion_receipt(nextest_receipt, &lib, RunnerKind::Nextest)
+                .is_verified()
+        );
+        assert!(
+            !CompletionProof::from_completion_receipt(nextest_receipt, &lib, RunnerKind::Cargo)
+                .is_verified(),
+            "must reject relabeling a Nextest receipt as Cargo"
+        );
 
         let mut nextest_partial_opts =
             ExecutionOptions::new(fixture.root(), inv("nextest-partial-1"));

@@ -70,6 +70,33 @@ impl CompletionProof {
                 "target '{target}' lacked complete supervisor termination proof"
             ));
         }
+        let has_libtest_batches = !target_receipt.batch_targets().is_empty();
+        match runner {
+            RunnerKind::Cargo if !has_libtest_batches => {
+                return Self::missing(format!(
+                    "completion receipt for '{target}' has no libtest batches and cannot be labeled as cargo"
+                ));
+            }
+            RunnerKind::Nextest if target.is_doctest() => {
+                return Self::missing(format!(
+                    "doctest target '{target}' cannot be labeled as nextest"
+                ));
+            }
+            RunnerKind::Nextest if has_libtest_batches => {
+                return Self::missing(format!(
+                    "libtest-backed completion receipt for '{target}' cannot be relabeled as nextest"
+                ));
+            }
+            RunnerKind::Cargo | RunnerKind::Nextest => {}
+        }
+        let executable = target_receipt
+            .artifact()
+            .and_then(|artifact| artifact.executable().map(Path::to_path_buf));
+        if !target.is_doctest() && executable.is_none() {
+            return Self::missing(format!(
+                "completion receipt for non-doctest target '{target}' is missing its compiled executable artifact"
+            ));
+        }
         let mut certified_outcomes = BTreeMap::new();
         for name in target_receipt.completed_tests() {
             certified_outcomes.insert(name.clone(), NormalizedOutcome::Completed);
@@ -80,9 +107,6 @@ impl CompletionProof {
         for name in target_receipt.failed_tests() {
             certified_outcomes.insert(name.clone(), NormalizedOutcome::Failed);
         }
-        let executable = target_receipt
-            .artifact()
-            .and_then(|artifact| artifact.executable().map(Path::to_path_buf));
         Self::verified_execution(
             receipt.invocation().to_string(),
             target.clone(),
@@ -565,17 +589,25 @@ fn validate_target_proof(
                 });
                 return;
             }
+            if !target.is_doctest() && proof.executable.is_none() {
+                issues.push(ReconciliationIssue::MissingCompletionProof {
+                    target: target.clone(),
+                    reason: format!(
+                        "completion proof for non-doctest target '{target}' is missing its compiled executable artifact"
+                    ),
+                });
+                return;
+            }
             if let Some(expected_exe) = plan
                 .target_metadata(target)
                 .and_then(|meta| meta.executable())
-                && let Some(proof_exe) = proof.executable.as_deref()
-                && proof_exe != expected_exe
+                && proof.executable.as_deref() != Some(expected_exe)
             {
                 issues.push(ReconciliationIssue::MissingCompletionProof {
                     target: target.clone(),
                     reason: format!(
-                        "completion proof executable '{}' did not match discovered binary '{}'",
-                        proof_exe.display(),
+                        "completion proof executable {:?} did not match discovered binary '{}'",
+                        proof.executable,
                         expected_exe.display()
                     ),
                 });

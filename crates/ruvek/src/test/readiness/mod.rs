@@ -152,6 +152,7 @@ pub struct SupervisedFixture {
     policy: ReadinessPolicy,
     cancel: CancellationToken,
     handle: Option<SupervisedHandle>,
+    terminal_reason: Option<ReadinessReason>,
     cleanup: Option<ProcessOutcome>,
 }
 
@@ -175,6 +176,7 @@ impl SupervisedFixture {
                 policy,
                 cancel,
                 handle: None,
+                terminal_reason: Some(ReadinessReason::Cancelled),
                 cleanup: Some(SupervisedHandle::cancelled_outcome()),
             });
         }
@@ -184,6 +186,7 @@ impl SupervisedFixture {
             policy,
             cancel,
             handle: Some(handle),
+            terminal_reason: None,
             cleanup: None,
         })
     }
@@ -214,17 +217,7 @@ impl SupervisedFixture {
                 .cleanup
                 .clone()
                 .unwrap_or_else(SupervisedHandle::cancelled_outcome);
-            let reason = match cleanup.reason() {
-                TerminationReason::Exited => ReadinessReason::ChildExited {
-                    exit_code: cleanup.exit_code(),
-                },
-                TerminationReason::OutputLimitExceeded
-                | TerminationReason::TotalDeadline
-                | TerminationReason::IdleDeadline => ReadinessReason::ProcessPolicyViolated {
-                    reason: cleanup.reason(),
-                },
-                _ => ReadinessReason::Cancelled,
-            };
+            let reason = self.terminal_reason.unwrap_or(ReadinessReason::Cancelled);
             return Ok(ReadinessOutcome {
                 generation: self.generation,
                 elapsed: started.elapsed(),
@@ -241,7 +234,11 @@ impl SupervisedFixture {
         else {
             let _ = channel.poll_now(self.generation, &mut cursor, &mut stale_events_ignored);
             let elapsed = started.elapsed();
-            let cleanup = self.reap_with(TerminationReason::TotalDeadline, None);
+            let cleanup = self.reap_with(
+                ReadinessReason::DeadlineExceeded,
+                TerminationReason::TotalDeadline,
+                None,
+            );
             return Ok(ReadinessOutcome {
                 generation: self.generation,
                 elapsed,
@@ -256,7 +253,11 @@ impl SupervisedFixture {
             if self.cancel.is_cancelled() {
                 let _ = channel.poll_now(self.generation, &mut cursor, &mut stale_events_ignored);
                 let elapsed = started.elapsed();
-                let cleanup = self.reap_with(TerminationReason::Cancelled, None);
+                let cleanup = self.reap_with(
+                    ReadinessReason::Cancelled,
+                    TerminationReason::Cancelled,
+                    None,
+                );
                 return Ok(ReadinessOutcome {
                     generation: self.generation,
                     elapsed,
@@ -271,7 +272,11 @@ impl SupervisedFixture {
                 let _ = channel.poll_now(self.generation, &mut cursor, &mut stale_events_ignored);
                 let elapsed = started.elapsed();
                 if self.cancel.is_cancelled() {
-                    let cleanup = self.reap_with(TerminationReason::Cancelled, Some(status));
+                    let cleanup = self.reap_with(
+                        ReadinessReason::Cancelled,
+                        TerminationReason::Cancelled,
+                        Some(status),
+                    );
                     return Ok(ReadinessOutcome {
                         generation: self.generation,
                         elapsed,
@@ -282,26 +287,31 @@ impl SupervisedFixture {
                     });
                 }
                 if self.handle_limit_exceeded() {
-                    let cleanup =
-                        self.reap_with(TerminationReason::OutputLimitExceeded, Some(status));
+                    let reason = ReadinessReason::ProcessPolicyViolated {
+                        reason: TerminationReason::OutputLimitExceeded,
+                    };
+                    let cleanup = self.reap_with(
+                        reason,
+                        TerminationReason::OutputLimitExceeded,
+                        Some(status),
+                    );
                     return Ok(ReadinessOutcome {
                         generation: self.generation,
                         elapsed,
-                        reason: ReadinessReason::ProcessPolicyViolated {
-                            reason: TerminationReason::OutputLimitExceeded,
-                        },
+                        reason,
                         event: None,
                         stale_events_ignored,
                         cleanup: Some(cleanup),
                     });
                 }
-                let cleanup = self.reap_with(TerminationReason::Exited, Some(status));
+                let reason = ReadinessReason::ChildExited {
+                    exit_code: status.code(),
+                };
+                let cleanup = self.reap_with(reason, TerminationReason::Exited, Some(status));
                 return Ok(ReadinessOutcome {
                     generation: self.generation,
                     elapsed,
-                    reason: ReadinessReason::ChildExited {
-                        exit_code: status.code(),
-                    },
+                    reason,
                     event: None,
                     stale_events_ignored,
                     cleanup: Some(cleanup),
@@ -312,13 +322,14 @@ impl SupervisedFixture {
             if let Some(term_reason) = self.handle_policy_violation(now) {
                 let _ = channel.poll_now(self.generation, &mut cursor, &mut stale_events_ignored);
                 let elapsed = now.saturating_duration_since(started);
-                let cleanup = self.reap_with(term_reason, None);
+                let reason = ReadinessReason::ProcessPolicyViolated {
+                    reason: term_reason,
+                };
+                let cleanup = self.reap_with(reason, term_reason, None);
                 return Ok(ReadinessOutcome {
                     generation: self.generation,
                     elapsed,
-                    reason: ReadinessReason::ProcessPolicyViolated {
-                        reason: term_reason,
-                    },
+                    reason,
                     event: None,
                     stale_events_ignored,
                     cleanup: Some(cleanup),
@@ -328,7 +339,11 @@ impl SupervisedFixture {
             if now >= deadline_at {
                 let _ = channel.poll_now(self.generation, &mut cursor, &mut stale_events_ignored);
                 let elapsed = now.saturating_duration_since(started);
-                let cleanup = self.reap_with(TerminationReason::TotalDeadline, None);
+                let cleanup = self.reap_with(
+                    ReadinessReason::DeadlineExceeded,
+                    TerminationReason::TotalDeadline,
+                    None,
+                );
                 return Ok(ReadinessOutcome {
                     generation: self.generation,
                     elapsed,
@@ -361,7 +376,11 @@ impl SupervisedFixture {
             let now = Instant::now();
             if now >= deadline_at {
                 let elapsed = now.saturating_duration_since(started);
-                let cleanup = self.reap_with(TerminationReason::TotalDeadline, None);
+                let cleanup = self.reap_with(
+                    ReadinessReason::DeadlineExceeded,
+                    TerminationReason::TotalDeadline,
+                    None,
+                );
                 return Ok(ReadinessOutcome {
                     generation: self.generation,
                     elapsed,
@@ -372,13 +391,12 @@ impl SupervisedFixture {
                 });
             }
 
-            let mut wait_slice = self
-                .policy
-                .poll_interval()
-                .min(deadline_at.saturating_duration_since(now));
-            if let Some(policy_rem) = self.handle_next_deadline(now) {
-                wait_slice = wait_slice.min(policy_rem);
-            }
+            let wait_slice = compute_wait_slice(
+                self.policy.poll_interval(),
+                deadline_at,
+                self.handle_next_deadline(now),
+                now,
+            );
 
             match channel.wait_for_update(
                 self.generation,
@@ -436,7 +454,7 @@ impl SupervisedFixture {
         } else {
             ReadinessReason::ChannelClosed
         };
-        let cleanup = self.reap_with(TerminationReason::Cancelled, exited);
+        let cleanup = self.reap_with(reason, TerminationReason::Cancelled, exited);
         ReadinessOutcome {
             generation: self.generation,
             elapsed,
@@ -458,7 +476,11 @@ impl SupervisedFixture {
         if self.cancel.is_cancelled() {
             let elapsed = started.elapsed();
             let exited = self.poll_child_exit().ok().flatten();
-            let cleanup = self.reap_with(TerminationReason::Cancelled, exited);
+            let cleanup = self.reap_with(
+                ReadinessReason::Cancelled,
+                TerminationReason::Cancelled,
+                exited,
+            );
             return Ok(ReadinessOutcome {
                 generation: self.generation,
                 elapsed,
@@ -471,25 +493,28 @@ impl SupervisedFixture {
         if let Some(status) = self.poll_child_exit()? {
             let elapsed = started.elapsed();
             if self.handle_limit_exceeded() {
-                let cleanup = self.reap_with(TerminationReason::OutputLimitExceeded, Some(status));
+                let reason = ReadinessReason::ProcessPolicyViolated {
+                    reason: TerminationReason::OutputLimitExceeded,
+                };
+                let cleanup =
+                    self.reap_with(reason, TerminationReason::OutputLimitExceeded, Some(status));
                 return Ok(ReadinessOutcome {
                     generation: self.generation,
                     elapsed,
-                    reason: ReadinessReason::ProcessPolicyViolated {
-                        reason: TerminationReason::OutputLimitExceeded,
-                    },
+                    reason,
                     event: None,
                     stale_events_ignored,
                     cleanup: Some(cleanup),
                 });
             }
-            let cleanup = self.reap_with(TerminationReason::Exited, Some(status));
+            let reason = ReadinessReason::ChildExited {
+                exit_code: status.code(),
+            };
+            let cleanup = self.reap_with(reason, TerminationReason::Exited, Some(status));
             return Ok(ReadinessOutcome {
                 generation: self.generation,
                 elapsed,
-                reason: ReadinessReason::ChildExited {
-                    exit_code: status.code(),
-                },
+                reason,
                 event: None,
                 stale_events_ignored,
                 cleanup: Some(cleanup),
@@ -498,13 +523,14 @@ impl SupervisedFixture {
         let now = Instant::now();
         if let Some(term_reason) = self.handle_policy_violation(now) {
             let elapsed = now.saturating_duration_since(started);
-            let cleanup = self.reap_with(term_reason, None);
+            let reason = ReadinessReason::ProcessPolicyViolated {
+                reason: term_reason,
+            };
+            let cleanup = self.reap_with(reason, term_reason, None);
             return Ok(ReadinessOutcome {
                 generation: self.generation,
                 elapsed,
-                reason: ReadinessReason::ProcessPolicyViolated {
-                    reason: term_reason,
-                },
+                reason,
                 event: None,
                 stale_events_ignored,
                 cleanup: Some(cleanup),
@@ -512,7 +538,11 @@ impl SupervisedFixture {
         }
         if published_at > deadline_at || now >= deadline_at {
             let elapsed = now.saturating_duration_since(started);
-            let cleanup = self.reap_with(TerminationReason::TotalDeadline, None);
+            let cleanup = self.reap_with(
+                ReadinessReason::DeadlineExceeded,
+                TerminationReason::TotalDeadline,
+                None,
+            );
             return Ok(ReadinessOutcome {
                 generation: self.generation,
                 elapsed,
@@ -557,7 +587,11 @@ impl SupervisedFixture {
         match handle.try_wait() {
             Ok(status) => Ok(status),
             Err(error) => {
-                let _ = self.reap_with(TerminationReason::Cancelled, None);
+                let _ = self.reap_with(
+                    ReadinessReason::Cancelled,
+                    TerminationReason::Cancelled,
+                    None,
+                );
                 Err(error)
             }
         }
@@ -565,9 +599,11 @@ impl SupervisedFixture {
 
     fn reap_with(
         &mut self,
+        readiness_reason: ReadinessReason,
         reason: TerminationReason,
         exit_status: Option<std::process::ExitStatus>,
     ) -> ProcessOutcome {
+        self.terminal_reason.get_or_insert(readiness_reason);
         if let Some(handle) = self.handle.take() {
             let outcome = handle.finish(reason, exit_status);
             self.cleanup = Some(outcome.clone());
@@ -578,4 +614,17 @@ impl SupervisedFixture {
                 .unwrap_or_else(SupervisedHandle::cancelled_outcome)
         }
     }
+}
+
+pub(crate) fn compute_wait_slice(
+    poll_interval: Duration,
+    deadline_at: Instant,
+    policy_remaining: Option<Duration>,
+    now: Instant,
+) -> Duration {
+    let mut wait_slice = poll_interval.min(deadline_at.saturating_duration_since(now));
+    if let Some(policy_rem) = policy_remaining {
+        wait_slice = wait_slice.min(policy_rem);
+    }
+    wait_slice
 }

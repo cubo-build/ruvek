@@ -174,3 +174,32 @@ fn pre_cancelled_fixture_never_spawns_and_reports_cancelled_cleanly() {
     assert_eq!(shutdown.descendant_state(), DescendantState::AccountedFor);
     assert_eq!(shutdown.proof(), TerminationProof::Complete);
 }
+
+#[test]
+fn remaining_policy_slice_avoids_zero_wait_slice_on_duration_max() {
+    use crate::build::process::handle::remaining_policy_slice;
+
+    let started = Instant::now();
+    let now = started + Duration::from_millis(5);
+    let policy = ProcessPolicy::new()
+        .with_idle_deadline(Duration::MAX)
+        .with_total_deadline(Duration::MAX);
+
+    let remaining = remaining_policy_slice(&policy, started, started, now)
+        .expect("configured policy deadlines should yield remaining duration");
+    assert!(
+        remaining > Duration::from_secs(1),
+        "Duration::MAX deadlines must not collapse to zero, got {remaining:?}"
+    );
+
+    let poll_interval = Duration::from_millis(5);
+    let deadline_at = now + Duration::from_secs(1);
+    let slice = super::compute_wait_slice(poll_interval, deadline_at, Some(remaining), now);
+    assert_eq!(slice, poll_interval);
+
+    let expired_policy = ProcessPolicy::new().with_idle_deadline(Duration::from_millis(5));
+    assert_eq!(
+        remaining_policy_slice(&expired_policy, started, started, now),
+        Some(Duration::ZERO)
+    );
+}

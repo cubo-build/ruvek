@@ -105,10 +105,7 @@ impl SupervisedHandle {
             return Some(TerminationReason::OutputLimitExceeded);
         }
         if let Some(limit) = self.policy.total_deadline()
-            && self
-                .started
-                .checked_add(limit)
-                .is_none_or(|deadline| now >= deadline)
+            && now.saturating_duration_since(self.started) >= limit
         {
             return Some(TerminationReason::TotalDeadline);
         }
@@ -121,27 +118,12 @@ impl SupervisedHandle {
     }
 
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Duration> {
-        let mut remaining: Option<Duration> = None;
-        if let Some(limit) = self.policy.total_deadline() {
-            let rem = self
-                .started
-                .checked_add(limit)
-                .map_or(Duration::ZERO, |deadline| {
-                    deadline.saturating_duration_since(now)
-                });
-            remaining = Some(remaining.map_or(rem, |cur| cur.min(rem)));
-        }
-        if let Some(idle_limit) = self.policy.idle_deadline() {
-            let rem = self
-                .monitor
-                .last_activity()
-                .checked_add(idle_limit)
-                .map_or(Duration::ZERO, |idle_at| {
-                    idle_at.saturating_duration_since(now)
-                });
-            remaining = Some(remaining.map_or(rem, |cur| cur.min(rem)));
-        }
-        remaining
+        remaining_policy_slice(
+            &self.policy,
+            self.started,
+            self.monitor.last_activity(),
+            now,
+        )
     }
 
     pub(crate) fn finish(
@@ -249,6 +231,24 @@ impl SupervisedHandle {
             transitions: state.transitions().to_vec(),
         }
     }
+}
+
+pub(crate) fn remaining_policy_slice(
+    policy: &ProcessPolicy,
+    started: Instant,
+    last_activity: Instant,
+    now: Instant,
+) -> Option<Duration> {
+    let mut remaining: Option<Duration> = None;
+    if let Some(limit) = policy.total_deadline() {
+        let rem = limit.saturating_sub(now.saturating_duration_since(started));
+        remaining = Some(remaining.map_or(rem, |cur| cur.min(rem)));
+    }
+    if let Some(idle_limit) = policy.idle_deadline() {
+        let rem = idle_limit.saturating_sub(now.saturating_duration_since(last_activity));
+        remaining = Some(remaining.map_or(rem, |cur| cur.min(rem)));
+    }
+    remaining
 }
 
 impl Drop for SupervisedHandle {

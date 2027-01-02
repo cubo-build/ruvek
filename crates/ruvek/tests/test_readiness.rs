@@ -776,3 +776,172 @@ fn regression_process_policy_total_and_idle_deadlines_fail_readiness_and_reap_tr
 
     assert_control_early_event_passes();
 }
+
+#[test]
+fn regression_repeated_wait_ready_preserves_terminal_reason() {
+    assert_control_early_event_passes();
+
+    // 1. DeadlineExceeded must stay DeadlineExceeded on repeated wait_ready calls.
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let mut command = fixture_command("hold-open");
+        command.env(FIXTURE_ADDR_ENV, &address);
+
+        let policy = ReadinessPolicy::new(Duration::from_millis(60))
+            .with_process_policy(fast_process_policy());
+        let cancel = CancellationToken::new();
+        let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+
+        let mut child_stream = accept_stream(&listener).unwrap();
+        let mut tag = [0_u8; 1];
+        child_stream.read_exact(&mut tag).unwrap();
+        assert_eq!(&tag, b"c");
+
+        let channel = ReadinessChannel::new();
+        let first = fixture.wait_ready(&channel).unwrap();
+        assert_eq!(first.reason(), ReadinessReason::DeadlineExceeded);
+        assert_disconnected(child_stream);
+
+        let second = fixture.wait_ready(&channel).unwrap();
+        assert!(!second.is_ready());
+        assert_eq!(second.reason(), ReadinessReason::DeadlineExceeded);
+        assert_eq!(channel.active_waiters(), 0);
+        let cleanup = second.cleanup().expect("cleanup preserved on repeat");
+        assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(cleanup.proof(), TerminationProof::Complete);
+    }
+
+    // 2. ChannelClosed must stay ChannelClosed on repeated wait_ready calls.
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let mut command = fixture_command("hold-open");
+        command.env(FIXTURE_ADDR_ENV, &address);
+
+        let policy =
+            ReadinessPolicy::new(Duration::from_secs(5)).with_process_policy(fast_process_policy());
+        let cancel = CancellationToken::new();
+        let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+
+        let mut child_stream = accept_stream(&listener).unwrap();
+        let mut tag = [0_u8; 1];
+        child_stream.read_exact(&mut tag).unwrap();
+        assert_eq!(&tag, b"c");
+
+        let channel = ReadinessChannel::new();
+        channel.close();
+
+        let first = fixture.wait_ready(&channel).unwrap();
+        assert_eq!(first.reason(), ReadinessReason::ChannelClosed);
+        assert_disconnected(child_stream);
+
+        let second = fixture.wait_ready(&channel).unwrap();
+        assert!(!second.is_ready());
+        assert_eq!(second.reason(), ReadinessReason::ChannelClosed);
+        assert_eq!(channel.active_waiters(), 0);
+        let cleanup = second.cleanup().expect("cleanup preserved on repeat");
+        assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(cleanup.proof(), TerminationProof::Complete);
+    }
+
+    assert_control_early_event_passes();
+}
+
+#[test]
+fn regression_duration_max_idle_deadline_waits_cleanly_until_event_or_cancel() {
+    assert_control_early_event_passes();
+
+    let max_idle_policy = fast_process_policy()
+        .with_idle_deadline(Duration::MAX)
+        .with_total_deadline(Duration::MAX);
+
+    // 1. Delayed valid event succeeds cleanly without premature timeout or spin.
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let mut command = fixture_command("delayed-ready");
+        command.env(FIXTURE_ADDR_ENV, &address);
+
+        let policy =
+            ReadinessPolicy::new(Duration::from_secs(5)).with_process_policy(max_idle_policy);
+        let cancel = CancellationToken::new();
+        let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+        let generation = fixture.generation();
+
+        let mut child_stream = accept_stream(&listener).unwrap();
+        let mut tag = [0_u8; 1];
+        child_stream.read_exact(&mut tag).unwrap();
+        assert_eq!(&tag, b"c");
+
+        let channel = ReadinessChannel::new();
+        let bridge_channel = channel.clone();
+        let bridge = thread::spawn(move || {
+            let mut ready = [0_u8; 1];
+            child_stream.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"R");
+            bridge_channel.publish(ReadinessEvent::new(generation).with_detail("max-idle-ok"));
+            child_stream
+        });
+
+        let outcome = fixture.wait_ready(&channel).unwrap();
+        let child_stream = bridge.join().unwrap();
+        assert!(outcome.is_ready());
+        assert_eq!(outcome.reason(), ReadinessReason::Ready);
+        assert_eq!(channel.active_waiters(), 0);
+
+        let shutdown = fixture.shutdown();
+        assert_eq!(shutdown.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(shutdown.proof(), TerminationProof::Complete);
+        assert_disconnected(child_stream);
+    }
+
+    // 2. Cancellation with Duration::MAX idle deadline still reaps child and grandchild cleanly.
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let mut command = fixture_command("spawn-grandchild");
+        command.env(FIXTURE_ADDR_ENV, &address);
+
+        let policy =
+            ReadinessPolicy::new(Duration::from_secs(5)).with_process_policy(max_idle_policy);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+
+        let (child_stream, grandchild_stream) = accept_pair(&listener).unwrap();
+
+        let channel = ReadinessChannel::new();
+        let trigger_channel = channel.clone();
+        let trigger = thread::spawn(move || {
+            let spin_deadline = Instant::now() + Duration::from_secs(3);
+            while trigger_channel.active_waiters() == 0 {
+                assert!(Instant::now() < spin_deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+            cancel_trigger.cancel();
+        });
+
+        let outcome = fixture.wait_ready(&channel).unwrap();
+        trigger.join().unwrap();
+
+        assert!(!outcome.is_ready());
+        assert_eq!(outcome.reason(), ReadinessReason::Cancelled);
+        assert_eq!(channel.active_waiters(), 0);
+        let cleanup = outcome.cleanup().expect("cleanup outcome on cancel");
+        assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(cleanup.proof(), TerminationProof::Complete);
+        assert_disconnected(child_stream);
+        assert_disconnected(grandchild_stream);
+    }
+
+    assert_control_early_event_passes();
+}

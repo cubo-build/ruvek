@@ -852,10 +852,9 @@ fn build_candidate(
 
     let (rel_path, abs_path) = authorized_paths.into_iter().next().expect("checked len 1");
     let Some((snap_text, snap_hash)) = pre_cargo_snapshot.files.get(&rel_path) else {
-        return Err(SuggestionError::SourceChanged {
+        return Err(SuggestionError::UnauthorizedSource {
             path: rel_path,
-            expected_sha256: "absent-in-original-snapshot".to_owned(),
-            actual_sha256: "untracked-live-source".to_owned(),
+            reason: "source file was not present in pre-capture snapshot".to_owned(),
         });
     };
 
@@ -891,7 +890,7 @@ fn build_candidate(
 
     // Cross-check byte_start/byte_end line+column geometry AND span.text against the bound
     // source snapshot so stale JSON after an earlier-line edit is always rejected.
-    verify_span_geometry_matches_snapshot(source_text, &group.spans, &rel_path, &source_hash)?;
+    verify_span_geometry_matches_snapshot(source_text, &group.spans, &rel_path)?;
 
     let proposed_bytes = apply_replacements(source_text, &replacements, &rel_path)?;
     let proposed_sha256 = sha256::digest(&proposed_bytes);
@@ -925,7 +924,6 @@ fn verify_span_geometry_matches_snapshot(
     source_text: &str,
     spans: &[RawSuggestionSpan],
     rel_path: &Path,
-    source_hash: &[u8; 32],
 ) -> Result<(), SuggestionError> {
     let lines: Vec<&str> = source_text.lines().collect();
     for span in spans {
@@ -937,15 +935,11 @@ fn verify_span_geometry_matches_snapshot(
             || actual_end_line != span.line_end
             || actual_end_col != span.column_end
         {
-            return Err(SuggestionError::SourceChanged {
+            return Err(SuggestionError::ConflictingRanges {
                 path: rel_path.to_path_buf(),
-                expected_sha256: format!(
-                    "span-{}:{}-{}:{}",
+                reason: format!(
+                    "diagnostic span {}:{}-{}:{} does not match bound source coordinates {actual_start_line}:{actual_start_col}-{actual_end_line}:{actual_end_col}",
                     span.line_start, span.column_start, span.line_end, span.column_end
-                ),
-                actual_sha256: format!(
-                    "actual-{actual_start_line}:{actual_start_col}-{actual_end_line}:{actual_end_col} ({})",
-                    sha256::to_hex(source_hash)
                 ),
             });
         }
@@ -956,10 +950,9 @@ fn verify_span_geometry_matches_snapshot(
                 .copied()
                 .map(|l| l.trim_end_matches('\r'));
             if actual != Some(expected.trim_end_matches('\r')) {
-                return Err(SuggestionError::SourceChanged {
+                return Err(SuggestionError::ConflictingRanges {
                     path: rel_path.to_path_buf(),
-                    expected_sha256: "diagnostic-span-text".to_owned(),
-                    actual_sha256: sha256::to_hex(source_hash),
+                    reason: "diagnostic span text does not match bound source snapshot".to_owned(),
                 });
             }
         }

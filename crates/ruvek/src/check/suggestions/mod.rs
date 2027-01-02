@@ -611,11 +611,15 @@ pub enum SuggestionError {
     SelectionNotFound {
         id: SuggestionId,
     },
+    /// Target source file content diverged from capture (`expected_sha256` and `actual_sha256`
+    /// hold 64-character lowercase hexadecimal SHA-256 digests exclusively).
     SourceChanged {
         path: PathBuf,
         expected_sha256: String,
         actual_sha256: String,
     },
+    /// Target source file already matches the post-suggestion bytes (`sha256` holds the
+    /// 64-character lowercase hexadecimal SHA-256 digest exclusively).
     AlreadyApplied {
         path: PathBuf,
         sha256: String,
@@ -626,6 +630,9 @@ pub enum SuggestionError {
     ValidationFailed {
         reason: String,
     },
+    /// Filesystem, lock, unsupported-exchange, or post-swap recovery outcome (`message` records
+    /// the recovery state, and `path` holds `Some(...)` only when a target or preserved file path
+    /// is positively verified, or `None` when recovery could not be proven).
     Io {
         path: Option<PathBuf>,
         message: String,
@@ -886,7 +893,11 @@ pub fn preview(
 ///
 /// # Errors
 /// Refuses the edit and preserves the source on any selection, authorization, conflict,
-/// stale-source, interruption, validation, or unsupported-exchange failure.
+/// stale-source, interruption, validation, or unsupported-exchange failure. Pre-swap content
+/// mismatches return [`SuggestionError::SourceChanged`] or [`SuggestionError::AlreadyApplied`]
+/// with hexadecimal SHA-256 digests only; post-swap rollback and preservation outcomes return
+/// [`SuggestionError::Io`] separating the recovery state (`message`) from any positively verified
+/// recoverable path (`path: Some(...)`, or `path: None` when recovery is unverified).
 pub fn apply_selected(
     root: &Path,
     catalog: &SuggestionCatalog,

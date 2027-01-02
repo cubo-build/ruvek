@@ -438,10 +438,9 @@ fn open_regular_no_follow(target_abs: &Path, rel_path: &Path) -> Result<File, Su
         || fingerprint_from_metadata(&fstat, rel_path)?
             != fingerprint_from_metadata(&lstat, rel_path)?
     {
-        return Err(SuggestionError::SourceChanged {
-            path: rel_path.to_path_buf(),
-            expected_sha256: "locked-target".to_owned(),
-            actual_sha256: "replaced-during-open".to_owned(),
+        return Err(SuggestionError::Io {
+            path: Some(rel_path.to_path_buf()),
+            message: "target file changed or ceased to be a regular file during open".to_owned(),
         });
     }
     Ok(file)
@@ -564,11 +563,20 @@ pub(super) struct CommitExchangeHooks<
     AfterInstalledCheck,
     BeforeRollback,
     BeforeRollbackSwap,
+    AfterRollbackSwap,
 > {
     pub(super) after_commit_swap: AfterCommitSwap,
     pub(super) after_installed_check: AfterInstalledCheck,
     pub(super) before_rollback: BeforeRollback,
     pub(super) before_rollback_swap: BeforeRollbackSwap,
+    pub(super) after_rollback_swap: AfterRollbackSwap,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct RollbackHooks<BeforeRollback, BeforeRollbackSwap, AfterRollbackSwap> {
+    before_rollback: BeforeRollback,
+    before_rollback_swap: BeforeRollbackSwap,
+    after_rollback_swap: AfterRollbackSwap,
 }
 
 struct LockedTargetFile(File);
@@ -719,6 +727,7 @@ where
                 after_installed_check: || {},
                 before_rollback,
                 before_rollback_swap: || {},
+                after_rollback_swap: || {},
             },
             atomic_exchange_paths,
         )
@@ -738,11 +747,11 @@ where
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn atomic_replace_with_exchange<B0, A, B, C, I, D, F, E>(
+pub(super) fn atomic_replace_with_exchange<B0, A, B, C, I, D, F, R, E>(
     target: &SwapTarget<'_>,
     new_bytes: &[u8],
     prepare_hooks: PrepareSwapHooks<B0, A, B>,
-    commit_hooks: CommitExchangeHooks<C, I, D, F>,
+    commit_hooks: CommitExchangeHooks<C, I, D, F, R>,
     exchange: E,
 ) -> Result<(), SuggestionError>
 where
@@ -753,6 +762,7 @@ where
     I: FnOnce(),
     D: FnOnce(),
     F: FnOnce(),
+    R: FnOnce(),
     E: FnMut(&Path, &Path) -> io::Result<()>,
 {
     let prepared = prepare_locked_swap(target, new_bytes, prepare_hooks)?;
@@ -761,13 +771,58 @@ where
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cleanup_or_report_preserved(
+    rel_path: &Path,
     guard: &mut TempFileGuard,
     error: SuggestionError,
 ) -> SuggestionError {
     if guard.try_cleanup_owned() {
         error
     } else {
-        attach_preserved_path(error, &guard.path)
+        report_pre_swap_temp_failure(rel_path, &guard.path, &error.to_string())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn report_pre_swap_temp_failure(rel_path: &Path, tmp_path: &Path, detail: &str) -> SuggestionError {
+    if inspect_regular_identity(tmp_path).is_some() {
+        SuggestionError::Io {
+            path: Some(tmp_path.to_path_buf()),
+            message: format!(
+                "for `{}`: {detail}; divergent bytes preserved at {}",
+                rel_path.display(),
+                tmp_path.display()
+            ),
+        }
+    } else {
+        SuggestionError::Io {
+            path: None,
+            message: format!(
+                "for `{}`: {detail}; temporary swap path is absent or not a regular file",
+                rel_path.display()
+            ),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn classify_precommit_target_change(target: &SwapTarget<'_>) -> SuggestionError {
+    if let Ok(live_file) = open_regular_no_follow(target.target_abs, target.rel_path) {
+        match read_and_verify_digest(
+            &live_file,
+            target.rel_path,
+            target.expected_sha256,
+            target.proposed_sha256,
+        ) {
+            Err(
+                change_err @ (SuggestionError::SourceChanged { .. }
+                | SuggestionError::AlreadyApplied { .. }),
+            ) => return change_err,
+            Ok(()) | Err(_) => {}
+        }
+    }
+    SuggestionError::Io {
+        path: Some(target.rel_path.to_path_buf()),
+        message: "target file identity or metadata changed before commit".to_owned(),
     }
 }
 
@@ -836,96 +891,90 @@ where
         .and_then(|()| tmp_file.set_permissions(permissions))
         .and_then(|()| tmp_file.sync_all())
     {
-        return Err(SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!(
-                "could not write temporary swap file ({error}); recoverable file preserved at {}",
-                tmp_path.display()
-            ),
-        });
+        return Err(report_pre_swap_temp_failure(
+            target.rel_path,
+            &tmp_path,
+            &format!("could not write temporary swap file ({error})"),
+        ));
     }
 
     before_temp_bind(&tmp_path);
 
     // Verify synced temporary file bytes and on-disk fingerprint before binding ownership.
     // On any failure before `bind_owned`, `guard` drops with `owned == None`, preserving
-    // `tmp_path` on disk while reporting its path.
+    // `tmp_path` on disk while reporting `Some(tmp_path)` only if verified present and regular.
     if let Err(error) = tmp_file.seek(SeekFrom::Start(0)) {
-        return Err(SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!(
-                "could not seek temporary swap file for verification ({error}); recoverable file preserved at {}",
-                tmp_path.display()
-            ),
-        });
+        return Err(report_pre_swap_temp_failure(
+            target.rel_path,
+            &tmp_path,
+            &format!("could not seek temporary swap file for verification ({error})"),
+        ));
     }
     let mut synced_bytes = Vec::with_capacity(new_bytes.len());
     if let Err(error) = tmp_file.read_to_end(&mut synced_bytes) {
-        return Err(SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!(
-                "could not read back temporary swap file ({error}); recoverable file preserved at {}",
-                tmp_path.display()
-            ),
-        });
+        return Err(report_pre_swap_temp_failure(
+            target.rel_path,
+            &tmp_path,
+            &format!("could not read back temporary swap file ({error})"),
+        ));
     }
     if sha256::digest(&synced_bytes) != *target.proposed_sha256 {
-        return Err(SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!(
-                "temporary swap file digest mismatch before ownership bind; recoverable file preserved at {}",
-                tmp_path.display()
-            ),
-        });
+        return Err(report_pre_swap_temp_failure(
+            target.rel_path,
+            &tmp_path,
+            "temporary swap file digest mismatch before ownership bind",
+        ));
     }
 
     let proposed_meta = match tmp_file.metadata() {
         Ok(meta) => meta,
         Err(error) => {
-            return Err(SuggestionError::Io {
-                path: Some(target.rel_path.to_path_buf()),
-                message: format!(
-                    "could not inspect temporary swap file ({error}); recoverable file preserved at {}",
-                    tmp_path.display()
-                ),
-            });
+            return Err(report_pre_swap_temp_failure(
+                target.rel_path,
+                &tmp_path,
+                &format!("could not inspect temporary swap file ({error})"),
+            ));
         }
     };
     let proposed_lstat = match fs::symlink_metadata(&tmp_path) {
         Ok(meta) => meta,
         Err(error) => {
-            return Err(SuggestionError::Io {
-                path: Some(target.rel_path.to_path_buf()),
-                message: format!(
-                    "could not inspect temporary swap path on disk ({error}); recoverable file preserved at {}",
-                    tmp_path.display()
-                ),
-            });
+            return Err(report_pre_swap_temp_failure(
+                target.rel_path,
+                &tmp_path,
+                &format!("could not inspect temporary swap path on disk ({error})"),
+            ));
         }
     };
     let proposed_fp = match fingerprint_from_metadata(&proposed_meta, &tmp_path) {
         Ok(fp) => fp,
         Err(error) => {
-            return Err(attach_preserved_path(error, &tmp_path));
+            return Err(report_pre_swap_temp_failure(
+                target.rel_path,
+                &tmp_path,
+                &error.to_string(),
+            ));
         }
     };
     let proposed_lstat_fp = match fingerprint_from_metadata(&proposed_lstat, &tmp_path) {
         Ok(fp) => fp,
         Err(error) => {
-            return Err(attach_preserved_path(error, &tmp_path));
+            return Err(report_pre_swap_temp_failure(
+                target.rel_path,
+                &tmp_path,
+                &error.to_string(),
+            ));
         }
     };
     if proposed_lstat.file_type().is_symlink()
         || !proposed_lstat.file_type().is_file()
         || proposed_lstat_fp != proposed_fp
     {
-        return Err(SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!(
-                "temporary swap path changed before ownership bind; recoverable file preserved at {}",
-                tmp_path.display()
-            ),
-        });
+        return Err(report_pre_swap_temp_failure(
+            target.rel_path,
+            &tmp_path,
+            "temporary swap path changed before ownership bind",
+        ));
     }
     guard.bind_owned(proposed_fp, *target.proposed_sha256);
     drop(tmp_file);
@@ -937,6 +986,7 @@ where
         Ok(meta) => meta,
         Err(error) => {
             return Err(cleanup_or_report_preserved(
+                target.rel_path,
                 &mut guard,
                 SuggestionError::Io {
                     path: Some(target.rel_path.to_path_buf()),
@@ -947,6 +997,7 @@ where
     };
     if live_lstat.file_type().is_symlink() || !live_lstat.file_type().is_file() {
         return Err(cleanup_or_report_preserved(
+            target.rel_path,
             &mut guard,
             SuggestionError::UnauthorizedSource {
                 path: target.rel_path.to_path_buf(),
@@ -956,16 +1007,20 @@ where
     }
     let live_fp = match fingerprint_from_metadata(&live_lstat, target.rel_path) {
         Ok(fp) => fp,
-        Err(error) => return Err(cleanup_or_report_preserved(&mut guard, error)),
+        Err(error) => {
+            return Err(cleanup_or_report_preserved(
+                target.rel_path,
+                &mut guard,
+                error,
+            ));
+        }
     };
     if live_fp != initial_fp {
+        let change_err = classify_precommit_target_change(target);
         return Err(cleanup_or_report_preserved(
+            target.rel_path,
             &mut guard,
-            SuggestionError::SourceChanged {
-                path: target.rel_path.to_path_buf(),
-                expected_sha256: sha256::to_hex(target.expected_sha256),
-                actual_sha256: "replaced-or-modified-before-commit".to_owned(),
-            },
+            change_err,
         ));
     }
     if let Err(error) = read_and_verify_digest(
@@ -974,7 +1029,11 @@ where
         target.expected_sha256,
         target.proposed_sha256,
     ) {
-        return Err(cleanup_or_report_preserved(&mut guard, error));
+        return Err(cleanup_or_report_preserved(
+            target.rel_path,
+            &mut guard,
+            error,
+        ));
     }
 
     before_commit();
@@ -989,13 +1048,11 @@ where
         target.proposed_sha256,
     ) {
         guard.disarm();
-        return Err(SuggestionError::Io {
-            path: Some(target.rel_path.to_path_buf()),
-            message: format!(
-                "temporary swap file failed pre-commit verification; divergent bytes preserved at {}",
-                tmp_path.display()
-            ),
-        });
+        return Err(report_pre_swap_temp_failure(
+            target.rel_path,
+            &tmp_path,
+            "temporary swap file failed pre-commit verification",
+        ));
     }
 
     Ok(PreparedSwap {
@@ -1008,22 +1065,42 @@ where
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifiedIdentity {
+    dev: u64,
+    ino: u64,
+    sha256: [u8; 32],
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum InitialDisplacedState {
+    Unchanged(VerifiedIdentity),
+    Changed {
+        displaced: VerifiedIdentity,
+        error: SuggestionError,
+    },
+    Unverified(String),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 enum DisplacedUnlinkFailure {
-    /// Displaced original inode bytes or metadata changed after initial displaced check.
+    /// Displaced original inode bytes changed after initial displaced check.
     DisplacedChanged(SuggestionError),
-    /// Displaced original descriptor/link-count proof failed (for example, `nlink != 1`),
+    /// Displaced original descriptor/link-count/metadata proof failed (for example, `nlink != 1`),
     /// while `tmp_path` still refers to the displaced original inode.
     VerificationIncomplete(String),
-    /// `tmp_path` no longer refers to the displaced original inode or `unlink` itself failed.
+    /// `tmp_path` disappeared or no longer refers to the displaced original inode.
     TmpPathDiverged(String),
+    /// `fs::remove_file` itself failed after pre-unlink checks.
+    UnlinkFailed(String),
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl PreparedSwap {
-    fn commit_with_exchange<C, I, D, F>(
+    fn commit_with_exchange<C, I, D, F, R>(
         mut self,
         target: &SwapTarget<'_>,
-        commit_hooks: CommitExchangeHooks<C, I, D, F>,
+        commit_hooks: CommitExchangeHooks<C, I, D, F, R>,
         mut exchange: impl FnMut(&Path, &Path) -> io::Result<()>,
     ) -> Result<(), SuggestionError>
     where
@@ -1031,13 +1108,20 @@ impl PreparedSwap {
         I: FnOnce(),
         D: FnOnce(),
         F: FnOnce(),
+        R: FnOnce(),
     {
         let CommitExchangeHooks {
             after_commit_swap,
             after_installed_check,
             before_rollback,
             before_rollback_swap,
+            after_rollback_swap,
         } = commit_hooks;
+        let rollback_hooks = RollbackHooks {
+            before_rollback,
+            before_rollback_swap,
+            after_rollback_swap,
+        };
 
         // 1st swap: atomically exchange `tmp_path` and `target_abs`.
         if let Err(error) = exchange(&self.tmp_path, target.target_abs) {
@@ -1054,21 +1138,39 @@ impl PreparedSwap {
                     ),
                 }
             };
-            return Err(cleanup_or_report_preserved(&mut self.guard, swap_err));
+            return Err(cleanup_or_report_preserved(
+                target.rel_path,
+                &mut self.guard,
+                swap_err,
+            ));
         }
 
         after_commit_swap();
 
-        // Initial check that `tmp_path` received the displaced original (`initial_fp`, `expected_sha256`).
-        let displaced_ok = verify_displaced_matches(
+        // Identify the displaced file at `tmp_path` and check whether it matches
+        // `(self.initial_fp, target.expected_sha256)`.
+        match inspect_displaced_after_swap(
             &self.tmp_path,
             target.rel_path,
             self.initial_fp,
             target.expected_sha256,
             target.proposed_sha256,
-        );
-        match displaced_ok {
-            Ok(()) => {
+        ) {
+            InitialDisplacedState::Unverified(reason) => {
+                self.guard.disarm();
+                Err(report_unverified_recovery(target.rel_path, &reason))
+            }
+            InitialDisplacedState::Changed {
+                displaced,
+                error: conflict_err,
+            } => self.rollback_or_preserve_displaced(
+                target,
+                displaced,
+                conflict_err,
+                rollback_hooks,
+                &mut exchange,
+            ),
+            InitialDisplacedState::Unchanged(displaced) => {
                 // Verify the exact validated proposal (`self.proposed_fp` and `proposed_sha256`)
                 // is effectively installed at `target_abs` before final displaced re-verification.
                 if !path_matches_fingerprint_and_digest(
@@ -1080,16 +1182,14 @@ impl PreparedSwap {
                     // `target_abs` diverged after exchange (whether via atomic rename or via
                     // in-place truncation keeping the same inode). Never delete either file:
                     // keep the concurrent edit intact at `target_abs`, preserve the displaced
-                    // original at `tmp_path`, and report where the displaced bytes were saved.
+                    // original at `tmp_path`, and report `Some(tmp_path)` only if verified intact.
                     self.guard.disarm();
-                    return Err(SuggestionError::SourceChanged {
-                        path: target.rel_path.to_path_buf(),
-                        expected_sha256: sha256::to_hex(target.proposed_sha256),
-                        actual_sha256: format!(
-                            "modified-after-commit (divergent bytes preserved at {})",
-                            self.tmp_path.display()
-                        ),
-                    });
+                    return Err(report_preserved_if_verified(
+                        target.rel_path,
+                        &self.tmp_path,
+                        displaced,
+                        "target file modified immediately after commit exchange",
+                    ));
                 }
 
                 after_installed_check();
@@ -1109,64 +1209,125 @@ impl PreparedSwap {
                         Ok(())
                     }
                     Err(DisplacedUnlinkFailure::TmpPathDiverged(reason)) => {
+                        // `tmp_path` disappeared or changed identity: never claim a recoverable
+                        // original at `tmp_path` and never attempt removals or extra swaps.
                         self.guard.disarm();
-                        Err(SuggestionError::Io {
-                            path: Some(target.rel_path.to_path_buf()),
-                            message: format!(
-                                "{reason}; recoverable file preserved at {}",
-                                self.tmp_path.display()
-                            ),
-                        })
+                        Err(report_unverified_recovery(target.rel_path, &reason))
                     }
-                    Err(DisplacedUnlinkFailure::DisplacedChanged(conflict_err)) => self
-                        .rollback_or_preserve_displaced(
-                            target,
-                            conflict_err,
-                            before_rollback,
-                            before_rollback_swap,
-                            &mut exchange,
-                        ),
+                    Err(DisplacedUnlinkFailure::UnlinkFailed(reason)) => {
+                        self.guard.disarm();
+                        Err(report_preserved_if_verified(
+                            target.rel_path,
+                            &self.tmp_path,
+                            displaced,
+                            &reason,
+                        ))
+                    }
+                    Err(DisplacedUnlinkFailure::DisplacedChanged(conflict_err)) => {
+                        match inspect_regular_identity(&self.tmp_path) {
+                            Some(updated_id)
+                                if updated_id.dev == self.initial_fp.dev
+                                    && updated_id.ino == self.initial_fp.ino =>
+                            {
+                                self.rollback_or_preserve_displaced(
+                                    target,
+                                    updated_id,
+                                    conflict_err,
+                                    rollback_hooks,
+                                    &mut exchange,
+                                )
+                            }
+                            _ => {
+                                self.guard.disarm();
+                                Err(report_unverified_recovery(
+                                    target.rel_path,
+                                    &format!(
+                                        "{conflict_err}; displaced temporary swap path disappeared or changed identity before rollback"
+                                    ),
+                                ))
+                            }
+                        }
+                    }
                     Err(DisplacedUnlinkFailure::VerificationIncomplete(reason)) => {
-                        let conflict_err = SuggestionError::Io {
-                            path: Some(target.rel_path.to_path_buf()),
-                            message: reason,
-                        };
-                        self.rollback_or_preserve_displaced(
-                            target,
-                            conflict_err,
-                            before_rollback,
-                            before_rollback_swap,
-                            &mut exchange,
-                        )
+                        match inspect_regular_identity(&self.tmp_path) {
+                            Some(updated_id)
+                                if updated_id.dev == self.initial_fp.dev
+                                    && updated_id.ino == self.initial_fp.ino =>
+                            {
+                                let conflict_err = SuggestionError::Io {
+                                    path: Some(target.rel_path.to_path_buf()),
+                                    message: reason,
+                                };
+                                self.rollback_or_preserve_displaced(
+                                    target,
+                                    updated_id,
+                                    conflict_err,
+                                    rollback_hooks,
+                                    &mut exchange,
+                                )
+                            }
+                            _ => {
+                                self.guard.disarm();
+                                Err(report_unverified_recovery(
+                                    target.rel_path,
+                                    &format!(
+                                        "{reason}; displaced temporary swap path disappeared or changed identity before rollback"
+                                    ),
+                                ))
+                            }
+                        }
                     }
                 }
             }
-            Err(conflict_err) => self.rollback_or_preserve_displaced(
-                target,
-                conflict_err,
-                before_rollback,
-                before_rollback_swap,
-                &mut exchange,
-            ),
         }
     }
 
-    fn rollback_or_preserve_displaced(
+    fn rollback_or_preserve_displaced<D, F, R>(
         &mut self,
         target: &SwapTarget<'_>,
+        mut expected_displaced: VerifiedIdentity,
         conflict_err: SuggestionError,
-        before_rollback: impl FnOnce(),
-        before_rollback_swap: impl FnOnce(),
+        hooks: RollbackHooks<D, F, R>,
         exchange: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), SuggestionError> {
+    ) -> Result<(), SuggestionError>
+    where
+        D: FnOnce(),
+        F: FnOnce(),
+        R: FnOnce(),
+    {
+        let RollbackHooks {
+            before_rollback,
+            before_rollback_swap,
+            after_rollback_swap,
+        } = hooks;
+
         // `tmp_path` holds a concurrent or unverified displaced version; NEVER delete it blindly.
         before_rollback();
+
+        // Confirm `tmp_path` still refers to the identified displaced inode before proceeding.
+        match inspect_regular_identity(&self.tmp_path) {
+            Some(current_id)
+                if current_id.dev == expected_displaced.dev
+                    && current_id.ino == expected_displaced.ino =>
+            {
+                expected_displaced = current_id;
+            }
+            _ => {
+                self.guard.disarm();
+                return Err(report_unverified_recovery(
+                    target.rel_path,
+                    &format!(
+                        "{conflict_err}; displaced source at temporary path disappeared or changed identity before rollback"
+                    ),
+                ));
+            }
+        }
 
         // Check whether `target_abs` still holds our exact unmodified proposal
         // (`proposed_fp` and `proposed_sha256`). If a second concurrent edit
         // (`concurrent_2`, via rename or same-inode truncation) already altered
         // `target_abs`, keep `concurrent_2` live at `target_abs`, preserve
-        // `tmp_path`, and report ONLY `tmp_path` (never claiming restoration at `target_abs`).
+        // `tmp_path`, and report `Some(tmp_path)` only if verified intact.
         let target_still_ours = path_matches_fingerprint_and_digest(
             target.target_abs,
             target.rel_path,
@@ -1175,110 +1336,208 @@ impl PreparedSwap {
         );
         if !target_still_ours {
             self.guard.disarm();
-            return Err(attach_preserved_path(conflict_err, &self.tmp_path));
+            return Err(report_preserved_if_verified(
+                target.rel_path,
+                &self.tmp_path,
+                expected_displaced,
+                &conflict_err.to_string(),
+            ));
         }
 
         before_rollback_swap();
 
+        // Re-confirm `tmp_path` identity immediately before 2nd swap.
+        match inspect_regular_identity(&self.tmp_path) {
+            Some(current_id)
+                if current_id.dev == expected_displaced.dev
+                    && current_id.ino == expected_displaced.ino =>
+            {
+                expected_displaced = current_id;
+            }
+            _ => {
+                self.guard.disarm();
+                return Err(report_unverified_recovery(
+                    target.rel_path,
+                    &format!(
+                        "{conflict_err}; displaced source at temporary path disappeared or changed identity immediately before rollback swap"
+                    ),
+                ));
+            }
+        }
+
         // 2nd swap: attempt to restore the displaced version back onto `target_abs`.
         if let Err(rollback_err) = exchange(&self.tmp_path, target.target_abs) {
             self.guard.disarm();
-            return Err(SuggestionError::Io {
-                path: Some(target.rel_path.to_path_buf()),
-                message: format!(
-                    "concurrent modification detected ({conflict_err}) and rollback failed ({rollback_err}); divergent bytes preserved at {}",
-                    self.tmp_path.display()
+            return Err(report_preserved_if_verified(
+                target.rel_path,
+                &self.tmp_path,
+                expected_displaced,
+                &format!(
+                    "concurrent modification detected ({conflict_err}) and rollback failed ({rollback_err})"
                 ),
-            });
+            ));
         }
 
-        // Verify what landed in `tmp_path` after the rollback exchange:
-        // - If a second concurrent edit (`concurrent_2`, via rename or same-inode truncation)
-        //   raced into `target_abs` right before rollback, `tmp_path` now holds `concurrent_2`;
-        //   disarm `guard`, 3rd-swap `concurrent_2` back onto `target_abs` (leaving the first
-        //   version preserved at `tmp_path`), and report `tmp_path`.
-        // - Otherwise, confirm `target_abs` is restored on disk, remove our unused `proposed`
-        //   temp file ONLY if verified intact, and report restoration ONLY after both succeed.
-        if !path_matches_fingerprint_and_digest(
+        after_rollback_swap();
+
+        let restored_target_id = inspect_regular_identity(target.target_abs);
+        let tmp_is_our_proposal = path_matches_fingerprint_and_digest(
             &self.tmp_path,
             target.rel_path,
             self.proposed_fp,
             target.proposed_sha256,
-        ) {
+        );
+
+        // If a second concurrent edit (`concurrent_2`) raced onto `target_abs` immediately before
+        // the 2nd swap (`before_rollback_swap`), `target_abs` received `expected_displaced` while
+        // `tmp_path` received `concurrent_2`: 3rd-swap `concurrent_2` back onto `target_abs` and
+        // report `Some(tmp_path)` only if verified intact.
+        if !tmp_is_our_proposal && restored_target_id == Some(expected_displaced) {
             self.guard.disarm();
-            if let Err(recovery_err) = exchange(&self.tmp_path, target.target_abs) {
-                return Err(SuggestionError::Io {
-                    path: Some(target.rel_path.to_path_buf()),
-                    message: format!(
-                        "concurrent modification detected during rollback ({conflict_err}) and third-swap recovery failed ({recovery_err}); divergent bytes preserved at {}",
-                        self.tmp_path.display()
+            let Some(concurrent2_id) = inspect_regular_identity(&self.tmp_path) else {
+                return Err(report_unverified_recovery(
+                    target.rel_path,
+                    &format!(
+                        "{conflict_err}; temporary swap path disappeared or ceased to be regular after rollback exchange"
                     ),
-                });
+                ));
+            };
+            if let Err(recovery_err) = exchange(&self.tmp_path, target.target_abs) {
+                return Err(report_preserved_if_verified(
+                    target.rel_path,
+                    &self.tmp_path,
+                    concurrent2_id,
+                    &format!(
+                        "concurrent modification detected during rollback ({conflict_err}) and third-swap recovery failed ({recovery_err})"
+                    ),
+                ));
             }
-            return Err(attach_preserved_path(conflict_err, &self.tmp_path));
+            return Err(report_preserved_if_verified(
+                target.rel_path,
+                &self.tmp_path,
+                expected_displaced,
+                &conflict_err.to_string(),
+            ));
         }
 
-        let target_restored_on_disk = fs::symlink_metadata(target.target_abs)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+        // Regular file presence alone never proves restoration: require `target_abs` to match both
+        // the identified displaced `(dev, ino)` AND its exact SHA-256 content, while `tmp_path`
+        // holds our unmodified proposal. On any uncertainty, preserve all files without removals
+        // or additional swaps and report unverified recovery (`path: None`).
+        if restored_target_id != Some(expected_displaced) || !tmp_is_our_proposal {
+            self.guard.disarm();
+            let reason = match restored_target_id {
+                None => "restored target path is absent or not a regular file after rollback",
+                Some(actual)
+                    if actual.dev != expected_displaced.dev
+                        || actual.ino != expected_displaced.ino =>
+                {
+                    "restored target path refers to a different file identity after rollback"
+                }
+                Some(actual) if actual.sha256 != expected_displaced.sha256 => {
+                    "restored target content diverged from displaced source after rollback"
+                }
+                Some(_) => "temporary proposal file diverged after rollback",
+            };
+            return Err(report_unverified_recovery(
+                target.rel_path,
+                &format!("{conflict_err}; {reason}"),
+            ));
+        }
+
         if !self.guard.try_cleanup_owned() {
-            return Err(attach_preserved_path(conflict_err, &self.tmp_path));
+            return Err(report_unverified_recovery(
+                target.rel_path,
+                &format!(
+                    "{conflict_err}; could not verify temporary proposal cleanup after rollback"
+                ),
+            ));
         }
-        if target_restored_on_disk {
-            Err(attach_restored_target_path(conflict_err, target.rel_path))
-        } else {
-            Err(conflict_err)
+        if inspect_regular_identity(target.target_abs) != Some(expected_displaced) {
+            return Err(report_unverified_recovery(
+                target.rel_path,
+                &format!("{conflict_err}; target changed after temporary proposal cleanup"),
+            ));
         }
+        Err(report_verified_restoration(target.rel_path, &conflict_err))
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn attach_restored_target_path(error: SuggestionError, restored_rel: &Path) -> SuggestionError {
-    let location = restored_rel.display();
-    match error {
-        SuggestionError::SourceChanged {
-            path,
-            expected_sha256,
-            actual_sha256,
-        } => SuggestionError::SourceChanged {
-            path,
-            expected_sha256,
-            actual_sha256: format!("{actual_sha256} (recoverable source restored at {location})"),
-        },
-        SuggestionError::AlreadyApplied { path, sha256 } => SuggestionError::AlreadyApplied {
-            path,
-            sha256: format!("{sha256} (recoverable source restored at {location})"),
-        },
-        SuggestionError::Io { path, message } => SuggestionError::Io {
-            path,
-            message: format!("{message}; recoverable source restored at {location}"),
-        },
-        other => other,
+fn report_verified_restoration(restored_rel: &Path, conflict: &SuggestionError) -> SuggestionError {
+    SuggestionError::Io {
+        path: Some(restored_rel.to_path_buf()),
+        message: format!(
+            "{conflict}; recoverable source restored at {}",
+            restored_rel.display()
+        ),
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn attach_preserved_path(error: SuggestionError, preserved_path: &Path) -> SuggestionError {
-    let location = preserved_path.display();
-    match error {
-        SuggestionError::SourceChanged {
-            path,
-            expected_sha256,
-            actual_sha256,
-        } => SuggestionError::SourceChanged {
-            path,
-            expected_sha256,
-            actual_sha256: format!("{actual_sha256} (divergent bytes preserved at {location})"),
-        },
-        SuggestionError::AlreadyApplied { path, sha256 } => SuggestionError::AlreadyApplied {
-            path,
-            sha256: format!("{sha256} (divergent bytes preserved at {location})"),
-        },
-        SuggestionError::Io { path, message } => SuggestionError::Io {
-            path,
-            message: format!("{message}; divergent bytes preserved at {location}"),
-        },
-        other => other,
+fn report_preserved_if_verified(
+    rel_path: &Path,
+    tmp_path: &Path,
+    expected: VerifiedIdentity,
+    detail: &str,
+) -> SuggestionError {
+    if inspect_regular_identity(tmp_path) == Some(expected) {
+        SuggestionError::Io {
+            path: Some(tmp_path.to_path_buf()),
+            message: format!(
+                "{detail}; divergent bytes preserved at {}",
+                tmp_path.display()
+            ),
+        }
+    } else {
+        report_unverified_recovery(
+            rel_path,
+            &format!("{detail}; displaced source could not be verified at temporary swap path"),
+        )
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn report_unverified_recovery(rel_path: &Path, detail: &str) -> SuggestionError {
+    SuggestionError::Io {
+        path: None,
+        message: format!("recovery unverified for `{}`: {detail}", rel_path.display()),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn inspect_regular_identity(path: &Path) -> Option<VerifiedIdentity> {
+    use std::os::unix::fs::MetadataExt;
+
+    let pre_lstat = fs::symlink_metadata(path).ok()?;
+    if pre_lstat.file_type().is_symlink() || !pre_lstat.file_type().is_file() {
+        return None;
+    }
+    let file = open_regular_no_follow(path, path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.file_type().is_file()
+        || fstat.dev() != pre_lstat.dev()
+        || fstat.ino() != pre_lstat.ino()
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut reader = &file;
+    reader.read_to_end(&mut bytes).ok()?;
+    let post_lstat = fs::symlink_metadata(path).ok()?;
+    if post_lstat.file_type().is_symlink()
+        || !post_lstat.file_type().is_file()
+        || post_lstat.dev() != fstat.dev()
+        || post_lstat.ino() != fstat.ino()
+        || post_lstat.len() != bytes.len() as u64
+    {
+        return None;
+    }
+    Some(VerifiedIdentity {
+        dev: fstat.dev(),
+        ino: fstat.ino(),
+        sha256: sha256::digest(&bytes),
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -1392,14 +1651,10 @@ fn remove_displaced_if_verified_unchanged(
         )));
     }
     let current_fp = fingerprint_from_metadata(&meta, target.rel_path)
-        .map_err(DisplacedUnlinkFailure::DisplacedChanged)?;
+        .map_err(|error| DisplacedUnlinkFailure::VerificationIncomplete(error.to_string()))?;
     if current_fp != initial_fp {
-        return Err(DisplacedUnlinkFailure::DisplacedChanged(
-            SuggestionError::SourceChanged {
-                path: target.rel_path.to_path_buf(),
-                expected_sha256: sha256::to_hex(target.expected_sha256),
-                actual_sha256: "metadata-changed-after-displaced-check".to_owned(),
-            },
+        return Err(DisplacedUnlinkFailure::VerificationIncomplete(
+            "displaced source metadata changed after initial check".to_owned(),
         ));
     }
 
@@ -1412,26 +1667,27 @@ fn remove_displaced_if_verified_unchanged(
         || !post_lstat.file_type().is_file()
         || post_lstat.dev() != initial_fp.dev
         || post_lstat.ino() != initial_fp.ino
-        || post_lstat.nlink() != 1
     {
         return Err(DisplacedUnlinkFailure::TmpPathDiverged(
-            "displaced temporary swap path changed or gained links before removal".to_owned(),
+            "displaced temporary swap path changed before removal".to_owned(),
         ));
     }
+    if post_lstat.nlink() != 1 {
+        return Err(DisplacedUnlinkFailure::VerificationIncomplete(format!(
+            "refusing displaced source removal because link count is {} (expected 1)",
+            post_lstat.nlink()
+        )));
+    }
     let post_lstat_fp = fingerprint_from_metadata(&post_lstat, target.rel_path)
-        .map_err(DisplacedUnlinkFailure::DisplacedChanged)?;
+        .map_err(|error| DisplacedUnlinkFailure::VerificationIncomplete(error.to_string()))?;
     if post_lstat_fp != initial_fp {
-        return Err(DisplacedUnlinkFailure::DisplacedChanged(
-            SuggestionError::SourceChanged {
-                path: target.rel_path.to_path_buf(),
-                expected_sha256: sha256::to_hex(target.expected_sha256),
-                actual_sha256: "path-metadata-changed-before-displaced-unlink".to_owned(),
-            },
+        return Err(DisplacedUnlinkFailure::VerificationIncomplete(
+            "displaced temporary swap path metadata changed before removal".to_owned(),
         ));
     }
 
     fs::remove_file(path).map_err(|error| {
-        DisplacedUnlinkFailure::TmpPathDiverged(format!(
+        DisplacedUnlinkFailure::UnlinkFailed(format!(
             "could not remove verified displaced temporary swap path: {error}"
         ))
     })?;
@@ -1462,28 +1718,107 @@ fn path_matches_fingerprint_and_digest(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn verify_displaced_matches(
+fn inspect_displaced_after_swap(
     displaced_path: &Path,
     rel_path: &Path,
     initial_fp: FileFingerprint,
     expected_sha256: &[u8; 32],
     proposed_sha256: &[u8; 32],
-) -> Result<(), SuggestionError> {
-    let displaced_file = open_regular_no_follow(displaced_path, rel_path)?;
-    let displaced_meta = displaced_file
-        .metadata()
-        .map_err(|error| SuggestionError::Io {
-            path: Some(rel_path.to_path_buf()),
-            message: format!("could not inspect displaced file after atomic exchange: {error}"),
-        })?;
-    let displaced_fp = fingerprint_from_metadata(&displaced_meta, rel_path)?;
-    read_and_verify_digest(&displaced_file, rel_path, expected_sha256, proposed_sha256)?;
-    if displaced_fp != initial_fp {
-        return Err(SuggestionError::SourceChanged {
-            path: rel_path.to_path_buf(),
-            expected_sha256: sha256::to_hex(expected_sha256),
-            actual_sha256: "concurrent-rename-at-commit".to_owned(),
-        });
+) -> InitialDisplacedState {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(pre_lstat) = fs::symlink_metadata(displaced_path) else {
+        return InitialDisplacedState::Unverified(
+            "displaced source at temporary swap path is absent after atomic exchange".to_owned(),
+        );
+    };
+    if pre_lstat.file_type().is_symlink() || !pre_lstat.file_type().is_file() {
+        return InitialDisplacedState::Unverified(
+            "displaced source at temporary swap path is not a regular file after atomic exchange"
+                .to_owned(),
+        );
+    };
+    let Ok(displaced_file) = open_regular_no_follow(displaced_path, rel_path) else {
+        return InitialDisplacedState::Unverified(
+            "could not open displaced source at temporary swap path after atomic exchange"
+                .to_owned(),
+        );
+    };
+    let Ok(displaced_meta) = displaced_file.metadata() else {
+        return InitialDisplacedState::Unverified(
+            "could not inspect displaced source metadata after atomic exchange".to_owned(),
+        );
+    };
+    if !displaced_meta.file_type().is_file()
+        || displaced_meta.dev() != pre_lstat.dev()
+        || displaced_meta.ino() != pre_lstat.ino()
+    {
+        return InitialDisplacedState::Unverified(
+            "displaced source at temporary swap path changed identity during inspection".to_owned(),
+        );
     }
-    Ok(())
+    let Ok(displaced_fp) = fingerprint_from_metadata(&displaced_meta, rel_path) else {
+        return InitialDisplacedState::Unverified(
+            "could not read displaced source modification time after atomic exchange".to_owned(),
+        );
+    };
+    let mut bytes = Vec::new();
+    let mut reader = &displaced_file;
+    if reader.read_to_end(&mut bytes).is_err() {
+        return InitialDisplacedState::Unverified(
+            "could not read displaced source bytes after atomic exchange".to_owned(),
+        );
+    }
+    let Ok(post_lstat) = fs::symlink_metadata(displaced_path) else {
+        return InitialDisplacedState::Unverified(
+            "displaced source at temporary swap path disappeared during inspection".to_owned(),
+        );
+    };
+    if post_lstat.file_type().is_symlink()
+        || !post_lstat.file_type().is_file()
+        || post_lstat.dev() != displaced_meta.dev()
+        || post_lstat.ino() != displaced_meta.ino()
+        || post_lstat.len() != bytes.len() as u64
+    {
+        return InitialDisplacedState::Unverified(
+            "displaced source at temporary swap path changed during inspection".to_owned(),
+        );
+    }
+
+    let actual_hash = sha256::digest(&bytes);
+    let displaced = VerifiedIdentity {
+        dev: displaced_meta.dev(),
+        ino: displaced_meta.ino(),
+        sha256: actual_hash,
+    };
+    if actual_hash == *proposed_sha256 {
+        return InitialDisplacedState::Changed {
+            displaced,
+            error: SuggestionError::AlreadyApplied {
+                path: rel_path.to_path_buf(),
+                sha256: sha256::to_hex(&actual_hash),
+            },
+        };
+    }
+    if actual_hash != *expected_sha256 {
+        return InitialDisplacedState::Changed {
+            displaced,
+            error: SuggestionError::SourceChanged {
+                path: rel_path.to_path_buf(),
+                expected_sha256: sha256::to_hex(expected_sha256),
+                actual_sha256: sha256::to_hex(&actual_hash),
+            },
+        };
+    }
+    if displaced_fp != initial_fp {
+        return InitialDisplacedState::Changed {
+            displaced,
+            error: SuggestionError::Io {
+                path: Some(rel_path.to_path_buf()),
+                message: "target file identity or metadata changed concurrently at commit"
+                    .to_owned(),
+            },
+        };
+    }
+    InitialDisplacedState::Unchanged(displaced)
 }

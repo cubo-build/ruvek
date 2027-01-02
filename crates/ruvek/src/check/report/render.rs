@@ -90,6 +90,9 @@ impl CheckReport {
                 if !entry.invocations.is_empty() {
                     writeln!(out, "    invocations: {}", entry.invocations.join(", "))?;
                 }
+                if !entry.required_targets.is_empty() {
+                    writeln!(out, "    required: {}", entry.required_targets.join(", "))?;
+                }
                 if !entry.checked_targets.is_empty() {
                     writeln!(out, "    checked: {}", entry.checked_targets.join(", "))?;
                 }
@@ -207,10 +210,26 @@ fn status(item: &CheckDiagnostic) -> &'static str {
 }
 
 fn wire_path(path: &Path) -> String {
-    path.components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    use std::path::Component;
+
+    let mut out = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                out.push_str(&prefix.as_os_str().to_string_lossy());
+            }
+            Component::RootDir => {
+                out.push('/');
+            }
+            other => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(&other.as_os_str().to_string_lossy());
+            }
+        }
+    }
+    out
 }
 
 fn write_json_diagnostic(out: &mut dyn Write, item: &CheckDiagnostic) -> io::Result<()> {
@@ -233,14 +252,17 @@ fn write_json_diagnostic(out: &mut dyn Write, item: &CheckDiagnostic) -> io::Res
         ",\"location\":{{\"path\":{},\"position\":",
         Quoted(&wire_path(location.path()))
     )?;
-    if let (Some((line, column)), Some(bytes)) = (location.position(), location.byte_range()) {
-        write!(
+    match (location.position(), location.byte_range()) {
+        (Some((line, column)), Some(bytes)) => write!(
             out,
             "{{\"line\":{line},\"column\":{column},\"byte_start\":{},\"byte_end\":{}}}",
             bytes.start, bytes.end,
-        )?;
-    } else {
-        out.write_all(b"null")?;
+        )?,
+        (Some((line, column)), None) => write!(
+            out,
+            "{{\"line\":{line},\"column\":{column},\"byte_start\":null,\"byte_end\":null}}",
+        )?,
+        (None, _) => out.write_all(b"null")?,
     }
     out.write_all(b"},\"excerpt\":")?;
     match item.excerpt() {
@@ -272,16 +294,32 @@ fn write_json_tool_evidence(out: &mut dyn Write, entry: &ToolEvidenceEntry) -> i
         Quoted(entry.name),
         Quoted(entry.status),
     )?;
-    array(out, &entry.invocations, write_json_string)?;
+    array(
+        out,
+        entry.invocations.iter().map(String::as_str),
+        write_json_string,
+    )?;
     out.write_all(b",\"coverage\":{\"required\":")?;
-    array(out, &entry.required_targets, write_json_string)?;
+    array(
+        out,
+        entry.required_targets.iter().map(String::as_str),
+        write_json_string,
+    )?;
     out.write_all(b",\"checked\":")?;
-    array(out, &entry.checked_targets, write_json_string)?;
+    array(
+        out,
+        entry.checked_targets.iter().map(String::as_str),
+        write_json_string,
+    )?;
     out.write_all(b",\"missing\":")?;
-    array(out, &entry.missing_targets, write_json_string)?;
+    array(
+        out,
+        entry.missing_targets.iter().map(String::as_str),
+        write_json_string,
+    )?;
     out.write_all(b"}}")
 }
 
-fn write_json_string(out: &mut dyn Write, value: &String) -> io::Result<()> {
+fn write_json_string(out: &mut dyn Write, value: &str) -> io::Result<()> {
     write!(out, "{}", Quoted(value))
 }

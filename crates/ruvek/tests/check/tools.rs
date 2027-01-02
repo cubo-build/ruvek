@@ -154,6 +154,7 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
 
     let mut first_json = Vec::new();
     first.report().write_json(&mut first_json).unwrap();
+    let _ = fs::remove_file(ws.path().join("Cargo.lock"));
     let second = check_tools(ws.path(), &control_cfg);
     let mut second_json = Vec::new();
     second.report().write_json(&mut second_json).unwrap();
@@ -176,12 +177,20 @@ fn real_disposable_workspace_without_lockfile_is_repeatable_and_isolates_rules()
         "{fmt_violation:?}"
     );
     assert_eq!(fmt_violation.exit_code(), 1);
+    assert!(fmt_violation.report().diagnostics().iter().any(|item| {
+        item.is_violation()
+            && item.rule() == "rustfmt::format"
+            && item.location().path() == Path::new("crates/beta/src/lib.rs")
+            && item.location().position() == Some((1, 1))
+    }));
+    let mut fmt_json = Vec::new();
+    fmt_violation.report().write_json(&mut fmt_json).unwrap();
+    let fmt_json = String::from_utf8(fmt_json).unwrap();
     assert!(
-        fmt_violation
-            .report()
-            .diagnostics()
-            .iter()
-            .any(|item| item.is_violation() && item.rule() == "rustfmt::format")
+        fmt_json.contains(
+            r#""location":{"path":"crates/beta/src/lib.rs","position":{"line":1,"column":1,"byte_start":null,"byte_end":null}}"#
+        ),
+        "{fmt_json}"
     );
 
     // 4. Real rustfmt simultaneous diff + syntax error -> Incomplete (exit 2) preserving diff.

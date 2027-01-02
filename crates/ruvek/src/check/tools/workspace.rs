@@ -124,6 +124,7 @@ pub(crate) enum MetadataError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceMetadata {
     pub(crate) root: PathBuf,
+    pub(crate) raw_root: PathBuf,
     pub(crate) targets: BTreeSet<CargoTarget>,
 }
 
@@ -161,11 +162,20 @@ impl WorkspaceMetadata {
         })?;
         let workspace_root =
             required_text(&metadata, "workspace_root").map_err(MetadataError::Malformed)?;
-        let root = dir.join(workspace_root);
-        let root = fs::canonicalize(&root).unwrap_or(root);
+        let ws_path = Path::new(workspace_root);
+        let raw_root = if ws_path.is_absolute() || ws_path.has_root() {
+            ws_path.to_path_buf()
+        } else {
+            dir.join(ws_path)
+        };
+        let root = fs::canonicalize(&raw_root).unwrap_or_else(|_| raw_root.clone());
 
         let targets = parse_workspace_targets(&metadata).map_err(MetadataError::Malformed)?;
-        Ok(Self { root, targets })
+        Ok(Self {
+            root,
+            raw_root,
+            targets,
+        })
     }
 
     /// Computes the deterministic sorted set of required targets for `request`.
@@ -201,6 +211,33 @@ impl WorkspaceMetadata {
                 errors.push(format!(
                     "requested Cargo package `{package}` was not found in workspace metadata"
                 ));
+            }
+        }
+
+        let selected_targets: Vec<&CargoTarget> = self
+            .targets
+            .iter()
+            .filter(|target| {
+                request.packages.is_empty() || request.packages.contains(&target.package_name)
+            })
+            .collect();
+        if !selected_targets.is_empty()
+            && selected_targets
+                .iter()
+                .all(|target| target.available_features.is_some())
+        {
+            for feature in &request.features {
+                let declared_anywhere = selected_targets.iter().any(|target| {
+                    target
+                        .available_features
+                        .as_ref()
+                        .is_some_and(|available| available.contains(feature))
+                });
+                if !declared_anywhere {
+                    errors.push(format!(
+                        "requested Cargo feature `{feature}` was not found in selected workspace package(s)"
+                    ));
+                }
             }
         }
 

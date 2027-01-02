@@ -95,9 +95,15 @@ pub(super) fn build_invocations(
                 target.package_name, target.name
             ),
         };
+        let mut expected_targets = BTreeSet::from([target.identity()]);
+        for companion in required_targets {
+            if companion.package_id == target.package_id && companion.selector_args().is_none() {
+                expected_targets.insert(companion.identity());
+            }
+        }
         invocations.push(ClippyInvocation {
             id,
-            expected_targets: BTreeSet::from([target.identity()]),
+            expected_targets,
             args,
         });
     }

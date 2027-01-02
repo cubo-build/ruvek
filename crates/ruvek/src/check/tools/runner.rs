@@ -153,7 +153,12 @@ pub(crate) mod fake {
             let response = self
                 .responses
                 .iter()
-                .filter(|(prefix, _)| command.starts_with(prefix.as_str()))
+                .filter(|(prefix, _)| {
+                    command == *prefix
+                        || command
+                            .strip_prefix(prefix.as_str())
+                            .is_some_and(|rest| rest.starts_with(' '))
+                })
                 .max_by_key(|(prefix, _)| prefix.len());
             match response {
                 Some((_, Ok(output))) => Ok(output.clone()),

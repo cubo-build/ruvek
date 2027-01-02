@@ -10,6 +10,7 @@ use super::runner::fake::FakeCommandRunner;
 use super::{
     ClippyConfig, DiagnosticLevel, FormatConfig, RequiredRule, RuleLevel, RuleSelection,
     TargetRequest, ToolId, ToolStatus, ToolsConfig, check_tools_with_runner,
+    normalize_path_with_roots, strip_windows_verbatim,
 };
 use crate::check::{CheckErrorKind, CheckOutcome};
 
@@ -1004,5 +1005,237 @@ fn clippy_parse_rejects_missing_target_wrong_summary_target_and_error_count_mism
             .diagnostics()
             .iter()
             .any(|item| item.is_violation() && item.rule() == "clippy::needless_return")
+    );
+}
+
+#[test]
+fn report_parity_preserves_position_without_bytes_and_unstripped_wire_paths() {
+    let diff_stdout = concat!(
+        "Diff in /dev/fd/11:1:\n-fn a(){}\n+fn a() {}\n",
+        "Diff in /repo/src/lib.rs:9:\n-fn b(){}\n+fn b() {}\n",
+    );
+    let runner = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output("cargo fmt --all -- --check", Some(1), diff_stdout, "");
+
+    let result = check_tools_with_runner(Path::new("/repo"), &format_only_config(), &runner);
+    assert_eq!(result.outcome(), CheckOutcome::Violation);
+
+    let mut json = Vec::new();
+    result.report().write_json(&mut json).unwrap();
+    let json = String::from_utf8(json).unwrap();
+    assert!(
+        json.contains(
+            r#""location":{"path":"/dev/fd/11","position":{"line":1,"column":1,"byte_start":null,"byte_end":null}}"#
+        ),
+        "{json}"
+    );
+    assert!(
+        json.contains(
+            r#""location":{"path":"src/lib.rs","position":{"line":9,"column":1,"byte_start":null,"byte_end":null}}"#
+        ),
+        "{json}"
+    );
+
+    let mut text = Vec::new();
+    result.report().write_text(&mut text).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains(r#""/dev/fd/11":1:1"#), "{text}");
+    assert!(text.contains(r#""src/lib.rs":9:1"#), "{text}");
+    assert!(text.contains("    required: demo:demo (lib)"), "{text}");
+    assert!(text.contains("    checked: demo:demo (lib)"), "{text}");
+}
+
+#[test]
+fn windows_verbatim_and_raw_workspace_prefixes_normalize_to_relative_paths() {
+    assert_eq!(
+        strip_windows_verbatim(r"\\?\C:\Users\runner\Temp\ws").as_ref(),
+        r"C:\Users\runner\Temp\ws"
+    );
+    assert_eq!(
+        strip_windows_verbatim(r"\\?\UNC\server\share\ws").as_ref(),
+        r"\\server\share\ws"
+    );
+    assert_eq!(
+        normalize_path_with_roots(
+            "/tmp/symlink-ws/crates/beta/src/lib.rs",
+            &[
+                Path::new("/private/tmp/symlink-ws"),
+                Path::new("/tmp/symlink-ws"),
+            ],
+            Path::new("/private/tmp/symlink-ws"),
+        ),
+        Path::new("crates/beta/src/lib.rs")
+    );
+    assert_eq!(
+        normalize_path_with_roots("./crates/alpha/src/lib.rs", &[], Path::new(".")),
+        Path::new("crates/alpha/src/lib.rs")
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        normalize_path_with_roots(
+            r"C:\Users\runner\Temp\ws\crates\beta\src\lib.rs",
+            &[Path::new(r"\\?\C:\Users\runner\Temp\ws")],
+            Path::new(r"\\?\C:\Users\runner\Temp\ws"),
+        ),
+        Path::new(r"crates\beta\src\lib.rs")
+    );
+}
+
+#[test]
+fn rustc_abort_summary_allows_denied_clippy_violation_and_per_target_counts_reconcile() {
+    let real_denied_with_abort = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"unneeded `return` statement","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":3,"column_start":5,"byte_start":59,"byte_end":68,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"aborting due to 1 previous error","code":null,"level":"error","spans":[]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    let runner_ok = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo clippy --message-format=json",
+            Some(101),
+            real_denied_with_abort,
+            "error: could not compile `demo` (lib) due to 1 previous error\n",
+        );
+    let violation = check_tools_with_runner(Path::new("."), &clippy_only_config(), &runner_ok);
+    assert_eq!(violation.outcome(), CheckOutcome::Violation);
+    assert_eq!(violation.exit_code(), 1);
+    let clippy = violation
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+    assert!(clippy.coverage.is_complete());
+
+    // Two packages: total errors (3) matches, but per-target breakdown does not (`a_pkg` says 3, `b_pkg` missing).
+    let two_pkg_metadata = r#"{
+      "workspace_root": ".",
+      "workspace_members": ["a_pkg 0.1.0", "b_pkg 0.1.0"],
+      "packages": [
+        {"id": "a_pkg 0.1.0", "name": "a_pkg", "manifest_path": "a/Cargo.toml", "targets": [{"name": "a_pkg", "kind": ["lib"]}]},
+        {"id": "b_pkg 0.1.0", "name": "b_pkg", "manifest_path": "b/Cargo.toml", "targets": [{"name": "b_pkg", "kind": ["lib"]}]}
+      ]
+    }"#;
+    let two_pkg_stream = concat!(
+        r#"{"reason":"compiler-message","package_id":"a_pkg 0.1.0","target":{"kind":["lib"],"name":"a_pkg"},"message":{"message":"msg a","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"a/src/lib.rs","line_start":1,"column_start":1,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"compiler-message","package_id":"b_pkg 0.1.0","target":{"kind":["lib"],"name":"b_pkg"},"message":{"message":"msg b1","code":{"code":"clippy::needless_return"},"level":"error","spans":[{"file_name":"b/src/lib.rs","line_start":1,"column_start":1,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"compiler-message","package_id":"b_pkg 0.1.0","target":{"kind":["lib"],"name":"b_pkg"},"message":{"message":"msg b2","code":{"code":"clippy::collapsible_if"},"level":"error","spans":[{"file_name":"b/src/lib.rs","line_start":5,"column_start":1,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    let runner_skewed = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, two_pkg_metadata)
+        .output(
+            "cargo clippy --message-format=json",
+            Some(101),
+            two_pkg_stream,
+            "error: could not compile `a_pkg` (lib) due to 3 previous errors\n",
+        );
+    let skewed = check_tools_with_runner(Path::new("."), &clippy_only_config(), &runner_skewed);
+    assert_eq!(skewed.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(skewed.exit_code(), 2);
+    let skewed_clippy = skewed
+        .tools()
+        .iter()
+        .find(|tool| tool.tool == ToolId::Clippy)
+        .unwrap();
+    assert!(skewed_clippy.coverage.checked.is_empty());
+}
+
+#[test]
+fn per_invocation_rule_level_and_issue_identity_do_not_bleed_across_targets() {
+    let lib_complexity_denied = concat!(
+        r#"{"reason":"compiler-message","package_id":"demo 0.1.0","target":{"kind":["lib"],"name":"demo"},"message":{"message":"the function has a cognitive complexity of (30/25)","code":{"code":"clippy::cognitive_complexity"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":12,"column_start":1,"is_primary":true}]}}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":false}"#,
+        "\n",
+    );
+    let runner = FakeCommandRunner::new()
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output(
+            "cargo clippy --message-format=json --package demo --lib",
+            Some(101),
+            lib_complexity_denied,
+            "error: could not compile `demo` (lib) due to 1 previous error\n",
+        )
+        .respond(
+            "cargo clippy --message-format=json --package demo --example feature_demo --features extra",
+            0,
+            &format!("{EXAMPLE_ARTIFACT}\n{BUILD_OK}\n"),
+        );
+
+    let config = ToolsConfig {
+        format: FormatConfig { enabled: false },
+        clippy: ClippyConfig { enabled: true },
+        targets: TargetRequest {
+            features: BTreeSet::from(["extra".to_owned()]),
+            locked: Some(false),
+            ..TargetRequest::default()
+        },
+        rules: RuleSelection {
+            required_rules: vec![RequiredRule {
+                id: "clippy::cognitive_complexity".to_owned(),
+                level: RuleLevel::Deny,
+            }],
+            active_rules: BTreeMap::new(),
+            extra_args: Vec::new(),
+        },
+    };
+
+    let result = check_tools_with_runner(Path::new("."), &config, &runner);
+    assert_eq!(result.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(result.exit_code(), 2);
+    assert!(result.report().diagnostics().iter().any(|item| {
+        item.is_violation()
+            && item.rule() == "clippy::cognitive_complexity"
+            && item.invocation() == Some("clippy:0:pkg=demo:target=demo:kind=lib")
+            && item.target() == Some("demo:demo (lib)")
+    }));
+    assert!(result.report().diagnostics().iter().any(|item| {
+        item.error_kind() == Some(CheckErrorKind::ToolCoverage)
+            && item.rule() == "clippy::cognitive_complexity"
+            && item.invocation()
+                == Some("clippy:1:pkg=demo:target=feature_demo:kind=example:features=extra")
+            && item.target() == Some("demo:feature_demo (example)")
+    }));
+}
+
+#[test]
+fn format_ignores_benign_cargo_warnings_and_fails_closed_when_metadata_fails() {
+    let warn_stderr = "warning: unused manifest key: package.foo\n  --> Cargo.toml:2:1\n   |\n2  | foo = 1\n   | ^^^^^^^\n";
+    let runner_warn = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo metadata", 0, LIB_AND_EXAMPLE_METADATA)
+        .output("cargo fmt --all -- --check", Some(0), "", warn_stderr);
+    let clean = check_tools_with_runner(Path::new("."), &format_only_config(), &runner_warn);
+    assert_eq!(clean.outcome(), CheckOutcome::Passed);
+    assert_eq!(clean.exit_code(), 0);
+
+    let runner_bad_meta = FakeCommandRunner::new()
+        .respond("cargo fmt --version", 0, "rustfmt 1.11.0-stable")
+        .respond("cargo clippy --version", 0, "clippy 0.1.101")
+        .respond_err("cargo metadata", 101, "error: failed to parse manifest")
+        .respond("cargo fmt --all -- --check", 0, "");
+    let bad_meta =
+        check_tools_with_runner(Path::new("."), &ToolsConfig::default(), &runner_bad_meta);
+    assert_eq!(bad_meta.outcome(), CheckOutcome::Incomplete);
+    assert_eq!(bad_meta.exit_code(), 2);
+    assert!(
+        bad_meta
+            .tools()
+            .iter()
+            .all(|tool| tool.status == ToolStatus::Incomplete),
+        "{:?}",
+        bad_meta.tools()
     );
 }

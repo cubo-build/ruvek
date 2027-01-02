@@ -3,7 +3,7 @@
 
 //! Parsing and completion classification for `cargo clippy --message-format=json` streams.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::check::CheckErrorKind;
@@ -11,15 +11,14 @@ use crate::check::tools::json::{Json, json_lines};
 use crate::check::tools::runner::ToolOutput;
 use crate::check::tools::workspace::{CargoTarget, TargetIdentity};
 use crate::check::tools::{
-    DiagnosticLevel, NormalizedDiagnostic, ToolId, ToolIssue, normalize_path,
+    DiagnosticLevel, NormalizedDiagnostic, ToolId, ToolIssue, normalize_path_with_roots,
 };
 
 #[derive(Debug, Default)]
 pub(super) struct ParsedInvocation {
     pub(super) diagnostics: Vec<NormalizedDiagnostic>,
     pub(super) checked: BTreeSet<TargetIdentity>,
-    denied_targets: BTreeSet<CargoTarget>,
-    denied_error_count: usize,
+    denied_errors_by_target: BTreeMap<TargetIdentity, (CargoTarget, usize)>,
     finished: Option<bool>,
     pub(super) issues: Vec<ToolIssue>,
 }
@@ -27,42 +26,51 @@ pub(super) struct ParsedInvocation {
 pub(super) fn parse_invocation(
     output: &ToolOutput,
     invocation_id: &str,
-    workspace_root: &Path,
+    workspace_roots: &[&Path],
     root: &Path,
     required_targets: &BTreeSet<CargoTarget>,
 ) -> ParsedInvocation {
     let mut parsed = ParsedInvocation::default();
 
     if output.status.is_none() {
-        parsed.issues.push(ToolIssue {
-            error_kind: CheckErrorKind::ToolExecution,
-            rule: "clippy".to_owned(),
-            path: PathBuf::from("."),
-            message: "`cargo clippy` was terminated by a signal".to_owned(),
-        });
+        parsed.issues.push(
+            ToolIssue::new(
+                CheckErrorKind::ToolExecution,
+                "clippy",
+                PathBuf::from("."),
+                "`cargo clippy` was terminated by a signal",
+            )
+            .with_invocation(invocation_id),
+        );
     }
 
     for record_result in json_lines(output.stdout.lines()) {
         let record = match record_result {
             Ok(record) => record,
             Err(reason) => {
-                parsed.issues.push(ToolIssue {
-                    error_kind: CheckErrorKind::ToolMalformed,
-                    rule: "clippy".to_owned(),
-                    path: PathBuf::from("."),
-                    message: format!("malformed Clippy JSON stream: {reason}"),
-                });
+                parsed.issues.push(
+                    ToolIssue::new(
+                        CheckErrorKind::ToolMalformed,
+                        "clippy",
+                        PathBuf::from("."),
+                        format!("malformed Clippy JSON stream: {reason}"),
+                    )
+                    .with_invocation(invocation_id),
+                );
                 return parsed;
             }
         };
 
         if parsed.finished.is_some() {
-            parsed.issues.push(ToolIssue {
-                error_kind: CheckErrorKind::ToolMalformed,
-                rule: "clippy".to_owned(),
-                path: PathBuf::from("."),
-                message: "unexpected record after Cargo `build-finished` message".to_owned(),
-            });
+            parsed.issues.push(
+                ToolIssue::new(
+                    CheckErrorKind::ToolMalformed,
+                    "clippy",
+                    PathBuf::from("."),
+                    "unexpected record after Cargo `build-finished` message",
+                )
+                .with_invocation(invocation_id),
+            );
             return parsed;
         }
 
@@ -71,7 +79,7 @@ pub(super) fn parse_invocation(
                 parse_compiler_message(
                     &record,
                     invocation_id,
-                    workspace_root,
+                    workspace_roots,
                     root,
                     required_targets,
                     &mut parsed,
@@ -82,89 +90,131 @@ pub(super) fn parse_invocation(
                     parsed.checked.insert(identity);
                 }
                 Err(reason) => {
-                    parsed.issues.push(ToolIssue {
-                        error_kind: CheckErrorKind::ToolMalformed,
-                        rule: "clippy".to_owned(),
-                        path: PathBuf::from("."),
-                        message: reason,
-                    });
+                    parsed.issues.push(
+                        ToolIssue::new(
+                            CheckErrorKind::ToolMalformed,
+                            "clippy",
+                            PathBuf::from("."),
+                            reason,
+                        )
+                        .with_invocation(invocation_id),
+                    );
                     return parsed;
                 }
             },
             Some("build-finished") => match record.get("success") {
                 Some(Json::Bool(success)) => parsed.finished = Some(*success),
                 _ => {
-                    parsed.issues.push(ToolIssue {
-                        error_kind: CheckErrorKind::ToolMalformed,
-                        rule: "clippy".to_owned(),
-                        path: PathBuf::from("."),
-                        message: "Cargo `build-finished` message has no boolean `success`"
-                            .to_owned(),
-                    });
+                    parsed.issues.push(
+                        ToolIssue::new(
+                            CheckErrorKind::ToolMalformed,
+                            "clippy",
+                            PathBuf::from("."),
+                            "Cargo `build-finished` message has no boolean `success`",
+                        )
+                        .with_invocation(invocation_id),
+                    );
                     return parsed;
                 }
             },
             Some(_) => {}
             None => {
-                parsed.issues.push(ToolIssue {
-                    error_kind: CheckErrorKind::ToolMalformed,
-                    rule: "clippy".to_owned(),
-                    path: PathBuf::from("."),
-                    message: "Cargo JSON record has no `reason`".to_owned(),
-                });
+                parsed.issues.push(
+                    ToolIssue::new(
+                        CheckErrorKind::ToolMalformed,
+                        "clippy",
+                        PathBuf::from("."),
+                        "Cargo JSON record has no `reason`",
+                    )
+                    .with_invocation(invocation_id),
+                );
                 return parsed;
             }
         }
     }
 
-    classify_completion(output, &mut parsed);
+    classify_completion(output, invocation_id, &mut parsed);
     parsed
+}
+
+fn resolve_optional_target(
+    record: &Json,
+    required_targets: &BTreeSet<CargoTarget>,
+) -> Option<CargoTarget> {
+    let identity = TargetIdentity::from_record(record).ok()?;
+    Some(
+        required_targets
+            .iter()
+            .find(|candidate| candidate.identity() == identity)
+            .cloned()
+            .unwrap_or_else(|| CargoTarget {
+                package_id: identity.package_id,
+                package_name: String::new(),
+                name: identity.name,
+                kinds: identity.kinds,
+                required_features: Vec::new(),
+                available_features: None,
+            }),
+    )
 }
 
 fn parse_compiler_message(
     record: &Json,
     invocation_id: &str,
-    workspace_root: &Path,
+    workspace_roots: &[&Path],
     root: &Path,
     required_targets: &BTreeSet<CargoTarget>,
     parsed: &mut ParsedInvocation,
 ) {
     let Some(message) = record.get("message") else {
-        parsed.issues.push(ToolIssue {
-            error_kind: CheckErrorKind::ToolMalformed,
-            rule: "clippy".to_owned(),
-            path: PathBuf::from("."),
-            message: "Cargo diagnostic has no `message`".to_owned(),
-        });
+        parsed.issues.push(
+            ToolIssue::new(
+                CheckErrorKind::ToolMalformed,
+                "clippy",
+                PathBuf::from("."),
+                "Cargo diagnostic has no `message`",
+            )
+            .with_invocation(invocation_id),
+        );
         return;
     };
     let Some(level) = message.get("level").and_then(Json::text) else {
-        parsed.issues.push(ToolIssue {
-            error_kind: CheckErrorKind::ToolMalformed,
-            rule: "clippy".to_owned(),
-            path: PathBuf::from("."),
-            message: "Cargo diagnostic has no `level`".to_owned(),
-        });
+        parsed.issues.push(
+            ToolIssue::new(
+                CheckErrorKind::ToolMalformed,
+                "clippy",
+                PathBuf::from("."),
+                "Cargo diagnostic has no `level`",
+            )
+            .with_invocation(invocation_id),
+        );
         return;
     };
 
     let Some(text) = message.get("message").and_then(Json::text) else {
-        parsed.issues.push(ToolIssue {
-            error_kind: CheckErrorKind::ToolMalformed,
-            rule: "clippy".to_owned(),
-            path: PathBuf::from("."),
-            message: "Clippy diagnostic has no message text".to_owned(),
-        });
+        parsed.issues.push(
+            ToolIssue::new(
+                CheckErrorKind::ToolMalformed,
+                "clippy",
+                PathBuf::from("."),
+                "Clippy diagnostic has no message text",
+            )
+            .with_invocation(invocation_id),
+        );
         return;
     };
 
     if matches!(level, "error: internal compiler error" | "fatal") {
-        parsed.issues.push(ToolIssue {
-            error_kind: CheckErrorKind::ToolExecution,
-            rule: "clippy".to_owned(),
-            path: PathBuf::from("."),
-            message: text.to_owned(),
-        });
+        parsed.issues.push(
+            ToolIssue::new(
+                CheckErrorKind::ToolExecution,
+                "clippy",
+                PathBuf::from("."),
+                text.to_owned(),
+            )
+            .with_invocation(invocation_id)
+            .with_opt_target(resolve_optional_target(record, required_targets)),
+        );
         return;
     }
 
@@ -177,14 +227,22 @@ fn parse_compiler_message(
     let code = message.at(&["code", "code"]).and_then(Json::text);
     let Some(rule) = code.filter(|code| is_clippy_rule(code)) else {
         if diagnostic_level == DiagnosticLevel::Error {
-            parsed.issues.push(ToolIssue {
-                error_kind: CheckErrorKind::ToolExecution,
-                rule: code
-                    .map(|code| format!("rustc::{code}"))
-                    .unwrap_or_else(|| "rustc::error".to_owned()),
-                path: PathBuf::from("."),
-                message: text.to_owned(),
-            });
+            if code.is_none() && is_empty_spans(message) && is_rustc_abort_summary(text) {
+                return;
+            }
+            parsed.issues.push(
+                ToolIssue::new(
+                    CheckErrorKind::ToolExecution,
+                    code.map_or_else(
+                        || "rustc::error".to_owned(),
+                        |code| format!("rustc::{code}"),
+                    ),
+                    PathBuf::from("."),
+                    text.to_owned(),
+                )
+                .with_invocation(invocation_id)
+                .with_opt_target(resolve_optional_target(record, required_targets)),
+            );
         }
         return;
     };
@@ -192,14 +250,15 @@ fn parse_compiler_message(
     let identity = match TargetIdentity::from_record(record) {
         Ok(identity) => identity,
         Err(reason) => {
-            parsed.issues.push(ToolIssue {
-                error_kind: CheckErrorKind::ToolMalformed,
-                rule: rule.to_owned(),
-                path: PathBuf::from("."),
-                message: format!(
-                    "Clippy diagnostic has missing or invalid target identity: {reason}"
-                ),
-            });
+            parsed.issues.push(
+                ToolIssue::new(
+                    CheckErrorKind::ToolMalformed,
+                    rule.to_owned(),
+                    PathBuf::from("."),
+                    format!("Clippy diagnostic has missing or invalid target identity: {reason}"),
+                )
+                .with_invocation(invocation_id),
+            );
             return;
         }
     };
@@ -218,21 +277,27 @@ fn parse_compiler_message(
         });
 
     if diagnostic_level == DiagnosticLevel::Error {
-        parsed.checked.insert(identity);
-        parsed.denied_targets.insert(target.clone());
-        parsed.denied_error_count += 1;
+        let entry = parsed
+            .denied_errors_by_target
+            .entry(identity)
+            .or_insert_with(|| (target.clone(), 0));
+        entry.1 += 1;
     }
 
     let (path, line, column, byte_range) =
-        match extract_location(record, message, rule, workspace_root, root) {
+        match extract_location(record, message, rule, workspace_roots, root) {
             Ok(location) => location,
             Err(reason) => {
-                parsed.issues.push(ToolIssue {
-                    error_kind: CheckErrorKind::ToolMalformed,
-                    rule: rule.to_owned(),
-                    path: PathBuf::from("."),
-                    message: reason,
-                });
+                parsed.issues.push(
+                    ToolIssue::new(
+                        CheckErrorKind::ToolMalformed,
+                        rule.to_owned(),
+                        PathBuf::from("."),
+                        reason,
+                    )
+                    .with_invocation(invocation_id)
+                    .with_opt_target(Some(target)),
+                );
                 return;
             }
         };
@@ -251,8 +316,36 @@ fn parse_compiler_message(
     });
 }
 
-fn classify_completion(output: &ToolOutput, parsed: &mut ParsedInvocation) {
+fn is_empty_spans(message: &Json) -> bool {
+    matches!(message.get("spans"), Some(Json::Array(items)) if items.is_empty())
+}
+
+fn is_rustc_abort_summary(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("aborting due to ") else {
+        return false;
+    };
+    let errors_part = rest
+        .split_once("; ")
+        .map_or(rest, |(errors_part, _)| errors_part);
+    let Some((count_str, kind)) = errors_part.split_once(" previous ") else {
+        return false;
+    };
+    matches!(kind, "error" | "errors") && count_str.parse::<usize>().is_ok_and(|n| n > 0)
+}
+
+fn classify_completion(output: &ToolOutput, invocation_id: &str, parsed: &mut ParsedInvocation) {
     if !parsed.issues.is_empty() {
+        if parsed.finished.is_none() && output.status.is_some() {
+            parsed.issues.push(
+                ToolIssue::new(
+                    CheckErrorKind::ToolMalformed,
+                    "clippy",
+                    PathBuf::from("."),
+                    "Clippy report ended before Cargo emitted `build-finished`",
+                )
+                .with_invocation(invocation_id),
+            );
+        }
         return;
     }
 
@@ -266,16 +359,22 @@ fn classify_completion(output: &ToolOutput, parsed: &mut ParsedInvocation) {
     }
 
     if parsed.finished == Some(false) && stopped_by_denied_lints(output, parsed) {
+        parsed
+            .checked
+            .extend(parsed.denied_errors_by_target.keys().cloned());
         return;
     }
 
     if parsed.finished.is_none() {
-        parsed.issues.push(ToolIssue {
-            error_kind: CheckErrorKind::ToolMalformed,
-            rule: "clippy".to_owned(),
-            path: PathBuf::from("."),
-            message: "Clippy report ended before Cargo emitted `build-finished`".to_owned(),
-        });
+        parsed.issues.push(
+            ToolIssue::new(
+                CheckErrorKind::ToolMalformed,
+                "clippy",
+                PathBuf::from("."),
+                "Clippy report ended before Cargo emitted `build-finished`",
+            )
+            .with_invocation(invocation_id),
+        );
         return;
     }
 
@@ -286,21 +385,24 @@ fn classify_completion(output: &ToolOutput, parsed: &mut ParsedInvocation) {
     } else {
         stderr.to_owned()
     };
-    parsed.issues.push(ToolIssue {
-        error_kind: CheckErrorKind::ToolExecution,
-        rule: "clippy".to_owned(),
-        path: PathBuf::from("."),
-        message: detail,
-    });
+    parsed.issues.push(
+        ToolIssue::new(
+            CheckErrorKind::ToolExecution,
+            "clippy",
+            PathBuf::from("."),
+            detail,
+        )
+        .with_invocation(invocation_id),
+    );
 }
 
 fn stopped_by_denied_lints(output: &ToolOutput, parsed: &ParsedInvocation) -> bool {
-    if parsed.denied_error_count == 0 || parsed.denied_targets.is_empty() {
+    if parsed.denied_errors_by_target.is_empty() {
         return false;
     }
     match output.status {
-        Some(101) => reconcile_cargo_stderr(&output.stderr, parsed),
-        Some(1) => reconcile_driver_stderr(&output.stderr, parsed),
+        Some(101) => reconcile_stderr_summaries(&output.stderr, parsed, false),
+        Some(1) => reconcile_stderr_summaries(&output.stderr, parsed, true),
         _ => false,
     }
 }
@@ -309,9 +411,14 @@ fn is_error_line(line: &str) -> bool {
     line.starts_with("error:") || line.starts_with("error[")
 }
 
-fn reconcile_cargo_stderr(stderr: &str, parsed: &ParsedInvocation) -> bool {
+fn reconcile_stderr_summaries(
+    stderr: &str,
+    parsed: &ParsedInvocation,
+    allow_empty_summaries: bool,
+) -> bool {
     let mut summary_count = 0usize;
-    let mut total_errors = 0usize;
+    let mut seen_unit_summaries: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut counts_by_target: BTreeMap<TargetIdentity, usize> = BTreeMap::new();
 
     for line in stderr
         .lines()
@@ -321,44 +428,28 @@ fn reconcile_cargo_stderr(stderr: &str, parsed: &ParsedInvocation) -> bool {
         let Some(summary) = parse_compile_summary(line) else {
             return false;
         };
-        if !parsed
-            .denied_targets
-            .iter()
-            .any(|target| summary_matches_target(&summary, target))
-        {
+        if !seen_unit_summaries.insert((summary.package, summary.target_desc)) {
             return false;
         }
-        summary_count += 1;
-        total_errors += summary.count;
-    }
-
-    summary_count > 0 && total_errors == parsed.denied_error_count
-}
-
-fn reconcile_driver_stderr(stderr: &str, parsed: &ParsedInvocation) -> bool {
-    let mut summary_count = 0usize;
-    let mut total_errors = 0usize;
-
-    for line in stderr
-        .lines()
-        .map(str::trim)
-        .filter(|line| is_error_line(line))
-    {
-        let Some(summary) = parse_compile_summary(line) else {
+        let Some((identity, _)) = parsed
+            .denied_errors_by_target
+            .iter()
+            .find(|(_, (target, _))| summary_matches_target(&summary, target))
+        else {
             return false;
         };
-        if !parsed
-            .denied_targets
-            .iter()
-            .any(|target| summary_matches_target(&summary, target))
-        {
-            return false;
-        }
         summary_count += 1;
-        total_errors += summary.count;
+        *counts_by_target.entry(identity.clone()).or_default() += summary.count;
     }
 
-    summary_count == 0 || total_errors == parsed.denied_error_count
+    if summary_count == 0 {
+        return allow_empty_summaries;
+    }
+
+    parsed
+        .denied_errors_by_target
+        .iter()
+        .all(|(identity, (_, expected))| counts_by_target.get(identity) == Some(expected))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -447,7 +538,7 @@ fn extract_location(
     record: &Json,
     message: &Json,
     rule: &str,
-    workspace_root: &Path,
+    workspace_roots: &[&Path],
     root: &Path,
 ) -> Result<ExtractedLocation, String> {
     let spans = message.get("spans");
@@ -478,7 +569,7 @@ fn extract_location(
         };
         match (raw_path, line, column) {
             (Some(raw_path), Some(line), Some(column)) => Ok((
-                normalize_path(raw_path, workspace_root, root),
+                normalize_path_with_roots(raw_path, workspace_roots, root),
                 Some(line),
                 Some(column),
                 byte_range,
@@ -494,7 +585,7 @@ fn extract_location(
                 "Clippy diagnostic without spans has no Cargo manifest path".to_owned()
             })?;
         Ok((
-            normalize_path(manifest, workspace_root, root),
+            normalize_path_with_roots(manifest, workspace_roots, root),
             Some(1),
             Some(1),
             None,

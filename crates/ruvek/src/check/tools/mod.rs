@@ -184,6 +184,41 @@ pub(crate) struct ToolIssue {
     pub(crate) rule: String,
     pub(crate) path: PathBuf,
     pub(crate) message: String,
+    pub(crate) invocation_id: Option<String>,
+    pub(crate) target: Option<CargoTarget>,
+}
+
+impl ToolIssue {
+    pub(crate) fn new(
+        error_kind: CheckErrorKind,
+        rule: impl Into<String>,
+        path: PathBuf,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            error_kind,
+            rule: rule.into(),
+            path,
+            message: message.into(),
+            invocation_id: None,
+            target: None,
+        }
+    }
+
+    pub(crate) fn with_invocation(mut self, invocation_id: impl Into<String>) -> Self {
+        self.invocation_id = Some(invocation_id.into());
+        self
+    }
+
+    pub(crate) fn with_opt_invocation(mut self, invocation_id: Option<String>) -> Self {
+        self.invocation_id = invocation_id;
+        self
+    }
+
+    pub(crate) fn with_opt_target(mut self, target: Option<CargoTarget>) -> Self {
+        self.target = target;
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -294,9 +329,14 @@ pub fn check_tools_with_runner(
 
     let format_result = match format_probe {
         None => ToolRunResult::disabled(ToolId::Rustfmt),
-        Some(probe) => {
-            format::run_format_probed(root, probe, &config.targets, metadata_ref, runner)
+        Some(Ok(true)) => {
+            if let Some(metadata) = metadata_ref {
+                format::run_format_probed(root, &config.targets, metadata, runner)
+            } else {
+                ToolRunResult::new(ToolId::Rustfmt, BTreeSet::new())
+            }
         }
+        Some(probe) => format::probe_failure(probe),
     };
     record_into_report(&mut report, &format_result);
     tools.push(into_summary(format_result));
@@ -371,11 +411,6 @@ fn record_into_report(report: &mut CheckReport, result: &ToolRunResult) {
             });
         }
     }
-    let fallback_invocation = if result.invocations.len() == 1 {
-        Some(result.invocations[0].clone())
-    } else {
-        None
-    };
     for issue in &result.issues {
         report.record_tool(ToolDiagnosticRecord {
             rule: Cow::Owned(issue.rule.clone()),
@@ -385,8 +420,8 @@ fn record_into_report(report: &mut CheckReport, result: &ToolRunResult) {
             error_kind: Some(issue.error_kind),
             message: issue.message.clone(),
             tool: result.tool.as_str(),
-            invocation: fallback_invocation.clone(),
-            target: None,
+            invocation: issue.invocation_id.clone(),
+            target: issue.target.as_ref().map(format_target_label),
         });
     }
 }
@@ -401,24 +436,80 @@ fn into_summary(result: ToolRunResult) -> ToolSummary {
     }
 }
 
-pub(crate) fn normalize_path(raw: &str, workspace_root: &Path, root: &Path) -> PathBuf {
+pub(crate) fn normalize_path_with_roots(
+    raw: &str,
+    workspace_roots: &[&Path],
+    root: &Path,
+) -> PathBuf {
+    let raw_unverbatim = strip_windows_verbatim(raw);
     let path = Path::new(raw);
-    let stripped = if path.has_root() {
-        path.strip_prefix(workspace_root)
-            .ok()
-            .or_else(|| path.strip_prefix(root).ok())
-            .or_else(|| {
-                let canonical = fs::canonicalize(root).ok()?;
-                path.strip_prefix(canonical).ok()
-            })
-            .unwrap_or(path)
+    let unverbatim_path = Path::new(raw_unverbatim.as_ref());
+
+    let stripped = if path.has_root() || unverbatim_path.has_root() {
+        let mut candidates: Vec<PathBuf> = workspace_roots
+            .iter()
+            .copied()
+            .map(Path::to_path_buf)
+            .collect();
+        candidates.push(root.to_path_buf());
+        if let Ok(canonical) = fs::canonicalize(root) {
+            candidates.push(canonical);
+        }
+        if !root.has_root()
+            && !root.is_absolute()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            let joined = cwd.join(root);
+            if let Ok(canonical) = fs::canonicalize(&joined) {
+                candidates.push(canonical);
+            }
+            candidates.push(joined);
+        }
+
+        candidates
+            .iter()
+            .find_map(|base| strip_base_prefix(path, unverbatim_path, base))
+            .unwrap_or_else(|| unverbatim_path.to_path_buf())
     } else {
-        path
+        path.to_path_buf()
     };
-    stripped
-        .strip_prefix("./")
-        .unwrap_or(stripped)
-        .to_path_buf()
+
+    let cleaned: PathBuf = stripped
+        .components()
+        .filter(|component| *component != std::path::Component::CurDir)
+        .collect();
+    if cleaned.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        cleaned
+    }
+}
+
+fn strip_base_prefix(path: &Path, unverbatim_path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(base) {
+        return Some(rel.to_path_buf());
+    }
+    let base_text = base.to_string_lossy();
+    let base_unverbatim = strip_windows_verbatim(&base_text);
+    let base_clean = Path::new(base_unverbatim.as_ref());
+    unverbatim_path
+        .strip_prefix(base_clean)
+        .ok()
+        .or_else(|| path.strip_prefix(base_clean).ok())
+        .map(Path::to_path_buf)
+}
+
+fn strip_windows_verbatim(text: &str) -> Cow<'_, str> {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use super::runner::{CommandRunner, ToolOutput, first_non_empty_line, probe_cargo
 use super::workspace::{TargetRequest, WorkspaceMetadata};
 use super::{
     DiagnosticLevel, NormalizedDiagnostic, TargetCoverage, ToolId, ToolIssue, ToolRunResult,
-    ToolStatus, normalize_path,
+    ToolStatus, normalize_path_with_roots,
 };
 use crate::check::CheckErrorKind;
 
@@ -32,62 +32,73 @@ pub(crate) fn probe_rustfmt(root: &Path, runner: &dyn CommandRunner) -> Result<b
     probe_cargo_subcommand(root, "fmt", runner)
 }
 
-pub(crate) fn run_format_probed(
-    root: &Path,
-    probe: Result<bool, String>,
-    request: &TargetRequest,
-    workspace: Option<&WorkspaceMetadata>,
-    runner: &dyn CommandRunner,
-) -> ToolRunResult {
-    let (required_targets, request_errors) = workspace
-        .map(|meta| meta.resolve_targets(request))
-        .unwrap_or_default();
-    let mut result = ToolRunResult::new(ToolId::Rustfmt, required_targets);
-
+pub(crate) fn probe_failure(probe: Result<bool, String>) -> ToolRunResult {
+    let mut result = ToolRunResult::new(ToolId::Rustfmt, BTreeSet::new());
     match probe {
-        Ok(true) => {}
         Ok(false) => {
-            result.issues.push(ToolIssue {
-                error_kind: CheckErrorKind::ToolMissing,
-                rule: "rustfmt".to_owned(),
-                path: PathBuf::from("."),
-                message: "`cargo fmt` is not installed for the active toolchain".to_owned(),
-            });
-            result.status = ToolStatus::Incomplete;
-            return result;
+            result.issues.push(ToolIssue::new(
+                CheckErrorKind::ToolMissing,
+                "rustfmt",
+                PathBuf::from("."),
+                "`cargo fmt` is not installed for the active toolchain",
+            ));
         }
         Err(message) => {
-            result.issues.push(ToolIssue {
-                error_kind: CheckErrorKind::ToolExecution,
-                rule: "rustfmt".to_owned(),
-                path: PathBuf::from("."),
+            result.issues.push(ToolIssue::new(
+                CheckErrorKind::ToolExecution,
+                "rustfmt",
+                PathBuf::from("."),
                 message,
-            });
-            result.status = ToolStatus::Incomplete;
-            return result;
+            ));
         }
+        Ok(true) => {}
     }
+    result.status = ToolStatus::Incomplete;
+    result
+}
+
+pub(crate) fn run_format_probed(
+    root: &Path,
+    request: &TargetRequest,
+    workspace: &WorkspaceMetadata,
+    runner: &dyn CommandRunner,
+) -> ToolRunResult {
+    let (required_targets, request_errors) = workspace.resolve_targets(request);
+    let mut result = ToolRunResult::new(ToolId::Rustfmt, required_targets.clone());
 
     let mut request_invalid = false;
     for error in request_errors {
-        result.issues.push(ToolIssue {
-            error_kind: CheckErrorKind::ToolCoverage,
-            rule: "rustfmt".to_owned(),
-            path: PathBuf::from("."),
-            message: error,
-        });
+        result.issues.push(ToolIssue::new(
+            CheckErrorKind::ToolCoverage,
+            "rustfmt",
+            PathBuf::from("."),
+            error,
+        ));
         request_invalid = true;
     }
+
+    if required_targets.is_empty() {
+        if !request_invalid {
+            result.issues.push(ToolIssue::new(
+                CheckErrorKind::ToolCoverage,
+                "rustfmt",
+                PathBuf::from("."),
+                "no eligible Cargo targets matched the requested scope",
+            ));
+        }
+        result.status = ToolStatus::Incomplete;
+        return result;
+    }
+
+    let valid_packages: BTreeSet<&str> = required_targets
+        .iter()
+        .map(|target| target.package_name.as_str())
+        .collect();
 
     let invocation_id = if request.packages.is_empty() {
         "rustfmt:0:all".to_owned()
     } else {
-        let pkgs = request
-            .packages
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(",");
+        let pkgs = valid_packages.iter().copied().collect::<Vec<_>>().join(",");
         format!("rustfmt:0:packages={pkgs}")
     };
 
@@ -95,9 +106,9 @@ pub(crate) fn run_format_probed(
     if request.packages.is_empty() {
         args.push("--all".to_owned());
     } else {
-        for package in &request.packages {
+        for package in &valid_packages {
             args.push("--package".to_owned());
-            args.push(package.clone());
+            args.push((*package).to_owned());
         }
     }
     args.extend(["--".to_owned(), "--check".to_owned()]);
@@ -112,29 +123,34 @@ pub(crate) fn run_format_probed(
             } else {
                 CheckErrorKind::ToolExecution
             };
-            result.issues.push(ToolIssue {
-                error_kind,
-                rule: "rustfmt".to_owned(),
-                path: PathBuf::from("."),
-                message: format!("`cargo fmt` could not run: {error}"),
-            });
+            result.issues.push(
+                ToolIssue::new(
+                    error_kind,
+                    "rustfmt",
+                    PathBuf::from("."),
+                    format!("`cargo fmt` could not run: {error}"),
+                )
+                .with_invocation(invocation_id),
+            );
             result.status = ToolStatus::Incomplete;
             return result;
         }
     };
 
     if output.status.is_none() {
-        result.issues.push(ToolIssue {
-            error_kind: CheckErrorKind::ToolExecution,
-            rule: "rustfmt".to_owned(),
-            path: PathBuf::from("."),
-            message: "`cargo fmt` was terminated by a signal before completing".to_owned(),
-        });
+        result.issues.push(
+            ToolIssue::new(
+                CheckErrorKind::ToolExecution,
+                "rustfmt",
+                PathBuf::from("."),
+                "`cargo fmt` was terminated by a signal before completing",
+            )
+            .with_invocation(invocation_id),
+        );
         result.status = ToolStatus::Incomplete;
         return result;
     }
 
-    let workspace_root = workspace.map_or(root, |meta| meta.root.as_path());
     let stderr_has_error = has_stderr_error(&output.stderr);
 
     if output.succeeded() && !stderr_has_error {
@@ -147,7 +163,8 @@ pub(crate) fn run_format_probed(
         return result;
     }
 
-    let diagnostics = parse_diff_diagnostics(&output, workspace_root, root, &invocation_id);
+    let roots = [workspace.root.as_path(), workspace.raw_root.as_path()];
+    let diagnostics = parse_diff_diagnostics(&output, &roots, root, &invocation_id);
     if output.status == Some(1) && !diagnostics.is_empty() && !stderr_has_error {
         result.diagnostics = diagnostics;
         if request_invalid {
@@ -165,15 +182,18 @@ pub(crate) fn run_format_probed(
         .or_else(|| first_non_empty_line(&output.stderr))
         .or_else(|| first_non_empty_line(&output.stdout))
         .unwrap_or("formatting check exited without a complete diff report");
-    result.issues.push(ToolIssue {
-        error_kind: CheckErrorKind::ToolExecution,
-        rule: "rustfmt".to_owned(),
-        path: PathBuf::from("."),
-        message: format!(
-            "`cargo fmt --check` failed with status {}: {detail}",
-            output.status.unwrap_or(-1)
-        ),
-    });
+    result.issues.push(
+        ToolIssue::new(
+            CheckErrorKind::ToolExecution,
+            "rustfmt",
+            PathBuf::from("."),
+            format!(
+                "`cargo fmt --check` failed with status {}: {detail}",
+                output.status.unwrap_or(-1)
+            ),
+        )
+        .with_invocation(invocation_id),
+    );
     result.status = ToolStatus::Incomplete;
     result
 }
@@ -183,15 +203,44 @@ fn has_stderr_error(stderr: &str) -> bool {
 }
 
 fn first_error_line(stderr: &str) -> Option<&str> {
-    stderr
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("Warning:"))
+    let mut in_warning_block = false;
+    for raw_line in stderr.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            in_warning_block = false;
+            continue;
+        }
+        if is_warning_header(trimmed) {
+            in_warning_block = true;
+            continue;
+        }
+        if in_warning_block && is_diagnostic_continuation(raw_line, trimmed) {
+            continue;
+        }
+        return Some(trimmed);
+    }
+    None
+}
+
+fn is_warning_header(trimmed: &str) -> bool {
+    trimmed.starts_with("Warning:")
+        || trimmed.starts_with("warning:")
+        || trimmed.starts_with("warning[")
+}
+
+fn is_diagnostic_continuation(raw_line: &str, trimmed: &str) -> bool {
+    raw_line.starts_with(' ')
+        || raw_line.starts_with('\t')
+        || trimmed.starts_with("-->")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('=')
+        || trimmed.starts_with("note:")
+        || trimmed.starts_with("help:")
 }
 
 fn parse_diff_diagnostics(
     output: &ToolOutput,
-    workspace_root: &Path,
+    workspace_roots: &[&Path],
     root: &Path,
     invocation_id: &str,
 ) -> Vec<NormalizedDiagnostic> {
@@ -199,7 +248,7 @@ fn parse_diff_diagnostics(
     let mut diagnostics = Vec::new();
     for line in output.stdout.lines() {
         if let Some((raw_path, line_number)) = parse_diff_header(line) {
-            let path = normalize_path(raw_path, workspace_root, root);
+            let path = normalize_path_with_roots(raw_path, workspace_roots, root);
             if seen.insert((path.clone(), line_number)) {
                 diagnostics.push(NormalizedDiagnostic {
                     tool: ToolId::Rustfmt,

@@ -200,7 +200,10 @@ fn plan_cache_invalidates_only_comment_rule_when_only_policy_changes() {
         )
         .unwrap();
     assert_eq!(diff.changed_rules(), &[COMMENT_POLICY_ID]);
-    assert_eq!(diff.unchanged_rules(), &[TEST_CONDITIONAL_ASSERTION_ID]);
+    assert_eq!(
+        diff.unchanged_rules(),
+        &[ruvek::check::layers::RULE_ID, TEST_CONDITIONAL_ASSERTION_ID]
+    );
     assert_eq!(updated.executed_rules(), &[COMMENT_POLICY_ID]);
     assert_eq!(updated.outcome(), CheckOutcome::Passed);
     assert_eq!(comment_evals, 2);

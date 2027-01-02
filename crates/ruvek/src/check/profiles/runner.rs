@@ -10,12 +10,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::check::report::PolicySummary;
 use crate::check::sources::{
     DiscoveredFile, collect_verifiable_roots, collect_verifiable_single_root,
     validate_requested_root,
 };
-use crate::check::{CheckOutcome, CheckReport};
+use crate::check::{CheckErrorKind, CheckOutcome, CheckReport};
 use crate::sdk::init::{
     CONFIG_FILE_NAME, EffectiveConfig, InitError, InvocationOverrides as ConfigInvocationOverrides,
     LoadedProject, load_project, resolve_effective,
@@ -324,18 +323,7 @@ pub fn check_project(
             let plan =
                 resolve_with_config(&registry, &config, &combined_project, invocation_rules)?;
             let attach_policy = loaded.exists() || has_explicit_overrides;
-            let blocking = plan
-                .rule(TEST_CONDITIONAL_ASSERTION_ID)
-                .is_some_and(EffectiveRule::is_blocking);
-            let (report, scanned) = if blocking {
-                let mut report = crate::check::check(root);
-                if attach_policy {
-                    report = report.with_policy(policy_summary(&plan));
-                }
-                (report, true)
-            } else {
-                (CheckReport::disabled(policy_summary(&plan)), false)
-            };
+            let (report, scanned) = execute_builtin_single_root(root, &plan, attach_policy);
             Ok(ProjectCheckOutcome {
                 loaded: Some(loaded),
                 config,
@@ -431,19 +419,7 @@ where
         .map(|root| root.as_ref().to_path_buf())
         .collect();
     let attach_policy = loaded.exists() || has_explicit_overrides;
-    let blocking = plan
-        .rule(TEST_CONDITIONAL_ASSERTION_ID)
-        .is_some_and(EffectiveRule::is_blocking);
-    let (report, scanned) = if blocking {
-        let mut report = crate::check::check_roots(&requested_roots);
-        if attach_policy {
-            report = report.with_policy(policy_summary(&plan));
-        }
-        (report, true)
-    } else {
-        validate_root_arguments(&requested_roots)?;
-        (CheckReport::disabled(policy_summary(&plan)), false)
-    };
+    let (report, scanned) = execute_builtin_roots(&requested_roots, &plan, attach_policy)?;
     Ok(ProjectCheckOutcome {
         loaded: Some(loaded),
         config,
@@ -483,19 +459,7 @@ where
         .into_iter()
         .map(|root| root.as_ref().to_path_buf())
         .collect();
-    let blocking = plan
-        .rule(TEST_CONDITIONAL_ASSERTION_ID)
-        .is_some_and(EffectiveRule::is_blocking);
-    let (report, scanned) = if blocking {
-        let mut report = crate::check::check_roots(&requested_roots);
-        if has_explicit_overrides {
-            report = report.with_policy(policy_summary(&plan));
-        }
-        (report, true)
-    } else {
-        validate_root_arguments(&requested_roots)?;
-        (CheckReport::disabled(policy_summary(&plan)), false)
-    };
+    let (report, scanned) = execute_builtin_roots(&requested_roots, &plan, has_explicit_overrides)?;
     Ok(ProjectCheckOutcome {
         loaded: None,
         config,
@@ -527,18 +491,100 @@ fn validate_root_arguments(roots: &[PathBuf]) -> Result<Vec<PathBuf>, ProjectChe
     Ok(canonical_roots)
 }
 
-fn policy_summary(plan: &EffectivePlan) -> PolicySummary {
-    let preset = plan
-        .framework_preset()
-        .map_or_else(|| plan.preset().as_str(), |preset| preset.as_str());
-    let blocking_rules = plan.blocking_rules().map(EffectiveRule::id).collect();
-    let off_rules = plan.off_rules().map(EffectiveRule::id).collect();
-    PolicySummary::new(
-        preset,
-        plan.check_module_enabled(),
-        blocking_rules,
-        off_rules,
-    )
+fn execute_builtin_single_root(
+    root: &Path,
+    plan: &EffectivePlan,
+    attach_policy: bool,
+) -> (CheckReport, bool) {
+    let run_assertions = plan
+        .rule(TEST_CONDITIONAL_ASSERTION_ID)
+        .is_some_and(EffectiveRule::is_blocking);
+    let layer_rule = plan
+        .rule(crate::check::layers::RULE_ID)
+        .filter(|rule| rule.is_blocking());
+
+    let layer_policy = match layer_rule {
+        Some(rule) => match crate::check::layers::LayerPolicy::from_effective_rule(rule) {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                let mut report = CheckReport::for_rule(crate::check::layers::RULE_ID);
+                report.record_for_rule(
+                    crate::check::layers::RULE_ID,
+                    Path::new("."),
+                    None,
+                    Some(CheckErrorKind::Discovery),
+                    error,
+                );
+                if attach_policy {
+                    report = report.with_policy(policy_summary(plan));
+                }
+                return (report, false);
+            }
+        },
+        None => None,
+    };
+
+    if !run_assertions && layer_policy.is_none() {
+        return (CheckReport::disabled(policy_summary(plan)), false);
+    }
+
+    let mut report =
+        crate::check::layers::run_single_pass(root, run_assertions, layer_policy.as_ref());
+    if attach_policy {
+        report = report.with_policy(policy_summary(plan));
+    }
+    (report, true)
+}
+
+fn execute_builtin_roots(
+    roots: &[PathBuf],
+    plan: &EffectivePlan,
+    attach_policy: bool,
+) -> Result<(CheckReport, bool), ProjectCheckError> {
+    let run_assertions = plan
+        .rule(TEST_CONDITIONAL_ASSERTION_ID)
+        .is_some_and(EffectiveRule::is_blocking);
+    let layer_rule = plan
+        .rule(crate::check::layers::RULE_ID)
+        .filter(|rule| rule.is_blocking());
+
+    let layer_policy = match layer_rule {
+        Some(rule) => match crate::check::layers::LayerPolicy::from_effective_rule(rule) {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                validate_root_arguments(roots)?;
+                let mut report = CheckReport::for_rule(crate::check::layers::RULE_ID);
+                report.record_for_rule(
+                    crate::check::layers::RULE_ID,
+                    Path::new("."),
+                    None,
+                    Some(CheckErrorKind::Discovery),
+                    error,
+                );
+                if attach_policy {
+                    report = report.with_policy(policy_summary(plan));
+                }
+                return Ok((report, false));
+            }
+        },
+        None => None,
+    };
+
+    if !run_assertions && layer_policy.is_none() {
+        validate_root_arguments(roots)?;
+        return Ok((CheckReport::disabled(policy_summary(plan)), false));
+    }
+
+    let mut report =
+        crate::check::layers::run_roots_single_pass(roots, run_assertions, layer_policy.as_ref());
+    if attach_policy {
+        report = report.with_policy(policy_summary(plan));
+    }
+    Ok((report, true))
+}
+
+fn policy_summary(plan: &EffectivePlan) -> crate::check::report::PolicySummary {
+    plan.policy_summary()
 }
 
 fn is_unreadable_root_dir(error: &InitError, root: &Path) -> bool {

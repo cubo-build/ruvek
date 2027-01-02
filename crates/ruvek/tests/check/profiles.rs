@@ -173,7 +173,7 @@ fn shared_project_config_disables_check_without_reading_malformed_sources() {
         r#""tool":{"name":"ruvek""#,
         r#""outcome":"passed","complete":true"#,
         r#""selected":0,"examined":0"#,
-        r#""policy":{"preset":"recommended","check_module":false,"blocking":[],"off":["test-conditional-assertion"]}"#,
+        r#""policy":{"preset":"recommended","check_module":false,"blocking":[],"off":["arch-layer-direction","test-conditional-assertion"]}"#,
     ] {
         assert!(json.contains(needle), "missing `{needle}` in {json}");
     }
@@ -190,7 +190,7 @@ fn shared_project_config_disables_check_without_reading_malformed_sources() {
         "Scope: .",
         "Revision: unavailable",
         "Tool: ruvek ",
-        "Policy: preset=recommended, check_module=disabled, blocking=[], off=[test-conditional-assertion]",
+        "Policy: preset=recommended, check_module=disabled, blocking=[], off=[arch-layer-direction, test-conditional-assertion]",
     ] {
         assert!(text.contains(needle), "missing `{needle}` in {text}");
     }
@@ -456,7 +456,10 @@ fn consumer_can_register_future_layer_module_and_enforce_setup_and_incremental_d
         .unwrap();
     assert!(second_plan.rule(STUB_LAYERS_RULE_ID).unwrap().is_off());
     assert_eq!(diff.changed_rules(), &[STUB_LAYERS_RULE_ID]);
-    assert_eq!(diff.unchanged_rules(), &[TEST_CONDITIONAL_ASSERTION_ID]);
+    assert_eq!(
+        diff.unchanged_rules(),
+        &[ruvek::check::layers::RULE_ID, TEST_CONDITIONAL_ASSERTION_ID]
+    );
 }
 
 #[test]

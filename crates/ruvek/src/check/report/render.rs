@@ -237,15 +237,21 @@ impl CheckReport {
                 if let Some(policy) = self.policy() {
                     write_summary_policy(out, policy)?;
                 }
-            } else if self
-                .policy()
-                .is_some_and(|policy| policy.blocking_rules().is_empty())
-            {
-                writeln!(
-                    out,
-                    "passed [check] — all rules disabled ({} Rust source file(s) examined)",
-                    self.coverage().examined()
-                )?;
+            } else if let Some(policy) = self.policy() {
+                if policy.blocking_rules().is_empty() {
+                    writeln!(
+                        out,
+                        "passed [check] — all rules disabled ({} Rust source file(s) examined)",
+                        self.coverage().examined()
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "passed [{}] — examined {} Rust source file(s)",
+                        policy.blocking_rules().join(", "),
+                        self.coverage().examined()
+                    )?;
+                }
             } else {
                 writeln!(
                     out,
@@ -310,7 +316,7 @@ fn status(item: &CheckDiagnostic) -> &'static str {
     }
 }
 
-fn wire_path(path: &Path) -> String {
+pub(crate) fn wire_path(path: &Path) -> String {
     use std::path::Component;
 
     let mut out = String::new();

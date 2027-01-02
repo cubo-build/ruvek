@@ -2,8 +2,11 @@
 
 #[cfg(feature = "build")]
 pub mod build;
+#[cfg(feature = "cache")]
+pub mod cache;
 #[cfg(feature = "check")]
 pub mod check;
 #[cfg(feature = "ci")]
 pub mod ci;
+pub mod project;
 pub mod sdk;

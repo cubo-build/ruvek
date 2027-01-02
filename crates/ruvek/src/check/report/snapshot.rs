@@ -31,6 +31,13 @@ impl<'a> Snapshot<'a> {
         let excerpt = clipped(lines.line_text(self.text, line), column);
         Some(((line, column), (bytes.start, bytes.end), excerpt))
     }
+
+    pub(in crate::check) fn position(&self, offset: usize) -> Option<(usize, usize)> {
+        self.text.get(offset..)?;
+        let lines = self.lines.get_or_init(|| LineIndex::new(self.text));
+        let LineColumn { line, column } = lines.line_column(self.text, offset);
+        Some((line, column))
+    }
 }
 
 fn clipped(line: &str, column: usize) -> Option<Excerpt> {

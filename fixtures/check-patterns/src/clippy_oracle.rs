@@ -96,7 +96,9 @@ impl ClippyStableOracle {
             ));
         }
         let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        let clippy_driver = sysroot.join("bin").join("clippy-driver");
+        let clippy_driver = sysroot
+            .join("bin")
+            .join(format!("clippy-driver{}", std::env::consts::EXE_SUFFIX));
         let rustc = sysroot.join("bin").join("rustc");
         if !clippy_driver.is_file() {
             return Err(format!(

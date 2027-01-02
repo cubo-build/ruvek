@@ -23,12 +23,15 @@ const CONSTRUCTOR_METHODS: &[&str] = &[
 pub fn evaluate(source: &str, policy: &Policy) -> EvalReport {
     let started = Instant::now();
     let justified = justified_lines(source, &policy.tag);
-    let Ok(file) = syn::parse_file(source) else {
-        return EvalReport {
-            verdict: Verdict::Clean,
-            elapsed_us: started.elapsed().as_micros(),
-            visited_units: 0,
-        };
+    let file = match syn::parse_file(source) {
+        Ok(file) => file,
+        Err(err) => {
+            return EvalReport {
+                verdict: Verdict::ParseError(err.to_string()),
+                elapsed_us: started.elapsed().as_micros(),
+                visited_units: 0,
+            };
+        }
     };
 
     let mut analyzer = CandidateAnalyzer {
@@ -53,8 +56,16 @@ pub fn evaluate(source: &str, policy: &Policy) -> EvalReport {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScopeKind {
+    #[default]
+    Module,
+    Block,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ScopeFrame {
+    kind: ScopeKind,
     module_path: Vec<String>,
     imports: BTreeMap<String, Vec<String>>,
     globs: Vec<Vec<String>>,
@@ -193,17 +204,22 @@ impl CandidateAnalyzer<'_> {
                 out.extend_from_slice(&target[1..]);
                 return out;
             }
+            if frame.kind == ScopeKind::Module {
+                break;
+            }
         }
         target.to_vec()
     }
 
     fn push_scope<'ast>(
         &mut self,
+        kind: ScopeKind,
         module_path: Vec<String>,
         items: impl IntoIterator<Item = &'ast Item>,
         f: impl FnOnce(&mut Self),
     ) {
         self.scopes.push(ScopeFrame {
+            kind,
             module_path,
             ..ScopeFrame::default()
         });
@@ -228,6 +244,9 @@ impl CandidateAnalyzer<'_> {
             }
             if frame.imports.contains_key(name) || frame.local_types.contains(name) {
                 return false;
+            }
+            if frame.kind == ScopeKind::Module {
+                break;
             }
         }
         false
@@ -284,6 +303,9 @@ impl CandidateAnalyzer<'_> {
             }
             if !frame.globs.is_empty() {
                 saw_glob = true;
+            }
+            if frame.kind == ScopeKind::Module {
+                break;
             }
         }
 
@@ -378,7 +400,20 @@ impl CandidateAnalyzer<'_> {
     }
 
     fn short_name_is_protected(&self, name: &str) -> bool {
-        self.policy.short_names().contains(&name)
+        if self.policy.short_names().contains(&name) {
+            return true;
+        }
+        // If an enclosing module aliased `name` to a protected lock, keep unresolved
+        // uses in child modules explicitly Inconclusive rather than silently Clean.
+        for frame in &self.scopes {
+            if frame.kind == ScopeKind::Module
+                && let Some(target) = frame.imports.get(name)
+                && self.policy.is_protected_path(&target.join("::"))
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -449,7 +484,9 @@ impl<'ast> Visit<'ast> for CandidateAnalyzer<'_> {
             return;
         }
         self.visited_units += 1;
+        let prev_site = self.site.take();
         visit::visit_item(self, item);
+        self.site = prev_site;
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
@@ -457,7 +494,7 @@ impl<'ast> Visit<'ast> for CandidateAnalyzer<'_> {
             let mut next_mod = self.current_module_path();
             next_mod.push(node.ident.to_string());
             self.precollect_struct_fields(items, &next_mod);
-            self.push_scope(next_mod, items, |analyzer| {
+            self.push_scope(ScopeKind::Module, next_mod, items, |analyzer| {
                 for item in items {
                     analyzer.visit_item(item);
                 }
@@ -475,9 +512,35 @@ impl<'ast> Visit<'ast> for CandidateAnalyzer<'_> {
             })
             .collect();
         let mod_path = self.current_module_path();
-        self.push_scope(mod_path, items, |analyzer| {
+        let prev_site = self.site.take();
+        let prev_ctx = std::mem::replace(&mut self.struct_ctx, StructContext::Outside);
+        let prev_field = self.current_field_init.take();
+        self.push_scope(ScopeKind::Block, mod_path, items, |analyzer| {
             visit::visit_block(analyzer, node);
         });
+        self.current_field_init = prev_field;
+        self.struct_ctx = prev_ctx;
+        self.site = prev_site;
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let prev_site = self.site.take();
+        let prev_ctx = std::mem::replace(&mut self.struct_ctx, StructContext::Outside);
+        let prev_field = self.current_field_init.take();
+        visit::visit_expr_closure(self, node);
+        self.current_field_init = prev_field;
+        self.struct_ctx = prev_ctx;
+        self.site = prev_site;
+    }
+
+    fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
+        let prev_site = self.site.take();
+        let prev_ctx = std::mem::replace(&mut self.struct_ctx, StructContext::Outside);
+        let prev_field = self.current_field_init.take();
+        visit::visit_expr_async(self, node);
+        self.current_field_init = prev_field;
+        self.struct_ctx = prev_ctx;
+        self.site = prev_site;
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {

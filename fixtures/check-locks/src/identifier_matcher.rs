@@ -17,12 +17,15 @@ pub fn evaluate(source: &str, policy: &Policy) -> EvalReport {
     let justified = justified_lines(source, &policy.tag);
     let short_names: BTreeSet<&str> = policy.short_names().into_iter().collect();
 
-    let Ok(stream) = source.parse::<TokenStream>() else {
-        return EvalReport {
-            verdict: Verdict::Clean,
-            elapsed_us: started.elapsed().as_micros(),
-            visited_units: 0,
-        };
+    let stream = match source.parse::<TokenStream>() {
+        Ok(stream) => stream,
+        Err(err) => {
+            return EvalReport {
+                verdict: Verdict::ParseError(err.to_string()),
+                elapsed_us: started.elapsed().as_micros(),
+                visited_units: 0,
+            };
+        }
     };
 
     let mut violations = Vec::new();

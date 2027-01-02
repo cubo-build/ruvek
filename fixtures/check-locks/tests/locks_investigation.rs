@@ -204,14 +204,36 @@ static REGISTRY: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
 fn post_failure_control_repetition_is_stateless() {
     let policy = investigation_policy();
     let all = scenarios();
+    let clean_controls = [
+        "01-control-justified-lock-field",
+        "02-control-lookalike-tuple-ctor",
+        "03-control-external-lookalike-tuple-ctor",
+        "08-control-configured-external-justified",
+        "15-control-aliased-qualified-call-justified",
+        "19-control-local-struct-literal-justified-field",
+    ];
 
-    // First run negative and inconclusive cases.
+    // Pre-failure controls must be Clean.
+    for id in clean_controls {
+        let scenario = all.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(
+            candidate::evaluate(scenario.source, &policy).verdict,
+            Verdict::Clean,
+            "pre-failure control {id} must be Clean"
+        );
+    }
+
+    // Run negative, inconclusive, and parse-error cases.
     for id in [
         "06-negative-unjustified-std-field",
         "07-negative-configured-external-field",
         "12-regression-use-alias-type-pos",
         "16-regression-unknown-glob-import",
         "18-regression-external-struct-literal",
+        "21-regression-child-mod-glob-vs-parent-alias",
+        "22-regression-closure-distant-ctor-not-justified-by-outer-let",
+        "23-regression-lex-parse-error-fail-closed",
+        "24-regression-syntax-parse-error-fail-closed",
     ] {
         let scenario = all.iter().find(|s| s.id == id).unwrap();
         assert_ne!(
@@ -221,14 +243,7 @@ fn post_failure_control_repetition_is_stateless() {
     }
 
     // Immediately repeat clean controls and verify identical Clean outcomes.
-    for id in [
-        "01-control-justified-lock-field",
-        "02-control-lookalike-tuple-ctor",
-        "03-control-external-lookalike-tuple-ctor",
-        "08-control-configured-external-justified",
-        "15-control-aliased-qualified-call-justified",
-        "19-control-local-struct-literal-justified-field",
-    ] {
+    for id in clean_controls {
         let scenario = all.iter().find(|s| s.id == id).unwrap();
         assert_eq!(
             candidate::evaluate(scenario.source, &policy).verdict,
@@ -236,6 +251,135 @@ fn post_failure_control_repetition_is_stateless() {
             "post-failure control {id} must remain Clean"
         );
     }
+}
+
+#[test]
+fn regression_child_mod_glob_does_not_inherit_parent_alias() {
+    let policy = investigation_policy();
+    let all = scenarios();
+    let call_case = all
+        .iter()
+        .find(|s| s.id == "21-regression-child-mod-glob-vs-parent-alias")
+        .unwrap();
+
+    // Parent's `use external_locks::FairMutex as Guard` must NOT propagate into `mod child`.
+    match candidate::evaluate(call_case.source, &policy).verdict {
+        Verdict::Inconclusive(sites) => {
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].symbol, "Guard");
+            assert_eq!(sites[0].reason, InconclusiveReason::GlobImportAmbiguity);
+        }
+        other => panic!("expected Inconclusive(GlobImportAmbiguity), got {other:?}"),
+    }
+
+    // Same module boundary must hold in type position inside `mod child`.
+    let type_case = r#"
+use external_locks::FairMutex as Guard;
+
+mod child {
+    use other::*;
+
+    struct Holder {
+        guard: Guard<u8>,
+    }
+}
+"#;
+    match candidate::evaluate(type_case, &policy).verdict {
+        Verdict::Inconclusive(sites) => {
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].symbol, "Guard");
+            assert_eq!(sites[0].reason, InconclusiveReason::GlobImportAmbiguity);
+        }
+        other => panic!("expected Inconclusive(GlobImportAmbiguity) in type pos, got {other:?}"),
+    }
+}
+
+#[test]
+fn regression_outer_justification_does_not_cover_distant_closure_constructor() {
+    let policy = investigation_policy();
+    let all = scenarios();
+    let block_closure = all
+        .iter()
+        .find(|s| s.id == "22-regression-closure-distant-ctor-not-justified-by-outer-let")
+        .unwrap();
+
+    // Outer `// INVARIANT:` above `let make = || { ... }` must NOT justify `Mutex::new(0)` inside.
+    let report = candidate::evaluate(block_closure.source, &policy);
+    assert_eq!(report.verdict.violation_count(), 1);
+    assert_eq!(report.verdict.inconclusive_count(), 0);
+
+    // Same for expression-bodied closure `let make = || Mutex::new(0);`.
+    let expr_closure = r#"
+use std::sync::Mutex;
+
+fn build() {
+    // INVARIANT: documents only the outer closure binding.
+    let make = ||
+        Mutex::new(0);
+    let _ = make;
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(expr_closure, &policy)
+            .verdict
+            .violation_count(),
+        1
+    );
+
+    // Control: justifying the inner constructor directly makes it Clean.
+    let justified_inner = r#"
+use std::sync::Mutex;
+
+fn build() {
+    let make = || {
+        // INVARIANT: protects shared closure state.
+        let _lock = Mutex::new(0);
+    };
+    let _ = make;
+}
+"#;
+    assert_eq!(
+        candidate::evaluate(justified_inner, &policy).verdict,
+        Verdict::Clean
+    );
+}
+
+#[test]
+fn regression_parse_failures_never_return_clean() {
+    let policy = investigation_policy();
+    let all = scenarios();
+    let lex_err = all
+        .iter()
+        .find(|s| s.id == "23-regression-lex-parse-error-fail-closed")
+        .unwrap();
+    let syntax_err = all
+        .iter()
+        .find(|s| s.id == "24-regression-syntax-parse-error-fail-closed")
+        .unwrap();
+
+    let id_lex = identifier_matcher::evaluate(lex_err.source, &policy);
+    let cand_lex = candidate::evaluate(lex_err.source, &policy);
+    assert!(
+        id_lex.verdict.is_parse_error(),
+        "identifier matcher must fail closed on lex error, got {:?}",
+        id_lex.verdict
+    );
+    assert!(
+        cand_lex.verdict.is_parse_error(),
+        "candidate must fail closed on lex error, got {:?}",
+        cand_lex.verdict
+    );
+
+    let cand_syntax = candidate::evaluate(syntax_err.source, &policy);
+    assert!(
+        cand_syntax.verdict.is_parse_error(),
+        "candidate must fail closed on syntax error, got {:?}",
+        cand_syntax.verdict
+    );
+    assert_ne!(
+        identifier_matcher::evaluate(syntax_err.source, &policy).verdict,
+        Verdict::Clean
+    );
 }
 
 #[test]
@@ -258,11 +402,13 @@ fn separate_from_issue_12_suspension_checks() {
 fn observed_comparison_matrix_and_cost_summary() {
     let policy = investigation_policy();
     let all = scenarios();
-    assert_eq!(all.len(), 20);
+    assert_eq!(all.len(), 24);
 
-    let mut id_total_us = 0u128;
+    let mut id_pass1_us = 0u128;
+    let mut id_pass2_us = 0u128;
     let mut id_total_units = 0usize;
-    let mut cand_total_us = 0u128;
+    let mut cand_pass1_us = 0u128;
+    let mut cand_pass2_us = 0u128;
     let mut cand_total_units = 0usize;
 
     println!("| ID | Factor | Identifier Matcher | Candidate Analyzer |");
@@ -273,7 +419,12 @@ fn observed_comparison_matrix_and_cost_summary() {
         let id_pass2 = identifier_matcher::evaluate(scenario.source, &policy);
         assert_eq!(
             id_pass1.verdict, id_pass2.verdict,
-            "identifier matcher must be deterministic on {}",
+            "identifier matcher verdict must be deterministic on {}",
+            scenario.id
+        );
+        assert_eq!(
+            id_pass1.visited_units, id_pass2.visited_units,
+            "identifier matcher token count must be deterministic on {}",
             scenario.id
         );
 
@@ -281,13 +432,20 @@ fn observed_comparison_matrix_and_cost_summary() {
         let cand_pass2 = candidate::evaluate(scenario.source, &policy);
         assert_eq!(
             cand_pass1.verdict, cand_pass2.verdict,
-            "candidate analyzer must be deterministic on {}",
+            "candidate analyzer verdict must be deterministic on {}",
+            scenario.id
+        );
+        assert_eq!(
+            cand_pass1.visited_units, cand_pass2.visited_units,
+            "candidate analyzer AST visit count must be deterministic on {}",
             scenario.id
         );
 
-        id_total_us += id_pass1.elapsed_us;
+        id_pass1_us += id_pass1.elapsed_us;
+        id_pass2_us += id_pass2.elapsed_us;
         id_total_units += id_pass1.visited_units;
-        cand_total_us += cand_pass1.elapsed_us;
+        cand_pass1_us += cand_pass1.elapsed_us;
+        cand_pass2_us += cand_pass2.elapsed_us;
         cand_total_units += cand_pass1.visited_units;
 
         println!(
@@ -304,6 +462,6 @@ fn observed_comparison_matrix_and_cost_summary() {
     }
 
     println!(
-        "COST_SUMMARY identifier_us={id_total_us} identifier_tokens={id_total_units} candidate_us={cand_total_us} candidate_ast_nodes={cand_total_units}"
+        "COST_SUMMARY identifier_pass1_us={id_pass1_us} identifier_pass2_us={id_pass2_us} identifier_tokens={id_total_units} candidate_pass1_us={cand_pass1_us} candidate_pass2_us={cand_pass2_us} candidate_ast_visits={cand_total_units}"
     );
 }

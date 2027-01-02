@@ -11,7 +11,7 @@ This directory is intentionally kept outside `crates/ruvek/src/` and outside the
 - `src/uses.rs`: `syn::UseTree` leaf expander.
 - `src/identifier_matcher.rs`: lexical token-stream baseline matching short lock type identifiers without type-position or import resolution.
 - `src/candidate.rs`: fail-closed `syn` AST candidate combining parsed type positions, scoped `use`-alias and qualified-path resolution, configured external lock types, homonymous tuple-constructor disambiguation, and `Inconclusive` classification for unresolved symbols.
-- `src/corpus.rs`: 20 paired single-factor Rust scenarios covering controls, negative cases, aliases, qualified calls, configured external types, homonymous tuple constructors, unknown resolution, and separation from `#12` suspension checks.
+- `src/corpus.rs`: 24 paired single-factor Rust scenarios covering controls, negative cases, aliases, qualified calls, configured external types, homonymous tuple constructors, unknown resolution, module boundaries, closure locality, fail-closed parse errors, and separation from `#12` suspension checks.
 - `tests/locks_investigation.rs`: reproducible control, negative, regression, post-failure repetition, and full paired-matrix tests.
 - `LICENSE-APACHE` and `LICENSE-MIT`: preserved dual-license notices for transferred modules.
 

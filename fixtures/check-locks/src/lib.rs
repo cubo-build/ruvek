@@ -96,6 +96,7 @@ pub enum Verdict {
         violations: Vec<LocatedViolation>,
         inconclusive: Vec<InconclusiveSite>,
     },
+    ParseError(String),
 }
 
 impl Verdict {
@@ -126,13 +127,19 @@ impl Verdict {
             Self::Violations(_) => "Violation",
             Self::Inconclusive(_) => "Inconclusive",
             Self::Mixed { .. } => "Mixed",
+            Self::ParseError(_) => "ParseError",
         }
+    }
+
+    #[must_use]
+    pub fn is_parse_error(&self) -> bool {
+        matches!(self, Self::ParseError(_))
     }
 
     #[must_use]
     pub fn violation_count(&self) -> usize {
         match self {
-            Self::Clean | Self::Inconclusive(_) => 0,
+            Self::Clean | Self::Inconclusive(_) | Self::ParseError(_) => 0,
             Self::Violations(v) | Self::Mixed { violations: v, .. } => v.len(),
         }
     }
@@ -140,7 +147,7 @@ impl Verdict {
     #[must_use]
     pub fn inconclusive_count(&self) -> usize {
         match self {
-            Self::Clean | Self::Violations(_) => 0,
+            Self::Clean | Self::Violations(_) | Self::ParseError(_) => 0,
             Self::Inconclusive(i)
             | Self::Mixed {
                 inconclusive: i, ..

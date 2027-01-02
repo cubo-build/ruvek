@@ -247,5 +247,52 @@ async fn work() {
 async fn yield_now() {}
 "#,
         },
+        Scenario {
+            id: "21-regression-child-mod-glob-vs-parent-alias",
+            factor_varied: "Module boundary: parent Guard alias does not propagate over child use other::*",
+            source: r#"
+use external_locks::FairMutex as Guard;
+
+mod child {
+    use other::*;
+
+    fn create() {
+        let _g = Guard::new(0);
+    }
+}
+"#,
+        },
+        Scenario {
+            id: "22-regression-closure-distant-ctor-not-justified-by-outer-let",
+            factor_varied: "Justification locality: outer let justification does not cover distant constructor inside closure",
+            source: r#"
+use std::sync::Mutex;
+
+fn build() {
+    // INVARIANT: documents only the outer closure binding.
+    let make = || {
+        let _lock = Mutex::new(0);
+    };
+    let _ = make;
+}
+"#,
+        },
+        Scenario {
+            id: "23-regression-lex-parse-error-fail-closed",
+            factor_varied: "Fail-closed parse: unclosed delimiter never yields Clean in either analyzer",
+            source: r#"
+fn broken( {
+    let _lock = std::sync::Mutex::new(0);
+"#,
+        },
+        Scenario {
+            id: "24-regression-syntax-parse-error-fail-closed",
+            factor_varied: "Fail-closed parse: balanced-token syntax error yields ParseError in candidate",
+            source: r#"
+fn broken(a: ) {
+    let _lock = std::sync::Mutex::new(0);
+}
+"#,
+        },
     ]
 }

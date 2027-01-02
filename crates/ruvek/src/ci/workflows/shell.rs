@@ -18,56 +18,76 @@ pub(crate) struct ShellDepthExceeded {
     pub(crate) max_depth: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RunnerOs {
+    /// Statically proven non-Windows runner (default `run:` shell is POSIX).
+    NonWindows,
+    /// Statically proven Windows runner (default `run:` shell is `pwsh`).
+    Windows,
+    /// Dynamic or unspecified `runs-on` that may select Windows at runtime.
+    Unproven,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StepShell {
     /// POSIX `sh` / `bash` shell that executes the script.
     Posix,
-    /// POSIX `sh` / `bash` shell configured with `-n` or `-o noexec`.
+    /// POSIX `sh` / `bash` shell configured with `-n` or `-o noexec` before the script operand.
     PosixNoExec,
+    /// Omitted `shell:` on a job whose `runs-on` may select Windows.
+    Unproven,
     /// Non-POSIX or custom shell whose execution boundaries are unsupported.
     Unsupported(String),
 }
 
 /// Classifies an effective GitHub Actions `shell:` template (explicit step
 /// `shell:`, inherited `defaults.run.shell`, or runner default).
-pub(crate) fn classify_shell(shell: Option<&str>, runs_on_windows: bool) -> StepShell {
+pub(crate) fn classify_shell(shell: Option<&str>, runner_os: RunnerOs) -> StepShell {
     let Some(raw) = shell.map(str::trim).filter(|s| !s.is_empty()) else {
-        return if runs_on_windows {
-            StepShell::Unsupported("pwsh".to_owned())
-        } else {
-            StepShell::Posix
+        return match runner_os {
+            RunnerOs::NonWindows => StepShell::Posix,
+            RunnerOs::Windows => StepShell::Unsupported("pwsh".to_owned()),
+            RunnerOs::Unproven => StepShell::Unproven,
         };
     };
 
-    let words = tokenize_shell_template(raw);
-    let Some((program, args)) = invocation(&words).split_first() else {
+    let Some(words) = tokenize_shell_template(raw) else {
+        return StepShell::Unsupported(raw.to_owned());
+    };
+    let invoked = invocation(&words);
+    if invoked.len() != words.len() {
+        return StepShell::Unsupported(raw.to_owned());
+    }
+    let Some((program, args)) = invoked.split_first() else {
         return StepShell::Unsupported(raw.to_owned());
     };
     if !is_posix_shell(program) {
         return StepShell::Unsupported(raw.to_owned());
     }
-    let filtered = args
-        .iter()
-        .map(String::as_str)
-        .filter(|arg| !arg.contains("{0}"));
-    match parse_shell_args(filtered) {
-        ShellInvocation::NoExec => StepShell::PosixNoExec,
-        ShellInvocation::Inline(_) | ShellInvocation::Stdin | ShellInvocation::Other => {
+    if args.is_empty() {
+        return StepShell::Posix;
+    }
+    match parse_shell_args(args.iter().map(String::as_str)) {
+        ShellInvocation::NoExec(Some(target)) if target.contains("{0}") => StepShell::PosixNoExec,
+        ShellInvocation::Script(target) | ShellInvocation::Inline(target)
+            if target.contains("{0}") =>
+        {
             StepShell::Posix
         }
+        ShellInvocation::NoExec(_)
+        | ShellInvocation::Script(_)
+        | ShellInvocation::Inline(_)
+        | ShellInvocation::Stdin
+        | ShellInvocation::Other => StepShell::Unsupported(raw.to_owned()),
     }
 }
 
-fn tokenize_shell_template(template: &str) -> Vec<String> {
-    tokenize(template)
-        .into_iter()
-        .find_map(|command| match command {
-            ShellCommand::Words { words, .. } => Some(words),
-            ShellCommand::EnterSubshell
-            | ShellCommand::ExitSubshell
-            | ShellCommand::Heredoc { .. } => None,
-        })
-        .unwrap_or_default()
+fn tokenize_shell_template(template: &str) -> Option<Vec<String>> {
+    let mut commands = tokenize(template).into_iter();
+    match (commands.next(), commands.next()) {
+        (Some(ShellCommand::Words { words, .. }), None) if !words.is_empty() => Some(words),
+        _ => None,
+    }
 }
 
 fn is_posix_shell(program: &str) -> bool {
@@ -95,7 +115,8 @@ enum ShellCommand {
 enum ShellInvocation<'a> {
     Inline(&'a str),
     Stdin,
-    NoExec,
+    Script(&'a str),
+    NoExec(Option<&'a str>),
     Other,
 }
 
@@ -141,7 +162,7 @@ fn collect_commands(
                 }
                 let abs_offset = base_line_offset + line_offset;
                 match shell_invocation(&words) {
-                    Some(ShellInvocation::NoExec) => {
+                    Some(ShellInvocation::NoExec(_)) => {
                         // `bash -n ...` / `sh -n ...` only syntax-checks; do not treat as executed.
                         continue;
                     }
@@ -152,7 +173,12 @@ fn collect_commands(
                         });
                         collect_commands(inline_script, abs_offset, inline_depth + 1, out)?;
                     }
-                    Some(ShellInvocation::Stdin | ShellInvocation::Other) | None => {
+                    Some(
+                        ShellInvocation::Stdin
+                        | ShellInvocation::Script(_)
+                        | ShellInvocation::Other,
+                    )
+                    | None => {
                         out.push(ActiveCommand {
                             line_offset: abs_offset,
                             words,
@@ -559,9 +585,10 @@ impl Operand {
     fn resolve(self, operand: Option<&str>) -> ShellInvocation<'_> {
         match (self, operand) {
             (Self::Command, Some(command)) => ShellInvocation::Inline(command),
+            (Self::Command, None) => ShellInvocation::Other,
             (Self::Stdin, _) => ShellInvocation::Stdin,
             (Self::ScriptFile, None) => ShellInvocation::Stdin,
-            _ => ShellInvocation::Other,
+            (Self::ScriptFile, Some(script)) => ShellInvocation::Script(script),
         }
     }
 }
@@ -573,12 +600,14 @@ fn enables_noexec(words: &[String]) -> bool {
     let mut args = args.iter().map(String::as_str);
     let mut noexec = false;
     while command == "set"
-        && let Some(options) = args.next().and_then(short_options)
+        && let Some((enable, options)) = args.next().and_then(signed_short_options)
     {
         let Some(names) = option_names(options, &mut args) else {
             return noexec;
         };
-        noexec |= sets_noexec(options, &names);
+        if sets_noexec(options, &names) {
+            noexec = enable;
+        }
     }
     noexec
 }
@@ -590,36 +619,51 @@ fn parse_shell_args<'a>(mut args: impl Iterator<Item = &'a str>) -> ShellInvocat
         let resolved = match arg {
             "--" => operand.resolve(args.next()),
             "--init-file" | "--rcfile" => match args.next() {
-                Some(file) if !file.starts_with('-') => continue,
+                Some(file) if !file.starts_with('-') && !file.contains("{0}") => continue,
                 _ => ShellInvocation::Other,
             },
-            long if long.starts_with("--") => continue,
-            _ => match short_options(arg) {
-                Some(options) => {
+            long if long.starts_with("--") => {
+                if long.contains("{0}") {
+                    return ShellInvocation::Other;
+                }
+                continue;
+            }
+            _ => match signed_short_options(arg) {
+                Some((enable, options)) => {
                     let Some(names) = option_names(options, &mut args) else {
                         return if noexec {
-                            ShellInvocation::NoExec
+                            ShellInvocation::NoExec(None)
                         } else {
                             ShellInvocation::Other
                         };
                     };
-                    noexec |= sets_noexec(options, &names);
-                    operand = operand.after(options);
+                    if sets_noexec(options, &names) {
+                        noexec = enable;
+                    }
+                    if enable {
+                        operand = operand.after(options);
+                    }
                     continue;
                 }
                 None => operand.resolve(Some(arg)),
             },
         };
-        return if noexec {
-            ShellInvocation::NoExec
-        } else {
-            resolved
-        };
+        return into_noexec_if_set(noexec, resolved);
     }
-    if noexec {
-        ShellInvocation::NoExec
-    } else {
-        operand.resolve(None)
+    let resolved = operand.resolve(None);
+    into_noexec_if_set(noexec, resolved)
+}
+
+fn into_noexec_if_set(noexec: bool, resolved: ShellInvocation<'_>) -> ShellInvocation<'_> {
+    if !noexec {
+        return resolved;
+    }
+    match resolved {
+        ShellInvocation::Script(target) | ShellInvocation::Inline(target) => {
+            ShellInvocation::NoExec(Some(target))
+        }
+        ShellInvocation::Stdin | ShellInvocation::NoExec(_) => ShellInvocation::NoExec(None),
+        ShellInvocation::Other => ShellInvocation::Other,
     }
 }
 
@@ -632,15 +676,22 @@ fn option_names<'a>(
         .filter(|option| matches!(option, b'o' | b'O'))
         .count();
     let names: Vec<&str> = args.take(wanted).collect();
-    (names.len() == wanted && !names.iter().any(|name| name.starts_with('-'))).then_some(names)
+    (names.len() == wanted
+        && !names
+            .iter()
+            .any(|name| name.starts_with('-') || name.contains("{0}")))
+    .then_some(names)
 }
 
 fn sets_noexec(options: &str, names: &[&str]) -> bool {
     options.contains('n') || names.contains(&"noexec")
 }
 
-fn short_options(arg: &str) -> Option<&str> {
-    arg.strip_prefix('-').filter(|options| {
-        !options.is_empty() && options.bytes().all(|option| option.is_ascii_alphabetic())
-    })
+fn signed_short_options(arg: &str) -> Option<(bool, &str)> {
+    let (enable, options) = arg
+        .strip_prefix('-')
+        .map(|opts| (true, opts))
+        .or_else(|| arg.strip_prefix('+').map(|opts| (false, opts)))?;
+    (!options.is_empty() && options.bytes().all(|option| option.is_ascii_alphabetic()))
+        .then_some((enable, options))
 }

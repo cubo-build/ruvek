@@ -266,3 +266,144 @@ jobs:
         Some("Explicit bash executes heredoc")
     );
 }
+
+#[test]
+fn repository_fixture_script_position_dynamic_runs_on_missing_jobs_and_checkout_only_policy() {
+    let default_checker = WorkflowChecker::default();
+    let checkout_only = WorkflowChecker::new(Policy::empty().with_rule(Rule::CheckoutCredentials));
+
+    // 1. `{}` and missing-jobs workflows fail closed as Incomplete; valid jobs pass.
+    for (label, yaml) in [
+        ("empty-brace", "{}\n"),
+        ("missing-jobs", "on: push\npermissions:\n  contents: read\n"),
+        (
+            "empty-jobs-map",
+            "on: push\npermissions:\n  contents: read\njobs: {}\n",
+        ),
+    ] {
+        let repo = TempRepo::new(label);
+        repo.write(".github/workflows/ci.yml", yaml);
+        let report = default_checker.check_repository(repo.path());
+        assert_eq!(report.outcome(), Outcome::Incomplete);
+        assert!(matches!(
+            report.findings()[0].kind(),
+            FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+        ));
+    }
+    let valid_jobs_repo = TempRepo::new("valid-jobs");
+    valid_jobs_repo.write(".github/workflows/ci.yml", &control_workflow());
+    assert_eq!(
+        default_checker
+            .check_repository(valid_jobs_repo.path())
+            .outcome(),
+        Outcome::Passed
+    );
+
+    // 2. `bash {0} -n` executes and flags violations, while `bash -n {0}` skips execution.
+    let script_pos_repo = TempRepo::new("script-pos");
+    script_pos_repo.write(
+        ".github/workflows/ci.yml",
+        "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Noexec flag before placeholder
+        shell: bash -n {0}
+        run: echo ${{ github.event.issue.title }}
+      - name: Trailing -n passed to script
+        shell: bash {0} -n
+        run: echo ${{ github.event.issue.title }}
+",
+    );
+    let script_pos_report = default_checker.check_repository(script_pos_repo.path());
+    assert_eq!(script_pos_report.outcome(), Outcome::Violation);
+    assert_eq!(script_pos_report.findings().len(), 1);
+    assert_eq!(
+        script_pos_report.findings()[0].location().step(),
+        Some("Trailing -n passed to script")
+    );
+    assert_eq!(script_pos_report.findings()[0].location().line(), 13);
+
+    // 3. Dynamic `runs-on` that may select Windows is Incomplete without `shell:`,
+    //    passes with `defaults.run.shell: bash` (inverse control), and skips shell
+    //    analysis when only `CheckoutCredentials` is active (case 4 + inverse control).
+    let dynamic_unproven_repo = TempRepo::new("dynamic-unproven");
+    dynamic_unproven_repo.write(
+        ".github/workflows/ci.yml",
+        &format!(
+            "\
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  matrix:
+    runs-on: ${{{{ matrix.os }}}}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Safe checkout
+        uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Unproven default shell on matrix
+        run: echo ok
+"
+        ),
+    );
+    let full_policy_report = default_checker.check_repository(dynamic_unproven_repo.path());
+    assert_eq!(full_policy_report.outcome(), Outcome::Incomplete);
+    assert_eq!(
+        full_policy_report.findings()[0].kind(),
+        &FindingKind::Incomplete(IncompleteKind::UnsupportedShell {
+            shell: "unproven".to_owned(),
+        })
+    );
+
+    let checkout_only_report = checkout_only.check_repository(dynamic_unproven_repo.path());
+    assert_eq!(
+        checkout_only_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        checkout_only_report.findings()
+    );
+
+    let dynamic_proven_repo = TempRepo::new("dynamic-proven");
+    dynamic_proven_repo.write(
+        ".github/workflows/ci.yml",
+        &format!(
+            "\
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  matrix:
+    runs-on: ${{{{ matrix.os }}}}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Safe checkout
+        uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Proven bash across matrix
+        run: echo ok
+"
+        ),
+    );
+    let proven_report = default_checker.check_repository(dynamic_proven_repo.path());
+    assert_eq!(
+        proven_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        proven_report.findings()
+    );
+}

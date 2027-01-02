@@ -21,14 +21,6 @@ pub(crate) fn check_permissions(
     let workflow_perms = doc.get("permissions");
 
     if reachable_jobs.is_empty() {
-        if workflow_perms.is_none() && doc.get("jobs").is_some_and(|j| j.entries().is_empty()) {
-            findings.push(Finding::violation(
-                Location::new(path, 1, None, None),
-                Rule::JobPermissions,
-                ViolationKind::MissingPermissions,
-                "workflow declares no permissions",
-            ));
-        }
         return;
     }
 
@@ -216,6 +208,9 @@ pub(crate) fn check_run_script(
     policy: &Policy,
     findings: &mut Vec<Finding>,
 ) {
+    if !policy.requires_shell_analysis() {
+        return;
+    }
     let Some(script) = run_node.text() else {
         return;
     };
@@ -223,6 +218,24 @@ pub(crate) fn check_run_script(
 
     match step_shell {
         StepShell::PosixNoExec => return,
+        StepShell::Unproven => {
+            if policy.is_enabled(Rule::UntrustedExpressions) {
+                check_raw_untrusted_expressions(ctx, base_line, script, findings);
+            }
+            findings.push(Finding::incomplete(
+                Location::new(
+                    ctx.path,
+                    run_node.line,
+                    ctx.job.map(str::to_owned),
+                    ctx.step_name.map(str::to_owned),
+                ),
+                IncompleteKind::UnsupportedShell {
+                    shell: "unproven".to_owned(),
+                },
+                "default `run` shell cannot be proven POSIX because `runs-on` may select Windows; declare an explicit `shell:`",
+            ));
+            return;
+        }
         StepShell::Unsupported(shell_name) => {
             if policy.is_enabled(Rule::UntrustedExpressions) {
                 check_raw_untrusted_expressions(ctx, base_line, script, findings);

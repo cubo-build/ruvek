@@ -801,3 +801,352 @@ jobs:
         &FindingKind::Incomplete(IncompleteKind::ShellDepthLimit { max_depth: 16 })
     );
 }
+
+#[test]
+fn script_operand_position_distinguishes_bash_arg_n_from_noexec() {
+    let checker = WorkflowChecker::default();
+
+    let trailing_n_executes = format!(
+        "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  executes:
+    runs-on: ubuntu-latest
+    env:
+      TOOL_REF: {PINNED_SHA}
+    steps:
+      - name: Script before -n executes
+        shell: bash {{0}} -n
+        run: |
+          TOOL_REF=main
+          echo ${{{{ github.event.issue.title }}}}
+      - name: Double-dash script before -o noexec executes
+        shell: bash -- {{0}} -o noexec
+        run: echo ${{{{ github.head_ref }}}}
+"
+    );
+    let report = checker.check_str(
+        ".github/workflows/script-pos-exec.yml",
+        &trailing_n_executes,
+    );
+    assert_eq!(report.outcome(), Outcome::Violation);
+    assert_eq!(report.findings().len(), 3);
+    assert_eq!(
+        report.findings()[0].rule(),
+        Some(Rule::OverriddenReferences)
+    );
+    assert_eq!(report.findings()[0].location().line(), 13);
+    assert_eq!(
+        report.findings()[1].rule(),
+        Some(Rule::UntrustedExpressions)
+    );
+    assert_eq!(report.findings()[1].location().line(), 14);
+    assert_eq!(
+        report.findings()[2].rule(),
+        Some(Rule::UntrustedExpressions)
+    );
+    assert_eq!(report.findings()[2].location().line(), 17);
+
+    // Inverse control: `-n` / `-o noexec` before `{0}` puts bash in noexec mode.
+    let leading_n_noexec = format!(
+        "\
+on: issues
+permissions:
+  contents: read
+jobs:
+  syntax_only:
+    runs-on: ubuntu-latest
+    env:
+      TOOL_REF: {PINNED_SHA}
+    steps:
+      - name: Flag -n before script does not execute
+        shell: bash -n {{0}}
+        run: |
+          TOOL_REF=main
+          echo ${{{{ github.event.issue.title }}}}
+      - name: Flag -o noexec before script does not execute
+        shell: bash -o noexec {{0}}
+        run: echo ${{{{ github.head_ref }}}}
+"
+    );
+    let control = checker.check_str(".github/workflows/script-pos-noexec.yml", &leading_n_noexec);
+    assert_eq!(
+        control.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        control.findings()
+    );
+}
+
+#[test]
+fn dynamic_runs_on_that_may_select_windows_requires_proven_shell() {
+    let checker = WorkflowChecker::default();
+
+    let matrix_with_windows = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Unproven default shell
+        run: echo ok
+";
+    let report = checker.check_str(".github/workflows/matrix-win.yml", matrix_with_windows);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert_eq!(report.findings().len(), 1);
+    assert_eq!(
+        report.findings()[0].kind(),
+        &FindingKind::Incomplete(IncompleteKind::UnsupportedShell {
+            shell: "unproven".to_owned(),
+        })
+    );
+
+    let unconstrained_dynamic = "\
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  dynamic:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Dynamic runner without shell
+        run: echo ok
+";
+    let report = checker.check_str(".github/workflows/dynamic-input.yml", unconstrained_dynamic);
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+    assert_eq!(report.findings().len(), 1);
+    assert!(matches!(
+        report.findings()[0].kind(),
+        FindingKind::Incomplete(IncompleteKind::UnsupportedShell { .. })
+    ));
+
+    let matrix_include_windows = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+        include:
+          - os: windows-latest
+    steps:
+      - run: echo ok
+";
+    let report = checker.check_str(
+        ".github/workflows/matrix-include.yml",
+        matrix_include_windows,
+    );
+    assert_eq!(report.outcome(), Outcome::Incomplete);
+
+    // Inverse control 1: dynamic `runs-on` with Windows in matrix + explicit POSIX `shell: bash`.
+    let matrix_with_bash_default = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Proven bash across matrix
+        run: echo ok
+";
+    let control_explicit = checker.check_str(
+        ".github/workflows/matrix-win-bash.yml",
+        matrix_with_bash_default,
+    );
+    assert_eq!(
+        control_explicit.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        control_explicit.findings()
+    );
+
+    // Inverse control 2: dynamic `runs-on` whose static matrix only selects non-Windows runners.
+    let matrix_posix_only = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Proven non-Windows matrix
+        run: echo ok
+";
+    let control_posix_matrix =
+        checker.check_str(".github/workflows/matrix-posix.yml", matrix_posix_only);
+    assert_eq!(
+        control_posix_matrix.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        control_posix_matrix.findings()
+    );
+}
+
+#[test]
+fn empty_mapping_and_workflows_without_jobs_are_incomplete() {
+    let default_checker = WorkflowChecker::default();
+    let checkout_only_checker =
+        WorkflowChecker::new(Policy::empty().with_rule(Rule::CheckoutCredentials));
+
+    for (name, content) in [
+        ("empty-map.yml", "{}\n"),
+        ("no-jobs.yml", "on: push\npermissions:\n  contents: read\n"),
+        (
+            "empty-jobs.yml",
+            "on: push\npermissions:\n  contents: read\njobs: {}\n",
+        ),
+        (
+            "seq-jobs.yml",
+            "on: push\npermissions:\n  contents: read\njobs: []\n",
+        ),
+        (
+            "null-job-entry.yml",
+            "on: push\npermissions:\n  contents: read\njobs:\n  build: null\n",
+        ),
+    ] {
+        for checker in [&default_checker, &checkout_only_checker] {
+            let report = checker.check_str(format!(".github/workflows/{name}"), content);
+            assert_eq!(
+                report.outcome(),
+                Outcome::Incomplete,
+                "{name}: {:?}",
+                report.findings()
+            );
+            assert!(matches!(
+                report.findings()[0].kind(),
+                FindingKind::Incomplete(IncompleteKind::ParseError { .. })
+            ));
+        }
+    }
+
+    // Inverse control: workflow declares a non-empty `jobs` mapping (even when gated `if: false`).
+    let gated_job_workflow = "\
+on: push
+permissions:
+  contents: read
+jobs:
+  disabled:
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo inert
+";
+    let gated_report =
+        default_checker.check_str(".github/workflows/gated-job.yml", gated_job_workflow);
+    assert_eq!(
+        gated_report.outcome(),
+        Outcome::Passed,
+        "{:?}",
+        gated_report.findings()
+    );
+    assert_eq!(gated_report.skipped_steps(), 1);
+}
+
+#[test]
+fn checkout_credentials_only_policy_skips_shell_analysis() {
+    let mut deep_script = String::from("echo ok\n");
+    for level in (0..18).rev() {
+        deep_script = format!("bash <<'D{level}'\n{deep_script}D{level}\n");
+    }
+    let indented_deep = deep_script
+        .lines()
+        .map(|line| format!("          {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let compliant_checkout_with_unproven_shells = format!(
+        "\
+on: workflow_dispatch
+jobs:
+  win_and_dynamic:
+    runs-on: ${{{{ inputs.os }}}}
+    steps:
+      - name: Safe checkout
+        uses: {PINNED_CHECKOUT}
+        with:
+          persist-credentials: false
+      - name: Unproven default shell step
+        run: Write-Output ok
+      - name: Explicit pwsh step
+        shell: pwsh
+        run: Write-Output ${{{{ github.event.issue.title }}}}
+      - name: Deep bash heredoc step
+        shell: bash
+        run: |
+{indented_deep}
+"
+    );
+
+    let checkout_only = WorkflowChecker::new(Policy::empty().with_rule(Rule::CheckoutCredentials));
+    let passed = checkout_only.check_str(
+        ".github/workflows/checkout-only-pass.yml",
+        &compliant_checkout_with_unproven_shells,
+    );
+    assert_eq!(passed.outcome(), Outcome::Passed, "{:?}", passed.findings());
+    assert!(passed.findings().is_empty());
+
+    // Violation must not be masked by `Incomplete` from `runs-on: windows-latest` `pwsh` steps.
+    let unsafe_checkout_on_windows = format!(
+        "\
+on: push
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - name: Unsafe checkout
+        uses: {PINNED_CHECKOUT}
+      - name: Windows default pwsh step
+        run: Write-Output ok
+"
+    );
+    let violation = checkout_only.check_str(
+        ".github/workflows/checkout-only-violation.yml",
+        &unsafe_checkout_on_windows,
+    );
+    assert_eq!(violation.outcome(), Outcome::Violation);
+    assert_eq!(violation.findings().len(), 1);
+    assert_eq!(
+        violation.findings()[0].rule(),
+        Some(Rule::CheckoutCredentials)
+    );
+
+    // Inverse control: enabling a shell-dependent rule restores `Incomplete` on unproven/pwsh shells.
+    for shell_rule in [Rule::UntrustedExpressions, Rule::OverriddenReferences] {
+        let with_shell_rule = WorkflowChecker::new(
+            Policy::empty()
+                .with_rule(Rule::CheckoutCredentials)
+                .with_rule(shell_rule),
+        );
+        let incomplete = with_shell_rule.check_str(
+            ".github/workflows/checkout-plus-shell.yml",
+            &compliant_checkout_with_unproven_shells,
+        );
+        assert_eq!(incomplete.outcome(), Outcome::Incomplete);
+        assert!(incomplete.findings().iter().any(|finding| matches!(
+            finding.kind(),
+            FindingKind::Incomplete(
+                IncompleteKind::UnsupportedShell { .. } | IncompleteKind::ShellDepthLimit { .. }
+            )
+        )));
+    }
+}

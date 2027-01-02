@@ -30,7 +30,7 @@ use rules::{
     StepContext, check_checkout_credentials, check_permissions, check_run_script, check_uses_pin,
     collect_env,
 };
-use shell::classify_shell;
+use shell::{RunnerOs, classify_shell};
 use yaml::{Node, Value, YamlError};
 
 /// Default maximum workflow or action file size in bytes (1 MiB).
@@ -200,6 +200,10 @@ impl Policy {
     #[must_use]
     pub const fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    pub(crate) fn requires_shell_analysis(&self) -> bool {
+        self.is_enabled(Rule::UntrustedExpressions) || self.is_enabled(Rule::OverriddenReferences)
     }
 }
 
@@ -686,9 +690,50 @@ impl WorkflowChecker {
         collect_env(doc.get("env"), &mut workflow_env);
         let workflow_default_shell = default_run_shell(doc);
 
-        let jobs = doc.get("jobs").map(Node::entries).unwrap_or(&[]);
+        let Some(jobs_node) = doc.get("jobs") else {
+            state.findings.push(Finding::incomplete(
+                Location::new(path, doc.line, None, None),
+                IncompleteKind::ParseError {
+                    message: "workflow YAML must declare a non-empty `jobs` mapping".to_owned(),
+                },
+                "workflow YAML must declare a non-empty `jobs` mapping",
+            ));
+            return;
+        };
+        if !matches!(jobs_node.value, Value::Map(_)) {
+            state.findings.push(Finding::incomplete(
+                Location::new(path, jobs_node.line, None, None),
+                IncompleteKind::ParseError {
+                    message: "workflow `jobs` must be a mapping".to_owned(),
+                },
+                "workflow `jobs` must be a mapping",
+            ));
+            return;
+        }
+        let jobs = jobs_node.entries();
+        if jobs.is_empty() {
+            state.findings.push(Finding::incomplete(
+                Location::new(path, jobs_node.line, None, None),
+                IncompleteKind::ParseError {
+                    message: "workflow `jobs` mapping must not be empty".to_owned(),
+                },
+                "workflow `jobs` mapping must not be empty",
+            ));
+            return;
+        }
+
         let mut reachable_jobs: Vec<(String, &Node)> = Vec::new();
         for (idx, (job_name, job_node)) in jobs.iter().enumerate() {
+            if !matches!(job_node.value, Value::Map(_)) {
+                state.findings.push(Finding::incomplete(
+                    Location::new(path, job_node.line, Some(job_name.clone()), None),
+                    IncompleteKind::ParseError {
+                        message: format!("job `{job_name}` must be a mapping"),
+                    },
+                    format!("job `{job_name}` must be a mapping"),
+                ));
+                continue;
+            }
             let reach = job_reaches.get(idx).copied().unwrap_or(Reach::Blocking);
             if reach == Reach::Never {
                 if let Some(steps) = job_node.get("steps") {
@@ -739,7 +784,7 @@ impl WorkflowChecker {
             let mut job_env = workflow_env.clone();
             collect_env(job_node.get("env"), &mut job_env);
             let job_default_shell = default_run_shell(job_node).or(workflow_default_shell);
-            let runs_on_windows = job_runs_on_windows(job_node);
+            let runner_os = job_runner_os(job_node);
 
             let Some(steps_node) = job_node.get("steps") else {
                 continue;
@@ -751,7 +796,7 @@ impl WorkflowChecker {
                     parent_env: &job_env,
                     shell_defaults: ShellDefaults {
                         default_shell: job_default_shell,
-                        runs_on_windows,
+                        runner_os,
                     },
                 },
                 steps_node.items(),
@@ -825,14 +870,16 @@ impl WorkflowChecker {
                 }
             }
 
-            if let Some(run_node) = step_node.get("run") {
+            if let Some(run_node) = step_node.get("run")
+                && self.policy.requires_shell_analysis()
+            {
                 let mut step_env = parent_env.clone();
                 collect_env(step_node.get("env"), &mut step_env);
                 let effective_shell = step_node
                     .get("shell")
                     .and_then(Node::text)
                     .or(shell_defaults.default_shell);
-                let step_shell = classify_shell(effective_shell, shell_defaults.runs_on_windows);
+                let step_shell = classify_shell(effective_shell, shell_defaults.runner_os);
                 check_run_script(
                     StepContext {
                         path,
@@ -928,7 +975,7 @@ impl WorkflowChecker {
                             parent_env: &empty_env,
                             shell_defaults: ShellDefaults {
                                 default_shell: None,
-                                runs_on_windows: false,
+                                runner_os: RunnerOs::Unproven,
                             },
                         },
                         steps.items(),
@@ -1018,7 +1065,7 @@ impl WorkflowChecker {
                                 parent_env: &empty_env,
                                 shell_defaults: ShellDefaults {
                                     default_shell: None,
-                                    runs_on_windows: false,
+                                    runner_os: RunnerOs::Unproven,
                                 },
                             },
                             steps.items(),
@@ -1081,7 +1128,7 @@ struct StepScope<'a> {
 #[derive(Debug, Clone, Copy)]
 struct ShellDefaults<'a> {
     default_shell: Option<&'a str>,
-    runs_on_windows: bool,
+    runner_os: RunnerOs,
 }
 
 fn default_run_shell(node: &Node) -> Option<&str> {
@@ -1093,17 +1140,143 @@ fn default_run_shell(node: &Node) -> Option<&str> {
         .filter(|shell| !shell.is_empty())
 }
 
-fn job_runs_on_windows(job_node: &Node) -> bool {
+fn job_runner_os(job_node: &Node) -> RunnerOs {
     let Some(runs_on) = job_node.get("runs-on") else {
-        return false;
+        return RunnerOs::Unproven;
     };
+    classify_runs_on_node(runs_on, job_node)
+}
+
+fn classify_runs_on_node(runs_on: &Node, job_node: &Node) -> RunnerOs {
     if let Some(text) = runs_on.text() {
-        return text.to_ascii_lowercase().contains("windows");
+        return classify_runner_label(text, job_node);
     }
-    runs_on.items().iter().any(|item| {
-        item.text()
-            .is_some_and(|text| text.to_ascii_lowercase().contains("windows"))
-    })
+    if !runs_on.items().is_empty() {
+        return classify_runner_label_list(runs_on.items(), job_node);
+    }
+    if let Some(labels) = runs_on.get("labels") {
+        return classify_runs_on_node(labels, job_node);
+    }
+    RunnerOs::Unproven
+}
+
+fn classify_runner_label_list(items: &[Node], job_node: &Node) -> RunnerOs {
+    let mut has_explicit_posix_os = false;
+    let mut has_unproven = false;
+    for item in items {
+        let Some(text) = item.text() else {
+            return RunnerOs::Unproven;
+        };
+        match classify_runner_label(text, job_node) {
+            RunnerOs::Windows => return RunnerOs::Windows,
+            RunnerOs::Unproven => has_unproven = true,
+            RunnerOs::NonWindows => {
+                let lower = text.to_ascii_lowercase();
+                if !text.contains("${{")
+                    && (lower.contains("linux")
+                        || lower.contains("ubuntu")
+                        || lower.contains("macos"))
+                {
+                    has_explicit_posix_os = true;
+                }
+            }
+        }
+    }
+    if has_unproven && !has_explicit_posix_os {
+        RunnerOs::Unproven
+    } else {
+        RunnerOs::NonWindows
+    }
+}
+
+fn classify_runner_label(raw_label: &str, job_node: &Node) -> RunnerOs {
+    let trimmed = raw_label.trim();
+    if trimmed.is_empty() {
+        return RunnerOs::Unproven;
+    }
+    if !trimmed.contains("${{") {
+        return if trimmed.to_ascii_lowercase().contains("windows") {
+            RunnerOs::Windows
+        } else {
+            RunnerOs::NonWindows
+        };
+    }
+    let Some(expanded) = expand_single_matrix_placeholder(trimmed, job_node) else {
+        return RunnerOs::Unproven;
+    };
+    if expanded.is_empty() {
+        return RunnerOs::Unproven;
+    }
+    let any_windows = expanded
+        .iter()
+        .any(|candidate| candidate.to_ascii_lowercase().contains("windows"));
+    let all_windows = expanded
+        .iter()
+        .all(|candidate| candidate.to_ascii_lowercase().contains("windows"));
+    if all_windows {
+        RunnerOs::Windows
+    } else if any_windows {
+        RunnerOs::Unproven
+    } else {
+        RunnerOs::NonWindows
+    }
+}
+
+fn expand_single_matrix_placeholder(label: &str, job_node: &Node) -> Option<Vec<String>> {
+    let (prefix, rest) = label.split_once("${{")?;
+    let (expr, suffix) = rest.split_once("}}")?;
+    if expr.contains("${{") || suffix.contains("${{") {
+        return None;
+    }
+    let dim = expr.trim().strip_prefix("matrix.")?;
+    if dim.is_empty()
+        || !dim
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    let matrix = job_node.get("strategy")?.get("matrix")?;
+    if !matches!(matrix.value, Value::Map(_)) {
+        return None;
+    }
+
+    let mut values = Vec::new();
+    let base_dim = matrix.get(dim);
+    if let Some(dim_node) = base_dim {
+        if !matches!(dim_node.value, Value::Seq(_)) || dim_node.items().is_empty() {
+            return None;
+        }
+        for item in dim_node.items() {
+            let val = item.text()?.trim();
+            if val.is_empty() || val.contains("${{") {
+                return None;
+            }
+            values.push(format!("{prefix}{val}{suffix}"));
+        }
+    }
+    if let Some(include_node) = matrix.get("include") {
+        if !matches!(include_node.value, Value::Seq(_)) {
+            return None;
+        }
+        for row in include_node.items() {
+            if !matches!(row.value, Value::Map(_)) {
+                return None;
+            }
+            match row.get(dim) {
+                Some(val_node) => {
+                    let val = val_node.text()?.trim();
+                    if val.is_empty() || val.contains("${{") {
+                        return None;
+                    }
+                    values.push(format!("{prefix}{val}{suffix}"));
+                }
+                None if base_dim.is_none() => return None,
+                None => {}
+            }
+        }
+    }
+    (!values.is_empty()).then_some(values)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

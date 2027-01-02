@@ -110,6 +110,47 @@ impl Descendants {
         self.uncertain
     }
 
+    pub(super) fn snapshot(&self, inspection_failed: bool) -> super::super::TrackedTree {
+        let mut descendant_pids = Vec::new();
+        let mut subgroup_pgids = Vec::new();
+
+        for (id, tracked) in &self.members {
+            if !tracked.active {
+                continue;
+            }
+            if let Ok(pid) = u32::try_from(id.pid)
+                && pid > 1
+            {
+                descendant_pids.push(pid);
+            }
+            if tracked.group > 1
+                && tracked.group != self.leader_pid
+                && let Ok(pgid) = u32::try_from(tracked.group)
+            {
+                subgroup_pgids.push(pgid);
+            }
+        }
+        for &group in &self.active_subgroups {
+            if group > 1
+                && group != self.leader_pid
+                && let Ok(pgid) = u32::try_from(group)
+            {
+                subgroup_pgids.push(pgid);
+            }
+        }
+
+        descendant_pids.sort_unstable();
+        descendant_pids.dedup();
+        subgroup_pgids.sort_unstable();
+        subgroup_pgids.dedup();
+
+        super::super::TrackedTree {
+            descendant_pids,
+            subgroup_pgids,
+            complete: !inspection_failed && !self.uncertain && self.saw_snapshot,
+        }
+    }
+
     pub(super) fn mark_leader_reaped(&mut self) {
         self.leader_reaped = true;
         self.leader_active = false;
@@ -1776,6 +1817,51 @@ mod tests {
                 .unwrap();
             assert_eq!(pre_alive, 1);
             assert!(!pre_verified.is_uncertain());
+        }
+
+        #[test]
+        fn snapshot_preserves_reparented_subgroup_descendants_and_completeness() {
+            let initial = vec![
+                (
+                    1,
+                    Member {
+                        pid: 100,
+                        group: 100,
+                        started: sample_start_at(10),
+                    },
+                ),
+                (
+                    100,
+                    Member {
+                        pid: 200,
+                        group: 200,
+                        started: sample_start_at(20),
+                    },
+                ),
+            ];
+            let reparented = vec![(
+                1,
+                Member {
+                    pid: 200,
+                    group: 200,
+                    started: sample_start_at(20),
+                },
+            )];
+
+            let mut tracked =
+                Descendants::capture_with(active_leader(100, 10), || Ok(initial.clone())).unwrap();
+            tracked.mark_leader_reaped();
+            tracked.extend_with(|| Ok(reparented.clone())).unwrap();
+
+            let complete_snap = tracked.snapshot(false);
+            assert_eq!(complete_snap.descendant_pids, vec![200]);
+            assert_eq!(complete_snap.subgroup_pgids, vec![200]);
+            assert!(complete_snap.complete);
+
+            let failed_snap = tracked.snapshot(true);
+            assert_eq!(failed_snap.descendant_pids, vec![200]);
+            assert_eq!(failed_snap.subgroup_pgids, vec![200]);
+            assert!(!failed_snap.complete);
         }
     }
 }

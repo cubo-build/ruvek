@@ -1367,3 +1367,256 @@ fn shared_root_orphan_recovery_requires_bound_proof_with_pid_and_unlocked_lease(
     assert_eq!(recovered, orphan_dir);
     assert!(!orphan_dir.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_external_collection_blocks_surviving_descendant_in_separate_subgroup_and_uncertain_tree() {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    use crate::build::process::{IncompleteReason, ProcessOutcome, TerminationProof, TrackedTree};
+
+    let temp = SyntheticRoot::new("unix-subgroup-recovery");
+    let exe = std::env::current_exe().unwrap();
+    let pool = ResourcePool::open(&temp.0).unwrap();
+
+    // Direct leader exits and is completely reaped so `leader_pid` and `child_pgid == leader_pid`
+    // have zero remaining members.
+    let mut leader = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let leader_pid = leader.id();
+    let _ = leader.wait().unwrap();
+
+    // Spawn a descendant in its OWN process group (`subgroup_pid != leader_pid`,
+    // `pgid == subgroup_pid != leader_pid`, `ppid != leader_pid`).
+    let mut subgroup_child = Command::new("/bin/sh")
+        .args(["-c", "read _ || true"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let subgroup_pid = subgroup_child.id();
+    let subgroup_stdin = subgroup_child.stdin.take().unwrap();
+
+    // 1. Tracked surviving descendant in a separate subgroup PGID MUST block recovery
+    //    even after `leader_pid` and `child_pgid` are completely dead.
+    let subgroup_report = run_in_pool_with(
+        &pool,
+        None,
+        AllocationRequest::new(OwnerId::new("subgroup-surviving").unwrap()).with_ports(1),
+        Command::new(&exe),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+        |_cmd, _policy, _cancel, on_spawn| {
+            on_spawn(leader_pid, true).map_err(SupervisedRunError::PostSpawnFailed)?;
+            Ok(ProcessOutcome::test_incomplete_outcome(
+                Some(leader_pid),
+                DescendantState::Surviving { count: 1 },
+                TerminationProof::Incomplete {
+                    reason: IncompleteReason::DescendantsRemaining,
+                },
+                Some(TrackedTree {
+                    descendant_pids: vec![subgroup_pid],
+                    subgroup_pgids: vec![subgroup_pid],
+                    complete: true,
+                }),
+            ))
+        },
+    );
+    assert_eq!(subgroup_report.status(), RunStatus::CleanupIncomplete);
+    let subgroup_port = subgroup_report.ports()[0];
+    let subgroup_recovery = subgroup_report.recovery().expect("subgroup recovery");
+    assert_eq!(
+        super::tree::verify_spawned_tree_dead(subgroup_recovery.spawned_tree().unwrap()),
+        super::tree::TreeStatus::Alive
+    );
+    assert_eq!(
+        subgroup_recovery
+            .recover_after_external_collection_in(&pool)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReleaseBlocked,
+        "surviving descendant in separate subgroup PGID must block external-collection recovery"
+    );
+
+    // Even when only the subgroup PGID is known (e.g. subgroup leader exited while a member
+    // remains in that subgroup PGID), tree verification MUST still report `Alive`.
+    let pgid_only_tree = super::tree::SpawnedTree::from_spawn(leader_pid, true, false)
+        .with_tracked_tree(&TrackedTree {
+            descendant_pids: Vec::new(),
+            subgroup_pgids: vec![subgroup_pid],
+            complete: true,
+        });
+    assert_eq!(
+        super::tree::verify_spawned_tree_dead(&pgid_only_tree),
+        super::tree::TreeStatus::Alive
+    );
+
+    // Drain and reap the separate-subgroup descendant; recovery now succeeds.
+    drop(subgroup_stdin);
+    let _ = subgroup_child.wait().unwrap();
+    assert_eq!(
+        super::tree::verify_spawned_tree_dead(subgroup_recovery.spawned_tree().unwrap()),
+        super::tree::TreeStatus::Dead
+    );
+    let receipt = subgroup_recovery
+        .recover_after_external_collection_in(&pool)
+        .unwrap();
+    assert_eq!(receipt.released_ports(), &[subgroup_port]);
+
+    // 2. When Unix descendant inspection was incomplete/uncertain (`complete: false`),
+    //    external-collection recovery MUST fail closed (`Unprovable` -> `ReleaseBlocked`)
+    //    even though `leader_pid` and `child_pgid` are dead.
+    let uncertain_report = run_in_pool_with(
+        &pool,
+        None,
+        AllocationRequest::new(OwnerId::new("uncertain-tree").unwrap()).with_ports(1),
+        Command::new(&exe),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+        |_cmd, _policy, _cancel, on_spawn| {
+            on_spawn(leader_pid, true).map_err(SupervisedRunError::PostSpawnFailed)?;
+            Ok(ProcessOutcome::test_incomplete_outcome(
+                Some(leader_pid),
+                DescendantState::Unknown,
+                TerminationProof::Incomplete {
+                    reason: IncompleteReason::InspectionFailed,
+                },
+                Some(TrackedTree {
+                    descendant_pids: Vec::new(),
+                    subgroup_pgids: Vec::new(),
+                    complete: false,
+                }),
+            ))
+        },
+    );
+    assert_eq!(uncertain_report.status(), RunStatus::CleanupIncomplete);
+    let uncertain_recovery = uncertain_report.recovery().expect("uncertain recovery");
+    assert_eq!(
+        super::tree::verify_spawned_tree_dead(uncertain_recovery.spawned_tree().unwrap()),
+        super::tree::TreeStatus::Unprovable
+    );
+    assert_eq!(
+        uncertain_recovery
+            .recover_after_external_collection_in(&pool)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReleaseBlocked,
+        "incomplete Unix descendant inspection must fail closed on external-collection recovery"
+    );
+}
+
+#[test]
+fn pre_spawn_release_failure_retains_recoverable_lease_in_shared_pool() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = SyntheticRoot::new("pre-spawn-release-failure");
+    let exe = std::env::current_exe().unwrap();
+    let pool = ResourcePool::open(&temp.0).unwrap();
+
+    #[cfg(unix)]
+    let runs_dir = temp.0.join("runs");
+    #[cfg(unix)]
+    struct RestoreRunsMode(PathBuf);
+    #[cfg(unix)]
+    impl Drop for RestoreRunsMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    #[cfg(unix)]
+    let _restore_guard = RestoreRunsMode(runs_dir.clone());
+
+    #[cfg(windows)]
+    let mut busy_file: Option<fs::File> = None;
+
+    let report = run_in_pool_with(
+        &pool,
+        None,
+        AllocationRequest::new(OwnerId::new("pre-spawn-cleanup").unwrap()).with_ports(1),
+        Command::new(&exe),
+        &ProcessPolicy::new(),
+        &CancellationToken::new(),
+        |cmd, _policy, _cancel, _on_spawn| {
+            #[cfg(unix)]
+            {
+                let _ = cmd;
+                fs::set_permissions(&runs_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let scratch_dir = cmd
+                    .get_envs()
+                    .find_map(|(key, val)| {
+                        if key == ENV_SCRATCH_DIR {
+                            val.map(PathBuf::from)
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("RUVEK_SANDBOX_SCRATCH_DIR set on command");
+                busy_file = Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(scratch_dir.join("busy.bin"))
+                        .unwrap(),
+                );
+            }
+            Err(SupervisedRunError::SpawnFailed(io::Error::new(
+                io::ErrorKind::NotFound,
+                "simulated pre-spawn error",
+            )))
+        },
+    );
+
+    assert_eq!(report.status(), RunStatus::CleanupIncomplete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(!report.released());
+    assert!(report.lease_id().is_some());
+    assert_eq!(report.ports().len(), 1);
+    assert_eq!(report.error_kind(), Some(ErrorKind::CleanupFailed));
+    let message = report.error_message().expect("error message present");
+    assert!(message.contains("simulated pre-spawn error"), "{message}");
+    assert!(
+        message.contains("failed to release unused lease"),
+        "{message}"
+    );
+    assert_eq!(pool.active_count(), 1);
+
+    let port = report.ports()[0];
+    assert!(
+        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))).is_err(),
+        "port {port} must remain held while pre-spawn release failure is unrecovered"
+    );
+
+    let recovery = report
+        .recovery()
+        .expect("pre-spawn release failure must return explicit LeaseRecovery handle");
+    assert!(recovery.execution_id().is_none());
+
+    // Clear the filesystem obstacle and recover the retained lease cleanly.
+    #[cfg(unix)]
+    fs::set_permissions(&runs_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(windows)]
+    drop(busy_file.take());
+
+    let receipt = recovery.retry_cleanup_in(&pool).unwrap();
+    assert_eq!(receipt.released_ports(), &[port]);
+    assert_eq!(pool.active_count(), 0);
+    assert!(
+        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))).is_ok(),
+        "port {port} must be released after recovering pre-spawn cleanup failure"
+    );
+}

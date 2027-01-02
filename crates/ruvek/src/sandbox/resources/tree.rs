@@ -8,6 +8,8 @@
 //! kill-on-close Job Object on Windows) and every member of that tree is dead.
 
 #[cfg(unix)]
+use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::c_int;
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -16,12 +18,18 @@ use std::io;
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::process::{Command, Stdio};
 
-/// Tree identity recorded synchronously from `on_spawn` when a supervised child starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::build::process::TrackedTree;
+
+/// Tree identity recorded synchronously from `on_spawn` when a supervised child starts
+/// and enriched with any tracked descendant PIDs and subgroup PGIDs observed during cleanup.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpawnedTree {
     pub(crate) child_pid: u32,
     pub(crate) child_pgid: u32,
     pub(crate) tree_contained: bool,
+    pub(crate) descendant_pids: Vec<u32>,
+    pub(crate) subgroup_pgids: Vec<u32>,
+    pub(crate) tree_complete: bool,
 }
 
 impl SpawnedTree {
@@ -41,7 +49,34 @@ impl SpawnedTree {
             child_pid,
             child_pgid,
             tree_contained,
+            descendant_pids: Vec::new(),
+            subgroup_pgids: Vec::new(),
+            tree_complete: true,
         }
+    }
+
+    pub(crate) fn with_tracked_tree(mut self, tracked: &TrackedTree) -> Self {
+        for &pid in &tracked.descendant_pids {
+            if pid > 1 && pid != self.child_pid {
+                self.descendant_pids.push(pid);
+            }
+        }
+        for &pgid in &tracked.subgroup_pgids {
+            if pgid > 1 && pgid != self.child_pgid {
+                self.subgroup_pgids.push(pgid);
+            }
+        }
+        self.descendant_pids.sort_unstable();
+        self.descendant_pids.dedup();
+        self.subgroup_pgids.sort_unstable();
+        self.subgroup_pgids.dedup();
+        self.tree_complete = self.tree_complete && tracked.complete;
+        self
+    }
+
+    pub(crate) const fn mark_tree_incomplete(mut self) -> Self {
+        self.tree_complete = false;
+        self
     }
 }
 
@@ -56,10 +91,11 @@ pub(crate) enum TreeStatus {
     Unprovable,
 }
 
-/// Verifies that `tree` had OS-level containment and that both `child_pid` and any
-/// isolated descendant process group (`child_pgid` on Unix) are completely dead.
-pub(crate) fn verify_spawned_tree_dead(tree: SpawnedTree) -> TreeStatus {
-    if !tree.tree_contained || tree.child_pid == 0 {
+/// Verifies that `tree` had OS-level containment, complete tree tracking, and that
+/// `child_pid`, any tracked descendant PIDs, and all isolated process groups
+/// (`child_pgid` plus tracked subgroup PGIDs on Unix) are completely dead.
+pub(crate) fn verify_spawned_tree_dead(tree: &SpawnedTree) -> TreeStatus {
+    if !tree.tree_contained || tree.child_pid == 0 || !tree.tree_complete {
         return TreeStatus::Unprovable;
     }
     match check_pid_status(tree.child_pid) {
@@ -70,7 +106,7 @@ pub(crate) fn verify_spawned_tree_dead(tree: SpawnedTree) -> TreeStatus {
 
     #[cfg(unix)]
     {
-        verify_unix_child_tree_dead(tree.child_pid, tree.child_pgid)
+        verify_unix_child_tree_dead(tree)
     }
     #[cfg(windows)]
     {
@@ -152,27 +188,61 @@ struct ProcTableSnapshot {
 }
 
 #[cfg(unix)]
-fn verify_unix_child_tree_dead(child_pid: u32, child_pgid: u32) -> TreeStatus {
-    if child_pgid <= 1 {
+fn verify_unix_child_tree_dead(tree: &SpawnedTree) -> TreeStatus {
+    if tree.child_pgid <= 1 {
         return TreeStatus::Unprovable;
     }
-    let pgid_probe = probe_unix_pgid(child_pgid);
-    if pgid_probe == TreeStatus::Unprovable {
-        return TreeStatus::Unprovable;
+
+    let mut tracked_pids = HashSet::new();
+    tracked_pids.insert(tree.child_pid);
+    for &pid in &tree.descendant_pids {
+        if pid <= 1 {
+            return TreeStatus::Unprovable;
+        }
+        match check_pid_status(pid) {
+            TreeStatus::Alive => return TreeStatus::Alive,
+            TreeStatus::Unprovable => return TreeStatus::Unprovable,
+            TreeStatus::Dead => {}
+        }
+        tracked_pids.insert(pid);
     }
+
+    let mut tracked_pgids = HashSet::new();
+    tracked_pgids.insert(tree.child_pgid);
+    for &pgid in &tree.subgroup_pgids {
+        if pgid <= 1 {
+            return TreeStatus::Unprovable;
+        }
+        tracked_pgids.insert(pgid);
+    }
+
+    let mut alive_pgids = HashSet::new();
+    for &pgid in &tracked_pgids {
+        match probe_unix_pgid(pgid) {
+            TreeStatus::Alive => {
+                alive_pgids.insert(pgid);
+            }
+            TreeStatus::Dead => {}
+            TreeStatus::Unprovable => return TreeStatus::Unprovable,
+        }
+    }
+
     let Some(snapshot) = list_unix_processes() else {
         return TreeStatus::Unprovable;
     };
 
-    let mut saw_pgid_zombie = false;
+    let mut saw_zombie_pgids = HashSet::new();
     for entry in &snapshot.entries {
         if entry.is_zombie {
-            if entry.pgid == child_pgid {
-                saw_pgid_zombie = true;
+            if tracked_pgids.contains(&entry.pgid) {
+                saw_zombie_pgids.insert(entry.pgid);
             }
             continue;
         }
-        if entry.pid == child_pid || entry.ppid == child_pid || entry.pgid == child_pgid {
+        if tracked_pids.contains(&entry.pid)
+            || tracked_pids.contains(&entry.ppid)
+            || tracked_pgids.contains(&entry.pgid)
+        {
             return TreeStatus::Alive;
         }
     }
@@ -180,7 +250,10 @@ fn verify_unix_child_tree_dead(child_pid: u32, child_pgid: u32) -> TreeStatus {
     if !snapshot.complete {
         return TreeStatus::Unprovable;
     }
-    if pgid_probe == TreeStatus::Alive && !saw_pgid_zombie {
+    if alive_pgids
+        .iter()
+        .any(|pgid| !saw_zombie_pgids.contains(pgid))
+    {
         return TreeStatus::Alive;
     }
     TreeStatus::Dead

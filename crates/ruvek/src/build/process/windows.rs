@@ -271,6 +271,7 @@ impl WindowsSupervisor {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::UnsupportedContainment,
                 },
+                tracked_tree: None,
             },
             Containment::SetupFailed => CleanupReport {
                 status,
@@ -278,12 +279,14 @@ impl WindowsSupervisor {
                 proof: TerminationProof::Incomplete {
                     reason: IncompleteReason::ContainmentSetupFailed,
                 },
+                tracked_tree: None,
             },
             Containment::Job(job) => match job.assigned_process_count() {
                 Ok(0) => CleanupReport {
                     status,
                     descendants: DescendantState::AccountedFor,
                     proof: TerminationProof::Complete,
+                    tracked_tree: None,
                 },
                 Ok(_) => {
                     let grace_deadline = Deadline::after(grace_period);
@@ -292,6 +295,7 @@ impl WindowsSupervisor {
                             status,
                             descendants: DescendantState::AccountedFor,
                             proof: TerminationProof::Complete,
+                            tracked_tree: None,
                         };
                     }
                     let reap_deadline = Deadline::after(reap_grace);
@@ -304,6 +308,7 @@ impl WindowsSupervisor {
                     proof: TerminationProof::Incomplete {
                         reason: IncompleteReason::InspectionFailed,
                     },
+                    tracked_tree: None,
                 },
             },
         }
@@ -329,6 +334,7 @@ impl WindowsSupervisor {
                     proof: TerminationProof::Incomplete {
                         reason: IncompleteReason::UnsupportedContainment,
                     },
+                    tracked_tree: None,
                 }
             }
             Containment::SetupFailed => {
@@ -344,6 +350,7 @@ impl WindowsSupervisor {
                     proof: TerminationProof::Incomplete {
                         reason: IncompleteReason::ContainmentSetupFailed,
                     },
+                    tracked_tree: None,
                 }
             }
             Containment::Job(job) => {
@@ -356,6 +363,7 @@ impl WindowsSupervisor {
                         status,
                         descendants: DescendantState::AccountedFor,
                         proof: TerminationProof::Complete,
+                        tracked_tree: None,
                     };
                 }
 
@@ -377,6 +385,7 @@ impl WindowsSupervisor {
                         proof: TerminationProof::Incomplete {
                             reason: IncompleteReason::ReapFailed,
                         },
+                        tracked_tree: None,
                     };
                 }
                 verify_job_empty_until(job, status, reap_deadline)
@@ -472,6 +481,7 @@ fn verify_job_empty_until(
                     status,
                     descendants: DescendantState::AccountedFor,
                     proof: TerminationProof::Complete,
+                    tracked_tree: None,
                 };
             }
             Ok(count) => {
@@ -483,6 +493,7 @@ fn verify_job_empty_until(
                         proof: TerminationProof::Incomplete {
                             reason: IncompleteReason::DescendantsRemaining,
                         },
+                        tracked_tree: None,
                     };
                 }
                 thread::sleep(REAP_POLL_INTERVAL.min(remaining));
@@ -494,6 +505,7 @@ fn verify_job_empty_until(
                     proof: TerminationProof::Incomplete {
                         reason: IncompleteReason::InspectionFailed,
                     },
+                    tracked_tree: None,
                 };
             }
         }

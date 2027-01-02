@@ -64,7 +64,7 @@ pub(crate) fn register_retained_run(pool: Arc<ResourcePool>, recovery: &LeaseRec
         pool,
         token: recovery.token().clone(),
         execution_id: recovery.execution_id(),
-        spawned_tree: recovery.spawned_tree(),
+        spawned_tree: recovery.spawned_tree().cloned(),
         run_dir: recovery.run_dir().to_path_buf(),
         complete_proof: recovery.complete_proof().cloned(),
     };
@@ -113,7 +113,7 @@ pub fn retained_recoveries() -> Vec<LeaseRecovery> {
             LeaseRecovery::new(
                 entry.token.clone(),
                 entry.execution_id,
-                entry.spawned_tree,
+                entry.spawned_tree.clone(),
                 entry.run_dir.clone(),
                 entry.complete_proof.clone(),
                 Some(Arc::clone(&entry.pool)),
@@ -584,26 +584,24 @@ where
         Err(error) => return RunReport::from_resource_error(owner_str, error),
     };
 
-    let (outcome, proof) =
-        match pool.supervise_lease_internal(lease.token(), command, policy, cancel, runner) {
-            Ok(pair) => pair,
-            Err(SuperviseError::PreSpawn(error)) => {
-                // Proven pre-spawn failure (`SupervisedRunError::SpawnFailed`; lease stayed `Idle`):
-                // release the unused lease immediately and classify as `AllocationFailed`.
-                let _ = pool.release(lease.token());
-                return RunReport::from_resource_error(owner_str, error);
-            }
-            Err(SuperviseError::PostSpawn {
-                error,
-                execution_id,
-                spawned_tree,
-            }) => {
-                // Post-spawn failure: retain the lease, bound sockets, and `lease.lock`
-                // in `pool`, and pin `retained_pool` beyond the report lifetime.
+    let (outcome, proof) = match pool.supervise_lease_internal(
+        lease.token(),
+        command,
+        policy,
+        cancel,
+        runner,
+    ) {
+        Ok(pair) => pair,
+        Err(SuperviseError::PreSpawn(error)) => {
+            // Proven pre-spawn failure (`SupervisedRunError::SpawnFailed`; lease stayed `Idle`):
+            // release the unused lease immediately. If release fails, preserve explicit
+            // recoverable ownership (`CleanupIncomplete` + `LeaseRecovery`) instead of
+            // leaving the reservation inaccessible in the pool.
+            if let Err(release_error) = pool.release(lease.token()) {
                 let recovery = LeaseRecovery::new(
                     lease.token().clone(),
-                    Some(execution_id),
-                    spawned_tree,
+                    None,
+                    None,
                     lease.run_dir().to_path_buf(),
                     None,
                     retained_pool.clone(),
@@ -621,17 +619,59 @@ where
                     target_dir: Some(lease.target_dir().to_path_buf()),
                     ports: lease.ports().to_vec(),
                     child_exit_code: None,
-                    descendant_state: Some(DescendantState::Unknown),
+                    descendant_state: None,
                     termination_reason: None,
                     released: false,
                     recovery: Some(recovery),
-                    error_kind: Some(error.kind()),
-                    error_message: Some(error.to_string()),
+                    error_kind: Some(release_error.kind()),
+                    error_message: Some(format!(
+                        "{error}; failed to release unused lease after pre-spawn failure: {release_error}"
+                    )),
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                 };
             }
-        };
+            return RunReport::from_resource_error(owner_str, error);
+        }
+        Err(SuperviseError::PostSpawn {
+            error,
+            execution_id,
+            spawned_tree,
+        }) => {
+            // Post-spawn failure: retain the lease, bound sockets, and `lease.lock`
+            // in `pool`, and pin `retained_pool` beyond the report lifetime.
+            let recovery = LeaseRecovery::new(
+                lease.token().clone(),
+                Some(execution_id),
+                spawned_tree,
+                lease.run_dir().to_path_buf(),
+                None,
+                retained_pool.clone(),
+            );
+            if let Some(pool_arc) = retained_pool {
+                register_retained_run(pool_arc, &recovery);
+            }
+            return RunReport {
+                status: RunStatus::CleanupIncomplete,
+                owner: owner_str,
+                lease_id: Some(lease.lease_id()),
+                generation: Some(lease.generation()),
+                isolation: lease.isolation(),
+                scratch_dir: Some(lease.scratch_dir().to_path_buf()),
+                target_dir: Some(lease.target_dir().to_path_buf()),
+                ports: lease.ports().to_vec(),
+                child_exit_code: None,
+                descendant_state: Some(DescendantState::Unknown),
+                termination_reason: None,
+                released: false,
+                recovery: Some(recovery),
+                error_kind: Some(error.kind()),
+                error_message: Some(error.to_string()),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+        }
+    };
 
     finalize_run(pool, retained_pool, &lease, policy, outcome, proof)
 }
@@ -753,14 +793,24 @@ fn finalize_run(
         let spawned_tree = pool
             .lease_recovery(lease.token())
             .ok()
-            .and_then(|rec| rec.spawned_tree())
+            .and_then(|rec| rec.spawned_tree().cloned())
             .or_else(|| {
                 outcome.pid().map(|pid| {
-                    SpawnedTree::from_spawn(
+                    let mut tree = SpawnedTree::from_spawn(
                         pid,
                         policy.containment() == ContainmentMode::Isolated,
                         policy.allow_breakaway(),
-                    )
+                    );
+                    if let Some(tracked) = outcome.tracked_tree() {
+                        tree = tree.with_tracked_tree(tracked);
+                    }
+                    if cfg!(unix)
+                        && !proof.is_complete()
+                        && outcome.descendant_state() == DescendantState::Unknown
+                    {
+                        tree = tree.mark_tree_incomplete();
+                    }
+                    tree
                 })
             });
         let handle = LeaseRecovery::new(

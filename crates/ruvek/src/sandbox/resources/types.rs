@@ -505,17 +505,19 @@ impl LeaseRecovery {
     /// Direct child PID recorded when the supervised run spawned, if known.
     #[must_use]
     pub fn observed_pid(&self) -> Option<u32> {
-        self.spawned_tree.map(|tree| tree.child_pid)
+        self.spawned_tree.as_ref().map(|tree| tree.child_pid)
     }
 
     /// Returns `true` if a spawned process tree with verified OS containment was recorded.
     #[must_use]
     pub fn tree_contained(&self) -> bool {
-        self.spawned_tree.is_some_and(|tree| tree.tree_contained)
+        self.spawned_tree
+            .as_ref()
+            .is_some_and(|tree| tree.tree_contained)
     }
 
-    pub(crate) const fn spawned_tree(&self) -> Option<SpawnedTree> {
-        self.spawned_tree
+    pub(crate) fn spawned_tree(&self) -> Option<&SpawnedTree> {
+        self.spawned_tree.as_ref()
     }
 
     /// Private run directory path retained pending proven collection.

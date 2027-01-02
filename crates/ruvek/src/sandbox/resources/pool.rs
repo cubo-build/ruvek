@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::build::process::{
-    CancellationToken, ContainmentMode, ProcessOutcome, ProcessPolicy, SupervisedRunError,
-    TerminationReason,
+    CancellationToken, ContainmentMode, DescendantState, ProcessOutcome, ProcessPolicy,
+    SupervisedRunError, TerminationReason,
 };
 
 use super::ports::{PortHandoff, ReservedPort, bind_loopback_ports};
@@ -194,7 +194,7 @@ enum LeaseExecutionState {
     CleanupQuarantined { was_proven_stopped: bool },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct SavedExecutionState {
     exec_state: LeaseExecutionState,
     execution_id: Option<ExecutionId>,
@@ -652,7 +652,7 @@ impl ResourcePool {
         Ok(LeaseRecovery::new(
             token.clone(),
             active.execution_id,
-            active.spawned_tree,
+            active.spawned_tree.clone(),
             active.run_dir.clone(),
             None,
             None,
@@ -862,7 +862,7 @@ impl ResourcePool {
         let mut recorded_tree: Option<SpawnedTree> = None;
         let mut on_spawn = |child_pid: u32, actually_contained: bool| -> io::Result<()> {
             let tree = SpawnedTree::from_spawn(child_pid, actually_contained, allow_breakaway);
-            recorded_tree = Some(tree);
+            recorded_tree = Some(tree.clone());
             self.record_spawned_tree(token, started.execution_id, tree)
         };
 
@@ -909,7 +909,12 @@ impl ResourcePool {
                 allow_breakaway,
             ));
         }
-        let tree_contained = recorded_tree.is_some_and(|tree| tree.tree_contained);
+        if let Some(tracked) = outcome.tracked_tree() {
+            recorded_tree = recorded_tree.map(|tree| tree.with_tracked_tree(tracked));
+        }
+        let tree_contained = recorded_tree
+            .as_ref()
+            .is_some_and(|tree| tree.tree_contained);
 
         let proof = ExecutionProof::new(ExecutionProofInput {
             token: token.clone(),
@@ -921,6 +926,12 @@ impl ResourcePool {
             descendant_state: outcome.descendant_state(),
             proof: outcome.proof(),
         });
+        if cfg!(unix)
+            && !proof.is_complete()
+            && outcome.descendant_state() == DescendantState::Unknown
+        {
+            recorded_tree = recorded_tree.map(SpawnedTree::mark_tree_incomplete);
+        }
         self.finish_supervised_execution(
             token,
             started.execution_id,
@@ -1210,7 +1221,7 @@ impl ResourcePool {
         let saved = SavedExecutionState {
             exec_state: active.exec_state,
             execution_id: active.execution_id,
-            spawned_tree: active.spawned_tree,
+            spawned_tree: active.spawned_tree.clone(),
         };
         active.exec_state = LeaseExecutionState::Running;
         active.execution_id = Some(execution_id);
@@ -1256,7 +1267,7 @@ impl ResourcePool {
                 owner: &active.owner,
                 generation: active.generation,
                 execution_id: Some(execution_id),
-                spawned_tree: Some(tree),
+                spawned_tree: active.spawned_tree.as_ref(),
                 ports: &active.ports,
             },
         )
@@ -1285,7 +1296,7 @@ impl ResourcePool {
                     owner: &active.owner,
                     generation: active.generation,
                     execution_id: saved.execution_id,
-                    spawned_tree: saved.spawned_tree,
+                    spawned_tree: saved.spawned_tree.as_ref(),
                     ports: &active.ports,
                 },
             ) {
@@ -1317,7 +1328,7 @@ impl ResourcePool {
                 active.spawned_tree = fallback_tree;
             }
             active.exec_state = LeaseExecutionState::TerminalIncomplete;
-            return active.spawned_tree;
+            return active.spawned_tree.clone();
         }
         fallback_tree
     }
@@ -1337,8 +1348,8 @@ impl ResourcePool {
             && active.verify_token(self.pool_id, token).is_ok()
             && active.execution_id == Some(execution_id)
         {
-            if active.spawned_tree.is_none() {
-                active.spawned_tree = tree;
+            if let Some(updated_tree) = tree {
+                active.spawned_tree = Some(updated_tree);
             }
             active.exec_state = if is_complete {
                 LeaseExecutionState::ProvenStopped
@@ -1542,34 +1553,45 @@ impl ResourcePool {
                         reason: "recovery handle run_dir does not match active lease".to_owned(),
                     });
                 }
-                if active.execution_id.is_none() || active.execution_id != recovery.execution_id() {
-                    return Err(ResourceError::ReleaseBlockedByDescendants {
-                        lease_id: recovery.lease_id(),
-                        reason: "recovery handle does not match active lease execution".to_owned(),
-                    });
-                }
-                if !matches!(
-                    active.exec_state,
-                    LeaseExecutionState::ProvenStopped
-                        | LeaseExecutionState::CleanupQuarantined {
-                            was_proven_stopped: true
-                        }
-                ) {
-                    return Err(ResourceError::ReleaseBlockedByDescendants {
-                        lease_id: recovery.lease_id(),
-                        reason:
-                            "cannot retry cleanup without complete descendant termination proof; use external collection recovery after reaping contained descendants"
-                                .to_owned(),
-                    });
-                }
-                if let Some(proof) = recovery.complete_proof() {
-                    if !proof.try_consume() {
+                let is_idle_pre_spawn_retry = active.execution_id.is_none()
+                    && recovery.execution_id().is_none()
+                    && matches!(
+                        active.exec_state,
+                        LeaseExecutionState::Idle | LeaseExecutionState::CleanupQuarantined { .. }
+                    );
+                if !is_idle_pre_spawn_retry {
+                    if active.execution_id.is_none()
+                        || active.execution_id != recovery.execution_id()
+                    {
                         return Err(ResourceError::ReleaseBlockedByDescendants {
                             lease_id: recovery.lease_id(),
-                            reason: "execution proof has already been consumed".to_owned(),
+                            reason: "recovery handle does not match active lease execution"
+                                .to_owned(),
                         });
                     }
-                    consumed_proof = Some(proof.clone());
+                    if !matches!(
+                        active.exec_state,
+                        LeaseExecutionState::ProvenStopped
+                            | LeaseExecutionState::CleanupQuarantined {
+                                was_proven_stopped: true
+                            }
+                    ) {
+                        return Err(ResourceError::ReleaseBlockedByDescendants {
+                            lease_id: recovery.lease_id(),
+                            reason:
+                                "cannot retry cleanup without complete descendant termination proof; use external collection recovery after reaping contained descendants"
+                                    .to_owned(),
+                        });
+                    }
+                    if let Some(proof) = recovery.complete_proof() {
+                        if !proof.try_consume() {
+                            return Err(ResourceError::ReleaseBlockedByDescendants {
+                                lease_id: recovery.lease_id(),
+                                reason: "execution proof has already been consumed".to_owned(),
+                            });
+                        }
+                        consumed_proof = Some(proof.clone());
+                    }
                 }
             }
             ReleaseClaimMode::ExternalCollection(recovery) => {
@@ -1597,7 +1619,7 @@ impl ResourcePool {
                         }
                 );
                 if !already_proven {
-                    let Some(tree) = active.spawned_tree else {
+                    let Some(tree) = active.spawned_tree.as_ref() else {
                         return Err(ResourceError::ReleaseBlockedByDescendants {
                             lease_id: recovery.lease_id(),
                             reason:
@@ -1613,11 +1635,11 @@ impl ResourcePool {
                                     .to_owned(),
                         });
                     }
-                    if !tree.tree_contained || tree.child_pid == 0 {
+                    if !tree.tree_contained || tree.child_pid == 0 || !tree.tree_complete {
                         return Err(ResourceError::ReleaseBlockedByDescendants {
                             lease_id: recovery.lease_id(),
                             reason:
-                                "cannot prove external descendant collection for an uncontained or breakaway process tree"
+                                "cannot prove external descendant collection for an uncontained, incomplete, or breakaway process tree"
                                     .to_owned(),
                         });
                     }
@@ -1948,7 +1970,7 @@ struct MetadataRecord<'a> {
     owner: &'a OwnerId,
     generation: Generation,
     execution_id: Option<ExecutionId>,
-    spawned_tree: Option<SpawnedTree>,
+    spawned_tree: Option<&'a SpawnedTree>,
     ports: &'a [ReservedPort],
 }
 

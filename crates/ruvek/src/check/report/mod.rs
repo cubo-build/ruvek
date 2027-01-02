@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -112,21 +113,21 @@ impl Excerpt {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CheckDiagnostic {
     location: Location,
-    rule: &'static str,
+    rule: Cow<'static, str>,
     error_kind: Option<CheckErrorKind>,
     message: String,
     excerpt: Option<Excerpt>,
 }
 
 impl CheckDiagnostic {
-    pub fn rule(&self) -> &'static str {
-        self.rule
+    pub fn rule(&self) -> &str {
+        &self.rule
     }
 
     /// Stable diagnostic code. Violations use their rule ID.
-    pub fn id(&self) -> &'static str {
+    pub fn id(&self) -> &str {
         match self.error_kind {
-            None => self.rule,
+            None => &self.rule,
             Some(CheckErrorKind::Discovery) => "check-discovery-error",
             Some(CheckErrorKind::Read) => "check-read-error",
             Some(CheckErrorKind::Parse) => "check-parse-error",
@@ -317,7 +318,7 @@ impl CheckReport {
                 start,
                 bytes,
             },
-            rule,
+            rule: Cow::Borrowed(rule),
             error_kind,
             message: message.into(),
             excerpt,

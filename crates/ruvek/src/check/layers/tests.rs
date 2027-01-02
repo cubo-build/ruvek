@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    LayerPolicy, RULE_DESCRIPTOR, RULE_ID, check, check_sources, check_with_profile, register,
+    LayerPolicy, LayersRuleModule, RULE_DESCRIPTOR, RULE_ID, check, check_sources,
+    check_with_profile, evaluate_snapshot, register,
 };
 use crate::check::profiles::{
-    InvocationOverrides, ProjectProfile, RuleRegistry, RuleState, TEST_CONDITIONAL_ASSERTION_ID,
+    AnalysisSnapshot, InvocationOverrides, PlanCache, ProjectProfile, RuleEvaluation, RuleRegistry,
+    RuleState, TEST_CONDITIONAL_ASSERTION_ID,
 };
 use crate::check::{CheckErrorKind, CheckOutcome};
 
@@ -357,10 +359,13 @@ fn reexport_violation_triggers_in_real_profile_verification_with_deterministic_d
         "use crate::facade::SharedDb;\npub fn load(_: SharedDb) {}\n\n#[test]\nfn clean() {\n    assert_eq!(2 + 2, 4);\n}\n",
     );
 
-    let mut registry = RuleRegistry::builtin();
-    register(&mut registry).unwrap();
+    let mut standalone = RuleRegistry::new();
+    standalone.register_module(&LayersRuleModule).unwrap();
+    assert_eq!(standalone.rule(RULE_ID), Some(&RULE_DESCRIPTOR));
+    assert!(register(&mut standalone).is_err());
+
+    let registry = RuleRegistry::builtin();
     assert_eq!(registry.rule(RULE_ID), Some(&RULE_DESCRIPTOR));
-    assert!(register(&mut registry).is_err());
 
     let policy = standard_policy();
     let invocation = InvocationOverrides::new();
@@ -431,8 +436,7 @@ fn disabled_rules_skip_source_discovery_and_blocking_without_policy_is_incomplet
     let workspace = TempWorkspace::new("disabled-all");
     workspace.write("src/broken.rs", "fn broken(\n");
 
-    let mut registry = RuleRegistry::builtin();
-    register(&mut registry).unwrap();
+    let registry = RuleRegistry::builtin();
 
     let all_off = ProjectProfile::new()
         .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
@@ -466,4 +470,104 @@ fn disabled_rules_skip_source_discovery_and_blocking_without_policy_is_incomplet
             && item.error_kind() == Some(CheckErrorKind::Discovery)
             && item.message().contains("layer policy is required")
     }));
+}
+
+#[test]
+fn snapshot_evaluation_reads_only_captured_bytes_and_external_reads_prevent_cache_reuse() {
+    let workspace = TempWorkspace::new("snapshot-purity");
+    workspace.write(
+        "src/lib.rs",
+        "pub mod domain;\npub mod facade;\npub mod infra;\n",
+    );
+    workspace.write("src/infra.rs", "pub struct Db;\n");
+    workspace.write("src/facade.rs", "pub use crate::infra::Db as SharedDb;\n");
+    workspace.write(
+        "src/domain.rs",
+        "use crate::facade::SharedDb;\npub fn load(_: SharedDb) {}\n",
+    );
+
+    let policy = standard_policy();
+    let registry = RuleRegistry::builtin();
+    let project = ProjectProfile::new()
+        .with_rule(TEST_CONDITIONAL_ASSERTION_ID, RuleState::Off)
+        .with_rule(RULE_ID, RuleState::Blocking);
+    let invocation = InvocationOverrides::new();
+
+    // Capture immutable bytes before mutating disk.
+    let snapshot = AnalysisSnapshot::from_input_files(
+        workspace.path(),
+        [
+            "src/lib.rs",
+            "src/infra.rs",
+            "src/facade.rs",
+            "src/domain.rs",
+        ],
+    )
+    .unwrap();
+
+    // Mutate disk to a clean state AFTER the snapshot was captured.
+    workspace.write("src/domain.rs", "pub struct Clean;\n");
+
+    let mut cache = PlanCache::new();
+    let mut snapshot_calls = 0usize;
+    let (first, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &project,
+            &invocation,
+            |_, snap| {
+                snapshot_calls += 1;
+                let (report, evaluation) = evaluate_snapshot(snap, &policy).unwrap();
+                assert_eq!(report.outcome(), CheckOutcome::Violation);
+                assert!(evaluation.is_verified());
+                evaluation
+            },
+        )
+        .unwrap();
+    // Analyzed the captured violating bytes, ignoring the post-snapshot disk edit.
+    assert_eq!(first.outcome(), CheckOutcome::Violation);
+    assert_eq!(snapshot_calls, 1);
+    assert_eq!(cache.cached_outcome(), Some(CheckOutcome::Violation));
+
+    // Repeat run with identical immutable snapshot reuses the verified outcome without re-running.
+    let (reused, _) = cache
+        .run_with_snapshot(
+            &registry,
+            Some(&snapshot),
+            &project,
+            &invocation,
+            |_, snap| {
+                snapshot_calls += 1;
+                evaluate_snapshot(snap, &policy).unwrap().1
+            },
+        )
+        .unwrap();
+    assert_eq!(reused.outcome(), CheckOutcome::Violation);
+    assert_eq!(snapshot_calls, 1);
+
+    // External filesystem read (unverified evaluation) must NOT be cached or reused by PlanCache.
+    let mut unverified_cache = PlanCache::new();
+    let mut external_calls = 0usize;
+    let (first_ext, _) = unverified_cache
+        .run_with_snapshot(&registry, Some(&snapshot), &project, &invocation, |_, _| {
+            external_calls += 1;
+            let report = check(workspace.path(), &policy);
+            RuleEvaluation::unverified(report.outcome())
+        })
+        .unwrap();
+    assert_eq!(first_ext.outcome(), CheckOutcome::Passed);
+    assert_eq!(external_calls, 1);
+    assert_eq!(unverified_cache.cached_outcome(), None);
+
+    let (second_ext, _) = unverified_cache
+        .run_with_snapshot(&registry, Some(&snapshot), &project, &invocation, |_, _| {
+            external_calls += 1;
+            let report = check(workspace.path(), &policy);
+            RuleEvaluation::unverified(report.outcome())
+        })
+        .unwrap();
+    assert_eq!(second_ext.outcome(), CheckOutcome::Passed);
+    assert_eq!(external_calls, 2);
+    assert_eq!(unverified_cache.cached_outcome(), None);
 }

@@ -15,7 +15,7 @@ use crate::check::sources::{
     DiscoveredFile, collect_verifiable_roots, collect_verifiable_single_root,
     validate_requested_root,
 };
-use crate::check::{CheckOutcome, CheckReport};
+use crate::check::{CheckErrorKind, CheckOutcome, CheckReport};
 use crate::sdk::init::{
     CONFIG_FILE_NAME, EffectiveConfig, InitError, InvocationOverrides as ConfigInvocationOverrides,
     LoadedProject, load_project, resolve_effective,
@@ -327,12 +327,25 @@ pub fn check_project(
             let blocking = plan
                 .rule(TEST_CONDITIONAL_ASSERTION_ID)
                 .is_some_and(EffectiveRule::is_blocking);
+            let layers_blocking = plan
+                .rule(crate::check::layers::RULE_ID)
+                .is_some_and(EffectiveRule::is_blocking);
             let (report, scanned) = if blocking {
                 let mut report = crate::check::check(root);
+                if layers_blocking {
+                    record_missing_layer_policy(&mut report);
+                }
                 if attach_policy {
                     report = report.with_policy(policy_summary(&plan));
                 }
                 (report, true)
+            } else if layers_blocking {
+                let mut report = CheckReport::new();
+                record_missing_layer_policy(&mut report);
+                if attach_policy {
+                    report = report.with_policy(policy_summary(&plan));
+                }
+                (report, false)
             } else {
                 (CheckReport::disabled(policy_summary(&plan)), false)
             };
@@ -434,12 +447,26 @@ where
     let blocking = plan
         .rule(TEST_CONDITIONAL_ASSERTION_ID)
         .is_some_and(EffectiveRule::is_blocking);
+    let layers_blocking = plan
+        .rule(crate::check::layers::RULE_ID)
+        .is_some_and(EffectiveRule::is_blocking);
     let (report, scanned) = if blocking {
         let mut report = crate::check::check_roots(&requested_roots);
+        if layers_blocking {
+            record_missing_layer_policy(&mut report);
+        }
         if attach_policy {
             report = report.with_policy(policy_summary(&plan));
         }
         (report, true)
+    } else if layers_blocking {
+        validate_root_arguments(&requested_roots)?;
+        let mut report = CheckReport::new();
+        record_missing_layer_policy(&mut report);
+        if attach_policy {
+            report = report.with_policy(policy_summary(&plan));
+        }
+        (report, false)
     } else {
         validate_root_arguments(&requested_roots)?;
         (CheckReport::disabled(policy_summary(&plan)), false)
@@ -486,12 +513,26 @@ where
     let blocking = plan
         .rule(TEST_CONDITIONAL_ASSERTION_ID)
         .is_some_and(EffectiveRule::is_blocking);
+    let layers_blocking = plan
+        .rule(crate::check::layers::RULE_ID)
+        .is_some_and(EffectiveRule::is_blocking);
     let (report, scanned) = if blocking {
         let mut report = crate::check::check_roots(&requested_roots);
+        if layers_blocking {
+            record_missing_layer_policy(&mut report);
+        }
         if has_explicit_overrides {
             report = report.with_policy(policy_summary(&plan));
         }
         (report, true)
+    } else if layers_blocking {
+        validate_root_arguments(&requested_roots)?;
+        let mut report = CheckReport::new();
+        record_missing_layer_policy(&mut report);
+        if has_explicit_overrides {
+            report = report.with_policy(policy_summary(&plan));
+        }
+        (report, false)
     } else {
         validate_root_arguments(&requested_roots)?;
         (CheckReport::disabled(policy_summary(&plan)), false)
@@ -525,6 +566,20 @@ fn validate_root_arguments(roots: &[PathBuf]) -> Result<Vec<PathBuf>, ProjectChe
     canonical_roots.sort();
     canonical_roots.dedup();
     Ok(canonical_roots)
+}
+
+fn record_missing_layer_policy(report: &mut CheckReport) {
+    report.record_for_rule(
+        crate::check::layers::RULE_ID,
+        Path::new("."),
+        None,
+        Some(CheckErrorKind::Discovery),
+        format!(
+            "layer policy is required when `{}` is blocking",
+            crate::check::layers::RULE_ID
+        ),
+    );
+    report.sort_diagnostics();
 }
 
 fn policy_summary(plan: &EffectivePlan) -> PolicySummary {

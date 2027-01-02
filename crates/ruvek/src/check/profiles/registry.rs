@@ -389,6 +389,9 @@ impl RuleRegistry {
         registry
             .register(TEST_CONDITIONAL_ASSERTION)
             .expect("built-in rule ids are unique");
+        registry
+            .register(crate::check::layers::RULE_DESCRIPTOR)
+            .expect("built-in rule ids are unique");
         for &alias in BUILTIN_RULE_ALIASES {
             registry
                 .register_alias(alias)

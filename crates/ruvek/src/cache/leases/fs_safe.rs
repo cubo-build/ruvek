@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2026 Cubo Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Defensive path containment, symlink rejection, and directory identity pinning.
+//!
+//! Every managed root and entry path is validated component-by-component without
+//! following symlinks. On Unix, directory `(dev, ino)` identities are pinned and
+//! re-verified before each lock acquisition or mutation; on Windows, containment
+//! relies on repeated component-wise symlink inspection and `share_mode` locking.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use super::error::LeaseError;
+
+#[cfg(unix)]
+mod platform_flags {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        )
+    ))]
+    const O_NOFOLLOW: Option<i32> = Some(0o400_000);
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+        )
+    ))]
+    const O_NOFOLLOW: Option<i32> = Some(0o100_000);
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    const O_NOFOLLOW: Option<i32> = Some(0x0100);
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "m68k",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+            )
+        ),
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    const O_NOFOLLOW: Option<i32> = None;
+
+    pub(super) fn apply_nofollow(options: &mut OpenOptions) {
+        if let Some(flag) = O_NOFOLLOW {
+            options.custom_flags(flag);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod platform_flags {
+    use std::fs::OpenOptions;
+
+    pub(super) fn apply_nofollow(_options: &mut OpenOptions) {}
+}
+
+/// Platform-specific identity for pinning a validated directory across steps.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirIdentity;
+
+/// A validated real directory pinned to its platform identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedDir {
+    pub(crate) path: PathBuf,
+    pub(crate) id: DirIdentity,
+}
+
+/// Validates that `path` is an existing real directory with no `..` components
+/// and no symlink along any prefix or leaf component.
+pub(crate) fn validate_existing_dir(path: &Path) -> Result<ValidatedDir, LeaseError> {
+    if path.as_os_str().is_empty() {
+        return Err(LeaseError::path_escape(path, "root path cannot be empty"));
+    }
+    let mut normalized = PathBuf::new();
+    let mut saw_any = false;
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(LeaseError::path_escape(
+                    path,
+                    "parent directory traversal ('..') is forbidden",
+                ));
+            }
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                normalized.push(component.as_os_str());
+                saw_any = true;
+            }
+            Component::Normal(part) => {
+                normalized.push(part);
+                saw_any = true;
+                let meta = fs::symlink_metadata(&normalized).map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        LeaseError::path_escape(&normalized, "directory component does not exist")
+                    } else {
+                        LeaseError::io("inspect directory component", error)
+                    }
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(LeaseError::path_escape(
+                        &normalized,
+                        "symlink component is forbidden",
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(LeaseError::path_escape(
+                        &normalized,
+                        "path component is not a directory",
+                    ));
+                }
+            }
+        }
+    }
+    if !saw_any {
+        return Err(LeaseError::path_escape(
+            path,
+            "root path has no concrete directory component",
+        ));
+    }
+    let meta = fs::symlink_metadata(&normalized)
+        .map_err(|error| LeaseError::io("inspect validated directory", error))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(LeaseError::path_escape(
+            &normalized,
+            "target is not a real directory",
+        ));
+    }
+    Ok(ValidatedDir {
+        path: normalized,
+        id: identity_from_meta(&meta),
+    })
+}
+
+/// Re-verifies that `dir` is still a symlink-free real directory with the same
+/// pinned identity.
+pub(crate) fn verify_dir_identity(dir: &ValidatedDir) -> Result<(), LeaseError> {
+    let current = validate_existing_dir(&dir.path)?;
+    if current.id != dir.id {
+        return Err(LeaseError::path_escape(
+            &dir.path,
+            "directory identity changed concurrently",
+        ));
+    }
+    Ok(())
+}
+
+/// Ensures `parent/child_name` exists as a real non-symlink directory and
+/// returns its pinned [`ValidatedDir`].
+pub(crate) fn ensure_real_subdir(
+    parent: &ValidatedDir,
+    child_name: &str,
+) -> Result<ValidatedDir, LeaseError> {
+    verify_dir_identity(parent)?;
+    let path = parent.path.join(child_name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(LeaseError::path_escape(
+                    &path,
+                    "expected real subdirectory, found symlink or non-directory",
+                ));
+            }
+            Ok(ValidatedDir {
+                path,
+                id: identity_from_meta(&meta),
+            })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&path).map_err(|err| LeaseError::io("create subdirectory", err))?;
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|err| LeaseError::io("inspect created subdirectory", err))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(LeaseError::path_escape(
+                    &path,
+                    "created subdirectory was replaced by symlink or non-directory",
+                ));
+            }
+            Ok(ValidatedDir {
+                path,
+                id: identity_from_meta(&meta),
+            })
+        }
+        Err(error) => Err(LeaseError::io("inspect subdirectory", error)),
+    }
+}
+
+/// Validates that `relative` stays strictly within `root` without traversing
+/// any symlink. If `allow_missing_leaf` is `true`, non-existent trailing
+/// components are permitted while every existing ancestor must be a real
+/// directory.
+pub(crate) fn resolve_contained_path(
+    root: &ValidatedDir,
+    relative: &Path,
+    allow_missing_leaf: bool,
+) -> Result<PathBuf, LeaseError> {
+    verify_dir_identity(root)?;
+    let mut current = root.path.clone();
+    let mut saw_normal = false;
+    let components: Vec<Component<'_>> = relative.components().collect();
+    for (idx, component) in components.iter().enumerate() {
+        match component {
+            Component::Normal(part) => {
+                saw_normal = true;
+                current.push(part);
+                let is_leaf = idx + 1 == components.len();
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(LeaseError::path_escape(
+                                &current,
+                                "entry path traverses or targets a symlink",
+                            ));
+                        }
+                        if !is_leaf && !meta.file_type().is_dir() {
+                            return Err(LeaseError::path_escape(
+                                &current,
+                                "intermediate entry path component is not a directory",
+                            ));
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if !allow_missing_leaf {
+                            return Err(LeaseError::io("inspect entry path", error));
+                        }
+                    }
+                    Err(error) => return Err(LeaseError::io("inspect entry path", error)),
+                }
+            }
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(LeaseError::path_escape(
+                    relative,
+                    "entry path must be a normalized relative path inside root",
+                ));
+            }
+        }
+    }
+    if !saw_normal || !current.starts_with(&root.path) {
+        return Err(LeaseError::path_escape(
+            relative,
+            "entry path does not stay within root",
+        ));
+    }
+    Ok(current)
+}
+
+/// Opens or atomically creates a single-link regular lockfile inside `dir`
+/// without following symlinks.
+pub(crate) fn open_or_create_lock_nofollow(
+    dir: &ValidatedDir,
+    name: &str,
+) -> Result<File, LeaseError> {
+    verify_dir_identity(dir)?;
+    let path = dir.path.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(LeaseError::path_escape(
+                &path,
+                "lockfile is a symlink or not a regular file",
+            ));
+        }
+        Ok(_) => return open_existing_lock_nofollow(&path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(LeaseError::io("inspect lockfile", error)),
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    apply_lock_options(&mut options);
+    match options.open(&path) {
+        Ok(file) => {
+            verify_single_link(&path, &file)?;
+            Ok(file)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            open_existing_lock_nofollow(&path)
+        }
+        Err(error) => Err(LeaseError::io("create lockfile", error)),
+    }
+}
+
+fn open_existing_lock_nofollow(path: &Path) -> Result<File, LeaseError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| LeaseError::io("inspect existing lockfile", error))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(LeaseError::path_escape(
+            path,
+            "lockfile is a symlink or not a regular file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(not(unix))]
+    options.write(true);
+    apply_lock_options(&mut options);
+    let file = options
+        .open(path)
+        .map_err(|error| LeaseError::io("open lockfile", error))?;
+    verify_single_link(path, &file)?;
+    Ok(file)
+}
+
+fn apply_lock_options(options: &mut OpenOptions) {
+    platform_flags::apply_nofollow(options);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+}
+
+/// Creates a brand-new regular file without following symlinks.
+pub(crate) fn create_new_file_nofollow(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    platform_flags::apply_nofollow(&mut options);
+    let file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "created handle is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Verifies that an opened lockfile is a regular file with a single hard link
+/// on Unix so locking cannot affect an external file through a hard link.
+pub(crate) fn verify_single_link(path: &Path, file: &File) -> Result<(), LeaseError> {
+    let meta = file
+        .metadata()
+        .map_err(|error| LeaseError::io("inspect lockfile handle", error))?;
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+    #[cfg(not(unix))]
+    let links = 1;
+    if meta.is_file() && links == 1 {
+        Ok(())
+    } else {
+        Err(LeaseError::path_escape(
+            path,
+            "lockfile is not a single-link regular file",
+        ))
+    }
+}
+
+/// Recursively sums the size of regular files under `path` without following
+/// symlinks.
+pub(crate) fn measure_tree_bytes(path: &Path) -> io::Result<u64> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(0);
+    }
+    if meta.file_type().is_file() {
+        return Ok(meta.len());
+    }
+    if !meta.file_type().is_dir() {
+        return Ok(0);
+    }
+
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let child_path = entry.path();
+            let child_meta = fs::symlink_metadata(&child_path)?;
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if child_meta.file_type().is_file() {
+                total = total.saturating_add(child_meta.len());
+            } else if child_meta.file_type().is_dir() {
+                stack.push(child_path);
+            }
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(unix)]
+fn identity_from_meta(meta: &fs::Metadata) -> DirIdentity {
+    use std::os::unix::fs::MetadataExt;
+    DirIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn identity_from_meta(_meta: &fs::Metadata) -> DirIdentity {
+    DirIdentity
+}

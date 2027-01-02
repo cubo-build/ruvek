@@ -8,7 +8,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_BUFFERED_EVENTS: usize = 256;
 
@@ -87,7 +87,7 @@ pub enum PublishStatus {
 #[derive(Debug, Default)]
 struct ChannelState {
     next_seq: u64,
-    events: VecDeque<(u64, ReadinessEvent)>,
+    events: VecDeque<(u64, Instant, ReadinessEvent)>,
     closed: bool,
 }
 
@@ -105,7 +105,10 @@ pub struct ReadinessChannel {
 }
 
 pub(crate) enum PollEvent {
-    Ready(ReadinessEvent),
+    Ready {
+        event: ReadinessEvent,
+        published_at: Instant,
+    },
     Closed,
     Pending,
 }
@@ -129,8 +132,21 @@ impl ReadinessChannel {
         Self::default()
     }
 
-    /// Publish a readiness event and wake any blocked waiters immediately.
+    /// Publish a readiness event, recording its monotonic publication instant, and wake waiters.
     pub fn publish(&self, event: ReadinessEvent) -> PublishStatus {
+        self.publish_at(event, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_with_timestamp(
+        &self,
+        event: ReadinessEvent,
+        published_at: Instant,
+    ) -> PublishStatus {
+        self.publish_at(event, published_at)
+    }
+
+    fn publish_at(&self, event: ReadinessEvent, published_at: Instant) -> PublishStatus {
         let mut state = self.lock_state();
         if state.closed {
             return PublishStatus::Closed;
@@ -140,7 +156,7 @@ impl ReadinessChannel {
         if state.events.len() >= MAX_BUFFERED_EVENTS {
             state.events.pop_front();
         }
-        state.events.push_back((seq, event));
+        state.events.push_back((seq, published_at, event));
         drop(state);
         self.inner.wake.notify_all();
         PublishStatus::Delivered
@@ -189,12 +205,17 @@ impl ReadinessChannel {
         let state = self.lock_state();
         match Self::scan_events(&state, expected, cursor, stale_count) {
             PollEvent::Pending if !timeout.is_zero() => {
-                let (state, _) = self
+                let (state, wait_result) = self
                     .inner
                     .wake
                     .wait_timeout(state, timeout)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                Self::scan_events(&state, expected, cursor, stale_count)
+                let polled = Self::scan_events(&state, expected, cursor, stale_count);
+                if wait_result.timed_out() && matches!(polled, PollEvent::Pending) {
+                    PollEvent::Pending
+                } else {
+                    polled
+                }
             }
             other => other,
         }
@@ -206,13 +227,16 @@ impl ReadinessChannel {
         cursor: &mut u64,
         stale_count: &mut usize,
     ) -> PollEvent {
-        for (seq, event) in &state.events {
+        for (seq, published_at, event) in &state.events {
             if *seq < *cursor {
                 continue;
             }
             *cursor = seq.saturating_add(1);
             if event.generation() == expected {
-                return PollEvent::Ready(event.clone());
+                return PollEvent::Ready {
+                    event: event.clone(),
+                    published_at: *published_at,
+                };
             }
             *stale_count = stale_count.saturating_add(1);
         }

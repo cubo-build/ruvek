@@ -16,10 +16,13 @@ use super::{
 };
 
 pub(crate) struct SupervisedHandle {
+    pid: Option<u32>,
     policy: ProcessPolicy,
     started_at: SystemTime,
+    started: Instant,
     state: ProcessStateMachine,
     guard: Option<ArmedSupervisor>,
+    monitor: Arc<StreamMonitor>,
     stdout_drainer: Option<StreamDrainer>,
     stderr_drainer: Option<StreamDrainer>,
 }
@@ -38,9 +41,11 @@ impl SupervisedHandle {
             PlatformSupervisor::spawn(command, policy)?,
             policy.reap_grace(),
         );
+        let pid = Some(guard.supervisor_mut().child_mut().id());
         let _ = state.apply(ProcessEvent::Start);
 
-        let monitor = Arc::new(StreamMonitor::new(Instant::now()));
+        let started = Instant::now();
+        let monitor = Arc::new(StreamMonitor::new(started));
         let stdout_drainer = match guard
             .supervisor_mut()
             .child_mut()
@@ -72,10 +77,13 @@ impl SupervisedHandle {
         };
 
         Ok(Self {
+            pid,
             policy,
             started_at,
+            started,
             state,
             guard: Some(guard),
+            monitor,
             stdout_drainer,
             stderr_drainer,
         })
@@ -86,6 +94,54 @@ impl SupervisedHandle {
             return Ok(None);
         };
         guard.supervisor_mut().try_wait()
+    }
+
+    pub(crate) fn limit_exceeded(&self) -> bool {
+        self.monitor.limit_exceeded()
+    }
+
+    pub(crate) fn policy_violation(&self, now: Instant) -> Option<TerminationReason> {
+        if self.monitor.limit_exceeded() {
+            return Some(TerminationReason::OutputLimitExceeded);
+        }
+        if let Some(limit) = self.policy.total_deadline()
+            && self
+                .started
+                .checked_add(limit)
+                .is_none_or(|deadline| now >= deadline)
+        {
+            return Some(TerminationReason::TotalDeadline);
+        }
+        if let Some(idle_limit) = self.policy.idle_deadline()
+            && now.saturating_duration_since(self.monitor.last_activity()) >= idle_limit
+        {
+            return Some(TerminationReason::IdleDeadline);
+        }
+        None
+    }
+
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        let mut remaining: Option<Duration> = None;
+        if let Some(limit) = self.policy.total_deadline() {
+            let rem = self
+                .started
+                .checked_add(limit)
+                .map_or(Duration::ZERO, |deadline| {
+                    deadline.saturating_duration_since(now)
+                });
+            remaining = Some(remaining.map_or(rem, |cur| cur.min(rem)));
+        }
+        if let Some(idle_limit) = self.policy.idle_deadline() {
+            let rem = self
+                .monitor
+                .last_activity()
+                .checked_add(idle_limit)
+                .map_or(Duration::ZERO, |idle_at| {
+                    idle_at.saturating_duration_since(now)
+                });
+            remaining = Some(remaining.map_or(rem, |cur| cur.min(rem)));
+        }
+        remaining
     }
 
     pub(crate) fn finish(
@@ -161,6 +217,7 @@ impl SupervisedHandle {
         });
 
         ProcessOutcome {
+            pid: self.pid,
             started_at: self.started_at,
             finished_at: SystemTime::now(),
             reason: final_reason,
@@ -179,6 +236,7 @@ impl SupervisedHandle {
         let now = SystemTime::now();
         let _ = state.apply(ProcessEvent::Cancel);
         ProcessOutcome {
+            pid: None,
             started_at: now,
             finished_at: now,
             reason: TerminationReason::Cancelled,

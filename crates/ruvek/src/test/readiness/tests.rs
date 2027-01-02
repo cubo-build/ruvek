@@ -62,15 +62,46 @@ fn channel_delivers_early_event_and_ignores_stale_generations() {
 
     let mut cursor = 0;
     let mut stale_ignored = 0;
+    let before = Instant::now();
     match channel.poll_now(current_gen, &mut cursor, &mut stale_ignored) {
-        PollEvent::Ready(event) => {
+        PollEvent::Ready {
+            event,
+            published_at,
+        } => {
             assert_eq!(event.generation(), current_gen);
             assert_eq!(event.detail(), Some("ready"));
+            assert!(published_at <= before);
         }
         PollEvent::Closed | PollEvent::Pending => panic!("expected matching readiness event"),
     }
     assert_eq!(stale_ignored, 1);
     assert_eq!(channel.active_waiters(), 0);
+}
+
+#[test]
+fn channel_records_explicit_publication_timestamp_for_late_detection() {
+    let channel = ReadinessChannel::new();
+    let target = ProcessGeneration::from_raw(99).unwrap();
+    let deadline_at = Instant::now();
+    let late_ts = deadline_at + Duration::from_millis(25);
+
+    assert_eq!(
+        channel.publish_with_timestamp(ReadinessEvent::new(target).with_detail("late"), late_ts),
+        PublishStatus::Delivered
+    );
+
+    let mut cursor = 0;
+    let mut stale_ignored = 0;
+    match channel.poll_now(target, &mut cursor, &mut stale_ignored) {
+        PollEvent::Ready {
+            event,
+            published_at,
+        } => {
+            assert_eq!(event.detail(), Some("late"));
+            assert!(published_at > deadline_at);
+        }
+        PollEvent::Closed | PollEvent::Pending => panic!("expected queued event"),
+    }
 }
 
 #[test]

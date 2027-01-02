@@ -12,9 +12,12 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ruvek::build::process::{CancellationToken, DescendantState, ProcessPolicy, TerminationProof};
+use ruvek::build::process::{
+    CancellationToken, DescendantState, ProcessPolicy, TerminationProof, TerminationReason,
+};
 use ruvek::test::readiness::{
-    ReadinessChannel, ReadinessEvent, ReadinessPolicy, ReadinessReason, SupervisedFixture,
+    ProcessGeneration, ReadinessChannel, ReadinessEvent, ReadinessPolicy, ReadinessReason,
+    SupervisedFixture,
 };
 
 const FIXTURE_MODE_ENV: &str = "RUVEK_TEST_READINESS_FIXTURE_MODE";
@@ -122,6 +125,62 @@ fn run_fixture(mode: &str) -> i32 {
             }
             let mut buf = [0_u8; 1];
             let _ = stream.read_exact(&mut buf);
+            0
+        }
+        "flood-stdout-grandchild" => {
+            let Ok(address) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let Ok(mut stream) = TcpStream::connect(&address) else {
+                return 3;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            if stream.write_all(b"c").is_err() {
+                return 3;
+            }
+            let mut grandchild = fixture_command("grandchild");
+            grandchild
+                .env(FIXTURE_ADDR_ENV, &address)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if grandchild.spawn().is_err() {
+                return 4;
+            }
+            let flood = vec![b'F'; 32 * 1024];
+            let _ = io::stdout().write_all(&flood);
+            let _ = io::stdout().flush();
+            let mut buf = [0_u8; 1];
+            let _ = stream.read_exact(&mut buf);
+            0
+        }
+        "heartbeat-grandchild" => {
+            let Ok(address) = env::var(FIXTURE_ADDR_ENV) else {
+                return 2;
+            };
+            let Ok(mut stream) = TcpStream::connect(&address) else {
+                return 3;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            if stream.write_all(b"c").is_err() {
+                return 3;
+            }
+            let mut grandchild = fixture_command("grandchild");
+            grandchild
+                .env(FIXTURE_ADDR_ENV, &address)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if grandchild.spawn().is_err() {
+                return 4;
+            }
+            for tick in 0..400_u32 {
+                let _ = writeln!(io::stdout(), "hb-{tick}");
+                let _ = io::stdout().flush();
+                thread::sleep(Duration::from_millis(20));
+            }
             0
         }
         _ => 99,
@@ -491,6 +550,229 @@ fn regression_channel_close_and_drop_teardown_reap_descendants_and_waiters() {
     drop(drop_fixture);
     assert_disconnected(drop_child);
     assert_disconnected(drop_grandchild);
+
+    assert_control_early_event_passes();
+}
+
+#[test]
+fn regression_invalid_deadlines_reject_even_with_prepopulated_matching_event() {
+    assert_control_early_event_passes();
+
+    for invalid_deadline in [Duration::ZERO, Duration::MAX] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let mut command = fixture_command("hold-open");
+        command.env(FIXTURE_ADDR_ENV, &address);
+
+        let policy =
+            ReadinessPolicy::new(invalid_deadline).with_process_policy(fast_process_policy());
+        let cancel = CancellationToken::new();
+        let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+
+        let mut child_stream = accept_stream(&listener).unwrap();
+        let mut tag = [0_u8; 1];
+        child_stream.read_exact(&mut tag).unwrap();
+        assert_eq!(&tag, b"c");
+
+        let channel = ReadinessChannel::new();
+        // Fill channel with stale events plus a matching-generation event before wait_ready.
+        let stale = ProcessGeneration::from_raw(u64::MAX).unwrap();
+        for _ in 0..8 {
+            channel.publish(ReadinessEvent::new(stale));
+        }
+        channel.publish(ReadinessEvent::new(fixture.generation()).with_detail("pre-queued"));
+
+        let outcome = fixture.wait_ready(&channel).unwrap();
+        assert!(!outcome.is_ready());
+        assert_eq!(outcome.reason(), ReadinessReason::DeadlineExceeded);
+        assert!(outcome.event().is_none());
+        assert_eq!(channel.active_waiters(), 0);
+
+        let cleanup = outcome
+            .cleanup()
+            .expect("cleanup outcome on invalid deadline");
+        assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(cleanup.proof(), TerminationProof::Complete);
+        assert_disconnected(child_stream);
+    }
+
+    assert_control_early_event_passes();
+}
+
+#[test]
+fn regression_late_event_published_after_deadline_never_passes_as_ready() {
+    assert_control_early_event_passes();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let mut command = fixture_command("hold-open");
+    command.env(FIXTURE_ADDR_ENV, &address);
+
+    let policy =
+        ReadinessPolicy::new(Duration::from_millis(80)).with_process_policy(fast_process_policy());
+    let cancel = CancellationToken::new();
+    let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+    let generation = fixture.generation();
+
+    let mut child_stream = accept_stream(&listener).unwrap();
+    let mut tag = [0_u8; 1];
+    child_stream.read_exact(&mut tag).unwrap();
+    assert_eq!(&tag, b"c");
+
+    let channel = ReadinessChannel::new();
+    let late_channel = channel.clone();
+    let publisher = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(140));
+        late_channel.publish(ReadinessEvent::new(generation).with_detail("too-late"));
+    });
+
+    let outcome = fixture.wait_ready(&channel).unwrap();
+    publisher.join().unwrap();
+
+    assert!(!outcome.is_ready());
+    assert_eq!(outcome.reason(), ReadinessReason::DeadlineExceeded);
+    assert!(outcome.event().is_none());
+    assert_eq!(channel.active_waiters(), 0);
+
+    let cleanup = outcome.cleanup().expect("cleanup outcome on late event");
+    assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+    assert_eq!(cleanup.proof(), TerminationProof::Complete);
+    assert_disconnected(child_stream);
+
+    assert_control_early_event_passes();
+}
+
+#[test]
+fn regression_process_policy_output_limit_fails_readiness_and_reaps_tree() {
+    assert_control_early_event_passes();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+
+    let mut command = fixture_command("flood-stdout-grandchild");
+    command.env(FIXTURE_ADDR_ENV, &address);
+
+    let process_policy = fast_process_policy().with_max_stdout_bytes(256);
+    let policy = ReadinessPolicy::new(Duration::from_secs(5)).with_process_policy(process_policy);
+    let cancel = CancellationToken::new();
+    let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+
+    let (child_stream, grandchild_stream) = accept_pair(&listener).unwrap();
+
+    let channel = ReadinessChannel::new();
+    let outcome = fixture.wait_ready(&channel).unwrap();
+
+    assert!(!outcome.is_ready());
+    assert_eq!(
+        outcome.reason(),
+        ReadinessReason::ProcessPolicyViolated {
+            reason: TerminationReason::OutputLimitExceeded,
+        }
+    );
+    assert!(outcome.event().is_none());
+    assert_eq!(channel.active_waiters(), 0);
+
+    let cleanup = outcome.cleanup().expect("cleanup outcome on output limit");
+    assert_eq!(cleanup.reason(), TerminationReason::OutputLimitExceeded);
+    assert!(cleanup.stdout().truncated());
+    assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+    assert_eq!(cleanup.proof(), TerminationProof::Complete);
+    assert_disconnected(child_stream);
+    assert_disconnected(grandchild_stream);
+
+    assert_control_early_event_passes();
+}
+
+#[test]
+fn regression_process_policy_total_and_idle_deadlines_fail_readiness_and_reap_tree() {
+    assert_control_early_event_passes();
+
+    // 1. ProcessPolicy total_deadline fires while child keeps writing heartbeats.
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let mut command = fixture_command("heartbeat-grandchild");
+        command.env(FIXTURE_ADDR_ENV, &address);
+
+        let process_policy = fast_process_policy()
+            .with_total_deadline(Duration::from_millis(160))
+            .with_idle_deadline(Duration::from_secs(5));
+        let policy =
+            ReadinessPolicy::new(Duration::from_secs(5)).with_process_policy(process_policy);
+        let cancel = CancellationToken::new();
+        let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+
+        let (child_stream, grandchild_stream) = accept_pair(&listener).unwrap();
+
+        let channel = ReadinessChannel::new();
+        let outcome = fixture.wait_ready(&channel).unwrap();
+
+        assert!(!outcome.is_ready());
+        assert_eq!(
+            outcome.reason(),
+            ReadinessReason::ProcessPolicyViolated {
+                reason: TerminationReason::TotalDeadline,
+            }
+        );
+        assert!(outcome.event().is_none());
+        assert_eq!(channel.active_waiters(), 0);
+
+        let cleanup = outcome
+            .cleanup()
+            .expect("cleanup outcome on total deadline");
+        assert_eq!(cleanup.reason(), TerminationReason::TotalDeadline);
+        assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(cleanup.proof(), TerminationProof::Complete);
+        assert_disconnected(child_stream);
+        assert_disconnected(grandchild_stream);
+    }
+
+    // 2. ProcessPolicy idle_deadline fires when child stays silent on stdout/stderr.
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+
+        let mut command = fixture_command("spawn-grandchild");
+        command.env(FIXTURE_ADDR_ENV, &address);
+
+        let process_policy = fast_process_policy()
+            .with_total_deadline(Duration::from_secs(10))
+            .with_idle_deadline(Duration::from_millis(160));
+        let policy =
+            ReadinessPolicy::new(Duration::from_secs(5)).with_process_policy(process_policy);
+        let cancel = CancellationToken::new();
+        let mut fixture = SupervisedFixture::spawn(command, policy, cancel).unwrap();
+
+        let (child_stream, grandchild_stream) = accept_pair(&listener).unwrap();
+
+        let channel = ReadinessChannel::new();
+        let outcome = fixture.wait_ready(&channel).unwrap();
+
+        assert!(!outcome.is_ready());
+        assert_eq!(
+            outcome.reason(),
+            ReadinessReason::ProcessPolicyViolated {
+                reason: TerminationReason::IdleDeadline,
+            }
+        );
+        assert!(outcome.event().is_none());
+        assert_eq!(channel.active_waiters(), 0);
+
+        let cleanup = outcome.cleanup().expect("cleanup outcome on idle deadline");
+        assert_eq!(cleanup.reason(), TerminationReason::IdleDeadline);
+        assert_eq!(cleanup.descendant_state(), DescendantState::AccountedFor);
+        assert_eq!(cleanup.proof(), TerminationProof::Complete);
+        assert_disconnected(child_stream);
+        assert_disconnected(grandchild_stream);
+    }
 
     assert_control_early_event_passes();
 }

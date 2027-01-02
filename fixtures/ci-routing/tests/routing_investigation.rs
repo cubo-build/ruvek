@@ -692,6 +692,63 @@ jobs:
     assert_eq!(complete_cross.routed, 4);
     assert_eq!(complete_cross.unknowns, 0);
     assert!(complete_cross.full_coverage);
+
+    // Dynamic matrix cell with routed + repeated opaque command occurrences:
+    // an unattributed capture from `ruvek build` or only one `cargo xtask verify` capture
+    // must keep the cell Unknown until each opaque occurrence has its own bound capture.
+    let mut dyn_opaque = input_with_workflow(
+        r#"name: Dynamic Cell Opaque Occurrences
+on: [push]
+jobs:
+  dynamic-verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - id: verify
+        run: |
+          ruvek build --package ${{ matrix.crate }}
+          cargo xtask verify
+          cargo xtask verify
+"#,
+    );
+    dyn_opaque.invocations.push(record(
+        "dynamic-verify",
+        Some("crate=core"),
+        "verify",
+        &["ruvek", "build", "--package", "core"],
+        true,
+    ));
+    let dyn_unattributed = run_audit(&dyn_opaque, Strategy::CandidateReconciled, &limits);
+    assert_eq!(dyn_unattributed.unknowns, 1);
+    assert!(!dyn_unattributed.full_coverage);
+
+    dyn_opaque.invocations.push(record_for_command(
+        "dynamic-verify",
+        Some("crate=core"),
+        "verify",
+        "cargo xtask verify",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let dyn_one_opaque = run_audit(&dyn_opaque, Strategy::CandidateReconciled, &limits);
+    assert_eq!(dyn_one_opaque.unknowns, 1);
+    assert!(!dyn_one_opaque.full_coverage);
+
+    // Inverse control: binding a second distinct capture for the second `cargo xtask verify`
+    // occurrence clears the cell.
+    dyn_opaque.invocations.push(record_for_command(
+        "dynamic-verify",
+        Some("crate=core"),
+        "verify",
+        "cargo xtask verify",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let dyn_both_opaque = run_audit(&dyn_opaque, Strategy::CandidateReconciled, &limits);
+    assert_eq!(dyn_both_opaque.unknowns, 0);
+    assert_eq!(dyn_both_opaque.routed, 1);
+    assert!(dyn_both_opaque.full_coverage);
 }
 
 #[test]
@@ -782,6 +839,88 @@ jobs:
     assert_eq!(cand_multi_both.unknowns, 0);
     assert_eq!(cand_multi_both.routed, 1);
     assert!(cand_multi_both.full_coverage);
+
+    // Mixed routed + opaque step (`ruvek build` followed by `cargo xtask package`):
+    // an unattributed routed capture from `ruvek build` must NOT prove `cargo xtask package`.
+    let mut mixed_routed_opaque = input_with_workflow(
+        r#"name: Mixed Routed And Opaque
+on: [push]
+jobs:
+  opaque:
+    runs-on: ubuntu-latest
+    steps:
+      - id: build-and-xtask
+        run: |
+          ruvek build --workspace --locked
+          cargo xtask package
+"#,
+    );
+    mixed_routed_opaque.invocations.push(record(
+        "opaque",
+        None,
+        "build-and-xtask",
+        &["ruvek", "build", "--workspace", "--locked"],
+        true,
+    ));
+    let mixed_unattr = run_audit(&mixed_routed_opaque, Strategy::CandidateReconciled, &limits);
+    assert_eq!(mixed_unattr.unknowns, 1);
+    assert!(!mixed_unattr.full_coverage);
+
+    // Inverse control: explicitly binding conclusive routed evidence to `cargo xtask package`
+    // reconciles the step.
+    mixed_routed_opaque.invocations.push(record_for_command(
+        "opaque",
+        None,
+        "build-and-xtask",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let mixed_bound = run_audit(&mixed_routed_opaque, Strategy::CandidateReconciled, &limits);
+    assert_eq!(mixed_bound.unknowns, 0);
+    assert_eq!(mixed_bound.routed, 1);
+    assert!(mixed_bound.full_coverage);
+
+    // Two identical opaque occurrences (`cargo xtask package` twice) require two distinct
+    // bound captures (1-to-1 consumption); one bound capture leaves the second occurrence Unknown.
+    let mut identical_twice = input_with_workflow(
+        r#"name: Identical Opaque Twice
+on: [push]
+jobs:
+  opaque:
+    runs-on: ubuntu-latest
+    steps:
+      - id: double-xtask
+        run: |
+          cargo xtask package
+          cargo xtask package
+"#,
+    );
+    identical_twice.invocations.push(record_for_command(
+        "opaque",
+        None,
+        "double-xtask",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let one_of_two = run_audit(&identical_twice, Strategy::CandidateReconciled, &limits);
+    assert_eq!(one_of_two.unknowns, 1);
+    assert!(!one_of_two.full_coverage);
+
+    // Inverse control: adding a second distinct bound capture clears both occurrences.
+    identical_twice.invocations.push(record_for_command(
+        "opaque",
+        None,
+        "double-xtask",
+        "cargo xtask package",
+        &["ruvek", "build", "--package", "xtask"],
+        true,
+    ));
+    let two_of_two = run_audit(&identical_twice, Strategy::CandidateReconciled, &limits);
+    assert_eq!(two_of_two.unknowns, 0);
+    assert_eq!(two_of_two.routed, 1);
+    assert!(two_of_two.full_coverage);
 }
 
 #[test]

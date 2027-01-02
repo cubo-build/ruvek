@@ -30,6 +30,7 @@ pub(super) enum EntryLocation {
     /// `build.target-dir = "..."` at root).
     Statement {
         line_start: usize,
+        stmt_end: usize,
         line_end: usize,
         value_start: usize,
         value_end: usize,
@@ -37,6 +38,7 @@ pub(super) enum EntryLocation {
     /// Entry inside an inline table `build = { ... }`.
     InlineField {
         table_line_start: usize,
+        table_stmt_end: usize,
         table_line_end: usize,
         field_start: usize,
         field_end: usize,
@@ -55,6 +57,7 @@ pub(super) struct InlineTableSpan {
     pub(super) open_brace: usize,
     pub(super) close_brace: usize,
     pub(super) has_fields: bool,
+    pub(super) has_trailing_comma: bool,
 }
 
 /// Inspects `text` for `build.target-dir`, rejecting `include` and ambiguous forms.
@@ -76,7 +79,7 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
         }
         if let Some(header) = parse_table_header(stmt)? {
             if in_build_section {
-                build_table_end = Some(line_start_of(text, stmt[0].start));
+                build_table_end = Some(line_start_of(text, stmt[0].start, body_offset));
                 in_build_section = false;
             }
             current_section = header;
@@ -108,8 +111,9 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
             return Err("missing value after `=`".to_owned());
         }
 
-        let stmt_line_start = line_start_of(text, stmt[0].start);
-        let stmt_line_end = line_end_of(text, stmt.last().expect("non-empty").end);
+        let stmt_line_start = line_start_of(text, stmt[0].start, body_offset);
+        let stmt_end = stmt.last().expect("non-empty").end;
+        let stmt_line_end = line_end_of(text, stmt_end);
 
         if current_section.is_empty() && key_path.len() == 1 && key_path[0] == "include" {
             return Err(
@@ -141,6 +145,7 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                 value,
                 location: EntryLocation::Statement {
                     line_start: stmt_line_start,
+                    stmt_end,
                     line_end: stmt_line_end,
                     value_start,
                     value_end,
@@ -154,11 +159,12 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                 return Err("duplicate `build` table declaration".to_owned());
             }
             let (open_tok, close_tok, inner) = expect_inline_table(val_tokens)?;
-            let fields = parse_inline_fields(inner)?;
+            let (fields, has_trailing_comma) = parse_inline_fields(inner)?;
             build_inline_table = Some(InlineTableSpan {
                 open_brace: open_tok.start,
                 close_brace: close_tok.start,
                 has_fields: !fields.is_empty(),
+                has_trailing_comma,
             });
             for (idx, field) in fields.iter().enumerate() {
                 if field.key_path.len() == 1 && field.key_path[0] == "target-dir" {
@@ -174,6 +180,7 @@ pub(super) fn inspect_config(text: &str) -> Result<Inspection, String> {
                         value,
                         location: EntryLocation::InlineField {
                             table_line_start: stmt_line_start,
+                            table_stmt_end: stmt_end,
                             table_line_end: stmt_line_end,
                             field_start: field.start,
                             field_end: field.end,
@@ -217,16 +224,15 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
             match entry.location {
                 EntryLocation::Statement {
                     line_start,
+                    stmt_end,
                     line_end,
                     ..
-                } => {
-                    let mut out = String::with_capacity(text.len());
-                    out.push_str(&text[..line_start]);
-                    out.push_str(&text[line_end..]);
-                    Ok(out)
-                }
+                } => Ok(remove_statement_preserving_comment(
+                    text, line_start, stmt_end, line_end,
+                )),
                 EntryLocation::InlineField {
                     table_line_start,
+                    table_stmt_end,
                     table_line_end,
                     field_start,
                     field_end,
@@ -237,11 +243,16 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
                     next_start,
                     ..
                 } => {
-                    let mut out = String::with_capacity(text.len());
                     if only_field {
-                        out.push_str(&text[..table_line_start]);
-                        out.push_str(&text[table_line_end..]);
-                    } else if has_prev {
+                        return Ok(remove_statement_preserving_comment(
+                            text,
+                            table_line_start,
+                            table_stmt_end,
+                            table_line_end,
+                        ));
+                    }
+                    let mut out = String::with_capacity(text.len());
+                    if has_prev {
                         out.push_str(&text[..prev_end]);
                         out.push_str(&text[field_end..]);
                     } else if has_next {
@@ -281,13 +292,26 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
             }
 
             if let Some(inline) = info.build_inline_table {
+                let between = &text[inline.open_brace + 1..inline.close_brace];
+                if between.contains('\n') || between.contains('#') {
+                    return Err(
+                        "multiline or commented inline `build` table cannot be safely edited"
+                            .to_owned(),
+                    );
+                }
                 let mut out = String::with_capacity(text.len() + encoded.len() + 20);
                 if inline.has_fields {
                     let before_close = text[..inline.close_brace].trim_end_matches([' ', '\t']);
                     out.push_str(before_close);
-                    out.push_str(", target-dir = ");
-                    out.push_str(&encoded);
-                    out.push(' ');
+                    if inline.has_trailing_comma || before_close.ends_with(',') {
+                        out.push_str(" target-dir = ");
+                        out.push_str(&encoded);
+                        out.push_str(", ");
+                    } else {
+                        out.push_str(", target-dir = ");
+                        out.push_str(&encoded);
+                        out.push(' ');
+                    }
                     out.push_str(&text[inline.close_brace..]);
                 } else {
                     out.push_str(&text[..inline.open_brace + 1]);
@@ -296,6 +320,7 @@ pub(super) fn apply_edit(text: &str, action: &TargetDirRepair) -> Result<String,
                     out.push(' ');
                     out.push_str(&text[inline.close_brace..]);
                 }
+                inspect_config(&out)?;
                 return Ok(out);
             }
 
@@ -367,8 +392,33 @@ fn encode_toml_string(value: &str) -> String {
     out
 }
 
-fn line_start_of(text: &str, pos: usize) -> usize {
-    text[..pos].rfind('\n').map_or(0, |idx| idx + 1)
+fn remove_statement_preserving_comment(
+    text: &str,
+    line_start: usize,
+    stmt_end: usize,
+    line_end: usize,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..line_start]);
+    let trailing = &text[stmt_end..line_end];
+    let (body, ending) = if let Some(stripped) = trailing.strip_suffix("\r\n") {
+        (stripped, "\r\n")
+    } else if let Some(stripped) = trailing.strip_suffix('\n') {
+        (stripped, "\n")
+    } else {
+        (trailing, "")
+    };
+    let comment = body.trim_start_matches([' ', '\t']);
+    if comment.starts_with('#') {
+        out.push_str(comment);
+        out.push_str(ending);
+    }
+    out.push_str(&text[line_end..]);
+    out
+}
+
+fn line_start_of(text: &str, pos: usize, body_offset: usize) -> usize {
+    text[..pos].rfind('\n').map_or(body_offset, |idx| idx + 1)
 }
 
 fn line_end_of(text: &str, pos: usize) -> usize {
@@ -499,7 +549,7 @@ struct InlineField<'a> {
     end: usize,
 }
 
-fn parse_inline_fields(inner: &[SpanToken]) -> Result<Vec<InlineField<'_>>, String> {
+fn parse_inline_fields(inner: &[SpanToken]) -> Result<(Vec<InlineField<'_>>, bool), String> {
     let mut fields = Vec::new();
     let mut depth = 0usize;
     let mut seg_start = 0usize;
@@ -517,14 +567,26 @@ fn parse_inline_fields(inner: &[SpanToken]) -> Result<Vec<InlineField<'_>>, Stri
     }
     if seg_start < inner.len() {
         segments.push(&inner[seg_start..]);
+    } else if !segments.is_empty() {
+        // Inline table ended immediately with a trailing comma.
+        segments.push(&[]);
     }
-    for seg in segments {
+    let last_seg_idx = segments.len().saturating_sub(1);
+    let mut has_trailing_comma = false;
+    for (idx, seg) in segments.iter().enumerate() {
         let trimmed: Vec<&SpanToken> = seg
             .iter()
             .filter(|t| !matches!(t.kind, Kind::Newline))
             .collect();
         if trimmed.is_empty() {
-            continue;
+            if idx == last_seg_idx && !fields.is_empty() {
+                has_trailing_comma = true;
+                continue;
+            }
+            if segments.len() == 1 {
+                continue;
+            }
+            return Err("unexpected empty entry in inline `build` table".to_owned());
         }
         let first_idx = seg
             .iter()
@@ -550,7 +612,7 @@ fn parse_inline_fields(inner: &[SpanToken]) -> Result<Vec<InlineField<'_>>, Stri
             end: slice.last().expect("non-empty").end,
         });
     }
-    Ok(fields)
+    Ok((fields, has_trailing_comma))
 }
 
 fn lex(text: &str, start_offset: usize) -> Result<Vec<SpanToken>, String> {

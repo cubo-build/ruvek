@@ -923,3 +923,116 @@ fn diff_preview_and_debug_redact_same_line_comments_and_inline_siblings() {
         "build = { rustc-wrapper = \"fictional-sibling-wrapper\", jobs = 4 } # fictional-table-comment\n"
     );
 }
+
+#[test]
+fn set_on_inline_table_with_trailing_comma_reuses_separator_and_is_reversible() {
+    let fx = SyntheticEnv::new("inline-trailing-comma");
+    let original = "build = { jobs = 2, }\n[net]\noffline = true\n";
+    let config_path = fx.write_local_config("config.toml", original.as_bytes());
+
+    let plan = fx
+        .request(TargetDirRepair::Set("target/custom".to_owned()))
+        .preview()
+        .unwrap();
+    assert!(!plan.is_empty());
+    plan.apply(Confirmation::Apply).unwrap();
+
+    let updated = fs::read_to_string(&config_path).unwrap();
+    assert_eq!(
+        updated,
+        "build = { jobs = 2, target-dir = \"target/custom\", }\n[net]\noffline = true\n"
+    );
+    assert!(!updated.contains(",,"));
+
+    // Idempotent on second preview.
+    let second = fx
+        .request(TargetDirRepair::Set("target/custom".to_owned()))
+        .preview()
+        .unwrap();
+    assert!(second.is_empty());
+    assert!(second.diff().is_empty());
+
+    // Reversible byte-for-byte via rollback.
+    plan.restore_rollback(Confirmation::Apply).unwrap();
+    assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+
+    // Malformed double-comma inline table fails closed before writing.
+    let malformed = b"build = { jobs = 2, , }\n";
+    fs::write(&config_path, malformed).unwrap();
+    assert!(matches!(
+        fx.request(TargetDirRepair::Set("target/custom".to_owned()))
+            .preview(),
+        Err(Error::AmbiguousLocalConfig { .. })
+    ));
+    assert_eq!(fs::read(&config_path).unwrap(), malformed);
+}
+
+#[test]
+fn remove_preserves_bom_and_end_of_line_comment_for_dotted_and_isolated_inline_without_preview_leak()
+ {
+    // 1. BOM + dotted key + end-of-line comment on line 1 (LF).
+    {
+        let fx = SyntheticEnv::new("bom-dotted-comment");
+        let original = "\u{feff}build.target-dir = \"alt-target\" # fictional-dotted-note\n[net]\noffline = true\n";
+        let config_path = fx.write_local_config("config.toml", original.as_bytes());
+
+        let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+        let mut preview_buf = Vec::new();
+        plan.write_preview(&mut preview_buf).unwrap();
+        let preview_text = String::from_utf8(preview_buf).unwrap();
+        for rendered in [
+            plan.diff().to_string(),
+            format!("{:?}", plan.diff()),
+            format!("{plan:?}"),
+            preview_text,
+        ] {
+            assert!(!rendered.contains("fictional-dotted-note"));
+        }
+
+        plan.apply(Confirmation::Apply).unwrap();
+        let expected_after = "\u{feff}# fictional-dotted-note\n[net]\noffline = true\n";
+        assert_eq!(fs::read(&config_path).unwrap(), expected_after.as_bytes());
+
+        // Idempotent second preview.
+        let second = fx.request(TargetDirRepair::Remove).preview().unwrap();
+        assert!(second.is_empty());
+        assert!(second.diff().is_empty());
+
+        // Byte-for-byte rollback.
+        plan.restore_rollback(Confirmation::Apply).unwrap();
+        assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+    }
+
+    // 2. BOM + isolated inline table + end-of-line comment on line 1 (CRLF).
+    {
+        let fx = SyntheticEnv::new("bom-inline-comment");
+        let original = "\u{feff}build = { target-dir = \"alt-target\" } # fictional-inline-note\r\n[net]\r\noffline = true\r\n";
+        let config_path = fx.write_local_config("config.toml", original.as_bytes());
+
+        let plan = fx.request(TargetDirRepair::Remove).preview().unwrap();
+        let mut preview_buf = Vec::new();
+        plan.write_preview(&mut preview_buf).unwrap();
+        let preview_text = String::from_utf8(preview_buf).unwrap();
+        for rendered in [
+            plan.diff().to_string(),
+            format!("{:?}", plan.diff()),
+            format!("{plan:?}"),
+            preview_text,
+        ] {
+            assert!(!rendered.contains("fictional-inline-note"));
+        }
+
+        plan.apply(Confirmation::Apply).unwrap();
+        let expected_after = "\u{feff}# fictional-inline-note\r\n[net]\r\noffline = true\r\n";
+        assert_eq!(fs::read(&config_path).unwrap(), expected_after.as_bytes());
+
+        // Idempotent second preview.
+        let second = fx.request(TargetDirRepair::Remove).preview().unwrap();
+        assert!(second.is_empty());
+        assert!(second.diff().is_empty());
+
+        // Byte-for-byte rollback.
+        plan.restore_rollback(Confirmation::Apply).unwrap();
+        assert_eq!(fs::read(&config_path).unwrap(), original.as_bytes());
+    }
+}

@@ -106,31 +106,22 @@ fn process_run_state(pid: Pid) -> Liveness {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn process_run_state(pid: Pid) -> Liveness {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .process_group(0)
-        .output()
-    else {
-        return if probe_pid_exists(pid) {
+#[cfg(any(not(target_os = "linux"), test))]
+fn evaluate_ps_stat_with<R, P>(pid: Pid, run_ps_fn: R, probe_exists_fn: P) -> Liveness
+where
+    R: FnOnce(Pid) -> Option<String>,
+    P: FnOnce(Pid) -> bool,
+{
+    let Some(stat) = run_ps_fn(pid) else {
+        return if probe_exists_fn(pid) {
             Liveness::Uncertain
         } else {
             Liveness::Dead
         };
     };
-    if !output.status.success() {
-        return if probe_pid_exists(pid) {
-            Liveness::Uncertain
-        } else {
-            Liveness::Dead
-        };
-    }
-    let stat = String::from_utf8_lossy(&output.stdout);
     let trimmed = stat.trim();
     if trimmed.is_empty() {
-        return if probe_pid_exists(pid) {
+        return if probe_exists_fn(pid) {
             Liveness::Uncertain
         } else {
             Liveness::Dead
@@ -141,6 +132,33 @@ fn process_run_state(pid: Pid) -> Liveness {
     } else {
         Liveness::Alive
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_run_state(pid: Pid) -> Liveness {
+    evaluate_ps_stat_with(
+        pid,
+        |target| {
+            let output = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &target.to_string()])
+                .env("LC_ALL", "C")
+                .process_group(0)
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        },
+        probe_pid_exists,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildPeek {
+    Running,
+    Exited,
+    Uncertain,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -183,140 +201,105 @@ fn peek_child_exited(child_id: u32) -> io::Result<bool> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn peek_child_exited(child_id: u32) -> io::Result<bool> {
-    let Ok(pid) = i32::try_from(child_id) else {
-        return Ok(false);
-    };
-    Ok(process_liveness(pid) == Liveness::Dead)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn peek_child_state(child_id: u32) -> ChildPeek {
+    match peek_child_exited(child_id) {
+        Ok(false) => ChildPeek::Running,
+        Ok(true) => ChildPeek::Exited,
+        Err(_) => ChildPeek::Uncertain,
+    }
 }
 
-pub(super) struct UnixSupervisor {
-    child: Child,
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
+fn peek_child_fallback_with<L>(child_id: u32, liveness_fn: L) -> ChildPeek
+where
+    L: FnOnce(Pid) -> Liveness,
+{
+    let Ok(pid) = i32::try_from(child_id) else {
+        return ChildPeek::Uncertain;
+    };
+    match liveness_fn(pid) {
+        Liveness::Alive => ChildPeek::Running,
+        Liveness::Dead => ChildPeek::Exited,
+        Liveness::Uncertain => ChildPeek::Uncertain,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peek_child_state(child_id: u32) -> ChildPeek {
+    peek_child_fallback_with(child_id, process_liveness)
+}
+
+struct ReapContext<'a> {
     pid: Pid,
-    leader_started: Option<StartTime>,
-    leader_reaped: bool,
-    pre_reap_descendants: Option<Descendants>,
-    pre_reap_inspection_failed: bool,
+    leader_started: &'a Option<StartTime>,
+    leader_reaped: &'a mut bool,
+    pre_reap_descendants: &'a mut Option<Descendants>,
+    pre_reap_inspection_failed: &'a mut bool,
     containment: ContainmentMode,
 }
 
-impl UnixSupervisor {
-    pub(super) fn spawn(mut command: Command, policy: ProcessPolicy) -> io::Result<Self> {
-        let containment = policy.containment();
-        if containment == ContainmentMode::Isolated {
-            command.process_group(0);
-        }
-        let mut child = command.spawn()?;
-        let pid = match i32::try_from(child.id()) {
-            Ok(pid) => pid,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "child pid exceeds i32",
-                ));
-            }
-        };
-        let leader_started = if containment == ContainmentMode::Isolated {
-            process_start_time(pid)
-        } else {
-            None
-        };
-        Ok(Self {
-            child,
-            pid,
-            leader_started,
-            leader_reaped: false,
-            pre_reap_descendants: None,
-            pre_reap_inspection_failed: false,
-            containment,
-        })
-    }
-
-    pub(super) fn child_mut(&mut self) -> &mut Child {
-        &mut self.child
-    }
-
-    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.try_wait_with(process_table)
-    }
-
-    fn try_wait_with<F>(&mut self, mut table_fn: F) -> io::Result<Option<ExitStatus>>
-    where
-        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
-    {
-        if !self.leader_reaped && self.containment == ContainmentMode::Isolated {
-            match peek_child_exited(self.child.id()) {
-                Ok(false) => return Ok(None),
-                Ok(true) => {
-                    if self.pre_reap_descendants.is_none() && !self.pre_reap_inspection_failed {
-                        match Descendants::capture_with(self.leader_info(), &mut table_fn) {
-                            Ok(descendants) => {
-                                self.pre_reap_descendants = Some(descendants);
-                            }
-                            Err(TableError) => {
-                                self.pre_reap_inspection_failed = true;
-                            }
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-        let polled = self.child.try_wait()?;
-        if polled.is_some() {
-            self.leader_reaped = true;
-            if let Some(descendants) = self.pre_reap_descendants.as_mut() {
-                descendants.mark_leader_reaped();
-            }
-        } else {
-            self.pre_reap_descendants = None;
-            self.pre_reap_inspection_failed = false;
-        }
-        Ok(polled)
-    }
-
+impl ReapContext<'_> {
     fn leader_info(&self) -> Leader {
         #[cfg(target_os = "linux")]
-        let started = self.leader_started;
+        let started = *self.leader_started;
         #[cfg(not(target_os = "linux"))]
         let started = self.leader_started.clone();
         Leader {
             pid: self.pid,
             started,
-            reaped: self.leader_reaped,
+            reaped: *self.leader_reaped,
         }
     }
 
-    pub(super) fn verify_after_exit(
+    fn try_wait_with<P, R, F>(
         &mut self,
-        status: Option<ExitStatus>,
-        grace_period: Duration,
-        reap_grace: Duration,
-    ) -> CleanupReport {
-        self.verify_after_exit_with(status, grace_period, reap_grace, process_table)
-    }
-
-    fn verify_after_exit_with<F>(
-        &mut self,
-        status: Option<ExitStatus>,
-        grace_period: Duration,
-        reap_grace: Duration,
-        table_fn: F,
-    ) -> CleanupReport
+        peek_fn: P,
+        reap_fn: R,
+        mut table_fn: F,
+    ) -> io::Result<Option<ExitStatus>>
     where
+        P: FnOnce() -> ChildPeek,
+        R: FnOnce() -> io::Result<Option<ExitStatus>>,
         F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
     {
-        self.verify_after_exit_with_signals(
-            status,
-            grace_period,
-            reap_grace,
-            table_fn,
-            kill_pid,
-            kill_group,
-        )
+        let mut reaped_without_pre_reap_proof = false;
+        if !*self.leader_reaped && self.containment == ContainmentMode::Isolated {
+            match peek_fn() {
+                ChildPeek::Running => return Ok(None),
+                ChildPeek::Exited => {
+                    if self.pre_reap_descendants.is_none() && !*self.pre_reap_inspection_failed {
+                        match Descendants::capture_with(self.leader_info(), &mut table_fn) {
+                            Ok(descendants) => {
+                                *self.pre_reap_descendants = Some(descendants);
+                            }
+                            Err(TableError) => {
+                                *self.pre_reap_inspection_failed = true;
+                            }
+                        }
+                    }
+                }
+                ChildPeek::Uncertain => {
+                    if self.pre_reap_descendants.is_none() {
+                        reaped_without_pre_reap_proof = true;
+                    }
+                }
+            }
+        }
+        let polled = reap_fn()?;
+        if polled.is_some() {
+            *self.leader_reaped = true;
+            if reaped_without_pre_reap_proof {
+                *self.pre_reap_descendants = None;
+                *self.pre_reap_inspection_failed = true;
+            } else if let Some(descendants) = self.pre_reap_descendants.as_mut() {
+                descendants.mark_leader_reaped();
+            }
+        } else {
+            *self.pre_reap_descendants = None;
+            *self.pre_reap_inspection_failed = false;
+        }
+        Ok(polled)
     }
 
     fn verify_after_exit_with_signals<F, KP, KG>(
@@ -333,11 +316,11 @@ impl UnixSupervisor {
         KP: FnMut(Pid, Signal) -> io::Result<()>,
         KG: FnMut(Pid, Signal) -> io::Result<()>,
     {
-        self.leader_reaped = true;
+        *self.leader_reaped = true;
 
         if self.containment != ContainmentMode::Isolated {
-            self.pre_reap_descendants = None;
-            self.pre_reap_inspection_failed = false;
+            *self.pre_reap_descendants = None;
+            *self.pre_reap_inspection_failed = false;
             return CleanupReport {
                 status,
                 descendants: DescendantState::Unknown,
@@ -347,7 +330,7 @@ impl UnixSupervisor {
             };
         }
 
-        let mut inspection_failed = std::mem::take(&mut self.pre_reap_inspection_failed);
+        let mut inspection_failed = std::mem::take(self.pre_reap_inspection_failed);
         let mut descendants = if let Some(mut pre_reap) = self.pre_reap_descendants.take() {
             if pre_reap.extend_with(&mut table_fn).is_err() {
                 inspection_failed = true;
@@ -483,6 +466,152 @@ impl UnixSupervisor {
                 proof: TerminationProof::Complete,
             }
         }
+    }
+}
+
+pub(super) struct UnixSupervisor {
+    child: Child,
+    pid: Pid,
+    leader_started: Option<StartTime>,
+    leader_reaped: bool,
+    pre_reap_descendants: Option<Descendants>,
+    pre_reap_inspection_failed: bool,
+    containment: ContainmentMode,
+}
+
+impl UnixSupervisor {
+    pub(super) fn spawn(mut command: Command, policy: ProcessPolicy) -> io::Result<Self> {
+        let containment = policy.containment();
+        if containment == ContainmentMode::Isolated {
+            command.process_group(0);
+        }
+        let mut child = command.spawn()?;
+        let pid = match i32::try_from(child.id()) {
+            Ok(pid) => pid,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "child pid exceeds i32",
+                ));
+            }
+        };
+        let leader_started = if containment == ContainmentMode::Isolated {
+            process_start_time(pid)
+        } else {
+            None
+        };
+        Ok(Self {
+            child,
+            pid,
+            leader_started,
+            leader_reaped: false,
+            pre_reap_descendants: None,
+            pre_reap_inspection_failed: false,
+            containment,
+        })
+    }
+
+    pub(super) fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    fn reap_context(&mut self) -> ReapContext<'_> {
+        let (ctx, _) = self.split_reap_context();
+        ctx
+    }
+
+    fn split_reap_context(&mut self) -> (ReapContext<'_>, &mut Child) {
+        (
+            ReapContext {
+                pid: self.pid,
+                leader_started: &self.leader_started,
+                leader_reaped: &mut self.leader_reaped,
+                pre_reap_descendants: &mut self.pre_reap_descendants,
+                pre_reap_inspection_failed: &mut self.pre_reap_inspection_failed,
+                containment: self.containment,
+            },
+            &mut self.child,
+        )
+    }
+
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.try_wait_with(process_table)
+    }
+
+    fn try_wait_with<F>(&mut self, table_fn: F) -> io::Result<Option<ExitStatus>>
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
+        let child_id = self.child.id();
+        let (mut ctx, child) = self.split_reap_context();
+        ctx.try_wait_with(|| peek_child_state(child_id), || child.try_wait(), table_fn)
+    }
+
+    fn leader_info(&self) -> Leader {
+        #[cfg(target_os = "linux")]
+        let started = self.leader_started;
+        #[cfg(not(target_os = "linux"))]
+        let started = self.leader_started.clone();
+        Leader {
+            pid: self.pid,
+            started,
+            reaped: self.leader_reaped,
+        }
+    }
+
+    pub(super) fn verify_after_exit(
+        &mut self,
+        status: Option<ExitStatus>,
+        grace_period: Duration,
+        reap_grace: Duration,
+    ) -> CleanupReport {
+        self.verify_after_exit_with(status, grace_period, reap_grace, process_table)
+    }
+
+    fn verify_after_exit_with<F>(
+        &mut self,
+        status: Option<ExitStatus>,
+        grace_period: Duration,
+        reap_grace: Duration,
+        table_fn: F,
+    ) -> CleanupReport
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+    {
+        self.verify_after_exit_with_signals(
+            status,
+            grace_period,
+            reap_grace,
+            table_fn,
+            kill_pid,
+            kill_group,
+        )
+    }
+
+    fn verify_after_exit_with_signals<F, KP, KG>(
+        &mut self,
+        status: Option<ExitStatus>,
+        grace_period: Duration,
+        reap_grace: Duration,
+        table_fn: F,
+        kill_pid_fn: KP,
+        kill_group_fn: KG,
+    ) -> CleanupReport
+    where
+        F: FnMut() -> Result<Vec<(Pid, Member)>, TableError>,
+        KP: FnMut(Pid, Signal) -> io::Result<()>,
+        KG: FnMut(Pid, Signal) -> io::Result<()>,
+    {
+        self.reap_context().verify_after_exit_with_signals(
+            status,
+            grace_period,
+            reap_grace,
+            table_fn,
+            kill_pid_fn,
+            kill_group_fn,
+        )
     }
 
     pub(super) fn terminate_and_reap(
@@ -797,14 +926,15 @@ where
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::os::unix::process::CommandExt as _;
-    use std::process::{Child, Command, Stdio};
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use super::{
-        ContainmentMode, DescendantState, IncompleteReason, Member, Pid, ProcessPolicy, Signal,
-        StartTime, TableError, TerminationProof, UnixSupervisor, kill_group, kill_pid,
+        ChildPeek, ContainmentMode, DescendantState, IncompleteReason, Liveness, Member, Pid,
+        ProcessPolicy, ReapContext, Signal, StartTime, TableError, TerminationProof,
+        UnixSupervisor, evaluate_ps_stat_with, kill_group, kill_pid, peek_child_fallback_with,
         process_start_time,
     };
 
@@ -1343,5 +1473,412 @@ mod tests {
         assert!(control_report.status.is_some());
         assert_eq!(control_report.descendants, DescendantState::AccountedFor);
         assert_eq!(control_report.proof, TerminationProof::Complete);
+    }
+
+    #[test]
+    fn fallback_uncertain_inspection_reaps_exited_child_without_containment_proof_or_signals_and_preserves_live_control()
+     {
+        fn fake_start(seed: u64) -> StartTime {
+            #[cfg(target_os = "linux")]
+            {
+                seed
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                format!("Thu Jan 1 12:00:{seed:02} 2027")
+            }
+        }
+
+        fn fake_exit_zero() -> ExitStatus {
+            ExitStatus::from_raw(0)
+        }
+
+        // 1. Fallback `ps` evaluation (`evaluate_ps_stat_with` + `peek_child_fallback_with`)
+        // differentiates unavailable/empty inspection (`ChildPeek::Uncertain`) from live
+        // (`ChildPeek::Running`) and zombie/absent (`ChildPeek::Exited`) states without
+        // spawning any OS process.
+        assert_eq!(
+            evaluate_ps_stat_with(100, |_| None, |_| true),
+            Liveness::Uncertain
+        );
+        assert_eq!(
+            peek_child_fallback_with(100, |pid| evaluate_ps_stat_with(pid, |_| None, |_| true)),
+            ChildPeek::Uncertain
+        );
+        assert_eq!(
+            peek_child_fallback_with(100, |pid| {
+                evaluate_ps_stat_with(pid, |_| Some("   \n".to_owned()), |_| true)
+            }),
+            ChildPeek::Uncertain
+        );
+        assert_eq!(
+            peek_child_fallback_with(u32::MAX, |_| Liveness::Alive),
+            ChildPeek::Uncertain
+        );
+        assert_eq!(
+            peek_child_fallback_with(100, |pid| evaluate_ps_stat_with(pid, |_| None, |_| false)),
+            ChildPeek::Exited
+        );
+        assert_eq!(
+            peek_child_fallback_with(100, |pid| {
+                evaluate_ps_stat_with(pid, |_| Some("Z+\n".to_owned()), |_| true)
+            }),
+            ChildPeek::Exited
+        );
+        assert_eq!(
+            peek_child_fallback_with(100, |pid| {
+                evaluate_ps_stat_with(pid, |_| Some("S+\n".to_owned()), |_| true)
+            }),
+            ChildPeek::Running
+        );
+
+        // 2. Exited child + persistently unavailable inspection (`ChildPeek::Uncertain` +
+        // `Err(TableError)`): `try_wait_with` consults `Child::try_wait` immediately instead
+        // of returning `Ok(None)` indefinitely, records missing pre-reap proof, emits zero
+        // signals, and reports `Unknown` + `IncompleteReason::InspectionFailed`.
+        {
+            let leader_started = Some(fake_start(10));
+            let mut leader_reaped = false;
+            let mut pre_reap_descendants = None;
+            let mut pre_reap_inspection_failed = false;
+            let mut ctx = ReapContext {
+                pid: 100,
+                leader_started: &leader_started,
+                leader_reaped: &mut leader_reaped,
+                pre_reap_descendants: &mut pre_reap_descendants,
+                pre_reap_inspection_failed: &mut pre_reap_inspection_failed,
+                containment: ContainmentMode::Isolated,
+            };
+
+            let pre_reap_table_calls = Cell::new(0_usize);
+            let reap_calls = Cell::new(0_usize);
+            let polled = ctx
+                .try_wait_with(
+                    || {
+                        peek_child_fallback_with(100, |pid| {
+                            evaluate_ps_stat_with(pid, |_| None, |_| true)
+                        })
+                    },
+                    || {
+                        reap_calls.set(reap_calls.get() + 1);
+                        Ok(Some(fake_exit_zero()))
+                    },
+                    || {
+                        pre_reap_table_calls.set(pre_reap_table_calls.get() + 1);
+                        Err(TableError)
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(reap_calls.get(), 1);
+            assert_eq!(pre_reap_table_calls.get(), 0);
+            assert!(polled.is_some_and(|status| status.success()));
+            assert!(*ctx.leader_reaped);
+            assert!(ctx.pre_reap_descendants.is_none());
+            assert!(*ctx.pre_reap_inspection_failed);
+
+            let mut pid_signals = Vec::new();
+            let mut group_signals = Vec::new();
+            let report = ctx.verify_after_exit_with_signals(
+                polled,
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                || Err(TableError),
+                |pid, sig| {
+                    pid_signals.push((pid, sig));
+                    Ok(())
+                },
+                |group, sig| {
+                    group_signals.push((group, sig));
+                    Ok(())
+                },
+            );
+            assert!(pid_signals.is_empty());
+            assert!(group_signals.is_empty());
+            assert!(report.status.is_some_and(|status| status.success()));
+            assert_eq!(report.descendants, DescendantState::Unknown);
+            assert_eq!(
+                report.proof,
+                TerminationProof::Incomplete {
+                    reason: IncompleteReason::InspectionFailed,
+                }
+            );
+        }
+
+        // 3. Exited child reaped under `ChildPeek::Uncertain` never receives containment proof
+        // (`Complete`) and never signals unverified `PGID == leader_pid` members even if
+        // post-reap table reads later succeed (empty table or unwitnessed `pid = 801`).
+        for with_unwitnessed_member in [false, true] {
+            let leader_started = Some(fake_start(10));
+            let mut leader_reaped = false;
+            let mut pre_reap_descendants = None;
+            let mut pre_reap_inspection_failed = false;
+            let mut ctx = ReapContext {
+                pid: 100,
+                leader_started: &leader_started,
+                leader_reaped: &mut leader_reaped,
+                pre_reap_descendants: &mut pre_reap_descendants,
+                pre_reap_inspection_failed: &mut pre_reap_inspection_failed,
+                containment: ContainmentMode::Isolated,
+            };
+
+            let polled = ctx
+                .try_wait_with(
+                    || ChildPeek::Uncertain,
+                    || Ok(Some(fake_exit_zero())),
+                    || Ok(Vec::new()),
+                )
+                .unwrap();
+            assert!(polled.is_some());
+
+            let post_reads = Cell::new(0_usize);
+            let mut pid_signals = Vec::new();
+            let mut group_signals = Vec::new();
+            let report = ctx.verify_after_exit_with_signals(
+                polled,
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                || {
+                    post_reads.set(post_reads.get() + 1);
+                    if with_unwitnessed_member {
+                        Ok(vec![(
+                            1,
+                            Member {
+                                pid: 801,
+                                group: 100,
+                                started: fake_start(25),
+                            },
+                        )])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                |pid, sig| {
+                    pid_signals.push((pid, sig));
+                    Ok(())
+                },
+                |group, sig| {
+                    group_signals.push((group, sig));
+                    Ok(())
+                },
+            );
+            assert!(post_reads.get() >= 2);
+            assert!(pid_signals.is_empty());
+            assert!(group_signals.is_empty());
+            assert_eq!(report.descendants, DescendantState::Unknown);
+            assert_eq!(
+                report.proof,
+                TerminationProof::Incomplete {
+                    reason: IncompleteReason::InspectionFailed,
+                }
+            );
+        }
+
+        // 4. Live child control under unavailable inspection (`ChildPeek::Uncertain` with
+        // `reap_fn` returning `Ok(None)`): `try_wait_with` returns `Ok(None)` without marking
+        // the child reaped or poisoning future pre-reap capture; confirmed live state
+        // (`ChildPeek::Running`) skips `reap_fn`; and once the child exits, persistent
+        // uncertainty reports `Incomplete` while recovered pre-reap `ChildPeek::Exited`
+        // preserves identity verification and clean-exit proof with zero undue signals.
+        {
+            let leader_started = Some(fake_start(10));
+            let mut leader_reaped = false;
+            let mut pre_reap_descendants = None;
+            let mut pre_reap_inspection_failed = false;
+            let mut ctx = ReapContext {
+                pid: 100,
+                leader_started: &leader_started,
+                leader_reaped: &mut leader_reaped,
+                pre_reap_descendants: &mut pre_reap_descendants,
+                pre_reap_inspection_failed: &mut pre_reap_inspection_failed,
+                containment: ContainmentMode::Isolated,
+            };
+
+            // Poll 1 (live child while `ps` is unavailable): consults `Child::try_wait`, gets
+            // `Ok(None)`, and keeps the supervisor active without poisoning pre-reap state.
+            let reap_calls = Cell::new(0_usize);
+            let poll_live_uncertain = ctx
+                .try_wait_with(
+                    || {
+                        peek_child_fallback_with(100, |pid| {
+                            evaluate_ps_stat_with(pid, |_| None, |_| true)
+                        })
+                    },
+                    || {
+                        reap_calls.set(reap_calls.get() + 1);
+                        Ok(None)
+                    },
+                    || Err(TableError),
+                )
+                .unwrap();
+            assert!(poll_live_uncertain.is_none());
+            assert_eq!(reap_calls.get(), 1);
+            assert!(!*ctx.leader_reaped);
+            assert!(ctx.pre_reap_descendants.is_none());
+            assert!(!*ctx.pre_reap_inspection_failed);
+
+            // Poll 2 (live child when `ps` reports `"S+"`): returns `Ok(None)` without
+            // calling `Child::try_wait`.
+            let poll_live_running = ctx
+                .try_wait_with(
+                    || {
+                        peek_child_fallback_with(100, |pid| {
+                            evaluate_ps_stat_with(pid, |_| Some("S+\n".to_owned()), |_| true)
+                        })
+                    },
+                    || {
+                        reap_calls.set(reap_calls.get() + 1);
+                        Ok(Some(fake_exit_zero()))
+                    },
+                    || Ok(Vec::new()),
+                )
+                .unwrap();
+            assert!(poll_live_running.is_none());
+            assert_eq!(reap_calls.get(), 1);
+            assert!(!*ctx.leader_reaped);
+
+            // Poll 3 (child exits cleanly into zombie `"Z+"` with working `ps`): captures
+            // pre-reap proof before reaping and reports `AccountedFor` + `Complete`.
+            let poll_clean_exit = ctx
+                .try_wait_with(
+                    || {
+                        peek_child_fallback_with(100, |pid| {
+                            evaluate_ps_stat_with(pid, |_| Some("Z+\n".to_owned()), |_| true)
+                        })
+                    },
+                    || {
+                        reap_calls.set(reap_calls.get() + 1);
+                        Ok(Some(fake_exit_zero()))
+                    },
+                    || {
+                        Ok(vec![(
+                            1,
+                            Member {
+                                pid: 100,
+                                group: 100,
+                                started: fake_start(10),
+                            },
+                        )])
+                    },
+                )
+                .unwrap();
+            assert!(poll_clean_exit.is_some());
+            assert_eq!(reap_calls.get(), 2);
+            assert!(*ctx.leader_reaped);
+            assert!(ctx.pre_reap_descendants.is_some());
+            assert!(!*ctx.pre_reap_inspection_failed);
+
+            let mut clean_pid_signals = Vec::new();
+            let mut clean_group_signals = Vec::new();
+            let clean_report = ctx.verify_after_exit_with_signals(
+                poll_clean_exit,
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                || Ok(Vec::new()),
+                |pid, sig| {
+                    clean_pid_signals.push((pid, sig));
+                    Ok(())
+                },
+                |group, sig| {
+                    clean_group_signals.push((group, sig));
+                    Ok(())
+                },
+            );
+            assert!(clean_pid_signals.is_empty());
+            assert!(clean_group_signals.is_empty());
+            assert_eq!(clean_report.descendants, DescendantState::AccountedFor);
+            assert_eq!(clean_report.proof, TerminationProof::Complete);
+        }
+
+        // 5. Identity proof & zero-undue-signal preservation on `ChildPeek::Exited`: pre-reap
+        // verified descendant `(pid = 200, started = 15)` is never confused with a post-reap
+        // recycled `(pid = 200, started = 40)` or unwitnessed `(pid = 801, group = 100)`.
+        {
+            let leader_started = Some(fake_start(10));
+            let mut leader_reaped = false;
+            let mut pre_reap_descendants = None;
+            let mut pre_reap_inspection_failed = false;
+            let mut ctx = ReapContext {
+                pid: 100,
+                leader_started: &leader_started,
+                leader_reaped: &mut leader_reaped,
+                pre_reap_descendants: &mut pre_reap_descendants,
+                pre_reap_inspection_failed: &mut pre_reap_inspection_failed,
+                containment: ContainmentMode::Isolated,
+            };
+
+            let polled = ctx
+                .try_wait_with(
+                    || ChildPeek::Exited,
+                    || Ok(Some(fake_exit_zero())),
+                    || {
+                        Ok(vec![
+                            (
+                                1,
+                                Member {
+                                    pid: 100,
+                                    group: 100,
+                                    started: fake_start(10),
+                                },
+                            ),
+                            (
+                                100,
+                                Member {
+                                    pid: 200,
+                                    group: 100,
+                                    started: fake_start(15),
+                                },
+                            ),
+                        ])
+                    },
+                )
+                .unwrap();
+            assert!(polled.is_some());
+
+            let mut pid_signals = Vec::new();
+            let mut group_signals = Vec::new();
+            let report = ctx.verify_after_exit_with_signals(
+                polled,
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                || {
+                    Ok(vec![
+                        (
+                            1,
+                            Member {
+                                pid: 200,
+                                group: 200,
+                                started: fake_start(40),
+                            },
+                        ),
+                        (
+                            1,
+                            Member {
+                                pid: 801,
+                                group: 100,
+                                started: fake_start(25),
+                            },
+                        ),
+                    ])
+                },
+                |pid, sig| {
+                    pid_signals.push((pid, sig));
+                    Ok(())
+                },
+                |group, sig| {
+                    group_signals.push((group, sig));
+                    Ok(())
+                },
+            );
+            assert!(pid_signals.is_empty());
+            assert!(group_signals.is_empty());
+            assert_eq!(report.descendants, DescendantState::Unknown);
+            assert_eq!(
+                report.proof,
+                TerminationProof::Incomplete {
+                    reason: IncompleteReason::InspectionFailed,
+                }
+            );
+        }
     }
 }

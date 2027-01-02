@@ -772,7 +772,13 @@ pub(crate) fn execute_plan(
                 report.reclaimed_entries.push(candidate.entry.clone());
             }
             Ok(PurgeOutcome::PreservedUnknownSiblings { siblings }) => {
-                let _ = layout.remove_trash_origin(&stashed.trash_name);
+                if let Err(err) = layout.remove_trash_origin(&stashed.trash_name) {
+                    report.failures.push(classify_lease_failure(
+                        &layout.trash_origin_path(&stashed.trash_name),
+                        0,
+                        &err,
+                    ));
+                }
                 report.reclaimed_bytes =
                     report.reclaimed_bytes.saturating_add(stashed.actual_bytes);
                 report.reclaimed_entries.push(candidate.entry.clone());
@@ -1058,27 +1064,40 @@ fn revalidate_and_stash(
     }
 
     // Revalidate the moved object AFTER rename under lock before removing the
-    // live record or allowing purge. Without complete post-move proof, preserve
-    // the moved payload and stop conservatively.
-    let post_move_ok = match inspect_object_identity(&dest) {
+    // live record or allowing purge. Without complete post-move proof (or on
+    // any verification error), conservatively account stranded bytes, preserve
+    // the moved payload, and stop without continuing.
+    let post_move_check = match inspect_object_identity(&dest) {
         Ok(Some(moved_id)) if moved_id == live_id => layout.verify_ownership_marker(
             &dest,
             &candidate.entry,
             current.generation(),
             &marker_token,
-        )?,
-        _ => false,
+        ),
+        Ok(_) => Ok(false),
+        Err(err) => Err(err),
     };
-    if !post_move_ok {
-        report.stranded_bytes = report.stranded_bytes.saturating_add(actual_bytes);
-        report.failures.push(ReclaimFailure {
-            path: dest,
-            size_bytes: actual_bytes,
-            kind: FailureKind::UntrustedTrash,
-            detail: "moved payload failed post-rename ownership proof".to_owned(),
-        });
-        report.stopped_on_uncertainty = true;
-        return Ok(None);
+    match post_move_check {
+        Ok(true) => {}
+        Ok(false) => {
+            report.stranded_bytes = report.stranded_bytes.saturating_add(actual_bytes);
+            report.failures.push(ReclaimFailure {
+                path: dest,
+                size_bytes: actual_bytes,
+                kind: FailureKind::UntrustedTrash,
+                detail: "moved payload failed post-rename ownership proof".to_owned(),
+            });
+            report.stopped_on_uncertainty = true;
+            return Ok(None);
+        }
+        Err(err) => {
+            report.stranded_bytes = report.stranded_bytes.saturating_add(actual_bytes);
+            report
+                .failures
+                .push(classify_lease_failure(&dest, actual_bytes, &err));
+            report.stopped_on_uncertainty = true;
+            return Ok(None);
+        }
     }
 
     // Post-rename failure handling: the live entry is now in trash with its
@@ -1278,7 +1297,11 @@ fn recover_leftover_trash(
                 report.reclaimed_trash_entries += 1;
             }
             Ok(PurgeOutcome::PreservedUnknownSiblings { siblings }) => {
-                let _ = layout.remove_trash_origin(&item.trash_name);
+                if let Err(err) = layout.remove_trash_origin(&item.trash_name) {
+                    report
+                        .failures
+                        .push(classify_lease_failure(&origin_path, 0, &err));
+                }
                 report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(item.measured_bytes);
                 report.reclaimed_trash_entries += 1;
                 record_unknown_trash_siblings(layout, siblings, report);
@@ -1364,7 +1387,7 @@ fn purge_proven_payload_under_lock(
         if entry.file_name() == "payload" {
             saw_payload = true;
         } else {
-            let bytes = measure_tree_bytes(&child_path).unwrap_or(0);
+            let bytes = measure_tree_bytes(&child_path)?;
             unknown_siblings.push((child_path, bytes));
         }
     }
@@ -1384,8 +1407,9 @@ fn purge_proven_payload_under_lock(
                 origin.generation,
                 expected_token,
             )
-            .unwrap_or(false),
-        _ => false,
+            .map_err(|err| io::Error::other(err.to_string()))?,
+        Ok(_) => false,
+        Err(err) => return Err(io::Error::other(err.to_string())),
     };
     if !payload_ok {
         return Ok(PurgeOutcome::Untrusted(

@@ -189,10 +189,12 @@ impl LeaseStore {
         let generation = self.layout.allocate_generation()?;
         let object_identity = inspect_object_identity(&contained)?;
         let marker_token = if object_identity.is_some_and(|id| id.is_dir) {
-            Some(
-                self.layout
-                    .write_ownership_marker(&contained, &request.entry, generation)?,
-            )
+            Some(self.layout.write_ownership_marker(
+                &contained,
+                &request.entry,
+                generation,
+                None,
+            )?)
         } else {
             None
         };
@@ -269,13 +271,46 @@ impl LeaseStore {
         let expires_at = now.checked_add(ttl).ok_or_else(|| {
             LeaseError::invalid_input("ttl", "lease expiry timestamp overflowed SystemTime")
         })?;
-        let generation = self.layout.allocate_generation()?;
         let object_identity = inspect_object_identity(&contained)?;
-        let marker_token = if object_identity.is_some_and(|id| id.is_dir) {
-            Some(
-                self.layout
-                    .write_ownership_marker(&contained, entry, generation)?,
-            )
+        // Validate previous object identity and ownership marker before
+        // renewing so a swapped or recreated substitute directory can never be
+        // blessed with a fresh ownership marker.
+        let prior_proof_ok = match (
+            existing.object_identity,
+            existing.marker_token.as_deref(),
+            object_identity,
+        ) {
+            (Some(prev_id), Some(prev_tok), Some(curr_id))
+                if prev_id == curr_id && curr_id.is_dir =>
+            {
+                self.layout.verify_ownership_marker(
+                    &contained,
+                    entry,
+                    existing.generation(),
+                    prev_tok,
+                )?
+            }
+            (None, None, None) => true,
+            _ => false,
+        };
+        if !prior_proof_ok {
+            return Err(LeaseError::path_escape(
+                &contained,
+                "entry identity or ownership marker changed before renewal",
+            ));
+        }
+
+        let generation = self.layout.allocate_generation()?;
+        let marker_token = if let (Some(id), Some(prev_tok)) =
+            (object_identity, existing.marker_token.as_deref())
+            && id.is_dir
+        {
+            Some(self.layout.write_ownership_marker(
+                &contained,
+                entry,
+                generation,
+                Some((existing.generation(), prev_tok)),
+            )?)
         } else {
             None
         };
@@ -329,17 +364,22 @@ impl LeaseStore {
         let generation = self.layout.allocate_generation()?;
         let contained = resolve_contained_path(&self.layout.root, entry.as_path(), true)?;
         let object_identity = inspect_object_identity(&contained)?;
-        let marker_token = if object_identity.is_some_and(|id| id.is_dir)
+        let marker_token = if let (Some(id), Some(prev_tok)) =
+            (object_identity, existing.marker_token.as_deref())
+            && id.is_dir
             && existing.object_identity == object_identity
-            && existing.marker_token.as_deref().is_some_and(|tok| {
-                self.layout
-                    .verify_ownership_marker(&contained, entry, existing.generation(), tok)
-                    .unwrap_or(false)
-            }) {
-            Some(
-                self.layout
-                    .write_ownership_marker(&contained, entry, generation)?,
-            )
+            && self.layout.verify_ownership_marker(
+                &contained,
+                entry,
+                existing.generation(),
+                prev_tok,
+            )? {
+            Some(self.layout.write_ownership_marker(
+                &contained,
+                entry,
+                generation,
+                Some((existing.generation(), prev_tok)),
+            )?)
         } else {
             None
         };

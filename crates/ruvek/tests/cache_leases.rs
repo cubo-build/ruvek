@@ -491,6 +491,86 @@ fn negative_plan_binding_generation_monotonicity_recreation_and_deterministic_sw
         "swapped directory must never be deleted"
     );
     let _ = fs::remove_dir_all(&moved_aside);
+
+    // 5) Swap -> renew -> expiry regression: swapping a leased directory before
+    // `renew_at` must cause renewal to fail closed without overwriting the
+    // substitute's marker, and once the original lease expires, reclamation
+    // must preserve the substitute directory without collecting it.
+    let renew_entry = EntryPath::new("wt-renew-swap").unwrap();
+    let renew_dir = write_payload(sandbox_a.path(), "wt-renew-swap", 800);
+    let renew_owner = OwnerId::new("owner-renew-swap").unwrap();
+    let active_rec = store_a
+        .acquire_at(
+            &LeaseRequest::new(
+                renew_entry.clone(),
+                renew_owner.clone(),
+                Duration::from_secs(60),
+                800,
+            ),
+            now,
+        )
+        .unwrap();
+
+    // Swap `wt-renew-swap` with a fresh unleased substitute directory.
+    let sub_aside = sandbox_a.path().join("renew-orig-aside");
+    fs::rename(&renew_dir, &sub_aside).unwrap();
+    let substitute_dir = write_payload(sandbox_a.path(), "wt-renew-swap", 800);
+
+    // Renewal must validate prior identity & marker and fail closed.
+    assert!(matches!(
+        store_a.renew_at(
+            &renew_entry,
+            &renew_owner,
+            active_rec.generation(),
+            Duration::from_secs(120),
+            800,
+            now + Duration::from_secs(10),
+        ),
+        Err(LeaseError::PathEscape { .. })
+    ));
+
+    // After the original lease expires, reclamation must NOT collect the
+    // substitute directory.
+    let after_expiry = now + Duration::from_secs(120);
+    let expiry_report = store_a
+        .reclaim_at(after_expiry, ReclaimBudget::unbounded(), None)
+        .unwrap();
+    assert!(expiry_report.reclaimed_entries().is_empty());
+    assert_eq!(expiry_report.reclaimed_bytes(), 0);
+    assert!(
+        expiry_report
+            .skipped()
+            .iter()
+            .any(|s| s.entry() == &renew_entry && s.reason() == SkipReason::IdentityChanged)
+    );
+    assert!(
+        substitute_dir.join("artifact.bin").is_file(),
+        "substitute directory must survive failed renewal and subsequent expiry"
+    );
+    let _ = fs::remove_dir_all(&sub_aside);
+
+    // 6) Preexisting foreign `.ruvek-lease-marker` must be preserved on acquire.
+    let foreign_entry = EntryPath::new("wt-foreign-marker").unwrap();
+    let foreign_dir = write_payload(sandbox_a.path(), "wt-foreign-marker", 400);
+    let foreign_marker = foreign_dir.join(".ruvek-lease-marker");
+    fs::write(&foreign_marker, "foreign-marker-contents\n").unwrap();
+    assert!(matches!(
+        store_a.acquire_at(
+            &LeaseRequest::new(
+                foreign_entry,
+                OwnerId::new("owner-foreign").unwrap(),
+                Duration::from_secs(60),
+                400,
+            ),
+            after_expiry,
+        ),
+        Err(LeaseError::PathEscape { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(&foreign_marker).unwrap(),
+        "foreign-marker-contents\n",
+        "preexisting foreign marker must be preserved untouched"
+    );
 }
 
 #[test]
@@ -689,9 +769,50 @@ fn regression_untrusted_trash_unknown_siblings_and_zero_or_per_item_budget_recov
     );
     fs::remove_dir_all(&forged).unwrap();
 
-    // 3) Drop an unknown sibling inside the valid trash container alongside
-    // `payload`: recovery must purge ONLY `payload`, preserve the unknown
-    // sibling intact, and halt conservatively without touching e2.
+    // 3) Per-item budget recovery control: budget 500 B purges the 600 B
+    // verified trash item and stops with budget met, sparing e2.
+    let budgeted_recovery = store
+        .reclaim_at(now, ReclaimBudget::bytes(500), None)
+        .unwrap();
+    assert!(!budgeted_recovery.stopped_on_uncertainty());
+    assert_eq!(budgeted_recovery.reclaimed_trash_entries(), 1);
+    assert_eq!(budgeted_recovery.reclaimed_bytes(), 600);
+    assert_eq!(budgeted_recovery.stranded_bytes(), 0);
+    assert!(budgeted_recovery.budget_met());
+    assert!(budgeted_recovery.reclaimed_entries().is_empty());
+    assert!(
+        e2_dir.join("artifact.bin").is_file(),
+        "second entry must be spared once trash recovery satisfies 500 B budget"
+    );
+
+    // 4) Stash e2 and interrupt before purge, then drop an unknown sibling
+    // inside the valid trash container alongside `payload`: recovery must purge
+    // ONLY `payload`, preserve the unknown sibling intact, and halt conservatively.
+    let e3_dir = write_payload(sandbox.path(), "wt-t3", 500);
+    store
+        .acquire_at(
+            &LeaseRequest::new(
+                EntryPath::new("wt-t3").unwrap(),
+                OwnerId::new("owner-wt-t3").unwrap(),
+                Duration::from_secs(5),
+                500,
+            ),
+            now - Duration::from_secs(30),
+        )
+        .unwrap();
+    let c2 = CancellationToken::new();
+    let r2 = store
+        .reclaim_with_hooks_at(
+            now,
+            ReclaimBudget::unbounded(),
+            Some(&c2),
+            &mut CancelOnStash(c2.clone()),
+        )
+        .unwrap();
+    assert!(r2.interrupted());
+    assert!(!e2_dir.exists());
+    assert!(e3_dir.exists());
+
     let trash_root = sandbox.path().join(".ruvek-leases/trash");
     let valid_trash_dir = fs::read_dir(&trash_root)
         .unwrap()
@@ -714,16 +835,16 @@ fn regression_untrusted_trash_unknown_siblings_and_zero_or_per_item_budget_recov
         "unknown sibling inside trash container must be preserved"
     );
     assert!(
-        e2_dir.join("artifact.bin").is_file(),
+        e3_dir.join("artifact.bin").is_file(),
         "sweep must stop conservatively after discovering unknown trash sibling"
     );
     fs::remove_dir_all(&valid_trash_dir).unwrap();
 
-    // 4) Clean up e2 and run post-failure control.
+    // 5) Clean up e3 and run post-failure control.
     let finish = store
         .reclaim_at(now, ReclaimBudget::unbounded(), None)
         .unwrap();
-    assert_eq!(finish.reclaimed_bytes(), 600);
+    assert_eq!(finish.reclaimed_bytes(), 500);
     assert_control_expired_reclaimed_while_active_protected(
         &store,
         sandbox.path(),

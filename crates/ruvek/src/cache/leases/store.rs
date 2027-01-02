@@ -362,14 +362,58 @@ impl PrivateStoreLayout {
     /// Writes a non-reusable ownership marker inside `dir_path` so recreated or
     /// swapped directories cannot masquerade as the original object even when
     /// an OS reuses inode numbers.
+    ///
+    /// Preserves any preexisting foreign, symlinked, or hard-linked marker file
+    /// at `.ruvek-lease-marker` by refusing to overwrite it.
     pub(crate) fn write_ownership_marker(
         &self,
         dir_path: &Path,
         entry: &EntryPath,
         generation: u64,
+        expected_prior: Option<(u64, &str)>,
     ) -> Result<String, LeaseError> {
-        let token = generate_marker_token(&self.store_id, generation);
         let marker_path = dir_path.join(LEASE_MARKER_NAME);
+        match fs::symlink_metadata(&marker_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(LeaseError::path_escape(
+                        &marker_path,
+                        "preexisting ownership marker is a symlink or non-file",
+                    ));
+                }
+                let raw = read_regular_file_nofollow(&marker_path)?;
+                let existing = decode_ownership_marker(&marker_path, &raw).map_err(|_| {
+                    LeaseError::path_escape(
+                        &marker_path,
+                        "refusing to overwrite preexisting foreign ownership marker",
+                    )
+                })?;
+                let allowed = match expected_prior {
+                    Some((prev_gen, prev_tok)) => {
+                        existing.store_id == self.store_id
+                            && &existing.entry == entry
+                            && existing.generation == prev_gen
+                            && existing.token == prev_tok
+                    }
+                    None => existing.store_id == self.store_id && &existing.entry == entry,
+                };
+                if !allowed {
+                    return Err(LeaseError::path_escape(
+                        &marker_path,
+                        "refusing to overwrite preexisting marker belonging to another owner or store",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(LeaseError::io(
+                    "inspect preexisting ownership marker",
+                    error,
+                ));
+            }
+        }
+
+        let token = generate_marker_token(&self.store_id, generation);
         let encoded = format!(
             "{MARKER_HEADER}\nstore_id={}\nentry={}\ngeneration={generation}\ntoken={token}\n{FORMAT_END}\n",
             self.store_id,
@@ -578,11 +622,41 @@ fn atomic_write_file(
     contents: &str,
     operation: &'static str,
 ) -> Result<(), LeaseError> {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+    let mut created_temp: Option<(PathBuf, File)> = None;
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent_dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+        match create_new_file_nofollow(&candidate) {
+            Ok(file) => {
+                created_temp = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // Preserve any colliding foreign temp file; try a fresh name.
+            }
+            Err(error) => {
+                if is_no_space(&error) {
+                    return Err(LeaseError::NoSpace {
+                        path: final_path.to_path_buf(),
+                        detail: error.to_string(),
+                    });
+                }
+                return Err(LeaseError::io(operation, error));
+            }
+        }
+    }
+
+    let Some((temp_path, mut file)) = created_temp else {
+        return Err(LeaseError::io(
+            operation,
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted unique temporary filenames without overwriting existing files",
+            ),
+        ));
+    };
 
     let write_result = (|| -> io::Result<()> {
-        let mut file = create_new_file_nofollow(&temp_path)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         drop(file);

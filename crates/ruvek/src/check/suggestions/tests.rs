@@ -456,7 +456,7 @@ fn refuses_when_validation_is_interrupted_and_cleans_up_staging() {
         &ValidationPolicy::new(),
         &ok_runner,
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let outcome = result.unwrap();
         let expected_after = "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n";
@@ -474,7 +474,7 @@ fn refuses_when_validation_is_interrupted_and_cleans_up_staging() {
         assert!(matches!(retry_err, SuggestionError::AlreadyApplied { .. }));
         assert_eq!(project.read_lib(), expected_after);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
         assert_eq!(project.read_lib(), source);
@@ -675,13 +675,13 @@ fn rejects_clippy_downgrade_to_check_and_requires_originating_target_artifact() 
     let args = observed_args.borrow();
     assert_eq!(args.first().map(String::as_str), Some("clippy"));
     assert!(args.iter().any(|arg| arg == "--lib"), "args={args:?}");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let outcome = result.unwrap();
         assert_eq!(outcome.path(), Path::new("src/lib.rs"));
         assert_eq!(project.read_lib(), "pub fn answer() -> u32 {\n    1\n}\n");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
         assert_eq!(project.read_lib(), source);
@@ -719,44 +719,17 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
     let foreign_prebind = "pub fn foreign_prebind() -> i32 { 7 }\n";
     fs::write(&unproven_guard_path, foreign_prebind).unwrap();
     {
-        let _guard = apply::TempFileGuard::new(
-            unproven_guard_path.clone(),
-            apply::ExclusivityMode::KernelLease,
-        );
+        let _guard = apply::TempFileGuard::new(unproven_guard_path.clone());
     }
     assert_eq!(
         fs::read_to_string(&unproven_guard_path).unwrap(),
         foreign_prebind,
         "TempFileGuard::drop with owned=None must never delete bytes"
     );
-    #[cfg(not(target_os = "linux"))]
-    {
-        let meta = fs::symlink_metadata(&unproven_guard_path).unwrap();
-        let fp = apply::fingerprint_from_metadata(&meta, Path::new("src/.unproven-prebind.tmp"))
-            .unwrap();
-        let digest = sha256::digest(foreign_prebind.as_bytes());
-        {
-            let mut bound_guard = apply::TempFileGuard::new(
-                unproven_guard_path.clone(),
-                apply::ExclusivityMode::KernelLease,
-            );
-            bound_guard.bind_owned(fp, digest);
-        }
-        assert_eq!(
-            fs::read_to_string(&unproven_guard_path).unwrap(),
-            foreign_prebind,
-            "platforms without verified kernel write leases must never unlink in Drop"
-        );
-    }
     fs::remove_file(&unproven_guard_path).unwrap();
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let sim_owned = apply::ExclusivityMode::Simulated {
-            allow_probe: true,
-            allow_displaced_unlink: true,
-            allow_guard_unlink: true,
-        };
         let count_suggest_temps = || -> Vec<fs::DirEntry> {
             fs::read_dir(project.path().join("src"))
                 .unwrap()
@@ -777,89 +750,77 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
 
         // Negative 1: concurrent atomic rename arrives after temp write+sync, before pre-commit check.
         let other_tmp_a = project.path().join("src/.concurrent-a.tmp");
-        let err_a = apply::atomic_replace_with_exchange(
+        let err_a = apply::atomic_replace_if_unchanged_with_hooks(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
-            apply::PrepareSwapHooks {
-                before_temp_bind: |_: &Path| {},
+            apply::SwapHooks {
                 after_temp_sync: || {
                     fs::write(&other_tmp_a, concurrent_a).unwrap();
                     fs::rename(&other_tmp_a, &abs_path).unwrap();
                 },
                 before_commit: || {},
-            },
-            apply::CommitExchangeHooks {
-                after_commit_swap: || {},
-                after_installed_check: || {},
                 before_rollback: || {},
-                before_rollback_swap: || {},
             },
-            apply::atomic_exchange_paths,
         )
         .unwrap_err();
         assert!(matches!(err_a, SuggestionError::SourceChanged { .. }));
         assert_eq!(project.read_lib(), concurrent_a);
         assert!(count_suggest_temps().is_empty());
 
-        // Negative 2: concurrent atomic rename arrives right before commit exchange -> rolled back.
+        // Negative 2: concurrent atomic rename arrives right before commit exchange -> rolled back
+        // and truthfully reports restoration at `src/lib.rs`.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b = project.path().join("src/.concurrent-b.tmp");
-        let err_b = apply::atomic_replace_with_exchange(
+        let err_b = apply::atomic_replace_if_unchanged_with_hooks(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
-            apply::PrepareSwapHooks {
-                before_temp_bind: |_: &Path| {},
+            apply::SwapHooks {
                 after_temp_sync: || {},
                 before_commit: || {
                     fs::write(&other_tmp_b, concurrent_b).unwrap();
                     fs::rename(&other_tmp_b, &abs_path).unwrap();
                 },
-            },
-            apply::CommitExchangeHooks {
-                after_commit_swap: || {},
-                after_installed_check: || {},
                 before_rollback: || {},
-                before_rollback_swap: || {},
             },
-            apply::atomic_exchange_paths,
         )
         .unwrap_err();
         assert!(matches!(err_b, SuggestionError::SourceChanged { .. }));
+        assert!(
+            err_b
+                .to_string()
+                .contains("recoverable source restored at src/lib.rs"),
+            "confirmed rollback must report restoration at src/lib.rs: {err_b}"
+        );
         assert_eq!(project.read_lib(), concurrent_b);
         assert!(count_suggest_temps().is_empty());
 
         // Negative 3: SECOND concurrent edit (`concurrent_c`) arrives BETWEEN swap and rollback!
-        // `target_abs` must keep `concurrent_c` AND `Drop` must NOT delete `concurrent_b`.
+        // `target_abs` must keep `concurrent_c`, `Drop` must NOT delete `concurrent_b`, and the
+        // error must name `tmp_path` WITHOUT claiming restoration at `src/lib.rs`.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b2 = project.path().join("src/.concurrent-b2.tmp");
         let other_tmp_c = project.path().join("src/.concurrent-c.tmp");
-        let err_c = apply::atomic_replace_with_exchange(
+        let err_c = apply::atomic_replace_if_unchanged_with_hooks(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
-            apply::PrepareSwapHooks {
-                before_temp_bind: |_: &Path| {},
+            apply::SwapHooks {
                 after_temp_sync: || {},
                 before_commit: || {
                     fs::write(&other_tmp_b2, concurrent_b).unwrap();
                     fs::rename(&other_tmp_b2, &abs_path).unwrap();
                 },
-            },
-            apply::CommitExchangeHooks {
-                after_commit_swap: || {},
-                after_installed_check: || {},
                 before_rollback: || {
                     fs::write(&other_tmp_c, concurrent_c).unwrap();
                     fs::rename(&other_tmp_c, &abs_path).unwrap();
                 },
-                before_rollback_swap: || {},
             },
-            apply::atomic_exchange_paths,
         )
         .unwrap_err();
         assert!(matches!(err_c, SuggestionError::SourceChanged { .. }));
+        assert!(
+            !err_c.to_string().contains("recoverable source restored at"),
+            "unrestored rollback must never announce restoration: {err_c}"
+        );
         assert_eq!(
             project.read_lib(),
             concurrent_c,
@@ -885,14 +846,14 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
 
         // Negative 4: SECOND concurrent edit (`concurrent_d`) races in AFTER `target_still_ours`
         // check, immediately before the rollback exchange. Post-rollback check swaps `concurrent_d`
-        // back to `target_abs`, preserves `concurrent_b` at `tmp_path`, and identifies `tmp_path`.
+        // back to `target_abs`, preserves `concurrent_b` at `tmp_path`, and identifies `tmp_path`
+        // without claiming restoration of `concurrent_b` at `src/lib.rs`.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b3 = project.path().join("src/.concurrent-b3.tmp");
         let other_tmp_d = project.path().join("src/.concurrent-d.tmp");
         let err_d = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -914,6 +875,10 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         )
         .unwrap_err();
         assert!(matches!(err_d, SuggestionError::SourceChanged { .. }));
+        assert!(
+            !err_d.to_string().contains("recoverable source restored at"),
+            "3rd-swap recovery must not claim 1st displaced edit was restored at target: {err_d}"
+        );
         assert_eq!(
             project.read_lib(),
             concurrent_d,
@@ -937,14 +902,14 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         fs::remove_file(preserved_after_race[0].path()).unwrap();
 
         // Negative 5: rollback exchange (2nd swap) fails after displacing `concurrent_b` ->
-        // disarms guard so `concurrent_b` is never deleted on Drop and reports recoverable path.
+        // disarms guard so `concurrent_b` is never deleted on Drop, reports recoverable `tmp_path`,
+        // and NEVER claims restoration at `src/lib.rs`.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b4 = project.path().join("src/.concurrent-b4.tmp");
         let mut exchange_calls = 0usize;
         let rollback_fail_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -970,6 +935,12 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         )
         .unwrap_err();
         assert!(matches!(rollback_fail_err, SuggestionError::Io { .. }));
+        assert!(
+            !rollback_fail_err
+                .to_string()
+                .contains("recoverable source restored at"),
+            "failed 2nd swap must never claim restoration: {rollback_fail_err}"
+        );
         let preserved_on_fail = count_suggest_temps();
         assert_eq!(preserved_on_fail.len(), 1);
         assert!(
@@ -987,7 +958,7 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         // Negative 6: third-swap recovery failure (`exchange_calls == 3`) after a second
         // concurrent edit (`concurrent_d`) raced into `target_abs` right before rollback ->
         // preserves `concurrent_b` at `target_abs`, preserves `concurrent_d` at `tmp_path`,
-        // and reports the recoverable `tmp_path` in `SuggestionError::Io`.
+        // reports the recoverable `tmp_path`, and NEVER claims clean restoration.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b5 = project.path().join("src/.concurrent-b5.tmp");
         let other_tmp_d2 = project.path().join("src/.concurrent-d2.tmp");
@@ -995,7 +966,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let third_swap_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1025,6 +995,12 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         .unwrap_err();
         assert_eq!(third_swap_calls, 3);
         assert!(matches!(third_swap_err, SuggestionError::Io { .. }));
+        assert!(
+            !third_swap_err
+                .to_string()
+                .contains("recoverable source restored at"),
+            "failed 3rd swap must never claim clean restoration: {third_swap_err}"
+        );
         assert_eq!(project.read_lib(), concurrent_b);
         let preserved_third = count_suggest_temps();
         assert_eq!(preserved_third.len(), 1);
@@ -1051,7 +1027,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let trunc_after_swap_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1102,14 +1077,13 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         // Negative 7b: SAME-INODE same-length truncation racing right before rollback exchange
         // (`before_rollback_swap`) when 3rd swap FAILS -> preserves `concurrent_b` at `target_abs`,
         // preserves the truncated edit `same_len_trunc` at `tmp_path` (Drop must NEVER unlink it!),
-        // and reports `tmp_path`.
+        // and reports `tmp_path` without claiming clean restoration.
         fs::write(&abs_path, original).unwrap();
         let other_tmp_b6 = project.path().join("src/.concurrent-b6.tmp");
         let mut trunc_third_calls = 0usize;
         let trunc_third_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1145,6 +1119,12 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         .unwrap_err();
         assert_eq!(trunc_third_calls, 3);
         assert!(matches!(trunc_third_err, SuggestionError::Io { .. }));
+        assert!(
+            !trunc_third_err
+                .to_string()
+                .contains("recoverable source restored at"),
+            "failed 3rd-swap truncation recovery must not claim clean restoration: {trunc_third_err}"
+        );
         assert_eq!(project.read_lib(), concurrent_b);
         let preserved_trunc = count_suggest_temps();
         assert_eq!(
@@ -1172,7 +1152,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let post_swap_race_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1216,7 +1195,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let tamper_pre_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1269,7 +1247,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let unsupported_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1302,7 +1279,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let prebind_swap_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |tmp_path: &Path| {
                     fs::write(&other_tmp_prebind, foreign_swapped_prebind).unwrap();
@@ -1350,7 +1326,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let prebind_trunc_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |tmp_path: &Path| {
                     let mut f = fs::OpenOptions::new()
@@ -1395,11 +1370,9 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         );
         fs::remove_file(preserved_prebind_trunc[0].path()).unwrap();
 
-        // Negative 13 (Window 1A — open writer descriptor modifies displaced original AFTER
-        // `verify_displaced_matches`, while installed proposal is being verified):
-        // The writer's edit on the displaced original must NEVER be unlinked, must NOT declare
-        // false success, and must be restored to `src/lib.rs` (or preserved at `tmp_path` if
-        // rollback fails) with its path reported.
+        // Negative 13 (Window 1A — open writer descriptor modifies displaced original during
+        // installed-target verification): caught by final pre-unlink SHA-256 + descriptor check,
+        // never unlinked, restored to `src/lib.rs`, and truthfully reports restoration.
         fs::write(&abs_path, original).unwrap();
         let preopened_writer = RefCell::new(Some(
             fs::OpenOptions::new().write(true).open(&abs_path).unwrap(),
@@ -1408,7 +1381,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let post_displaced_fd_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1434,18 +1406,20 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             SuggestionError::SourceChanged { .. }
         ));
         assert!(
-            post_displaced_fd_err.to_string().contains("src/lib.rs"),
-            "error must identify recoverable restored path: {post_displaced_fd_err}"
+            post_displaced_fd_err
+                .to_string()
+                .contains("recoverable source restored at src/lib.rs"),
+            "error must report confirmed restoration at src/lib.rs: {post_displaced_fd_err}"
         );
         assert_eq!(
             project.read_lib(),
             open_fd_edit,
-            "open-descriptor edit after displaced original check must never be lost"
+            "open-descriptor edit during target verification must never be lost"
         );
         assert!(count_suggest_temps().is_empty());
 
-        // Same Window 1A when rollback (2nd swap) fails -> preserves open-descriptor edit at
-        // `tmp_path` and reports `tmp_path` in the returned error.
+        // Same Window 1A when 2nd swap (rollback) fails -> preserves open-descriptor edit at
+        // `tmp_path`, reports `tmp_path`, and NEVER announces restoration at `src/lib.rs`.
         fs::write(&abs_path, original).unwrap();
         let preopened_writer_fail = RefCell::new(Some(
             fs::OpenOptions::new().write(true).open(&abs_path).unwrap(),
@@ -1454,7 +1428,6 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         let post_displaced_rollback_fail_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1488,6 +1461,12 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             post_displaced_rollback_fail_err,
             SuggestionError::Io { .. }
         ));
+        assert!(
+            !post_displaced_rollback_fail_err
+                .to_string()
+                .contains("recoverable source restored at"),
+            "failed 2nd swap after open-fd edit must never claim restoration: {post_displaced_rollback_fail_err}"
+        );
         let preserved_w1 = count_suggest_temps();
         assert_eq!(preserved_w1.len(), 1);
         assert!(
@@ -1502,18 +1481,14 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
         );
         fs::remove_file(preserved_w1[0].path()).unwrap();
 
-        // Negative 14 (Window 1B — prior read matches `original`, yet exclusive ownership cannot
-        // be proven): refuses removal without false success, restores `original` to `src/lib.rs`,
-        // and preserves `tmp_path` + reports its path whenever temp ownership is also unprovable.
+        // Negative 14 (Window 1B — missing link-count proof `nlink == 2 != 1` on displaced
+        // original during target verification): refuses `unlink`, restores cleanly when 2nd swap
+        // succeeds, and never announces restoration when 2nd or 3rd swap cannot restore `target_abs`.
         fs::write(&abs_path, original).unwrap();
-        let unprovable_both_err = apply::atomic_replace_with_exchange(
+        let extra_link = project.path().join("src/.extra-hardlink.bak");
+        let nlink_restored_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            apply::ExclusivityMode::Simulated {
-                allow_probe: true,
-                allow_displaced_unlink: false,
-                allow_guard_unlink: false,
-            },
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1521,34 +1496,36 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             },
             apply::CommitExchangeHooks {
                 after_commit_swap: || {},
-                after_installed_check: || {},
+                after_installed_check: || {
+                    let temps = count_suggest_temps();
+                    assert_eq!(temps.len(), 1);
+                    fs::hard_link(temps[0].path(), &extra_link).unwrap();
+                },
                 before_rollback: || {},
                 before_rollback_swap: || {},
             },
             apply::atomic_exchange_paths,
         )
         .unwrap_err();
-        assert!(matches!(unprovable_both_err, SuggestionError::Io { .. }));
-        assert_eq!(project.read_lib(), original);
-        let preserved_unprovable = count_suggest_temps();
-        assert_eq!(preserved_unprovable.len(), 1);
+        assert!(matches!(nlink_restored_err, SuggestionError::Io { .. }));
         assert!(
-            unprovable_both_err.to_string().contains(
-                &preserved_unprovable[0]
-                    .path()
-                    .to_string_lossy()
-                    .into_owned()
-            ),
-            "unprovable ownership must report preserved path without false success: {unprovable_both_err}"
+            nlink_restored_err
+                .to_string()
+                .contains("recoverable source restored at src/lib.rs"),
+            "confirmed rollback on nlink!=1 must report restoration: {nlink_restored_err}"
         );
-        fs::remove_file(preserved_unprovable[0].path()).unwrap();
+        assert_eq!(project.read_lib(), original);
+        assert!(count_suggest_temps().is_empty());
+        fs::remove_file(&extra_link).unwrap();
 
-        // Inverse control (simulated Unix exchange + lease): swap succeeds with zero leftovers.
+        // Same `nlink == 2 != 1` when a 2nd concurrent edit also modified `target_abs` before
+        // rollback (`!target_still_ours`) -> keeps `concurrent_c` at `target_abs`, preserves
+        // `tmp_path`, and does NOT falsely announce restoration at `src/lib.rs`!
         fs::write(&abs_path, original).unwrap();
-        apply::atomic_replace_with_exchange(
+        let other_tmp_nlink_c = project.path().join("src/.concurrent-nlink-c.tmp");
+        let nlink_unrestored_err = apply::atomic_replace_with_exchange(
             &swap_target,
             proposed.as_bytes(),
-            sim_owned,
             apply::PrepareSwapHooks {
                 before_temp_bind: |_: &Path| {},
                 after_temp_sync: || {},
@@ -1556,140 +1533,98 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             },
             apply::CommitExchangeHooks {
                 after_commit_swap: || {},
-                after_installed_check: || {},
-                before_rollback: || {},
+                after_installed_check: || {
+                    let temps = count_suggest_temps();
+                    assert_eq!(temps.len(), 1);
+                    fs::hard_link(temps[0].path(), &extra_link).unwrap();
+                },
+                before_rollback: || {
+                    fs::write(&other_tmp_nlink_c, concurrent_c).unwrap();
+                    fs::rename(&other_tmp_nlink_c, &abs_path).unwrap();
+                },
                 before_rollback_swap: || {},
             },
             apply::atomic_exchange_paths,
+        )
+        .unwrap_err();
+        assert!(matches!(nlink_unrestored_err, SuggestionError::Io { .. }));
+        assert!(
+            !nlink_unrestored_err
+                .to_string()
+                .contains("recoverable source restored at"),
+            "unrestored nlink!=1 conflict must never announce restoration: {nlink_unrestored_err}"
+        );
+        assert_eq!(project.read_lib(), concurrent_c);
+        let preserved_nlink = count_suggest_temps();
+        assert_eq!(preserved_nlink.len(), 1);
+        assert!(
+            nlink_unrestored_err
+                .to_string()
+                .contains(&preserved_nlink[0].path().to_string_lossy().into_owned()),
+            "must report preserved temp path: {nlink_unrestored_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(preserved_nlink[0].path()).unwrap(),
+            original
+        );
+        fs::remove_file(preserved_nlink[0].path()).unwrap();
+        fs::remove_file(&extra_link).unwrap();
+
+        // Inverse control & repetition after failures:
+        // (1) Clean apply succeeds with zero leftover temp files;
+        // (2) Immediate retry returns `AlreadyApplied` without duplicate replacement or leftovers;
+        // (3) Resetting source and repeating the control succeeds identically (zero leaked state).
+        fs::write(&abs_path, original).unwrap();
+        apply::atomic_replace_if_unchanged_with_hooks(
+            &swap_target,
+            proposed.as_bytes(),
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {},
+                before_rollback: || {},
+            },
         )
         .unwrap();
         assert_eq!(project.read_lib(), proposed);
         assert!(count_suggest_temps().is_empty());
 
-        // Real OS kernel write-lease checks (`ExclusivityMode::KernelLease`):
-        #[cfg(target_os = "linux")]
-        {
-            // (L1) Pre-existing open writer fd (0 bytes written yet) is rejected before `.tmp`
-            // creation by real Linux `fcntl(F_SETLEASE, F_WRLCK)` (`EAGAIN`).
-            fs::write(&abs_path, original).unwrap();
-            let mut pre_open_writer = fs::OpenOptions::new().write(true).open(&abs_path).unwrap();
-            let busy_lease_err = apply::atomic_replace_if_unchanged_with_hooks(
-                &swap_target,
-                proposed.as_bytes(),
-                apply::SwapHooks {
-                    after_temp_sync: || {},
-                    before_commit: || {},
-                    before_rollback: || {},
-                },
-            )
-            .unwrap_err();
-            assert!(matches!(busy_lease_err, SuggestionError::Io { .. }));
-            assert_eq!(project.read_lib(), original);
-            assert!(count_suggest_temps().is_empty());
-            pre_open_writer.set_len(0).unwrap();
-            io::Seek::seek(&mut pre_open_writer, io::SeekFrom::Start(0)).unwrap();
-            io::Write::write_all(&mut pre_open_writer, open_fd_edit.as_bytes()).unwrap();
-            drop(pre_open_writer);
-            assert_eq!(project.read_lib(), open_fd_edit);
+        let already_applied_err = apply::atomic_replace_if_unchanged_with_hooks(
+            &swap_target,
+            proposed.as_bytes(),
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {},
+                before_rollback: || {},
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            already_applied_err,
+            SuggestionError::AlreadyApplied { .. }
+        ));
+        assert_eq!(project.read_lib(), proposed);
+        assert!(count_suggest_temps().is_empty());
 
-            // (L2) Writer opens `abs_path` AFTER initial probe (`after_temp_sync`) and holds its
-            // descriptor open WITHOUT writing yet through `verify_displaced_matches`: a prior read
-            // sees `original`, yet real Linux `F_SETLEASE` detects the open descriptor at the
-            // displaced unlink step, restores `initial_fp` back to `src/lib.rs`, refuses false
-            // success, and preserves subsequent writes through that open descriptor!
-            fs::write(&abs_path, original).unwrap();
-            let held_post_probe_writer: RefCell<Option<fs::File>> = RefCell::new(None);
-            let post_probe_open_err = apply::atomic_replace_with_exchange(
-                &swap_target,
-                proposed.as_bytes(),
-                apply::ExclusivityMode::KernelLease,
-                apply::PrepareSwapHooks {
-                    before_temp_bind: |_: &Path| {},
-                    after_temp_sync: || {
-                        *held_post_probe_writer.borrow_mut() =
-                            Some(fs::OpenOptions::new().write(true).open(&abs_path).unwrap());
-                    },
-                    before_commit: || {},
-                },
-                apply::CommitExchangeHooks {
-                    after_commit_swap: || {},
-                    after_installed_check: || {},
-                    before_rollback: || {},
-                    before_rollback_swap: || {},
-                },
-                apply::atomic_exchange_paths,
-            )
-            .unwrap_err();
-            assert!(matches!(post_probe_open_err, SuggestionError::Io { .. }));
-            assert!(post_probe_open_err.to_string().contains("src/lib.rs"));
-            assert_eq!(project.read_lib(), original);
-            assert!(count_suggest_temps().is_empty());
-            let mut still_open = held_post_probe_writer.borrow_mut().take().unwrap();
-            still_open.set_len(0).unwrap();
-            io::Seek::seek(&mut still_open, io::SeekFrom::Start(0)).unwrap();
-            io::Write::write_all(&mut still_open, open_fd_edit.as_bytes()).unwrap();
-            drop(still_open);
-            assert_eq!(
-                project.read_lib(),
-                open_fd_edit,
-                "restored original inode must keep subsequent writes from the open descriptor"
-            );
-
-            // (L3) Real Linux `KernelLease` production inverse control with no open writer fds.
-            fs::write(&abs_path, original).unwrap();
-            apply::atomic_replace_if_unchanged_with_hooks(
-                &swap_target,
-                proposed.as_bytes(),
-                apply::SwapHooks {
-                    after_temp_sync: || {},
-                    before_commit: || {},
-                    before_rollback: || {},
-                },
-            )
-            .unwrap();
-            assert_eq!(project.read_lib(), proposed);
-            assert!(count_suggest_temps().is_empty());
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            // On macOS, Darwin XNU denies unentitled `fcntl(F_SETLEASE)` (`EPERM`), so real
-            // `KernelLease` fails closed before creating any `.tmp` file or mutating `src/lib.rs`.
-            fs::write(&abs_path, original).unwrap();
-            let darwin_lease_err = apply::atomic_replace_with_exchange(
-                &swap_target,
-                proposed.as_bytes(),
-                apply::ExclusivityMode::KernelLease,
-                apply::PrepareSwapHooks {
-                    before_temp_bind: |_: &Path| {},
-                    after_temp_sync: || {},
-                    before_commit: || {},
-                },
-                apply::CommitExchangeHooks {
-                    after_commit_swap: || {},
-                    after_installed_check: || {},
-                    before_rollback: || {},
-                    before_rollback_swap: || {},
-                },
-                apply::atomic_exchange_paths,
-            )
-            .unwrap_err();
-            assert!(matches!(darwin_lease_err, SuggestionError::Io { .. }));
-            assert!(
-                darwin_lease_err
-                    .to_string()
-                    .contains("without verified atomic exchange support")
-            );
-            assert_eq!(project.read_lib(), original);
-            assert!(count_suggest_temps().is_empty());
-        }
+        fs::write(&abs_path, original).unwrap();
+        apply::atomic_replace_if_unchanged_with_hooks(
+            &swap_target,
+            proposed.as_bytes(),
+            apply::SwapHooks {
+                after_temp_sync: || {},
+                before_commit: || {},
+                before_rollback: || {},
+            },
+        )
+        .unwrap();
+        assert_eq!(project.read_lib(), proposed);
+        assert!(count_suggest_temps().is_empty());
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         fs::write(&abs_path, original).unwrap();
-        // Platforms without both verified atomic exchange and unprivileged kernel write leases
-        // (including Windows and macOS) fail closed without mutating `target_abs` or leaking `.tmp`.
+        // Platforms without verified atomic exchange (including Windows) fail closed without
+        // mutating `target_abs` or leaking `.tmp` files.
         let err = apply::atomic_replace_if_unchanged_with_hooks(
             &swap_target,
             proposed.as_bytes(),
@@ -1844,9 +1779,9 @@ fn captures_and_enforces_release_profile_and_debug_assertions() {
     let args = seen_args.borrow();
     assert!(args.iter().any(|arg| arg == "--release"), "args={args:?}");
     assert!(args.iter().any(|arg| arg == "--quiet"), "args={args:?}");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(result.is_ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
 }
 
@@ -1983,7 +1918,7 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
     assert!(args.iter().any(|arg| arg == "--features"));
     assert!(args.iter().any(|arg| arg == "extra"));
     assert!(args.iter().any(|arg| arg == "--tests"));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         result.unwrap();
         assert_eq!(
@@ -1991,7 +1926,7 @@ fn clippy_captured_unused_mut_preserves_origin_features_and_cfg_test() {
             "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n"
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(matches!(result.unwrap_err(), SuggestionError::Io { .. }));
 }
 
@@ -2276,12 +2211,12 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
             "unused_mut"
         ]
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         val_result.unwrap();
         fs::write(project.path().join("src/lib.rs"), source).unwrap();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(matches!(
         val_result.unwrap_err(),
         SuggestionError::Io { .. }
@@ -2320,12 +2255,12 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
             "unused_mut"
         ]
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         same_result.unwrap();
         fs::write(project.path().join("src/lib.rs"), source).unwrap();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(matches!(
         same_result.unwrap_err(),
         SuggestionError::Io { .. }
@@ -2366,9 +2301,9 @@ fn cargo_arg_origin_preserves_default_profile_repeated_scope_and_passthrough_ord
             "unused_mut"
         ]
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(ext_result.is_ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(matches!(
         ext_result.unwrap_err(),
         SuggestionError::Io { .. }
@@ -2560,9 +2495,9 @@ fn restricts_capture_and_validation_to_readonly_args_and_contained_manifests() {
             .any(|w| w == ["--manifest-path", "Cargo.toml"])
     );
     assert!(stage_args.iter().any(|arg| arg == "--locked"));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(ok_apply.is_ok());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(matches!(ok_apply.unwrap_err(), SuggestionError::Io { .. }));
 }
 
@@ -2735,7 +2670,7 @@ fn verifies_compiler_artifact_originates_inside_workspace_and_staging_copy() {
             })
         }),
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         valid_res.unwrap();
         assert_eq!(
@@ -2743,7 +2678,7 @@ fn verifies_compiler_artifact_originates_inside_workspace_and_staging_copy() {
             "pub fn demo() -> i32 {\n    let x = 1;\n    x\n}\n"
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(matches!(valid_res.unwrap_err(), SuggestionError::Io { .. }));
 }
 
@@ -2945,7 +2880,7 @@ fn refuses_undetermined_or_changed_target_src_path_and_post_cargo_staging_tamper
             })
         }),
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let outcome = ok_res.unwrap();
         let installed_bytes = fs::read(project.path().join("src/lib.rs")).unwrap();
@@ -2959,7 +2894,7 @@ fn refuses_undetermined_or_changed_target_src_path_and_post_cargo_staging_tamper
             diff_preview.proposed_sha256_hex()
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         assert_eq!(
             sha256::to_hex(&sha256::digest(&seen_staged_bytes.borrow())),

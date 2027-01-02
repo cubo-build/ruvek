@@ -873,9 +873,20 @@ pub fn preview(
 /// Preview, stage in a disposable copy, revalidate the originating rule, and atomically
 /// replace the unchanged authorized source for one explicitly selected suggestion.
 ///
+/// # Concurrency & Platform Boundaries
+/// Replacement holds a non-blocking advisory lock (`File::try_lock`), performs kernel atomic
+/// two-path exchange (`renamex_np(RENAME_SWAP)` on macOS, `renameat2(RENAME_EXCHANGE)` on Linux),
+/// verifies the installed proposal on disk, and re-verifies path/descriptor identity, link count
+/// (`nlink == 1`), fingerprint, and full SHA-256 bytes of the displaced original immediately
+/// before unlinking it (failing closed on platforms or filesystems without supported atomic
+/// exchange, such as Windows). Because OS locks are advisory and `ruvek` avoids process-wide
+/// kernel leases or signal handlers (`SIGIO`), late writes issued strictly after that final
+/// pre-unlink check via an external non-cooperating writable file descriptor opened before the
+/// swap are outside user-space advisory-lock guarantees and are not claimed as prevented.
+///
 /// # Errors
 /// Refuses the edit and preserves the source on any selection, authorization, conflict,
-/// stale-source, interruption, or validation failure.
+/// stale-source, interruption, validation, or unsupported-exchange failure.
 pub fn apply_selected(
     root: &Path,
     catalog: &SuggestionCatalog,

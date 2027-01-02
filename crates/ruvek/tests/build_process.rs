@@ -91,7 +91,12 @@ fn run_fixture(mode: &str) -> i32 {
                 return 3;
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-            if spawn_grandchild(&address).is_err() {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            if stream.write_all(b"c").is_err() {
+                return 3;
+            }
+            if let Err(error) = spawn_grandchild(&address) {
+                let _ = writeln!(io::stderr(), "spawn_grandchild failed: {error}");
                 return 4;
             }
             let mut buf = [0_u8; 1];
@@ -109,6 +114,9 @@ fn run_fixture(mode: &str) -> i32 {
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            if stream.write_all(b"g").is_err() {
+                return 3;
+            }
             let mut buf = [0_u8; 1];
             loop {
                 match stream.read_exact(&mut buf) {
@@ -162,6 +170,33 @@ fn accept_stream(listener: &TcpListener) -> io::Result<TcpStream> {
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+fn accept_pair(listener: &TcpListener) -> io::Result<(TcpStream, TcpStream)> {
+    let mut child = None;
+    let mut grandchild = None;
+    for _ in 0..2 {
+        let mut stream = accept_stream(listener)?;
+        let mut tag = [0_u8; 1];
+        stream.read_exact(&mut tag)?;
+        match tag[0] {
+            b'c' => child = Some(stream),
+            b'g' => grandchild = Some(stream),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected fixture role tag: {other}"),
+                ));
+            }
+        }
+    }
+    match (child, grandchild) {
+        (Some(child), Some(grandchild)) => Ok((child, grandchild)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing child or grandchild connection",
+        )),
     }
 }
 
@@ -306,8 +341,7 @@ fn cancel_terminates_sleeping_grandchild_and_handles_repeated_cancellation() {
 
     let worker = thread::spawn(move || run_supervised(command, &policy, &cancel));
 
-    let child_stream = accept_stream(&listener).unwrap();
-    let grandchild_stream = accept_stream(&listener).unwrap();
+    let (child_stream, grandchild_stream) = accept_pair(&listener).unwrap();
 
     cancel_trigger.cancel();
     cancel_trigger.cancel();
@@ -366,11 +400,16 @@ fn breakaway_grandchild_survives_normal_exit_when_permitted() {
 
     let worker = thread::spawn(move || run_supervised(command, &policy, &cancel));
 
-    let mut child_stream = accept_stream(&listener).unwrap();
-    let mut grandchild_stream = accept_stream(&listener).unwrap();
+    let (mut child_stream, mut grandchild_stream) = accept_pair(&listener).unwrap();
 
+    let exit_started = Instant::now();
     child_stream.write_all(b"q").unwrap();
     let outcome = worker.join().unwrap().unwrap();
+    assert!(
+        exit_started.elapsed() < Duration::from_secs(5),
+        "supervision stalled waiting on breakaway grandchild streams: {:?}",
+        exit_started.elapsed()
+    );
     assert!(outcome.is_success());
 
     grandchild_stream.write_all(b"?").unwrap();
@@ -378,5 +417,7 @@ fn breakaway_grandchild_survives_normal_exit_when_permitted() {
     grandchild_stream.read_exact(&mut response).unwrap();
     assert_eq!(&response, b"?");
 
-    let _ = grandchild_stream.write_all(b"x");
+    grandchild_stream.write_all(b"x").unwrap();
+    assert_disconnected(grandchild_stream);
+    assert_control_passes();
 }

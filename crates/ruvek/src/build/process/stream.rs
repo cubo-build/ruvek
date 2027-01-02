@@ -4,6 +4,7 @@
 //! Concurrent bounded output draining for supervised child streams.
 
 use std::io::{self, Read};
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -72,9 +73,18 @@ impl StreamMonitor {
     }
 }
 
-/// Handle to a background stream drainer thread.
+#[derive(Default)]
+struct SharedBuffer {
+    bytes: Vec<u8>,
+    truncated: bool,
+    total_bytes: u64,
+    finished: bool,
+}
+
+/// Handle to a background stream drainer thread with bounded completion wait.
 pub(super) struct StreamDrainer {
-    handle: Option<JoinHandle<StreamCapture>>,
+    shared: Arc<(Mutex<SharedBuffer>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl StreamDrainer {
@@ -86,29 +96,55 @@ impl StreamDrainer {
     where
         R: Read + Send + 'static,
     {
-        let handle = thread::Builder::new().spawn(move || drain(reader, max_bytes, &monitor))?;
+        let shared = Arc::new((Mutex::new(SharedBuffer::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new().spawn(move || {
+            drain_into(reader, max_bytes, &monitor, &worker_shared);
+        })?;
         Ok(Self {
+            shared,
             handle: Some(handle),
         })
     }
 
-    pub(super) fn join(mut self) -> StreamCapture {
-        match self.handle.take() {
-            Some(handle) => handle.join().unwrap_or_else(|_| StreamCapture::empty()),
-            None => StreamCapture::empty(),
+    /// Waits up to `timeout` for EOF, returning `(capture, eof_reached)`.
+    ///
+    /// If another process still holds the write end of the pipe after `timeout`,
+    /// returns the bytes captured so far with `eof_reached = false` instead of
+    /// blocking indefinitely.
+    pub(super) fn finish_within(mut self, timeout: Duration) -> (StreamCapture, bool) {
+        let (lock, done) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut guard, _) = done
+            .wait_timeout_while(guard, timeout, |buf| !buf.finished)
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.finished {
+            let capture = StreamCapture::new(
+                mem::take(&mut guard.bytes),
+                guard.truncated,
+                guard.total_bytes,
+            );
+            drop(guard);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            (capture, true)
+        } else {
+            let capture =
+                StreamCapture::new(guard.bytes.clone(), guard.truncated, guard.total_bytes);
+            drop(guard);
+            let _ = self.handle.take();
+            (capture, false)
         }
     }
 }
 
-/// Drains `reader` until EOF, retaining at most `max_bytes` and preserving the truncation marker.
-pub(super) fn drain<R: Read>(
+fn drain_into<R: Read>(
     mut reader: R,
     max_bytes: usize,
     monitor: &StreamMonitor,
-) -> StreamCapture {
-    let mut bytes = Vec::new();
-    let mut total_bytes: u64 = 0;
-    let mut truncated = false;
+    shared: &(Mutex<SharedBuffer>, Condvar),
+) {
     let mut chunk = [0_u8; CHUNK_SIZE];
 
     loop {
@@ -119,31 +155,73 @@ pub(super) fn drain<R: Read>(
             Err(_) => break,
         };
         monitor.record_activity();
-        total_bytes = total_bytes.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
 
-        if !truncated {
-            let remaining = max_bytes.saturating_sub(bytes.len());
-            if count <= remaining {
-                bytes.extend_from_slice(&chunk[..count]);
-            } else {
-                if remaining > 0 {
-                    bytes.extend_from_slice(&chunk[..remaining]);
+        let mut newly_truncated = false;
+        {
+            let mut buf = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            buf.total_bytes = buf
+                .total_bytes
+                .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+
+            if !buf.truncated {
+                let remaining = max_bytes.saturating_sub(buf.bytes.len());
+                if count <= remaining {
+                    buf.bytes.extend_from_slice(&chunk[..count]);
+                } else {
+                    if remaining > 0 {
+                        buf.bytes.extend_from_slice(&chunk[..remaining]);
+                    }
+                    buf.truncated = true;
+                    newly_truncated = true;
                 }
-                truncated = true;
-                monitor.mark_limit_exceeded();
             }
+        }
+        if newly_truncated {
+            monitor.mark_limit_exceeded();
         }
     }
 
-    StreamCapture::new(bytes, truncated, total_bytes)
+    let mut buf = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+    buf.finished = true;
+    shared.1.notify_all();
+}
+
+#[cfg(test)]
+fn drain<R: Read>(reader: R, max_bytes: usize, monitor: &StreamMonitor) -> StreamCapture {
+    let shared = (Mutex::new(SharedBuffer::default()), Condvar::new());
+    drain_into(reader, max_bytes, monitor, &shared);
+    let mut buf = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+    StreamCapture::new(mem::take(&mut buf.bytes), buf.truncated, buf.total_bytes)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-    use std::time::Instant;
+    use std::io::{self, Cursor, Read};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
-    use super::{StreamMonitor, drain};
+    use super::{StreamDrainer, StreamMonitor, drain};
+
+    struct HeldPipeReader {
+        prefix: Option<Vec<u8>>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Read for HeldPipeReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(prefix) = self.prefix.take() {
+                let count = prefix.len().min(buf.len());
+                buf[..count].copy_from_slice(&prefix[..count]);
+                return Ok(count);
+            }
+            let (lock, condvar) = &*self.release;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = condvar
+                .wait_while(guard, |released| !*released)
+                .unwrap_or_else(PoisonError::into_inner);
+            Ok(0)
+        }
+    }
 
     #[test]
     fn drains_exact_bound_without_truncation() {
@@ -175,5 +253,32 @@ mod tests {
         assert!(capture.truncated());
         assert_eq!(capture.total_bytes(), 1);
         assert!(monitor.limit_exceeded());
+    }
+
+    #[test]
+    fn finish_within_bounds_wait_when_writer_stays_open() {
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let reader = HeldPipeReader {
+            prefix: Some(b"prefix\n".to_vec()),
+            release: Arc::clone(&release),
+        };
+        let monitor = Arc::new(StreamMonitor::new(Instant::now()));
+        let drainer = StreamDrainer::spawn(reader, 1024, monitor).unwrap();
+
+        let start = Instant::now();
+        let (capture, eof) = drainer.finish_within(Duration::from_millis(60));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bounded drain exceeded timeout: {:?}",
+            start.elapsed()
+        );
+        assert!(!eof);
+        assert_eq!(capture.bytes(), b"prefix\n");
+        assert!(!capture.truncated());
+
+        // Release the reader thread cleanly so no background thread lingers.
+        let mut released = release.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *released = true;
+        release.1.notify_all();
     }
 }

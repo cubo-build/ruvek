@@ -601,14 +601,36 @@ pub fn run_supervised(
         });
     }
 
-    let stdout = stdout_drainer.map_or_else(StreamCapture::empty, StreamDrainer::join);
-    let stderr = stderr_drainer.map_or_else(StreamCapture::empty, StreamDrainer::join);
+    let (stdout, stdout_eof) = stdout_drainer.map_or_else(
+        || (StreamCapture::empty(), true),
+        |drainer| drainer.finish_within(policy.reap_grace()),
+    );
+    let (stderr, stderr_eof) = stderr_drainer.map_or_else(
+        || (StreamCapture::empty(), true),
+        |drainer| drainer.finish_within(policy.reap_grace()),
+    );
+    let streams_drained = stdout_eof && stderr_eof;
 
-    let (final_reason, final_proof) =
-        finalize_proof(reason, exit_status, &stdout, &stderr, &cleanup);
+    let (final_reason, final_proof) = finalize_proof(
+        reason,
+        exit_status,
+        &stdout,
+        &stderr,
+        &cleanup,
+        streams_drained,
+        policy.allow_breakaway(),
+    );
+    let final_descendants = if !streams_drained
+        && !policy.allow_breakaway()
+        && cleanup.descendants == DescendantState::AccountedFor
+    {
+        DescendantState::Unknown
+    } else {
+        cleanup.descendants
+    };
     let contained = final_proof == TerminationProof::Complete;
     let _ = state.apply(ProcessEvent::Reap {
-        descendants: cleanup.descendants,
+        descendants: final_descendants,
         contained,
     });
 
@@ -620,7 +642,7 @@ pub fn run_supervised(
         exit_code: exit_status.and_then(|status| status.code()),
         stdout,
         stderr,
-        descendant_state: cleanup.descendants,
+        descendant_state: final_descendants,
         proof: final_proof,
         transitions: state.transitions().to_vec(),
     })
@@ -650,6 +672,8 @@ fn finalize_proof(
     stdout: &StreamCapture,
     stderr: &StreamCapture,
     cleanup: &CleanupReport,
+    streams_drained: bool,
+    allow_breakaway: bool,
 ) -> (TerminationReason, TerminationProof) {
     let truncated = stdout.truncated() || stderr.truncated();
     let final_reason = if truncated && reason == TerminationReason::Exited {
@@ -663,6 +687,11 @@ fn finalize_proof(
         TerminationProof::Complete if truncated && exit_status.is_none() => {
             TerminationProof::Incomplete {
                 reason: IncompleteReason::OutputTruncatedWithoutExit,
+            }
+        }
+        TerminationProof::Complete if !streams_drained && !allow_breakaway => {
+            TerminationProof::Incomplete {
+                reason: IncompleteReason::DescendantsRemaining,
             }
         }
         TerminationProof::Complete => TerminationProof::Complete,
@@ -796,6 +825,8 @@ mod tests {
             &truncated_out,
             &clean_err,
             &cleanup,
+            true,
+            false,
         );
         assert_eq!(reason, TerminationReason::OutputLimitExceeded);
         assert_eq!(
@@ -804,5 +835,43 @@ mod tests {
                 reason: IncompleteReason::OutputTruncatedWithoutExit,
             }
         );
+    }
+
+    #[test]
+    fn finalize_proof_marks_incomplete_when_stream_drain_times_out_without_breakaway() {
+        let clean_out = StreamCapture::new(b"ok\n".to_vec(), false, 3);
+        let clean_err = StreamCapture::empty();
+        let cleanup = CleanupReport {
+            status: None,
+            descendants: DescendantState::AccountedFor,
+            proof: TerminationProof::Complete,
+        };
+        let (reason, strict_proof) = finalize_proof(
+            TerminationReason::Exited,
+            None,
+            &clean_out,
+            &clean_err,
+            &cleanup,
+            false,
+            false,
+        );
+        assert_eq!(reason, TerminationReason::Exited);
+        assert_eq!(
+            strict_proof,
+            TerminationProof::Incomplete {
+                reason: IncompleteReason::DescendantsRemaining,
+            }
+        );
+
+        let (_, breakaway_proof) = finalize_proof(
+            TerminationReason::Exited,
+            None,
+            &clean_out,
+            &clean_err,
+            &cleanup,
+            false,
+            true,
+        );
+        assert_eq!(breakaway_proof, TerminationProof::Complete);
     }
 }

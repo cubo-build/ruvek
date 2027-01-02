@@ -1953,6 +1953,283 @@ fn atomic_swap_preserves_concurrent_edits_including_between_swap_and_rollback() 
             assert!(count_suggest_temps().is_empty());
         }
 
+        // Negative 17a (`after_rollback_swap` replaces ONLY `tmp_path` with foreign regular file
+        // while the restored `target_abs` remains completely intact):
+        // Mere divergence of `tmp_path` from `proposed` has NO proven pre-Swap-2 target origin, so
+        // it MUST NOT trigger a 3rd swap (`swaps == 2`), MUST NOT install foreign bytes onto the
+        // restored target, MUST NOT remove `tmp_path`, and MUST report unverified recovery (`None`).
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            fs::write(&abs_path, original).unwrap();
+            let other_tmp_17a = project.path().join("src/.concurrent-17a.tmp");
+            let foreign_tmp_17a = project.path().join("src/.foreign-only-tmp-17a.tmp");
+            let foreign_only_bytes = "pub fn foreign_temp_only() -> i32 {\n    313\n}\n";
+            let expected_target_id_17a = RefCell::new((0u64, 0u64));
+            let expected_foreign_id_17a = RefCell::new((0u64, 0u64));
+            let mut swaps_17a = 0usize;
+            let err_17a = apply::atomic_replace_with_exchange(
+                &swap_target,
+                proposed.as_bytes(),
+                apply::PrepareSwapHooks {
+                    before_temp_bind: |_: &Path| {},
+                    after_temp_sync: || {},
+                    before_commit: || {
+                        fs::write(&other_tmp_17a, concurrent_b).unwrap();
+                        let meta = fs::symlink_metadata(&other_tmp_17a).unwrap();
+                        *expected_target_id_17a.borrow_mut() = (meta.dev(), meta.ino());
+                        fs::rename(&other_tmp_17a, &abs_path).unwrap();
+                    },
+                },
+                apply::CommitExchangeHooks {
+                    after_commit_swap: || {},
+                    after_installed_check: || {},
+                    before_rollback: || {},
+                    before_rollback_swap: || {},
+                    after_rollback_swap: || {
+                        let temps = count_suggest_temps();
+                        assert_eq!(temps.len(), 1);
+                        fs::write(&foreign_tmp_17a, foreign_only_bytes).unwrap();
+                        let meta = fs::symlink_metadata(&foreign_tmp_17a).unwrap();
+                        *expected_foreign_id_17a.borrow_mut() = (meta.dev(), meta.ino());
+                        fs::rename(&foreign_tmp_17a, temps[0].path()).unwrap();
+                    },
+                },
+                |from, to| {
+                    swaps_17a += 1;
+                    apply::atomic_exchange_paths(from, to)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                swaps_17a, 2,
+                "foreign temp replacement without pre-Swap-2 target origin must never run 3rd swap"
+            );
+            let (p_17a, msg_17a) = assert_io_outcome(&err_17a);
+            assert_eq!(p_17a, None);
+            assert!(msg_17a.contains("recovery unverified"));
+            assert!(!msg_17a.contains("restored at"));
+            assert!(!msg_17a.contains("preserved at"));
+            assert_eq!(
+                project.read_lib(),
+                concurrent_b,
+                "restored target must never be overwritten by foreign temp content"
+            );
+            let target_meta_17a = fs::symlink_metadata(&abs_path).unwrap();
+            assert_eq!(
+                (target_meta_17a.dev(), target_meta_17a.ino()),
+                *expected_target_id_17a.borrow()
+            );
+            let preserved_17a = count_suggest_temps();
+            assert_eq!(preserved_17a.len(), 1);
+            assert_eq!(
+                fs::read_to_string(preserved_17a[0].path()).unwrap(),
+                foreign_only_bytes
+            );
+            let tmp_meta_17a = fs::symlink_metadata(preserved_17a[0].path()).unwrap();
+            assert_eq!(
+                (tmp_meta_17a.dev(), tmp_meta_17a.ino()),
+                *expected_foreign_id_17a.borrow()
+            );
+            fs::remove_file(preserved_17a[0].path()).unwrap();
+
+            // Negative 17b (`after_rollback_swap` removes ONLY `tmp_path` while restored
+            // `target_abs` remains intact): stops without 3rd swap, keeps restored target bytes
+            // and `(dev, ino)` identity intact, and reports `Io { path: None }`.
+            fs::write(&abs_path, original).unwrap();
+            let other_tmp_17b = project.path().join("src/.concurrent-17b.tmp");
+            let expected_target_id_17b = RefCell::new((0u64, 0u64));
+            let mut swaps_17b = 0usize;
+            let err_17b = apply::atomic_replace_with_exchange(
+                &swap_target,
+                proposed.as_bytes(),
+                apply::PrepareSwapHooks {
+                    before_temp_bind: |_: &Path| {},
+                    after_temp_sync: || {},
+                    before_commit: || {
+                        fs::write(&other_tmp_17b, concurrent_b).unwrap();
+                        let meta = fs::symlink_metadata(&other_tmp_17b).unwrap();
+                        *expected_target_id_17b.borrow_mut() = (meta.dev(), meta.ino());
+                        fs::rename(&other_tmp_17b, &abs_path).unwrap();
+                    },
+                },
+                apply::CommitExchangeHooks {
+                    after_commit_swap: || {},
+                    after_installed_check: || {},
+                    before_rollback: || {},
+                    before_rollback_swap: || {},
+                    after_rollback_swap: || {
+                        let temps = count_suggest_temps();
+                        assert_eq!(temps.len(), 1);
+                        fs::remove_file(temps[0].path()).unwrap();
+                    },
+                },
+                |from, to| {
+                    swaps_17b += 1;
+                    apply::atomic_exchange_paths(from, to)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(swaps_17b, 2);
+            let (p_17b, msg_17b) = assert_io_outcome(&err_17b);
+            assert_eq!(p_17b, None);
+            assert!(msg_17b.contains("recovery unverified"));
+            assert!(!msg_17b.contains("restored at"));
+            assert!(!msg_17b.contains("preserved at"));
+            assert_eq!(project.read_lib(), concurrent_b);
+            let target_meta_17b = fs::symlink_metadata(&abs_path).unwrap();
+            assert_eq!(
+                (target_meta_17b.dev(), target_meta_17b.ino()),
+                *expected_target_id_17b.borrow()
+            );
+            assert!(count_suggest_temps().is_empty());
+
+            // Negative 17c (`after_rollback_swap` modifies ONLY `tmp_path` content in-place on the
+            // same proposal inode while restored `target_abs` remains intact): stops without 3rd
+            // swap or removal, preserves both files and identities, and reports `Io { path: None }`.
+            fs::write(&abs_path, original).unwrap();
+            let other_tmp_17c = project.path().join("src/.concurrent-17c.tmp");
+            let expected_target_id_17c = RefCell::new((0u64, 0u64));
+            let expected_prop_id_17c = RefCell::new((0u64, 0u64));
+            let mut swaps_17c = 0usize;
+            let err_17c = apply::atomic_replace_with_exchange(
+                &swap_target,
+                proposed.as_bytes(),
+                apply::PrepareSwapHooks {
+                    before_temp_bind: |_: &Path| {},
+                    after_temp_sync: || {},
+                    before_commit: || {
+                        fs::write(&other_tmp_17c, concurrent_b).unwrap();
+                        let meta = fs::symlink_metadata(&other_tmp_17c).unwrap();
+                        *expected_target_id_17c.borrow_mut() = (meta.dev(), meta.ino());
+                        fs::rename(&other_tmp_17c, &abs_path).unwrap();
+                    },
+                },
+                apply::CommitExchangeHooks {
+                    after_commit_swap: || {},
+                    after_installed_check: || {},
+                    before_rollback: || {},
+                    before_rollback_swap: || {},
+                    after_rollback_swap: || {
+                        let temps = count_suggest_temps();
+                        assert_eq!(temps.len(), 1);
+                        let meta = fs::symlink_metadata(temps[0].path()).unwrap();
+                        *expected_prop_id_17c.borrow_mut() = (meta.dev(), meta.ino());
+                        let mut f = fs::OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(temps[0].path())
+                            .unwrap();
+                        io::Write::write_all(&mut f, same_len_trunc.as_bytes()).unwrap();
+                    },
+                },
+                |from, to| {
+                    swaps_17c += 1;
+                    apply::atomic_exchange_paths(from, to)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(swaps_17c, 2);
+            let (p_17c, msg_17c) = assert_io_outcome(&err_17c);
+            assert_eq!(p_17c, None);
+            assert!(msg_17c.contains("recovery unverified"));
+            assert!(!msg_17c.contains("restored at"));
+            assert!(!msg_17c.contains("preserved at"));
+            assert_eq!(project.read_lib(), concurrent_b);
+            let target_meta_17c = fs::symlink_metadata(&abs_path).unwrap();
+            assert_eq!(
+                (target_meta_17c.dev(), target_meta_17c.ino()),
+                *expected_target_id_17c.borrow()
+            );
+            let preserved_17c = count_suggest_temps();
+            assert_eq!(preserved_17c.len(), 1);
+            assert_eq!(
+                fs::read_to_string(preserved_17c[0].path()).unwrap(),
+                same_len_trunc
+            );
+            let tmp_meta_17c = fs::symlink_metadata(preserved_17c[0].path()).unwrap();
+            assert_eq!(
+                (tmp_meta_17c.dev(), tmp_meta_17c.ino()),
+                *expected_prop_id_17c.borrow()
+            );
+            fs::remove_file(preserved_17c[0].path()).unwrap();
+
+            // Negative 17d (Pre-Swap-2 target edit `concurrent_d` existed, AND `after_rollback_swap`
+            // altered `tmp_path` content so it no longer matches the proven pre-Swap-2 target edit):
+            // stops without 3rd swap (`swaps == 2`) or removal, preserving both files and identities,
+            // and reports `Io { path: None }`.
+            fs::write(&abs_path, original).unwrap();
+            let other_tmp_17d_b = project.path().join("src/.concurrent-17d-b.tmp");
+            let other_tmp_17d_d = project.path().join("src/.concurrent-17d-d.tmp");
+            let expected_target_id_17d = RefCell::new((0u64, 0u64));
+            let expected_d_id_17d = RefCell::new((0u64, 0u64));
+            let mut swaps_17d = 0usize;
+            let err_17d = apply::atomic_replace_with_exchange(
+                &swap_target,
+                proposed.as_bytes(),
+                apply::PrepareSwapHooks {
+                    before_temp_bind: |_: &Path| {},
+                    after_temp_sync: || {},
+                    before_commit: || {
+                        fs::write(&other_tmp_17d_b, concurrent_b).unwrap();
+                        let meta = fs::symlink_metadata(&other_tmp_17d_b).unwrap();
+                        *expected_target_id_17d.borrow_mut() = (meta.dev(), meta.ino());
+                        fs::rename(&other_tmp_17d_b, &abs_path).unwrap();
+                    },
+                },
+                apply::CommitExchangeHooks {
+                    after_commit_swap: || {},
+                    after_installed_check: || {},
+                    before_rollback: || {},
+                    before_rollback_swap: || {
+                        fs::write(&other_tmp_17d_d, concurrent_d).unwrap();
+                        let meta = fs::symlink_metadata(&other_tmp_17d_d).unwrap();
+                        *expected_d_id_17d.borrow_mut() = (meta.dev(), meta.ino());
+                        fs::rename(&other_tmp_17d_d, &abs_path).unwrap();
+                    },
+                    after_rollback_swap: || {
+                        let temps = count_suggest_temps();
+                        assert_eq!(temps.len(), 1);
+                        let mut f = fs::OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(temps[0].path())
+                            .unwrap();
+                        io::Write::write_all(&mut f, foreign_only_bytes.as_bytes()).unwrap();
+                    },
+                },
+                |from, to| {
+                    swaps_17d += 1;
+                    apply::atomic_exchange_paths(from, to)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(swaps_17d, 2);
+            let (p_17d, msg_17d) = assert_io_outcome(&err_17d);
+            assert_eq!(p_17d, None);
+            assert!(msg_17d.contains("recovery unverified"));
+            assert!(!msg_17d.contains("restored at"));
+            assert!(!msg_17d.contains("preserved at"));
+            assert_eq!(project.read_lib(), concurrent_b);
+            let target_meta_17d = fs::symlink_metadata(&abs_path).unwrap();
+            assert_eq!(
+                (target_meta_17d.dev(), target_meta_17d.ino()),
+                *expected_target_id_17d.borrow()
+            );
+            let preserved_17d = count_suggest_temps();
+            assert_eq!(preserved_17d.len(), 1);
+            assert_eq!(
+                fs::read_to_string(preserved_17d[0].path()).unwrap(),
+                foreign_only_bytes
+            );
+            let tmp_meta_17d = fs::symlink_metadata(preserved_17d[0].path()).unwrap();
+            assert_eq!(
+                (tmp_meta_17d.dev(), tmp_meta_17d.ino()),
+                *expected_d_id_17d.borrow()
+            );
+            fs::remove_file(preserved_17d[0].path()).unwrap();
+        }
+
         // Inverse control & repetition after failures:
         // (1) Clean apply succeeds with zero leftover temp files;
         // (2) Immediate retry returns `AlreadyApplied` with a pure 64-char hex digest;

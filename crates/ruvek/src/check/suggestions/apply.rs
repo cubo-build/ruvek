@@ -1364,6 +1364,31 @@ impl PreparedSwap {
             }
         }
 
+        // Capture any concurrent target edit positively observed at `target_abs` immediately
+        // before the 2nd swap so a 3rd swap is ONLY permitted when `tmp_path` after the 2nd swap
+        // has proven pre-swap target origin AND still matches that exact `(dev, ino)` identity
+        // and SHA-256 content.
+        let proven_pre_swap2_target_edit = match inspect_regular_identity_and_fp(
+            target.target_abs,
+            target.rel_path,
+        ) {
+            Some((id, fp)) if fp == self.proposed_fp && id.sha256 == *target.proposed_sha256 => {
+                None
+            }
+            Some((id, _)) => Some(id),
+            None => {
+                self.guard.disarm();
+                return Err(report_preserved_if_verified(
+                    target.rel_path,
+                    &self.tmp_path,
+                    expected_displaced,
+                    &format!(
+                        "{conflict_err}; target path disappeared or ceased to be a regular file before rollback swap"
+                    ),
+                ));
+            }
+        };
+
         // 2nd swap: attempt to restore the displaced version back onto `target_abs`.
         if let Err(rollback_err) = exchange(&self.tmp_path, target.target_abs) {
             self.guard.disarm();
@@ -1387,27 +1412,59 @@ impl PreparedSwap {
             target.proposed_sha256,
         );
 
-        // If a second concurrent edit (`concurrent_2`) raced onto `target_abs` immediately before
-        // the 2nd swap (`before_rollback_swap`), `target_abs` received `expected_displaced` while
-        // `tmp_path` received `concurrent_2`: 3rd-swap `concurrent_2` back onto `target_abs` and
-        // report `Some(tmp_path)` only if verified intact.
+        // Mere divergence of `tmp_path` from our proposal does NOT prove `tmp_path` came from
+        // `target_abs`: the 2nd swap may already have restored `target_abs` while `tmp_path`
+        // alone was replaced, modified, or deleted afterwards. Without proven origin at
+        // `target_abs` before the 2nd swap AND matching `(dev, ino)` identity plus SHA-256
+        // content still present at `tmp_path`, stop without any further exchange or removal,
+        // preserve all versions on disk, and report unverified recovery (`path: None`).
         if !tmp_is_our_proposal && restored_target_id == Some(expected_displaced) {
             self.guard.disarm();
-            let Some(concurrent2_id) = inspect_regular_identity(&self.tmp_path) else {
+            let post_swap2_tmp_id = inspect_regular_identity(&self.tmp_path);
+            let Some(proven_target_origin) = proven_pre_swap2_target_edit else {
+                let reason = if post_swap2_tmp_id.is_none() {
+                    "temporary swap path is absent or not a regular file after rollback without proven pre-rollback target origin"
+                } else {
+                    "temporary swap path diverged from proposal without proven pre-rollback target origin"
+                };
                 return Err(report_unverified_recovery(
                     target.rel_path,
-                    &format!(
-                        "{conflict_err}; temporary swap path disappeared or ceased to be regular after rollback exchange"
-                    ),
+                    &format!("{conflict_err}; {reason}"),
                 ));
             };
+            if post_swap2_tmp_id != Some(proven_target_origin) {
+                let reason = match post_swap2_tmp_id {
+                    None => {
+                        "temporary swap path disappeared or ceased to be regular after rollback exchange"
+                    }
+                    Some(actual)
+                        if actual.dev != proven_target_origin.dev
+                            || actual.ino != proven_target_origin.ino =>
+                    {
+                        "temporary swap path identity no longer matches pre-rollback target edit"
+                    }
+                    Some(_) => "temporary swap path content diverged from pre-rollback target edit",
+                };
+                return Err(report_unverified_recovery(
+                    target.rel_path,
+                    &format!("{conflict_err}; {reason}"),
+                ));
+            }
             if let Err(recovery_err) = exchange(&self.tmp_path, target.target_abs) {
                 return Err(report_preserved_if_verified(
                     target.rel_path,
                     &self.tmp_path,
-                    concurrent2_id,
+                    proven_target_origin,
                     &format!(
                         "concurrent modification detected during rollback ({conflict_err}) and third-swap recovery failed ({recovery_err})"
+                    ),
+                ));
+            }
+            if inspect_regular_identity(target.target_abs) != Some(proven_target_origin) {
+                return Err(report_unverified_recovery(
+                    target.rel_path,
+                    &format!(
+                        "{conflict_err}; target identity or content could not be verified after third-swap recovery"
                     ),
                 ));
             }
@@ -1694,26 +1751,57 @@ fn remove_displaced_if_verified_unchanged(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn inspect_regular_identity_and_fp(
+    path: &Path,
+    rel_path: &Path,
+) -> Option<(VerifiedIdentity, FileFingerprint)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let pre_lstat = fs::symlink_metadata(path).ok()?;
+    if pre_lstat.file_type().is_symlink() || !pre_lstat.file_type().is_file() {
+        return None;
+    }
+    let file = open_regular_no_follow(path, rel_path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.file_type().is_file()
+        || fstat.dev() != pre_lstat.dev()
+        || fstat.ino() != pre_lstat.ino()
+    {
+        return None;
+    }
+    let fp = fingerprint_from_metadata(&fstat, rel_path).ok()?;
+    let mut bytes = Vec::new();
+    let mut reader = &file;
+    reader.read_to_end(&mut bytes).ok()?;
+    let post_lstat = fs::symlink_metadata(path).ok()?;
+    if post_lstat.file_type().is_symlink()
+        || !post_lstat.file_type().is_file()
+        || post_lstat.dev() != fstat.dev()
+        || post_lstat.ino() != fstat.ino()
+        || post_lstat.len() != bytes.len() as u64
+        || fingerprint_from_metadata(&post_lstat, rel_path).ok() != Some(fp)
+    {
+        return None;
+    }
+    let identity = VerifiedIdentity {
+        dev: fstat.dev(),
+        ino: fstat.ino(),
+        sha256: sha256::digest(&bytes),
+    };
+    Some((identity, fp))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn path_matches_fingerprint_and_digest(
     path: &Path,
     rel_path: &Path,
     expected_fp: FileFingerprint,
     expected_sha256: &[u8; 32],
 ) -> bool {
-    let Ok(mut file) = open_regular_no_follow(path, rel_path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    if fingerprint_from_metadata(&meta, rel_path).ok() != Some(expected_fp) {
-        return false;
-    }
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
-        return false;
-    }
-    sha256::digest(&bytes) == *expected_sha256
+    matches!(
+        inspect_regular_identity_and_fp(path, rel_path),
+        Some((id, fp)) if fp == expected_fp && id.sha256 == *expected_sha256
+    )
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

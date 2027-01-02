@@ -478,3 +478,116 @@ jobs:
     let control_after = checker.check(Some(&base), &head_control, &[], &[]);
     assert_eq!(control_after, control_before);
 }
+
+#[test]
+fn caller_addition_removal_and_ambiguity_preserve_declaration_identity() {
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+    let limits = checker.policy().limits();
+
+    let uncalled_10 = TempRepo::new("p2-uncalled-10");
+    uncalled_10.write(
+        ".github/workflows/reusable.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+",
+    );
+
+    let called_10 = TempRepo::new("p2-called-10");
+    called_10.write(
+        ".github/workflows/reusable.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+",
+    );
+    called_10.write(
+        ".github/workflows/push.yml",
+        "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/reusable.yml
+",
+    );
+
+    let called_30 = TempRepo::new("p2-called-30");
+    called_30.write(
+        ".github/workflows/reusable.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+",
+    );
+    called_30.write(
+        ".github/workflows/push.yml",
+        "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/reusable.yml
+",
+    );
+
+    let uncalled_30 = TempRepo::new("p2-uncalled-30");
+    uncalled_30.write(
+        ".github/workflows/reusable.yml",
+        "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+",
+    );
+
+    let s_uncalled_10 = WorkflowSnapshot::from_repository("rev-1", uncalled_10.path(), limits);
+    let s_called_10 = WorkflowSnapshot::from_repository("rev-2", called_10.path(), limits);
+    let s_called_30 = WorkflowSnapshot::from_repository("rev-3", called_30.path(), limits);
+    let s_uncalled_30 = WorkflowSnapshot::from_repository("rev-4", uncalled_30.path(), limits);
+
+    // Control before failures.
+    let ctrl_add = checker.check(Some(&s_uncalled_10), &s_called_10, &[], &[]);
+    assert_eq!(ctrl_add.outcome(), BudgetOutcome::Passed);
+    let ctrl_rm = checker.check(Some(&s_called_10), &s_uncalled_10, &[], &[]);
+    assert_eq!(ctrl_rm.outcome(), BudgetOutcome::Passed);
+
+    // First caller added + 10m -> 30m increase without evidence -> Violation.
+    let inc_add = checker.check(Some(&s_uncalled_10), &s_called_30, &[], &[]);
+    assert_eq!(inc_add.outcome(), BudgetOutcome::Violation);
+    assert!(inc_add.findings().iter().any(|f| {
+        f.stage().map(|s| s.job()) == Some("verify/suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Last caller removed + 10m -> 30m increase without evidence -> Violation.
+    let inc_rm = checker.check(Some(&s_called_10), &s_uncalled_30, &[], &[]);
+    assert_eq!(inc_rm.outcome(), BudgetOutcome::Violation);
+    assert!(inc_rm.findings().iter().any(|f| {
+        f.stage().map(|s| s.job()) == Some("suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Post-failure control repeat.
+    assert_eq!(
+        checker.check(Some(&s_uncalled_10), &s_called_10, &[], &[]),
+        ctrl_add
+    );
+    assert_eq!(
+        checker.check(Some(&s_called_10), &s_uncalled_10, &[], &[]),
+        ctrl_rm
+    );
+}

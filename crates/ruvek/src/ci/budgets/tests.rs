@@ -732,3 +732,184 @@ jobs:
     // Post-failure control repeat.
     assert_eq!(checker.check(Some(&base), &base, &[], &[]), control);
 }
+
+#[test]
+fn preserves_declaration_identity_on_first_caller_add_and_last_caller_remove() {
+    let reusable_10 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+";
+    let reusable_30 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+";
+    let push_caller = "\
+on: push
+jobs:
+  verify:
+    uses: ./.github/workflows/reusable.yml
+";
+
+    let uncalled_10 = WorkflowSnapshot::from_files(
+        "rev-uncalled-10",
+        &[(Path::new(".github/workflows/reusable.yml"), reusable_10)],
+    );
+    let called_10 = WorkflowSnapshot::from_files(
+        "rev-called-10",
+        &[
+            (Path::new(".github/workflows/reusable.yml"), reusable_10),
+            (Path::new(".github/workflows/push.yml"), push_caller),
+        ],
+    );
+    let called_30 = WorkflowSnapshot::from_files(
+        "rev-called-30",
+        &[
+            (Path::new(".github/workflows/reusable.yml"), reusable_30),
+            (Path::new(".github/workflows/push.yml"), push_caller),
+        ],
+    );
+    let uncalled_30 = WorkflowSnapshot::from_files(
+        "rev-uncalled-30",
+        &[(Path::new(".github/workflows/reusable.yml"), reusable_30)],
+    );
+
+    let checker = BudgetChecker::new(BudgetPolicy::new().with_require_approval(false));
+
+    // Direction 1 control: gaining first local caller with unchanged 10m passes.
+    let add_ctrl = checker.check(Some(&uncalled_10), &called_10, &[], &[]);
+    assert_eq!(
+        add_ctrl.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        add_ctrl.findings()
+    );
+
+    // Direction 1 negative: gaining push.yml::verify while raising reusable.yml::suite 10m -> 30m
+    // must NOT pass as Removed + Added; it must report Increased (10m -> 30m) Violation.
+    let add_inc = checker.check(Some(&uncalled_10), &called_30, &[], &[]);
+    assert_eq!(
+        add_inc.outcome(),
+        BudgetOutcome::Violation,
+        "{:?}",
+        add_inc.findings()
+    );
+    assert!(add_inc.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/push.yml"))
+            && f.stage().map(|s| s.job()) == Some("verify/suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Direction 2 control: removing last local caller with unchanged 10m passes.
+    let rm_ctrl = checker.check(Some(&called_10), &uncalled_10, &[], &[]);
+    assert_eq!(
+        rm_ctrl.outcome(),
+        BudgetOutcome::Passed,
+        "{:?}",
+        rm_ctrl.findings()
+    );
+
+    // Direction 2 negative: removing push.yml::verify while raising reusable.yml::suite 10m -> 30m
+    // must report Increased (10m -> 30m) Violation.
+    let rm_inc = checker.check(Some(&called_10), &uncalled_30, &[], &[]);
+    assert_eq!(
+        rm_inc.outcome(),
+        BudgetOutcome::Violation,
+        "{:?}",
+        rm_inc.findings()
+    );
+    assert!(rm_inc.findings().iter().any(|f| {
+        f.stage().map(|s| s.workflow_path()) == Some(Path::new(".github/workflows/reusable.yml"))
+            && f.stage().map(|s| s.job()) == Some("suite")
+            && f.previous_limit() == Some(mins(10))
+            && f.proposed_limit() == Some(mins(30))
+            && f.kind() == &BudgetFindingKind::Violation(BudgetViolationKind::MissingTimingEvidence)
+    }));
+
+    // Post-failure control repeat in both directions.
+    assert_eq!(
+        checker.check(Some(&uncalled_10), &called_10, &[], &[]),
+        add_ctrl
+    );
+    assert_eq!(
+        checker.check(Some(&called_10), &uncalled_10, &[], &[]),
+        rm_ctrl
+    );
+}
+
+#[test]
+fn ambiguous_caller_removal_with_divergent_base_limits_yields_incomplete() {
+    let reusable_input = "\
+on:
+  workflow_call:
+    inputs:
+      limit:
+        default: 10
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.limit }}
+";
+    let reusable_literal_15 = "\
+on: workflow_call
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+";
+    let fast_caller = "\
+on: push
+jobs:
+  fast:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      limit: 10
+";
+    let slow_caller = "\
+on: pull_request
+jobs:
+  slow:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      limit: 20
+";
+
+    let base = WorkflowSnapshot::from_files(
+        "rev-base",
+        &[
+            (Path::new(".github/workflows/reusable.yml"), reusable_input),
+            (Path::new(".github/workflows/fast.yml"), fast_caller),
+            (Path::new(".github/workflows/slow.yml"), slow_caller),
+        ],
+    );
+    let head = WorkflowSnapshot::from_files(
+        "rev-head",
+        &[(
+            Path::new(".github/workflows/reusable.yml"),
+            reusable_literal_15,
+        )],
+    );
+
+    let checker = BudgetChecker::default();
+    let report = checker.check(Some(&base), &head, &[], &[]);
+    assert_eq!(
+        report.outcome(),
+        BudgetOutcome::Incomplete,
+        "{:?}",
+        report.findings()
+    );
+    assert!(report.findings().iter().any(|f| {
+        f.kind()
+            == &BudgetFindingKind::Incomplete(BudgetIncompleteKind::AmbiguousStageIdentity {
+                workflow: Path::new(".github/workflows/reusable.yml").to_path_buf(),
+                job: "suite".to_owned(),
+            })
+    }));
+}

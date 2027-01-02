@@ -435,6 +435,7 @@ pub enum BudgetIncompleteKind {
     MissingTimeout,
     UnresolvedReusableWorkflow { reference: String },
     CyclicReusableWorkflow { reference: String },
+    AmbiguousStageIdentity { workflow: PathBuf, job: String },
     FileSizeLimit { max_bytes: usize },
     DepthLimit { max_depth: usize },
     RecursiveAlias { name: String },

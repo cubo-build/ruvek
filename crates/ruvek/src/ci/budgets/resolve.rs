@@ -126,6 +126,7 @@ impl WorkflowSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedDeadline {
     pub(crate) stage: BudgetStage,
+    pub(crate) declaration: (PathBuf, String),
     pub(crate) limit: Duration,
 }
 
@@ -428,7 +429,11 @@ fn resolve_workflow(
 
         out.deadlines.insert(
             (owner_path.to_path_buf(), stage_job),
-            ResolvedDeadline { stage, limit },
+            ResolvedDeadline {
+                stage,
+                declaration: (current_path.to_path_buf(), job_name.clone()),
+                limit,
+            },
         );
     }
 }

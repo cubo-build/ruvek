@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Cubo Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::model::{
     ApprovalRecord, BudgetChange, BudgetChangeKind, BudgetFinding, BudgetIncompleteKind,
     BudgetPolicy, BudgetReport, BudgetStage, BudgetViolationKind, TimingEvidence,
 };
-use super::resolve::{WorkflowSnapshot, resolve_snapshot};
+use super::resolve::{ResolvedDeadline, WorkflowSnapshot, resolve_snapshot};
 
 /// Stateless checker comparing resolved CI time budgets between base and head
 /// workflow snapshots.
@@ -78,56 +79,149 @@ impl BudgetChecker {
         keys.extend(resolved_head.deadlines.keys().cloned());
 
         let mut changes = Vec::new();
+        let mut unmatched_base_by_decl: BTreeMap<(PathBuf, String), Vec<&ResolvedDeadline>> =
+            BTreeMap::new();
+        let mut unmatched_head_by_decl: BTreeMap<(PathBuf, String), Vec<&ResolvedDeadline>> =
+            BTreeMap::new();
+
         for key in keys {
             match (
                 resolved_base.deadlines.get(&key),
                 resolved_head.deadlines.get(&key),
             ) {
                 (Some(prev), Some(next)) => {
-                    let kind = match next.limit.cmp(&prev.limit) {
-                        std::cmp::Ordering::Equal => BudgetChangeKind::Unchanged,
-                        std::cmp::Ordering::Less => BudgetChangeKind::Decreased,
-                        std::cmp::Ordering::Greater => BudgetChangeKind::Increased,
-                    };
-                    if kind == BudgetChangeKind::Increased {
-                        self.validate_increase(
-                            &next.stage,
-                            prev.limit,
-                            next.limit,
-                            &head_revision,
-                            evidence,
-                            approvals,
-                            &mut findings,
-                        );
-                    }
-                    changes.push(BudgetChange::new(
-                        next.stage.clone(),
-                        Some(prev.limit),
-                        Some(next.limit),
-                        kind,
-                    ));
+                    self.compare_pair(
+                        prev.limit,
+                        next,
+                        &head_revision,
+                        evidence,
+                        approvals,
+                        &mut changes,
+                        &mut findings,
+                    );
                 }
                 (None, Some(next)) => {
-                    changes.push(BudgetChange::new(
-                        next.stage.clone(),
-                        None,
-                        Some(next.limit),
-                        BudgetChangeKind::Added,
-                    ));
+                    unmatched_head_by_decl
+                        .entry(next.declaration.clone())
+                        .or_default()
+                        .push(next);
                 }
                 (Some(prev), None) => {
-                    changes.push(BudgetChange::new(
-                        prev.stage.clone(),
-                        Some(prev.limit),
-                        None,
-                        BudgetChangeKind::Removed,
-                    ));
+                    unmatched_base_by_decl
+                        .entry(prev.declaration.clone())
+                        .or_default()
+                        .push(prev);
+                }
+                (None, None) => {}
+            }
+        }
+
+        let mut unmatched_decls = BTreeSet::new();
+        unmatched_decls.extend(unmatched_base_by_decl.keys().cloned());
+        unmatched_decls.extend(unmatched_head_by_decl.keys().cloned());
+
+        for decl in unmatched_decls {
+            match (
+                unmatched_base_by_decl.get(&decl),
+                unmatched_head_by_decl.get(&decl),
+            ) {
+                (Some(base_entries), Some(head_entries)) => {
+                    let base_limits: BTreeSet<Duration> =
+                        base_entries.iter().map(|entry| entry.limit).collect();
+                    let unambiguous = base_entries.len() == 1
+                        || (base_limits.len() == 1 && head_entries.len() == 1);
+                    if unambiguous {
+                        let prev_limit = base_entries[0].limit;
+                        for next in head_entries {
+                            self.compare_pair(
+                                prev_limit,
+                                next,
+                                &head_revision,
+                                evidence,
+                                approvals,
+                                &mut changes,
+                                &mut findings,
+                            );
+                        }
+                    } else {
+                        for next in head_entries {
+                            findings.push(BudgetFinding::incomplete(
+                                Some(next.stage.clone()),
+                                BudgetIncompleteKind::AmbiguousStageIdentity {
+                                    workflow: decl.0.clone(),
+                                    job: decl.1.clone(),
+                                },
+                                format!(
+                                    "stage `{}` maps ambiguously to {} base declarations for `{}::{}`",
+                                    next.stage,
+                                    base_entries.len(),
+                                    decl.0.display(),
+                                    decl.1,
+                                ),
+                            ));
+                        }
+                    }
+                }
+                (None, Some(head_entries)) => {
+                    for next in head_entries {
+                        changes.push(BudgetChange::new(
+                            next.stage.clone(),
+                            None,
+                            Some(next.limit),
+                            BudgetChangeKind::Added,
+                        ));
+                    }
+                }
+                (Some(base_entries), None) => {
+                    for prev in base_entries {
+                        changes.push(BudgetChange::new(
+                            prev.stage.clone(),
+                            Some(prev.limit),
+                            None,
+                            BudgetChangeKind::Removed,
+                        ));
+                    }
                 }
                 (None, None) => {}
             }
         }
 
         BudgetReport::build(base_revision, head_revision, changes, findings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_pair(
+        &self,
+        prev_limit: Duration,
+        next: &ResolvedDeadline,
+        head_revision: &str,
+        evidence: &[TimingEvidence],
+        approvals: &[ApprovalRecord],
+        changes: &mut Vec<BudgetChange>,
+        findings: &mut Vec<BudgetFinding>,
+    ) {
+        let kind = match next.limit.cmp(&prev_limit) {
+            std::cmp::Ordering::Equal => BudgetChangeKind::Unchanged,
+            std::cmp::Ordering::Less => BudgetChangeKind::Decreased,
+            std::cmp::Ordering::Greater => BudgetChangeKind::Increased,
+        };
+        if kind == BudgetChangeKind::Increased {
+            self.validate_increase(
+                &next.stage,
+                prev_limit,
+                next.limit,
+                head_revision,
+                evidence,
+                approvals,
+                findings,
+            );
+        }
+        changes.push(BudgetChange::new(
+            next.stage.clone(),
+            Some(prev_limit),
+            Some(next.limit),
+            kind,
+        ));
     }
 
     #[allow(clippy::too_many_arguments)]

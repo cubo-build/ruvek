@@ -976,7 +976,15 @@ fn shared_cli_inventory_cross_checks_help_and_parser_in_both_directions() {
                 if command == retired.name() && status == retired.status()
         ));
     }
-    for unknown in ["bench", "publish", "shadow-cmd"] {
+    let unknown_commands: &[&str] = &[
+        #[cfg(not(feature = "bench"))]
+        "bench",
+        #[cfg(not(feature = "sandbox"))]
+        "sandbox",
+        "publish",
+        "shadow-cmd",
+    ];
+    for &unknown in unknown_commands {
         assert!(matches!(
             parse_cli_args([OsString::from(unknown)]),
             Err(CliParseError::UnknownSubcommand(ref cmd)) if cmd == unknown
@@ -993,6 +1001,8 @@ fn shared_cli_inventory_cross_checks_help_and_parser_in_both_directions() {
         ruvek::sdk::contract::CHECK_USAGE,
         #[cfg(feature = "build")]
         ruvek::sdk::contract::CARGO_USAGE,
+        #[cfg(feature = "bench")]
+        ruvek::sdk::contract::BENCH_USAGE,
         #[cfg(feature = "sandbox")]
         ruvek::sdk::contract::SANDBOX_USAGE,
         ruvek::sdk::init::cli::USAGE,
@@ -1002,7 +1012,7 @@ fn shared_cli_inventory_cross_checks_help_and_parser_in_both_directions() {
 
     // Reverse help -> inventory negative controls: extra command, extra flag, extra sub-operation,
     // bare undeclared subcommand token, duplicate usage line, and malformed usage line fail closed.
-    let extra_cmd = format!("{canonical_help}Usage: ruvek bench [DIRECTORY]\n");
+    let extra_cmd = format!("{canonical_help}Usage: ruvek shadow-cmd [DIRECTORY]\n");
     assert!(matches!(
         inventory.verify_help_text(&extra_cmd),
         Err(ContractError::HelpDrift { .. })

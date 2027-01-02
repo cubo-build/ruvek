@@ -635,7 +635,6 @@ fn interrupting_one_run_reaps_descendants_and_preserves_other_consumer() {
     assert_eq!(pool.active_count(), 0);
 }
 
-#[cfg(feature = "check")]
 #[test]
 fn cli_and_sdk_results_agree_on_pass_command_failure_and_allocation_failure() {
     let root = SyntheticRoot::new("cli-sdk-parity");
@@ -965,7 +964,7 @@ fn recovery_and_handoff_port_are_blocked_during_active_loopback_barrier_and_requ
     assert_eq!(pool.active_count(), 1);
 }
 
-#[cfg(all(unix, feature = "check"))]
+#[cfg(unix)]
 #[test]
 fn cli_sigint_cancels_reaps_descendants_and_releases_resources() {
     unsafe extern "C" {

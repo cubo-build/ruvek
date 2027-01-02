@@ -16,7 +16,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +27,7 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,17 +37,44 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo +stable fetch --locked
       - name: Check manifest and lockfile
-        run: cargo +stable metadata --locked --offline --format-version 1
+        run: cargo +stable metadata --locked --offline --format-version 1 > /dev/null
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
-      - name: Lint
-        run: cargo +stable clippy --workspace --all-targets --locked --offline -- -D warnings
-      - name: Check optional modules
+      - name: Lint workspace (default and all features)
+        run: |
+          cargo +stable clippy --workspace --all-targets --locked --offline -- -D warnings
+          cargo +stable clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+      - name: Check optional features individually
         run: |
           cargo +stable check -p ruvek --all-targets --locked --offline --no-default-features
-          cargo +stable check -p ruvek --all-targets --locked --offline --no-default-features --features build
-          cargo +stable check -p ruvek --all-targets --locked --offline --no-default-features --features check
-      - name: Test
-        run: cargo +stable test --workspace --locked --offline
+          features=$(cargo +stable metadata --no-deps --locked --offline --format-version 1 | jq -r '.packages[] | select(.name == "ruvek") | .features | keys[] | select(. != "default")' | tr -d '\r')
+          for feat in $features; do
+            echo "::group::feature $feat"
+            cargo +stable clippy -p ruvek --all-targets --locked --offline --no-default-features --features "$feat" -- -D warnings
+            echo "::endgroup::"
+          done
+      - name: Test workspace (default and all features)
+        run: |
+          cargo +stable test --workspace --locked --offline
+          cargo +stable test --workspace --all-features --locked --offline
       - name: Build documentation
-        run: cargo +stable doc --workspace --no-deps --locked --offline
+        run: cargo +stable doc --workspace --all-features --no-deps --locked --offline
+      - name: Run ruvek self-check
+        run: |
+          if [ -f ruvek.toml ]; then
+            cargo +stable run -p ruvek --all-features --locked --offline -- check
+          fi
+      - name: Verify isolated fixtures
+        run: |
+          shopt -s nullglob
+          lockfiles=(fixtures/*/Cargo.lock)
+          for lockfile in "${lockfiles[@]}"; do
+            manifest="$(dirname "$lockfile")/Cargo.toml"
+            [ -f "$manifest" ] || continue
+            echo "::group::fixture $manifest"
+            cargo +stable fmt --manifest-path "$manifest" --all -- --check
+            cargo +stable fetch --manifest-path "$manifest" --locked
+            cargo +stable clippy --manifest-path "$manifest" --all-targets --locked --offline -- -D warnings
+            cargo +stable test --manifest-path "$manifest" --locked --offline -- --test-threads=1
+            echo "::endgroup::"
+          done
